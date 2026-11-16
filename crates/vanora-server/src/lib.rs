@@ -176,6 +176,16 @@ impl SessionManager {
         self.supervisor.register(agent)
     }
 
+    /// Create a new persistent session, optionally recording its parent.
+    fn create_session_with_parent(&self, parent_session: Option<&str>) -> Result<SessionHandle> {
+        let agent = AgentSession::create_with_parent(
+            self.config.as_ref().clone(),
+            self.store.clone(),
+            parent_session,
+        )?;
+        self.supervisor.register(agent)
+    }
+
     /// Create a new session containing a branch from an existing session.
     /// `position` defaults to `before` when an entry is supplied. With no
     /// entry, the active leaf is cloned at `at` position.
@@ -408,6 +418,13 @@ impl SessionSubscription {
             return Ok(record);
         }
         self.receiver.recv().await
+    }
+
+    fn try_recv(&mut self) -> std::result::Result<RpcOutputRecord, broadcast::error::TryRecvError> {
+        if let Some(record) = self.pending.pop_front() {
+            return Ok(record);
+        }
+        self.receiver.try_recv()
     }
 }
 
@@ -937,8 +954,26 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 
 enum SocketOutput {
     Record(RpcOutputRecord),
+    SessionEvent {
+        session_id: SessionId,
+        record: RpcOutputRecord,
+    },
+    SetSession {
+        session_id: SessionId,
+        acknowledged: oneshot::Sender<()>,
+    },
     Flush,
     Close,
+}
+
+enum SubscriptionSwitch {
+    Prepare {
+        session: SessionHandle,
+        acknowledged: oneshot::Sender<()>,
+    },
+    Activate {
+        acknowledged: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -964,41 +999,95 @@ async fn websocket_connection(
     let connection_revoked = Arc::new(AtomicBool::new(false));
     let mut subscription = session.subscribe();
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
+    let (subscription_switches, mut subscription_switch_receiver) = mpsc::channel(1);
     let event_sender = outbound.clone();
-    let event_session_id = session.session_id();
+    let mut event_session_id = session.session_id();
     let event_task = tokio::spawn(async move {
+        let mut prepared_session = None;
+        let mut paused = false;
         loop {
-            match subscription.recv().await {
-                Ok(record) => {
-                    if event_sender
-                        .send(SocketOutput::Record(record))
-                        .await
-                        .is_err()
-                    {
+            tokio::select! {
+                biased;
+                switch = subscription_switch_receiver.recv() => {
+                    let Some(switch) = switch else {
                         break;
+                    };
+                    match switch {
+                        SubscriptionSwitch::Prepare { session, acknowledged } => {
+                            loop {
+                                match subscription.try_recv() {
+                                    Ok(record) => {
+                                        if event_sender.send(SocketOutput::SessionEvent {
+                                            session_id: event_session_id,
+                                            record,
+                                        }).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(broadcast::error::TryRecvError::Lagged(dropped_events)) => {
+                                        let notice = RpcOutputRecord::Event(json!({
+                                            "type": "server_resync_required",
+                                            "sessionId": event_session_id.to_string(),
+                                            "droppedEvents": dropped_events,
+                                        }));
+                                        if event_sender.send(SocketOutput::SessionEvent {
+                                            session_id: event_session_id,
+                                            record: notice,
+                                        }).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(broadcast::error::TryRecvError::Empty)
+                                    | Err(broadcast::error::TryRecvError::Closed) => break,
+                                }
+                            }
+                            prepared_session = Some(session);
+                            paused = true;
+                            let _ = acknowledged.send(());
+                        }
+                        SubscriptionSwitch::Activate { acknowledged } => {
+                            if let Some(session) = prepared_session.take() {
+                                event_session_id = session.session_id();
+                                subscription = session.subscribe();
+                            }
+                            paused = false;
+                            let _ = acknowledged.send(());
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(dropped_events)) => {
-                    let notice = RpcOutputRecord::Event(json!({
-                        "type": "server_resync_required",
-                        "sessionId": event_session_id.to_string(),
-                        "droppedEvents": dropped_events,
-                    }));
-                    if event_sender
-                        .send(SocketOutput::Record(notice))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                event = subscription.recv(), if !paused => {
+                    match event {
+                        Ok(record) => {
+                            if event_sender.send(SocketOutput::SessionEvent {
+                                session_id: event_session_id,
+                                record,
+                            }).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(dropped_events)) => {
+                            let notice = RpcOutputRecord::Event(json!({
+                                "type": "server_resync_required",
+                                "sessionId": event_session_id.to_string(),
+                                "droppedEvents": dropped_events,
+                            }));
+                            if event_sender.send(SocketOutput::SessionEvent {
+                                session_id: event_session_id,
+                                record: notice,
+                            }).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 
     let (mut socket_sender, mut socket_receiver) = socket.split();
     let writer_revoked = Arc::clone(&connection_revoked);
+    let mut writer_session_id = session.session_id();
     let mut writer_task = tokio::spawn(async move {
         while let Some(output) = outbound_receiver.recv().await {
             if writer_revoked.load(Ordering::SeqCst) {
@@ -1010,6 +1099,23 @@ async fn websocket_connection(
                     Ok(json) => Message::Text(json.into()),
                     Err(_) => break,
                 },
+                SocketOutput::SessionEvent { session_id, record } => {
+                    if session_id != writer_session_id {
+                        continue;
+                    }
+                    match serde_json::to_string(&record) {
+                        Ok(json) => Message::Text(json.into()),
+                        Err(_) => break,
+                    }
+                }
+                SocketOutput::SetSession {
+                    session_id,
+                    acknowledged,
+                } => {
+                    writer_session_id = session_id;
+                    let _ = acknowledged.send(());
+                    continue;
+                }
                 SocketOutput::Flush => {
                     if socket_sender.flush().await.is_err() {
                         break;
@@ -1033,6 +1139,7 @@ async fn websocket_connection(
         session,
         outbound.clone(),
         sessions,
+        subscription_switches,
     ));
     let mut grant_recheck = tokio::time::interval(std::time::Duration::from_secs(1));
     grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1159,11 +1266,114 @@ async fn websocket_connection(
 
 async fn dispatch_requests(
     mut requests: mpsc::Receiver<RpcInputRecord>,
-    session: SessionHandle,
+    mut session: SessionHandle,
     outbound: mpsc::Sender<SocketOutput>,
     sessions: SessionManager,
+    subscription_switches: mpsc::Sender<SubscriptionSwitch>,
 ) {
     while let Some(record) = requests.recv().await {
+        if let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record {
+            let id = id.clone();
+            let parent_session = parent_session.clone();
+            let prepare_result =
+                request_session_command(&session, RpcCommand::Abort { id: None }).await;
+            if let Err(error) = prepare_result {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    "new_session",
+                    format!("could not settle the current session: {error:#}"),
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let clear_result =
+                request_session_command(&session, RpcCommand::ClearQueue { id: None }).await;
+            if let Err(error) = clear_result {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    "new_session",
+                    format!("could not clear the current session queue: {error:#}"),
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let new_session = match sessions.create_session_with_parent(parent_session.as_deref()) {
+                Ok(session) => session,
+                Err(error) => {
+                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                        id,
+                        "new_session",
+                        format!("could not create a new session: {error:#}"),
+                    ));
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let (prepare_acknowledged, prepare_response) = oneshot::channel();
+            if subscription_switches
+                .send(SubscriptionSwitch::Prepare {
+                    session: new_session.clone(),
+                    acknowledged: prepare_acknowledged,
+                })
+                .await
+                .is_err()
+                || prepare_response.await.is_err()
+            {
+                break;
+            }
+
+            let (session_acknowledged, session_response) = oneshot::channel();
+            if outbound
+                .send(SocketOutput::SetSession {
+                    session_id: new_session.session_id(),
+                    acknowledged: session_acknowledged,
+                })
+                .await
+                .is_err()
+                || session_response.await.is_err()
+            {
+                break;
+            }
+
+            let (activate_acknowledged, activate_response) = oneshot::channel();
+            if subscription_switches
+                .send(SubscriptionSwitch::Activate {
+                    acknowledged: activate_acknowledged,
+                })
+                .await
+                .is_err()
+                || activate_response.await.is_err()
+            {
+                break;
+            }
+
+            session = new_session;
+            let response = RpcOutputRecord::Response(RpcResponse::success(
+                id.clone(),
+                "new_session",
+                Some(
+                    serde_json::to_value(vanora_protocol::NewSessionResult {
+                        cancelled: false,
+                        session_id: Some(session.session_id().to_string()),
+                    })
+                    .expect("new session result is serializable"),
+                ),
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
         let (id, command) = match &record {
             RpcInputRecord::Command(command) => (
                 command.id().map(str::to_owned),
@@ -1229,6 +1439,21 @@ async fn dispatch_requests(
             }
         }
     }
+}
+
+async fn request_session_command(session: &SessionHandle, command: RpcCommand) -> Result<()> {
+    if let Some(RpcOutputRecord::Response(response)) =
+        session.request(RpcInputRecord::Command(command)).await?
+        && !response.success
+    {
+        bail!(
+            "{}",
+            response
+                .error
+                .unwrap_or_else(|| "the session rejected the command".to_owned())
+        );
+    }
+    Ok(())
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -1555,6 +1780,7 @@ async fn run_prompt(
     }
 
     let mut response = Some(response);
+    let mut abort_responses = Vec::new();
     let prompt_id = id.clone();
     let mut sink = |event: AgentEvent| -> Result<()> {
         if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
@@ -1597,6 +1823,7 @@ async fn run_prompt(
                                 &pending,
                                 events,
                                 session_reader,
+                                &mut abort_responses,
                             );
                         }
                     }
@@ -1627,6 +1854,9 @@ async fn run_prompt(
         "promptId": settled_prompt_id,
         "success": prompt_succeeded,
     })));
+    for (id, response) in abort_responses {
+        send_response(response, RpcResponse::success(id, "abort", None));
+    }
 }
 
 fn handle_running_command(
@@ -1636,6 +1866,10 @@ fn handle_running_command(
     pending: &PendingInteractions,
     events: &broadcast::Sender<RpcOutputRecord>,
     session_reader: Option<&SessionReadHandle>,
+    abort_responses: &mut Vec<(
+        Option<String>,
+        oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    )>,
 ) {
     let WorkerRequest { response, .. } = request;
     match command {
@@ -1713,11 +1947,7 @@ fn handle_running_command(
         RpcCommand::Abort { id } => {
             close_pending_interactions(pending, events);
             queue.abort();
-            let queue = queue.clone();
-            tokio::spawn(async move {
-                queue.wait_for_idle().await;
-                let _ = response.send(Ok(Some(success(id, "abort", None))));
-            });
+            abort_responses.push((id, response));
         }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
@@ -1743,7 +1973,7 @@ fn handle_running_command(
             response,
             id,
             "new_session",
-            "new_session is not available through an attached server worker",
+            "new_session requires the server connection to switch workers",
         ),
         unsupported => send_failure(
             response,

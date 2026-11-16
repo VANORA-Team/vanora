@@ -42,7 +42,8 @@ pub const COMMAND_FOLLOW_UP: &str = "follow_up";
 pub const COMMAND_ABORT: &str = "abort";
 /// Clear pending steering and follow-up messages.
 pub const COMMAND_CLEAR_QUEUE: &str = "clear_queue";
-/// Replace the current session with a fresh one.
+/// Replace the current session with a fresh one. Server WebSocket clients stay
+/// connected and are rebound to the new session when the command succeeds.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
 /// Start a new session before a selected user message.
 pub const COMMAND_FORK: &str = "fork";
@@ -254,10 +255,15 @@ pub struct ClearQueueResult {
 }
 
 /// Result data returned by `new_session`; a lifecycle hook may veto the switch.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewSessionResult {
     #[serde(default)]
     pub cancelled: bool,
+    /// The persisted ID of the newly active session, when the frontend owns
+    /// persistent sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// The current headless session state exposed by Vanora's Rust runtime.

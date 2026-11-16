@@ -986,13 +986,27 @@ impl AgentSession {
     /// Create a persistent conversation in the supplied Vanora session store.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: RunConfig, store: SessionStore) -> Result<Self> {
+        Self::create_with_parent(config, store, None)
+    }
+
+    /// Create a persistent conversation and optionally record its parent
+    /// session in the metadata.
+    pub fn create_with_parent(
+        config: RunConfig,
+        store: SessionStore,
+        parent_session: Option<&str>,
+    ) -> Result<Self> {
         let mut session = Self::new(config)?;
         let (provider, api, model) = session.provider.history_identity();
-        let metadata = SessionMetadata::new(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "provider": provider,
             "api": api,
             "model": model,
-        }));
+        });
+        if let Some(parent_session) = parent_session {
+            metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
+        }
+        let metadata = SessionMetadata::new(metadata);
         let snapshot = store.create(metadata)?;
         let id = snapshot.id;
         session.persistence = Some(Persistence { store, id });

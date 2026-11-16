@@ -198,6 +198,7 @@ fn respond_new_session(
                 "new_session",
                 Some(serde_json::to_value(vanora_protocol::NewSessionResult {
                     cancelled: false,
+                    session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 })?),
             ),
         ),
