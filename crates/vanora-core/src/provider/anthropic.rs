@@ -548,7 +548,19 @@ impl AnthropicProvider {
         } else {
             None
         };
-        let mut request_messages = anthropic_messages(messages, is_oauth_token);
+        let allow_empty_signature = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("allowEmptySignature"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut request_messages = anthropic_messages(
+            messages,
+            is_oauth_token,
+            &self.provider,
+            &self.model,
+            allow_empty_signature,
+        );
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
         let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
@@ -1321,7 +1333,13 @@ impl AnthropicProvider {
     }
 }
 
-fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> {
+fn anthropic_messages(
+    messages: &[Message],
+    is_oauth_token: bool,
+    provider: &str,
+    model: &str,
+    allow_empty_signature: bool,
+) -> Vec<Value> {
     let mut result = Vec::new();
     let mut pending_tool_calls = Vec::<String>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
@@ -1416,6 +1434,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                 text,
                 tool_calls,
                 stop_reason,
+                replay,
                 ..
             } => {
                 close_pending_tool_calls(
@@ -1430,22 +1449,92 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                     continue;
                 }
                 let mut content = Vec::new();
-                if !anthropic_js_trim(text).is_empty() {
-                    content.push(json!({"type": "text", "text": text}));
-                }
-                for call in tool_calls {
-                    let name = if is_oauth_token {
-                        claude_code_tool_name(&call.name)
-                    } else {
-                        call.name.clone()
-                    };
-                    content.push(json!({
-                        "type": "tool_use",
-                        "id": normalize_tool_call_id(&call.id),
-                        "name": name,
-                        "input": call.input
-                    }));
-                    pending_tool_calls.push(normalize_tool_call_id(&call.id));
+                if let Some(replay) = replay {
+                    let is_same_source = replay.provider == provider
+                        && replay.api == "anthropic-messages"
+                        && replay.model == model;
+                    for block in &replay.content {
+                        match block {
+                            PiAssistantContent::Text(block) => {
+                                if !anthropic_js_trim(&block.text).is_empty() {
+                                    content.push(json!({"type": "text", "text": block.text}));
+                                }
+                            }
+                            PiAssistantContent::Thinking(block) if is_same_source => {
+                                if block.redacted == Some(true) {
+                                    content.push(json!({
+                                        "type": "redacted_thinking",
+                                        "data": block.thinking_signature.as_deref().unwrap_or_default()
+                                    }));
+                                    continue;
+                                }
+                                let signature = block
+                                    .thinking_signature
+                                    .as_deref()
+                                    .filter(|signature| !anthropic_js_trim(signature).is_empty());
+                                if anthropic_js_trim(&block.thinking).is_empty()
+                                    && signature.is_none()
+                                {
+                                    continue;
+                                }
+                                if let Some(signature) = signature {
+                                    content.push(json!({
+                                        "type": "thinking",
+                                        "thinking": block.thinking,
+                                        "signature": signature
+                                    }));
+                                } else if allow_empty_signature {
+                                    content.push(json!({
+                                        "type": "thinking",
+                                        "thinking": block.thinking,
+                                        "signature": ""
+                                    }));
+                                } else {
+                                    content.push(json!({
+                                        "type": "text",
+                                        "text": block.thinking
+                                    }));
+                                }
+                            }
+                            PiAssistantContent::Thinking(_) => {
+                                // Pi drops foreign internal reasoning before it reaches a provider.
+                            }
+                            PiAssistantContent::ToolCall(call) => {
+                                let name = if is_oauth_token {
+                                    claude_code_tool_name(&call.name)
+                                } else {
+                                    call.name.clone()
+                                };
+                                let id = normalize_tool_call_id(&call.id);
+                                content.push(json!({
+                                    "type": "tool_use",
+                                    "id": id.clone(),
+                                    "name": name,
+                                    "input": Value::Object(call.arguments.clone())
+                                }));
+                                pending_tool_calls.push(id);
+                            }
+                        }
+                    }
+                } else {
+                    if !anthropic_js_trim(text).is_empty() {
+                        content.push(json!({"type": "text", "text": text}));
+                    }
+                    for call in tool_calls {
+                        let name = if is_oauth_token {
+                            claude_code_tool_name(&call.name)
+                        } else {
+                            call.name.clone()
+                        };
+                        let id = normalize_tool_call_id(&call.id);
+                        content.push(json!({
+                            "type": "tool_use",
+                            "id": id.clone(),
+                            "name": name,
+                            "input": call.input
+                        }));
+                        pending_tool_calls.push(id);
+                    }
                 }
                 if !content.is_empty() {
                     result.push(json!({"role": "assistant", "content": content}));

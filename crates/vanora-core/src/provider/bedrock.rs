@@ -15,9 +15,10 @@ use aws_sdk_bedrockruntime::{
         AnyToolChoice, AutoToolChoice, CachePointBlock, CachePointType, CacheTtl, ContentBlock,
         ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock,
         ImageFormat, ImageSource, InferenceConfiguration, Message as BedrockMessage,
-        SpecificToolChoice, StopReason, SystemContentBlock, Tool, ToolChoice as BedrockToolChoice,
-        ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock,
-        ToolResultStatus, ToolSpecification, ToolUseBlock,
+        ReasoningContentBlock, ReasoningTextBlock, SpecificToolChoice, StopReason,
+        SystemContentBlock, Tool, ToolChoice as BedrockToolChoice, ToolConfiguration,
+        ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus,
+        ToolSpecification, ToolUseBlock,
     },
 };
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -154,8 +155,16 @@ impl BedrockProvider {
         let additional_model_request_fields =
             additional_model_request_fields(&self.model, model_record.as_ref(), options)?;
         let request_metadata = bedrock_request_metadata(options)?;
-        let request_messages =
-            bedrock_messages(messages, cache_prompt, long_cache_ttl, supports_images)?;
+        let supports_thinking_signature =
+            is_anthropic_claude_model(&self.model, model_record.as_ref());
+        let request_messages = bedrock_messages(
+            messages,
+            cache_prompt,
+            long_cache_ttl,
+            supports_images,
+            &self.model,
+            supports_thinking_signature,
+        )?;
         let mut request_system = Vec::new();
         if !system.is_empty() {
             request_system.push(SystemContentBlock::Text(system.to_owned()));
@@ -794,6 +803,8 @@ fn bedrock_messages(
     cache_prompt: bool,
     long_cache_ttl: bool,
     supports_images: bool,
+    model: &str,
+    supports_thinking_signature: bool,
 ) -> Result<Vec<BedrockMessage>> {
     let replay_messages = transform_bedrock_transcript(messages);
     let messages = replay_messages.as_slice();
@@ -854,21 +865,99 @@ fn bedrock_messages(
                 index += 1;
             }
             Message::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                replay,
+                ..
             } => {
                 let mut content = Vec::new();
-                if !is_ecmascript_blank(text) {
-                    content.push(ContentBlock::Text(text.clone()));
-                }
-                for call in tool_calls {
-                    let input = value_to_document(sanitize_bedrock_tool_input(call.input.clone()));
-                    let tool_use = ToolUseBlock::builder()
-                        .tool_use_id(normalize_tool_call_id(&call.id))
-                        .name(&call.name)
-                        .input(input)
-                        .build()
-                        .context("build Bedrock tool call")?;
-                    content.push(ContentBlock::ToolUse(tool_use));
+                if let Some(replay) = replay {
+                    let is_same_source = replay.provider == "amazon-bedrock"
+                        && replay.api == "bedrock-converse-stream"
+                        && replay.model == model;
+                    for block in &replay.content {
+                        match block {
+                            PiAssistantContent::Text(block) => {
+                                if !is_ecmascript_blank(&block.text) {
+                                    content.push(ContentBlock::Text(block.text.clone()));
+                                }
+                            }
+                            PiAssistantContent::Thinking(block) if is_same_source => {
+                                if block.redacted == Some(true) {
+                                    if let Some(payload) = block.thinking_signature.as_deref()
+                                        && let Ok(bytes) = STANDARD.decode(payload)
+                                        && !bytes.is_empty()
+                                    {
+                                        content.push(ContentBlock::ReasoningContent(
+                                            ReasoningContentBlock::RedactedContent(Blob::new(
+                                                bytes,
+                                            )),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if is_ecmascript_blank(&block.thinking) {
+                                    continue;
+                                }
+                                let signature = block
+                                    .thinking_signature
+                                    .as_deref()
+                                    .filter(|signature| !is_ecmascript_blank(signature));
+                                if supports_thinking_signature && signature.is_some() {
+                                    let reasoning = ReasoningTextBlock::builder()
+                                        .text(block.thinking.clone())
+                                        .set_signature(signature.map(str::to_owned))
+                                        .build()
+                                        .context("build Bedrock reasoning text")?;
+                                    content.push(ContentBlock::ReasoningContent(
+                                        ReasoningContentBlock::ReasoningText(reasoning),
+                                    ));
+                                } else if supports_thinking_signature {
+                                    // Pi falls back to plain text when Claude reasoning lacks
+                                    // the signature required to replay it.
+                                    content.push(ContentBlock::Text(block.thinking.clone()));
+                                } else {
+                                    let reasoning = ReasoningTextBlock::builder()
+                                        .text(block.thinking.clone())
+                                        .build()
+                                        .context("build Bedrock reasoning text")?;
+                                    content.push(ContentBlock::ReasoningContent(
+                                        ReasoningContentBlock::ReasoningText(reasoning),
+                                    ));
+                                }
+                            }
+                            PiAssistantContent::Thinking(_) => {
+                                // Pi drops foreign internal reasoning before provider serialization.
+                            }
+                            PiAssistantContent::ToolCall(call) => {
+                                let input = value_to_document(sanitize_bedrock_tool_input(
+                                    Value::Object(call.arguments.clone()),
+                                ));
+                                let tool_use = ToolUseBlock::builder()
+                                    .tool_use_id(normalize_tool_call_id(&call.id))
+                                    .name(&call.name)
+                                    .input(input)
+                                    .build()
+                                    .context("build Bedrock tool call")?;
+                                content.push(ContentBlock::ToolUse(tool_use));
+                            }
+                        }
+                    }
+                } else {
+                    if !is_ecmascript_blank(text) {
+                        content.push(ContentBlock::Text(text.clone()));
+                    }
+                    for call in tool_calls {
+                        let input =
+                            value_to_document(sanitize_bedrock_tool_input(call.input.clone()));
+                        let tool_use = ToolUseBlock::builder()
+                            .tool_use_id(normalize_tool_call_id(&call.id))
+                            .name(&call.name)
+                            .input(input)
+                            .build()
+                            .context("build Bedrock tool call")?;
+                        content.push(ContentBlock::ToolUse(tool_use));
+                    }
                 }
                 if !content.is_empty() {
                     result.push(
