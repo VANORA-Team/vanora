@@ -1,7 +1,7 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1343,6 +1343,7 @@ fn anthropic_messages(
     let mut result = Vec::new();
     let mut pending_tool_calls = Vec::<String>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
+    let mut tool_call_ids = HashMap::<String, String>::new();
     let mut last_wire_message_is_tool_result = false;
 
     let append_tool_results =
@@ -1505,7 +1506,12 @@ fn anthropic_messages(
                                 } else {
                                     call.name.clone()
                                 };
-                                let id = normalize_tool_call_id(&call.id);
+                                let id = if is_same_source {
+                                    call.id.clone()
+                                } else {
+                                    normalize_tool_call_id(&call.id)
+                                };
+                                tool_call_ids.insert(call.id.clone(), id.clone());
                                 content.push(json!({
                                     "type": "tool_use",
                                     "id": id.clone(),
@@ -1527,6 +1533,7 @@ fn anthropic_messages(
                             call.name.clone()
                         };
                         let id = normalize_tool_call_id(&call.id);
+                        tool_call_ids.insert(call.id.clone(), id.clone());
                         content.push(json!({
                             "type": "tool_use",
                             "id": id.clone(),
@@ -1550,7 +1557,8 @@ fn anthropic_messages(
                     ..
                 }) = messages.get(index)
                 {
-                    let normalized_id = normalize_tool_call_id(id);
+                    let normalized_id =
+                        tool_call_ids.get(id).cloned().unwrap_or_else(|| id.clone());
                     content.push(json!({
                         "type": "tool_result",
                         "tool_use_id": normalized_id,

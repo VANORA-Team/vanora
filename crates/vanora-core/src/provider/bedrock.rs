@@ -1,7 +1,7 @@
 //! Native Amazon Bedrock ConverseStream adapter.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     sync::{Arc, Mutex},
 };
@@ -357,11 +357,12 @@ impl BedrockProvider {
                     match event.start() {
                         Some(ContentBlockStart::ToolUse(tool_use)) => {
                             let index = event.content_block_index();
+                            let id = tool_use.tool_use_id().to_owned();
                             if tool_calls
                                 .insert(
                                     index,
                                     PartialToolCall {
-                                        id: normalize_tool_call_id(tool_use.tool_use_id()),
+                                        id: id.clone(),
                                         name: tool_use.name().to_owned(),
                                         arguments: String::new(),
                                     },
@@ -371,7 +372,6 @@ impl BedrockProvider {
                                 bail!("Bedrock reopened tool-use content block {index}");
                             }
                             let content_index = content.len();
-                            let id = normalize_tool_call_id(tool_use.tool_use_id());
                             let name = tool_use.name().to_owned();
                             content.push(PiAssistantContent::ToolCall(PiToolCall {
                                 id,
@@ -809,6 +809,7 @@ fn bedrock_messages(
     let replay_messages = transform_bedrock_transcript(messages);
     let messages = replay_messages.as_slice();
     let mut result = Vec::with_capacity(messages.len());
+    let mut tool_call_ids = HashMap::<String, String>::new();
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
@@ -930,11 +931,17 @@ fn bedrock_messages(
                                 // Pi drops foreign internal reasoning before provider serialization.
                             }
                             PiAssistantContent::ToolCall(call) => {
+                                let tool_call_id = if is_same_source {
+                                    call.id.clone()
+                                } else {
+                                    normalize_tool_call_id(&call.id)
+                                };
+                                tool_call_ids.insert(call.id.clone(), tool_call_id.clone());
                                 let input = value_to_document(sanitize_bedrock_tool_input(
                                     Value::Object(call.arguments.clone()),
                                 ));
                                 let tool_use = ToolUseBlock::builder()
-                                    .tool_use_id(normalize_tool_call_id(&call.id))
+                                    .tool_use_id(tool_call_id)
                                     .name(&call.name)
                                     .input(input)
                                     .build()
@@ -948,10 +955,12 @@ fn bedrock_messages(
                         content.push(ContentBlock::Text(text.clone()));
                     }
                     for call in tool_calls {
+                        let tool_call_id = normalize_tool_call_id(&call.id);
+                        tool_call_ids.insert(call.id.clone(), tool_call_id.clone());
                         let input =
                             value_to_document(sanitize_bedrock_tool_input(call.input.clone()));
                         let tool_use = ToolUseBlock::builder()
-                            .tool_use_id(normalize_tool_call_id(&call.id))
+                            .tool_use_id(tool_call_id)
                             .name(&call.name)
                             .input(input)
                             .build()
@@ -979,8 +988,9 @@ fn bedrock_messages(
                     ..
                 }) = messages.get(index)
                 {
+                    let tool_call_id = tool_call_ids.get(id).cloned().unwrap_or_else(|| id.clone());
                     let block = ToolResultBlock::builder()
-                        .tool_use_id(normalize_tool_call_id(id))
+                        .tool_use_id(tool_call_id)
                         .content(ToolResultContentBlock::Text(required_text(output)))
                         .status(if *is_error {
                             ToolResultStatus::Error
