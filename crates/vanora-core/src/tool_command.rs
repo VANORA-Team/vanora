@@ -768,6 +768,14 @@ fn terminate_process_tree(process_id: u32) -> bool {
     // shell PID after the leader exits while same-group descendants remain, so
     // this targets only that command group. Descendants that deliberately leave
     // the group are outside this boundary and are not followed into other groups.
+    // macOS signals group members one at a time; stopping the group first keeps
+    // the shell from starting another command when a child exits during SIGKILL
+    // delivery. This mirrors Pi's killProcessTree behavior.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        const SIGSTOP: std::ffi::c_int = 17;
+        let _ = kill(-process_group_id, SIGSTOP);
+    }
     unsafe { kill(-process_group_id, 9) == 0 }
 }
 
