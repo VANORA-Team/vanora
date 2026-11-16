@@ -402,6 +402,9 @@ struct App {
     model_label: String,
     prompt: String,
     cursor: usize,
+    prompt_history: VecDeque<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<(String, usize)>,
     transcript: String,
     status: String,
     state: RunState,
@@ -554,6 +557,9 @@ impl App {
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
             cursor: prompt.chars().count(),
+            prompt_history: VecDeque::new(),
+            prompt_history_index: None,
+            prompt_history_draft: None,
             prompt,
             transcript,
             status:
@@ -1087,7 +1093,68 @@ impl App {
         }
     }
 
+    fn add_prompt_history(&mut self, prompt: &str) {
+        let prompt = prompt.trim();
+        self.exit_prompt_history_browsing();
+        if prompt.is_empty()
+            || self
+                .prompt_history
+                .front()
+                .is_some_and(|entry| entry == prompt)
+        {
+            return;
+        }
+        self.prompt_history.push_front(prompt.to_owned());
+        self.prompt_history.truncate(100);
+    }
+
+    fn navigate_prompt_history(&mut self, direction: i8) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+
+        let next_index = match (direction, self.prompt_history_index) {
+            (-1, Some(index)) if index + 1 < self.prompt_history.len() => Some(index + 1),
+            (-1, Some(_)) => return,
+            (-1, None) => {
+                self.prompt_history_draft = Some((self.prompt.clone(), self.cursor));
+                Some(0)
+            }
+            (1, Some(0)) => {
+                self.prompt_history_index = None;
+                if let Some((draft, cursor)) = self.prompt_history_draft.take() {
+                    self.prompt = draft;
+                    self.cursor = cursor.min(self.prompt.chars().count());
+                } else {
+                    self.prompt.clear();
+                    self.cursor = 0;
+                }
+                return;
+            }
+            (1, Some(index)) => Some(index - 1),
+            _ => return,
+        };
+
+        self.prompt_history_index = next_index;
+        if let Some(index) = next_index {
+            if let Some(prompt) = self.prompt_history.get(index) {
+                self.prompt.clone_from(prompt);
+                self.cursor = if direction < 0 {
+                    0
+                } else {
+                    self.prompt.chars().count()
+                };
+            }
+        }
+    }
+
+    fn exit_prompt_history_browsing(&mut self) {
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+    }
+
     fn insert_char(&mut self, ch: char) {
+        self.exit_prompt_history_browsing();
         let byte = self
             .prompt
             .char_indices()
@@ -1099,6 +1166,7 @@ impl App {
     }
 
     fn delete_before_cursor(&mut self) {
+        self.exit_prompt_history_browsing();
         if self.cursor == 0 {
             return;
         }
@@ -1120,6 +1188,7 @@ impl App {
     }
 
     fn delete_at_cursor(&mut self) {
+        self.exit_prompt_history_browsing();
         let start = self.prompt.char_indices().nth(self.cursor).map(|(i, _)| i);
         let end = self
             .prompt
@@ -1494,6 +1563,7 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
                             } else if tabs[active_tab].prompt_tx.send(prompt.clone()).is_ok() {
+                                tabs[active_tab].app.add_prompt_history(&prompt);
                                 if matches!(&mode, SessionMode::Remote { .. }) {
                                     tabs[active_tab].app.pending_remote_prompt =
                                         Some(prompt.clone());
@@ -3668,6 +3738,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.exit_prompt_history_browsing();
                 app.prompt.clear();
                 app.cursor = 0;
                 Action::None
@@ -3698,6 +3769,22 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             KeyCode::End => {
                 app.cursor = app.prompt.chars().count();
+                Action::None
+            }
+            KeyCode::Up => {
+                if app.prompt_history_index.is_some() || app.prompt.is_empty() || app.cursor == 0 {
+                    app.navigate_prompt_history(-1);
+                } else {
+                    app.cursor = 0;
+                }
+                Action::None
+            }
+            KeyCode::Down => {
+                if app.prompt_history_index.is_some() {
+                    app.navigate_prompt_history(1);
+                } else {
+                    app.cursor = app.prompt.chars().count();
+                }
                 Action::None
             }
             KeyCode::Esc => Action::Quit,
@@ -4203,6 +4290,8 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, width: u16, height: u16) -> 
         format!("{} · view-only · Ctrl+G access", app.status)
     } else if app.provider_label == "Remote server" {
         format!("{} · Ctrl+G access", app.status)
+    } else if app.state == RunState::Editing {
+        format!("{} · ↑/↓ history", app.status)
     } else {
         app.status.clone()
     };
