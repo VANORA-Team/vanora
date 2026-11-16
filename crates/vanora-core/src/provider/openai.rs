@@ -446,20 +446,15 @@ impl OpenAiProvider {
                         .get_mut(&index)
                         .filter(|partial| partial.is_custom && !partial.name.is_empty())
                     {
-                        let final_input = payload
-                            .get("input")
-                            .and_then(Value::as_str)
-                            .context("OpenAI Responses completed custom tool input is missing")?;
+                        let final_input = payload.get("input").and_then(Value::as_str);
                         let input_property = grammar_tool_input_properties
                             .get(&partial.name)
                             .map(String::as_str)
                             .unwrap_or("input");
                         let buffer = partial.grammar_input.get_or_insert_default();
-                        if let Some(json_delta) = close_grammar_tool_input_json(
-                            buffer,
-                            input_property,
-                            Some(final_input),
-                        )? {
+                        if let Some(json_delta) =
+                            close_grammar_tool_input_json(buffer, input_property, final_input)?
+                        {
                             partial.arguments.push_str(&json_delta);
                         }
                     }
@@ -862,7 +857,7 @@ fn responses_retry_delay(
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
         if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
             bail!(
-                "server requested {}s retry delay (max: {}s)",
+                "Server requested {}s retry delay (max: {}s).",
                 (requested_ms / 1000.0).ceil() as u64,
                 max_delay_ms.div_ceil(1000)
             );
