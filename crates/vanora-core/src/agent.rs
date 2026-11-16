@@ -1169,7 +1169,13 @@ where
             })?;
             let value = append_tool_result_message(
                 messages,
-                tool_result_message(call, result.content, result.is_error, duration_ms),
+                tool_result_message_with_blocks(
+                    call,
+                    result.content,
+                    result.is_error,
+                    duration_ms,
+                    result.content_blocks,
+                ),
                 persist,
                 sink,
             )?;
@@ -1292,13 +1298,26 @@ fn tool_result_message(
     is_error: bool,
     duration_ms: Option<u64>,
 ) -> Message {
+    tool_result_message_with_blocks(call, content, is_error, duration_ms, Vec::new())
+}
+
+fn tool_result_message_with_blocks(
+    call: &ToolCall,
+    content: String,
+    is_error: bool,
+    duration_ms: Option<u64>,
+    content_blocks: Vec<PiInputContent>,
+) -> Message {
+    let mut replay_content = Vec::with_capacity(content_blocks.len() + 1);
+    replay_content.push(PiInputContent::Text(PiTextContent {
+        text: content.clone(),
+        text_signature: None,
+    }));
+    replay_content.extend(content_blocks);
     let replay = PiToolResultMessage {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
-        content: vec![PiInputContent::Text(PiTextContent {
-            text: content.clone(),
-            text_signature: None,
-        })],
+        content: replay_content,
         details: None,
         usage: None,
         nested_calls: None,

@@ -258,16 +258,10 @@ impl McpClientManager {
 
     pub(crate) async fn call_tool(&mut self, exposed_name: &str, arguments: &Value) -> ToolResult {
         let Some((client_index, server_tool_name)) = self.routes.get(exposed_name).cloned() else {
-            return ToolResult {
-                content: format!("unknown MCP tool {exposed_name:?}"),
-                is_error: true,
-            };
+            return ToolResult::text(format!("unknown MCP tool {exposed_name:?}"), true);
         };
         let Some(arguments) = arguments.as_object() else {
-            return ToolResult {
-                content: "MCP tool arguments must be a JSON object".to_owned(),
-                is_error: true,
-            };
+            return ToolResult::text("MCP tool arguments must be a JSON object".to_owned(), true);
         };
         match self.clients[client_index]
             .call_tool(&server_tool_name, Value::Object(arguments.clone()))
@@ -275,18 +269,15 @@ impl McpClientManager {
         {
             Ok(result) => {
                 let content = mcp_result_content(&result);
-                ToolResult {
+                ToolResult::text(
                     content,
-                    is_error: result
+                    result
                         .get("isError")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                }
+                )
             }
-            Err(error) => ToolResult {
-                content: format!("MCP tool call failed: {error:#}"),
-                is_error: true,
-            },
+            Err(error) => ToolResult::text(format!("MCP tool call failed: {error:#}"), true),
         }
     }
 }

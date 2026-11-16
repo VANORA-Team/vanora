@@ -486,10 +486,7 @@ pub(crate) async fn execute(
         output.push('\n');
     }
 
-    ToolResult {
-        content: truncate_output(output),
-        is_error: !succeeded,
-    }
+    ToolResult::text(truncate_output(output), !succeeded)
 }
 
 async fn run_script(
@@ -1264,8 +1261,5 @@ fn truncate_output(mut output: String) -> String {
 }
 
 fn error_result(content: impl Into<String>) -> ToolResult {
-    ToolResult {
-        content: content.into(),
-        is_error: true,
-    }
+    ToolResult::text(content.into(), true)
 }

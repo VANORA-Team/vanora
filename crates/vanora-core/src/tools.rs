@@ -22,7 +22,7 @@ use crate::{
     InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
     StrictSampling, SubagentConfig, TodoState,
     mcp::McpClientManager,
-    model::{ToolCall, ToolSpec},
+    model::{PiInputContent, ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentResult, BackgroundSubagentSnapshot,
@@ -39,6 +39,7 @@ use crate::{
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_READ_IMAGE_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
@@ -53,6 +54,18 @@ const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 pub(crate) struct ToolResult {
     pub content: String,
     pub is_error: bool,
+    /// Extra structured blocks appended after the legacy text projection.
+    pub content_blocks: Vec<PiInputContent>,
+}
+
+impl ToolResult {
+    pub(crate) fn text(content: String, is_error: bool) -> Self {
+        Self {
+            content,
+            is_error,
+            content_blocks: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn definitions() -> Vec<ToolSpec> {
@@ -69,7 +82,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -311,8 +324,18 @@ pub(crate) async fn execute(
     }
     *execution_started_at = Some(Instant::now());
 
+    if call.name == "read" {
+        return match read_file(&call.input, workspace, cancellation).await {
+            Ok(output) => ToolResult {
+                content: limit_output(output.content),
+                is_error: false,
+                content_blocks: output.content_blocks,
+            },
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        };
+    }
+
     let result = match call.name.as_str() {
-        "read" => read_file(&call.input, workspace, cancellation).await,
         "grep" => grep_files(&call.input, workspace, cancellation).await,
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
@@ -364,6 +387,7 @@ pub(crate) async fn execute(
                 Ok((content, is_error)) => ToolResult {
                     content: limit_output(content),
                     is_error,
+                    content_blocks: Vec::new(),
                 },
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
@@ -379,6 +403,7 @@ pub(crate) async fn execute(
         Ok(content) => ToolResult {
             content: limit_output(content),
             is_error: false,
+            content_blocks: Vec::new(),
         },
         Err(error) => error_result(format!("tool error: {error:#}")),
     }
@@ -1090,9 +1115,20 @@ fn resolve_subagent_cwd(parent_root: &Path, requested: Option<&Path>) -> Result<
 }
 
 fn error_result(message: String) -> ToolResult {
-    ToolResult {
-        content: limit_output(message),
-        is_error: true,
+    ToolResult::text(limit_output(message), true)
+}
+
+struct ReadFileOutput {
+    content: String,
+    content_blocks: Vec<PiInputContent>,
+}
+
+impl ReadFileOutput {
+    fn text(content: String) -> Self {
+        Self {
+            content,
+            content_blocks: Vec::new(),
+        }
     }
 }
 
@@ -1100,7 +1136,7 @@ async fn read_file(
     input: &Value,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
-) -> Result<String> {
+) -> Result<ReadFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace
         .file_system
@@ -1122,11 +1158,41 @@ async fn read_file(
         .file_system
         .open_read(&path)
         .await
-        .with_context(|| format!("open {} as UTF-8 text", path.as_str()))?;
+        .with_context(|| format!("open {} for reading", path.as_str()))?;
     let mut remaining = file.size_at_open;
     let mut reader = BufReader::with_capacity(64 * 1024, file.reader);
+    let mut sniff_buffer = vec![0; crate::tool_image::IMAGE_TYPE_SNIFF_BYTES];
+    let mut sniffed_bytes = 0;
+    while sniffed_bytes < sniff_buffer.len() {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let read_capacity = remaining
+            .map(|remaining| remaining.min((sniff_buffer.len() - sniffed_bytes) as u64) as usize)
+            .unwrap_or(sniff_buffer.len() - sniffed_bytes);
+        if read_capacity == 0 {
+            break;
+        }
+        let bytes_read = reader
+            .read(&mut sniff_buffer[sniffed_bytes..sniffed_bytes + read_capacity])
+            .await
+            .with_context(|| format!("read {} image header", path.as_str()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        sniffed_bytes += bytes_read;
+        if let Some(remaining) = &mut remaining {
+            *remaining -= bytes_read as u64;
+        }
+    }
+    let sniffed_bytes = &sniff_buffer[..sniffed_bytes];
+    if let Some(mime_type) = crate::tool_image::detect_supported_image_mime_type(sniffed_bytes) {
+        return read_image_file(reader, sniffed_bytes, remaining, mime_type, cancellation).await;
+    }
+
     let mut buffer = vec![0; 64 * 1024];
     let mut selection = ReadSelection::new(start_line, end_line);
+    selection.push_bytes(sniffed_bytes);
     loop {
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
@@ -1160,13 +1226,13 @@ async fn read_file(
     let start_line_display = offset;
 
     if truncation.first_line_exceeds_limit {
-        return Ok(format!(
+        return Ok(ReadFileOutput::text(format!(
             "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
             format_size(truncation.first_line_bytes),
             format_size(MAX_READ_OUTPUT_BYTES),
             path_arg,
             MAX_READ_OUTPUT_BYTES,
-        ));
+        )));
     }
 
     if truncation.truncated {
@@ -1182,7 +1248,10 @@ async fn read_file(
                 format_size(MAX_READ_OUTPUT_BYTES)
             )
         };
-        return Ok(format!("{}\n\n{notice}", truncation.content));
+        return Ok(ReadFileOutput::text(format!(
+            "{}\n\n{notice}",
+            truncation.content
+        )));
     }
 
     if let Some(limit) = limit {
@@ -1190,14 +1259,97 @@ async fn read_file(
         if user_end_line < total_file_lines {
             let remaining = total_file_lines - user_end_line;
             let next_offset = user_end_line + 1;
-            return Ok(format!(
+            return Ok(ReadFileOutput::text(format!(
                 "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
                 truncation.content
+            )));
+        }
+    }
+
+    Ok(ReadFileOutput::text(truncation.content))
+}
+
+async fn read_image_file(
+    mut reader: BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    sniffed_bytes: &[u8],
+    mut remaining: Option<u64>,
+    mime_type: &str,
+    cancellation: &CancellationToken,
+) -> Result<ReadFileOutput> {
+    let mut bytes = Vec::with_capacity(sniffed_bytes.len().min(MAX_READ_IMAGE_SOURCE_BYTES));
+    bytes.extend_from_slice(sniffed_bytes);
+    if bytes.len() > MAX_READ_IMAGE_SOURCE_BYTES
+        || remaining.is_some_and(|remaining| {
+            (bytes.len() as u64).saturating_add(remaining) > MAX_READ_IMAGE_SOURCE_BYTES as u64
+        })
+    {
+        return Ok(omitted_image_output(
+            mime_type,
+            "[Image omitted: source exceeds the 32 MiB read limit.]",
+        ));
+    }
+
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        let remaining_capacity = MAX_READ_IMAGE_SOURCE_BYTES + 1 - bytes.len();
+        let read_capacity = remaining
+            .map(|remaining| remaining.min(buffer.len() as u64) as usize)
+            .unwrap_or(buffer.len())
+            .min(remaining_capacity);
+        if read_capacity == 0 {
+            break;
+        }
+        let bytes_read = reader
+            .read(&mut buffer[..read_capacity])
+            .await
+            .context("read image file")?;
+        if bytes_read == 0 {
+            break;
+        }
+        if let Some(remaining) = &mut remaining {
+            *remaining -= bytes_read as u64;
+        }
+        bytes.extend_from_slice(&buffer[..bytes_read]);
+        if bytes.len() > MAX_READ_IMAGE_SOURCE_BYTES {
+            return Ok(omitted_image_output(
+                mime_type,
+                "[Image omitted: source exceeds the 32 MiB read limit.]",
             ));
         }
     }
 
-    Ok(truncation.content)
+    let mime_type = mime_type.to_owned();
+    let processed =
+        tokio::task::spawn_blocking(move || crate::tool_image::process_image(&bytes, &mime_type))
+            .await
+            .context("image processing task failed")?;
+    match processed {
+        Ok(image) => {
+            let mut text = format!("Read image file [{}]", image.mime_type);
+            if !image.hints.is_empty() {
+                text.push('\n');
+                text.push_str(&image.hints.join("\n"));
+            }
+            Ok(ReadFileOutput {
+                content: text,
+                content_blocks: vec![PiInputContent::Image(crate::model::PiImageContent {
+                    data: image.data,
+                    mime_type: image.mime_type,
+                })],
+            })
+        }
+        Err(_) => Ok(omitted_image_output(
+            &mime_type,
+            "[Image omitted: could not be converted to a supported inline image format.]",
+        )),
+    }
+}
+
+fn omitted_image_output(mime_type: &str, message: &str) -> ReadFileOutput {
+    ReadFileOutput::text(format!("Read image file [{mime_type}]\n{message}"))
 }
 
 async fn list_directory(

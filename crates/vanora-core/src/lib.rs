@@ -23,6 +23,7 @@ pub mod subagents;
 pub mod todo;
 mod tool_command;
 mod tool_fs;
+mod tool_image;
 mod tool_sampling;
 pub mod tools;
 
