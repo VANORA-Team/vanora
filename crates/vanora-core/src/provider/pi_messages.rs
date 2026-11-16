@@ -787,7 +787,7 @@ fn pi_cost_value(cost: Option<&ProviderUsageCost>) -> Value {
 fn pi_messages_headers(
     provider: &str,
     base_url: &str,
-    model_headers: &HeaderMap,
+    _model_headers: &HeaderMap,
     identity: Option<&ClientIdentity>,
     overrides: Option<&BTreeMap<String, Option<String>>>,
     api_key: &str,
@@ -833,9 +833,8 @@ fn pi_messages_headers(
     }
     insert_pi_messages_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
     insert_pi_messages_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
-    for (name, value) in model_headers {
-        headers.insert(name.clone(), value.clone());
-    }
+    // Match pi-ai's pi-messages adapter: unlike its other providers, it does
+    // not merge model.headers into the fetch request.
     if let Some(overrides) = overrides {
         for (name, value) in overrides {
             let name = HeaderName::from_bytes(name.as_bytes())
