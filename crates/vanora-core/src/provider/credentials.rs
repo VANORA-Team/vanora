@@ -4,11 +4,13 @@
 //! expiring OAuth tokens, and leaves API-key credentials intact.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::Arc,
+    sync::OnceLock,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +18,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::{Map, Value};
-use tokio::time::{Instant, sleep};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::Mutex as AsyncMutex,
+    time::{Instant, sleep, timeout},
+};
 
 use super::radius_config::RadiusGatewayConfig;
 use super::{ProviderEnv, ProviderHeaders, ProviderKind, ProviderRequestOptions};
@@ -36,10 +43,13 @@ const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const AUTH_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_CONFIG_VALUE_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const CLOUDFLARE_API_KEY_ENV: &str = "CLOUDFLARE_API_KEY";
 const CLOUDFLARE_ACCOUNT_ID_ENV: &str = "CLOUDFLARE_ACCOUNT_ID";
 const CLOUDFLARE_GATEWAY_ID_ENV: &str = "CLOUDFLARE_GATEWAY_ID";
 static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static COMMAND_CONFIG_VALUE_CACHE: OnceLock<AsyncMutex<HashMap<String, Option<String>>>> =
+    OnceLock::new();
 
 /// Provider auth resolved from Pi's credential store.
 ///
@@ -96,7 +106,8 @@ pub async fn resolve_provider_auth(
                 ("type".to_owned(), Value::String("api_key".to_owned())),
                 ("key".to_owned(), Value::String(api_key)),
             ]);
-            let Some(auth) = resolve_cloudflare_auth(provider.id(), &credential)? else {
+            let Some(auth) = resolve_cloudflare_auth(provider.id(), &credential, false).await?
+            else {
                 return Ok(ResolvedProviderAuth::default());
             };
             return Ok(resolved_auth_from_pi_credential(auth));
@@ -292,7 +303,8 @@ async fn resolve_pi_credential_auth_resolution(
 ) -> Result<PiCredentialAuthResolution> {
     let path = pi_auth_path()?;
     let Some(data) = read_auth_data(&path)? else {
-        return Ok(resolve_ambient_custom_auth(provider_id, None)?
+        return Ok(resolve_ambient_custom_auth(provider_id, None)
+            .await?
             .map(PiCredentialAuthResolution::Resolved)
             .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
@@ -300,7 +312,8 @@ async fn resolve_pi_credential_auth_resolution(
         .as_object()
         .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
     let Some(credential) = credentials.get(provider_id) else {
-        return Ok(resolve_ambient_custom_auth(provider_id, None)?
+        return Ok(resolve_ambient_custom_auth(provider_id, None)
+            .await?
             .map(PiCredentialAuthResolution::Resolved)
             .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
@@ -319,22 +332,22 @@ async fn resolve_pi_credential_auth_resolution(
     match credential_type {
         "api_key" => {
             if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
-                return Ok(resolve_cloudflare_auth(provider_id, credential)?
+                return Ok(resolve_cloudflare_auth(provider_id, credential, true)
+                    .await?
                     .map(PiCredentialAuthResolution::Resolved)
                     .unwrap_or(PiCredentialAuthResolution::Unconfigured));
             }
             if provider_id == "google-vertex" {
-                return Ok(resolve_vertex_auth(Some(credential))?
+                return Ok(resolve_vertex_auth(Some(credential))
+                    .await?
                     .map(PiCredentialAuthResolution::Resolved)
                     .unwrap_or(PiCredentialAuthResolution::Unconfigured));
             }
-            let key = credential
-                .get("key")
-                .and_then(Value::as_str)
-                .map(|key| resolve_config_value(key, credential.get("env"), None))
-                .transpose()?
-                .flatten()
-                .filter(|key| !key.is_empty());
+            let key = match credential.get("key").and_then(Value::as_str) {
+                Some(key) => resolve_config_value(key, credential.get("env"), None).await?,
+                None => None,
+            }
+            .filter(|key| !key.is_empty());
             if let Some(api_key) = key {
                 return Ok(PiCredentialAuthResolution::Resolved(PiCredentialAuth {
                     api_key: Some(api_key),
@@ -343,7 +356,8 @@ async fn resolve_pi_credential_auth_resolution(
                     headers: ProviderHeaders::new(),
                 }));
             }
-            Ok(resolve_ambient_custom_auth(provider_id, Some(credential))?
+            Ok(resolve_ambient_custom_auth(provider_id, Some(credential))
+                .await?
                 .map(PiCredentialAuthResolution::Resolved)
                 .unwrap_or(PiCredentialAuthResolution::Unconfigured))
         }
@@ -390,28 +404,37 @@ fn provider_supports_credential_type(provider_id: &str, credential_type: &str) -
     }
 }
 
-fn resolve_ambient_custom_auth(
+async fn resolve_ambient_custom_auth(
     provider_id: &str,
     credential: Option<&Map<String, Value>>,
 ) -> Result<Option<PiCredentialAuth>> {
     match provider_id {
         "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
             let empty = Map::new();
-            resolve_cloudflare_auth(provider_id, credential.unwrap_or(&empty))
+            resolve_cloudflare_auth(provider_id, credential.unwrap_or(&empty), true).await
         }
         "amazon-bedrock" => resolve_bedrock_scoped_auth(credential),
-        "google-vertex" => resolve_vertex_scoped_auth(credential),
+        "google-vertex" => resolve_vertex_scoped_auth(credential).await,
         _ => Ok(None),
     }
 }
 
-fn resolve_cloudflare_auth(
+async fn resolve_cloudflare_auth(
     provider_id: &str,
     credential: &Map<String, Value>,
+    resolve_command_key: bool,
 ) -> Result<Option<PiCredentialAuth>> {
     let kind_is_gateway = provider_id == "cloudflare-ai-gateway";
     let api_key = if let Some(key) = credential.get("key").and_then(Value::as_str) {
-        resolve_config_value(key, credential.get("env"), None)?
+        let resolved = if resolve_command_key {
+            resolve_config_value(key, credential.get("env"), None).await?
+        } else {
+            Some(key.to_owned())
+        };
+        match resolved {
+            Some(value) => Some(value),
+            None => env::var(CLOUDFLARE_API_KEY_ENV).ok(),
+        }
     } else {
         env::var(CLOUDFLARE_API_KEY_ENV).ok()
     };
@@ -529,23 +552,24 @@ fn bedrock_ambient_credentials_configured() -> bool {
     false
 }
 
-fn resolve_vertex_scoped_auth(
+async fn resolve_vertex_scoped_auth(
     credential: Option<&Map<String, Value>>,
 ) -> Result<Option<PiCredentialAuth>> {
-    resolve_vertex_auth(credential)
+    resolve_vertex_auth(credential).await
 }
 
-fn resolve_vertex_auth(
+async fn resolve_vertex_auth(
     credential: Option<&Map<String, Value>>,
 ) -> Result<Option<PiCredentialAuth>> {
     let configured_env = credential.and_then(|credential| credential.get("env"));
-    let key = credential
+    let key = match credential
         .and_then(|credential| credential.get("key"))
         .and_then(Value::as_str)
-        .map(|key| resolve_config_value(key, configured_env, None))
-        .transpose()?
-        .flatten()
-        .or_else(|| std::env::var("GOOGLE_CLOUD_API_KEY").ok());
+    {
+        Some(key) => resolve_config_value(key, configured_env, None).await?,
+        None => None,
+    }
+    .or_else(|| std::env::var("GOOGLE_CLOUD_API_KEY").ok());
     if let Some(api_key) = key.filter(|key| !key.is_empty()) {
         return Ok(Some(PiCredentialAuth {
             api_key: Some(api_key),
@@ -658,6 +682,7 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                 format!("Pi API-key credential for provider {provider_id:?} has a non-string key")
             })?;
             resolve_config_value(key, credential.get("env"), env_override)
+                .await
                 .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
                 .map(|value| value.filter(|value| !value.is_empty()))
         }
@@ -1160,13 +1185,13 @@ fn home_directory() -> Option<String> {
         .or_else(|| env::var("USERPROFILE").ok())
 }
 
-fn resolve_config_value(
+async fn resolve_config_value(
     key: &str,
     scoped_env: Option<&Value>,
     env_override: Option<&ProviderEnv>,
 ) -> Result<Option<String>> {
     if key.starts_with('!') {
-        bail!("command-backed Pi API keys are not evaluated by Vanora")
+        return Ok(resolve_command_config_value(key).await);
     }
     let scoped_env = scoped_env.and_then(Value::as_object);
     let mut result = String::with_capacity(key.len());
@@ -1239,7 +1264,152 @@ fn resolve_config_value(
         result.push_str(&value);
         index = end_index;
     }
-    Ok((!result.is_empty()).then_some(result))
+    Ok(Some(result))
+}
+
+async fn resolve_command_config_value(config: &str) -> Option<String> {
+    let cache = COMMAND_CONFIG_VALUE_CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()));
+    let mut cache = cache.lock().await;
+    if let Some(value) = cache.get(config) {
+        return value.clone();
+    }
+
+    let command = config.strip_prefix('!')?;
+    let value = execute_default_shell_command(command).await;
+    cache.insert(config.to_owned(), value.clone());
+    value
+}
+
+async fn execute_default_shell_command(command: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some((mut shell, command_on_stdin)) = configured_windows_bash() {
+            match execute_shell_command(&mut shell, command, command_on_stdin).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => return result.ok().flatten(),
+            }
+        }
+
+        let mut shell = default_windows_shell();
+        return execute_shell_command(&mut shell, command, false)
+            .await
+            .ok()
+            .flatten();
+    }
+    #[cfg(not(windows))]
+    {
+        let mut shell = Command::new("/bin/sh");
+        shell.arg("-c");
+        execute_shell_command(&mut shell, command, false)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+async fn execute_shell_command(
+    shell: &mut Command,
+    command: &str,
+    command_on_stdin: bool,
+) -> std::io::Result<Option<String>> {
+    shell
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if command_on_stdin {
+        shell.stdin(Stdio::piped());
+    } else {
+        shell.arg(command);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        shell.as_std_mut().creation_flags(0x0800_0000);
+    }
+
+    let output = timeout(Duration::from_secs(10), async {
+        let mut child = shell.spawn()?;
+        if command_on_stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(command.as_bytes()).await?;
+            }
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "shell command timed out"))??;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    if output.stdout.len() > COMMAND_CONFIG_VALUE_MAX_OUTPUT_BYTES {
+        return Ok(None);
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!value.is_empty()).then_some(value))
+}
+
+#[cfg(windows)]
+fn configured_windows_bash() -> Option<(Command, bool)> {
+    let mut candidates = Vec::new();
+    if let Some(program_files) = env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join("Git\\bin\\bash.exe"));
+    }
+    if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(program_files_x86).join("Git\\bin\\bash.exe"));
+    }
+    candidates.extend(
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join("bash.exe")),
+    );
+
+    let shell_path = candidates.into_iter().find(|path| path.exists())?;
+    let command_on_stdin = is_legacy_wsl_bash_path(&shell_path);
+    let mut shell = Command::new(&shell_path);
+    if command_on_stdin {
+        shell.arg("-s");
+    } else {
+        shell.arg("-c");
+    }
+    Some((shell, command_on_stdin))
+}
+
+#[cfg(windows)]
+fn is_legacy_wsl_bash_path(path: &Path) -> bool {
+    fn normalized(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    let path = normalized(path);
+    if let Some(system_root) = env::var_os("SystemRoot") {
+        let root = PathBuf::from(system_root);
+        return ["System32", "Sysnative"]
+            .iter()
+            .any(|directory| normalized(&root.join(directory).join("bash.exe")) == path);
+    }
+
+    [
+        "\\windows\\system32\\bash.exe",
+        "\\windows\\sysnative\\bash.exe",
+    ]
+    .iter()
+    .any(|suffix| {
+        path.len() == suffix.len() + 2
+            && path.as_bytes().get(1) == Some(&b':')
+            && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && path.ends_with(suffix)
+    })
+}
+
+#[cfg(windows)]
+fn default_windows_shell() -> Command {
+    let shell = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let mut shell = Command::new(shell);
+    shell.args(["/d", "/s", "/c"]);
+    shell
 }
 
 fn is_env_name_start(byte: u8) -> bool {
