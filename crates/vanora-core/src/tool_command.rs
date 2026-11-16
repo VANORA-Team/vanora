@@ -5,7 +5,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    process::{Output, Stdio},
+    process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -90,6 +90,20 @@ pub trait ToolCommandExecutor: Send + Sync {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput>;
 
+    /// Execute one shell command into a single stream. Executors that can only
+    /// capture stdout and stderr separately use stdout-first as a fallback;
+    /// local executors can override this to retain observed chunk order.
+    fn execute_combined<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        Box::pin(async move {
+            let mut output = self.execute(request).await?;
+            output.stdout.append(&mut output.stderr);
+            Ok((output.stdout, output.exit_code))
+        })
+    }
+
     /// Start a process that remains available for later reads and stdin writes.
     fn start_session<'a>(
         &'a self,
@@ -154,34 +168,27 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         Box::pin(async move {
-            let mut command = shell_command(&request.command);
-            command
-                .current_dir(local_path(&request.working_directory))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = command.spawn().context("start shell command")?;
-            let mut termination_guard = ChildTerminationGuard::new(child.id());
-            let output = timeout(request.timeout, collect_child_output(&mut child))
-                .await
-                .with_context(|| {
-                    format!(
-                        "shell command exceeded the {} second timeout",
-                        request.timeout.as_secs()
-                    )
-                })??;
-            // Match Pi's bash lifecycle: after the shell exits, a 100 ms quiet
-            // window ends collection even if a deliberately backgrounded child
-            // still holds a pipe. Successful completion leaves that child
-            // running; timeout or cancellation keeps this guard armed and kills
-            // only the command's process group.
-            termination_guard.disarm();
+            let output = execute_local_command(request, OutputCapture::Separate).await?;
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
                 stderr: output.stderr,
                 exit_code: output.status.code(),
             })
+        })
+    }
+
+    fn execute_combined<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        Box::pin(async move {
+            let output = execute_local_command(request, OutputCapture::Combined).await?;
+            Ok((
+                output
+                    .combined
+                    .context("combined shell output was not captured")?,
+                output.status.code(),
+            ))
         })
     }
 
@@ -498,7 +505,52 @@ fn spawn_child_waiter(
     });
 }
 
-async fn collect_child_output(child: &mut Child) -> Result<Output> {
+struct CollectedChildOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined: Option<Vec<u8>>,
+    status: ExitStatus,
+}
+
+#[derive(Clone, Copy)]
+enum OutputCapture {
+    Separate,
+    Combined,
+}
+
+async fn execute_local_command(
+    request: ToolCommandRequest,
+    capture: OutputCapture,
+) -> Result<CollectedChildOutput> {
+    let mut command = shell_command(&request.command);
+    command
+        .current_dir(local_path(&request.working_directory))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().context("start shell command")?;
+    let mut termination_guard = ChildTerminationGuard::new(child.id());
+    let output = timeout(request.timeout, collect_child_output(&mut child, capture))
+        .await
+        .with_context(|| {
+            format!(
+                "shell command exceeded the {} second timeout",
+                request.timeout.as_secs()
+            )
+        })??;
+    // Match Pi's bash lifecycle: after the shell exits, a 100 ms quiet window
+    // ends collection even if a deliberately backgrounded child still holds a
+    // pipe. Successful completion leaves that child running; timeout or
+    // cancellation keeps this guard armed and kills only the command group.
+    termination_guard.disarm();
+    Ok(output)
+}
+
+async fn collect_child_output(
+    child: &mut Child,
+    capture: OutputCapture,
+) -> Result<CollectedChildOutput> {
     let mut stdout_reader = child
         .stdout
         .take()
@@ -512,6 +564,10 @@ async fn collect_child_output(child: &mut Child) -> Result<Output> {
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let mut combined = match capture {
+        OutputCapture::Separate => None,
+        OutputCapture::Combined => Some(Vec::new()),
+    };
     let mut stdout_buffer = [0_u8; 8192];
     let mut stderr_buffer = [0_u8; 8192];
     let mut stdout_open = true;
@@ -525,7 +581,6 @@ async fn collect_child_output(child: &mut Child) -> Result<Output> {
         }
 
         tokio::select! {
-            biased;
             result = &mut wait, if status.is_none() => {
                 status = Some(result.context("wait for shell command")?);
                 output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
@@ -534,7 +589,14 @@ async fn collect_child_output(child: &mut Child) -> Result<Output> {
                 match read {
                     Ok(0) => stdout_open = false,
                     Ok(read) => {
-                        stdout.extend_from_slice(&stdout_buffer[..read]);
+                        let bytes = &stdout_buffer[..read];
+                        match capture {
+                            OutputCapture::Separate => stdout.extend_from_slice(bytes),
+                            OutputCapture::Combined => combined
+                                .as_mut()
+                                .expect("combined mode allocates a merged output buffer")
+                                .extend_from_slice(bytes),
+                        }
                         if status.is_some() {
                             output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
                         }
@@ -546,7 +608,14 @@ async fn collect_child_output(child: &mut Child) -> Result<Output> {
                 match read {
                     Ok(0) => stderr_open = false,
                     Ok(read) => {
-                        stderr.extend_from_slice(&stderr_buffer[..read]);
+                        let bytes = &stderr_buffer[..read];
+                        match capture {
+                            OutputCapture::Separate => stderr.extend_from_slice(bytes),
+                            OutputCapture::Combined => combined
+                                .as_mut()
+                                .expect("combined mode allocates a merged output buffer")
+                                .extend_from_slice(bytes),
+                        }
                         if status.is_some() {
                             output_idle_deadline = Some(Instant::now() + POST_EXIT_OUTPUT_IDLE);
                         }
@@ -558,9 +627,10 @@ async fn collect_child_output(child: &mut Child) -> Result<Output> {
         }
     }
 
-    Ok(Output {
+    Ok(CollectedChildOutput {
         stdout,
         stderr,
+        combined,
         status: status.context("shell command exited without a status")?,
     })
 }

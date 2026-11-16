@@ -2640,25 +2640,21 @@ async fn run_shell(
 ) -> Result<String> {
     let command_text = string_arg(input, "command")?;
     let working_directory = executor.working_directory(root).await?;
-    let output = executor
-        .execute(ToolCommandRequest {
+    let (combined_bytes, exit_code) = executor
+        .execute_combined(ToolCommandRequest {
             command: command_text.to_owned(),
             working_directory,
             timeout: BASH_TIMEOUT,
         })
         .await?;
-    // Pi appends stdout and stderr chunks to the same output accumulator without labeling either
-    // stream. `Command::output` returns separate buffers, so concatenate them in a stable order.
-    let mut combined_bytes = output.stdout;
-    combined_bytes.extend_from_slice(&output.stderr);
     let combined = String::from_utf8_lossy(&combined_bytes);
     let (mut combined, truncation) = truncate_bash_tail(&combined);
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
-    if output.exit_code != Some(0) {
-        let status = output.exit_code.map_or_else(
+    if exit_code != Some(0) {
+        let status = exit_code.map_or_else(
             || "terminated by signal".to_owned(),
             |code| format!("exit code {code}"),
         );
