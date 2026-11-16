@@ -115,7 +115,13 @@ pub(crate) struct PiSystemMessage {
 #[serde(untagged)]
 pub(crate) enum PiSystemContent {
     Text(String),
-    Blocks(Vec<PiTextContent>),
+    Blocks(Vec<PiSystemContentBlock>),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum PiSystemContentBlock {
+    Text(PiTextContent),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -155,7 +161,6 @@ pub(crate) struct PiAssistantMessage {
     pub provider_thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    #[serde(default)]
     pub usage: PiUsage,
     pub stop_reason: PiStopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +281,7 @@ pub(crate) enum PiStopReason {
     Deferred,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsage {
     pub input: u64,
@@ -291,7 +296,7 @@ pub(crate) struct PiUsage {
     pub cost: PiUsageCost,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsageCost {
     pub input: f64,
