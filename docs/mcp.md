@@ -1,54 +1,78 @@
-# MCP stdio servers
+# MCP servers
 
-Vanora can start configured MCP servers over stdio and expose their tools in
-the model's normal tool list. Configure user-level servers in
-`~/.vanora/mcp.json`:
+Vanora loads user-level MCP servers from `~/.vanora/mcp.json` and adds their
+tools to the normal model tool list. A missing file disables MCP. Each server
+can use stdio or Streamable HTTP:
 
 ```json
 {
   "mcpServers": {
     "filesystem": {
+      "type": "stdio",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
     },
     "internal": {
-      "command": "./bin/internal-mcp",
-      "args": ["--stdio"],
-      "cwd": "/path/to/project",
-      "env": {
-        "API_TOKEN": "${INTERNAL_MCP_TOKEN}"
-      }
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${INTERNAL_MCP_TOKEN}"
+      },
+      "timeout": 45
     }
   }
 }
 ```
 
-`command` is one executable and is launched directly without a shell. `args`
-are passed as separate arguments. Relative `cwd` values resolve against the
-session working directory. MCP server stdout is reserved for the JSON-RPC
-protocol; server stderr is discarded so it cannot write terminal control
-sequences into the TUI.
+`type` may be omitted: a `command` selects stdio and a `url` selects HTTP.
+HTTP URLs must use `http` or `https`. Header values expand `${NAME}` from the
+Vanora process environment. Header values are not included in diagnostics.
+HTTP redirects are rejected; configure the final endpoint URL so configured
+credentials are never forwarded to another origin. `timeout` is a positive
+number of seconds per request and defaults to 30.
 
-At the first prompt, Vanora starts each enabled server, sends `initialize`,
-sends `notifications/initialized`, and reads `tools/list` (including cursors).
-Tools are exposed as `mcp__<server>__<tool>` with non-alphanumeric characters
-normalized to underscores. Calls use `tools/call`; text and structured results
-are returned through the normal tool result path.
+On first use, Vanora posts `initialize`, adopts the server's supported protocol
+version and optional `Mcp-Session-Id`, then posts
+`notifications/initialized`. Subsequent POST requests carry the negotiated
+`MCP-Protocol-Version` and session ID. Vanora follows `tools/list` cursors and
+exposes tools as `mcp__<server>__<tool>`. Calls use `tools/call`.
 
-Each MCP call passes through Vanora's permission gate. MCP tools are treated as
-side-effecting because server tool annotations are not yet mapped to Vanora
+Streamable HTTP POST responses may use `application/json` or
+`text/event-stream`. For SSE, Vanora parses events until it receives the
+matching JSON-RPC response. JSON responses are capped at 4 MiB; SSE responses
+are capped at 16 MiB and individual events at 4 MiB. Non-success HTTP status
+codes and JSON-RPC errors become tool or startup errors. A 401 is reported as
+an authentication failure; OAuth client flows are not implemented, so provide
+static headers such as a bearer token when that is how the server authenticates.
+In-flight requests have a per-server timeout. Cancelling the Rust future drops
+the active HTTP request; timeout, cancellation, and connection failure do not
+poison later HTTP requests to the same server. A timed-out or cancelled stdio
+request does poison its connection because its byte stream may be incomplete.
+
+Stdio commands are launched directly without a shell. `args` are passed
+separately, relative `cwd` values resolve against the session working
+directory, and `env` values support `${NAME}` expansion. Stdio stdout is
+reserved for MCP JSON-RPC; child stderr is discarded to protect the TUI.
+Children are killed when the session ends.
+
+MCP tools use the normal Vanora permission gate. They are treated as
+side-effecting because MCP tool annotations are not yet mapped to Vanora
 permissions. The default `ask` mode requests approval; `read-only` blocks them.
 
-This integration currently supports user-level stdio configuration only. It
-does not support project MCP files, Streamable HTTP, OAuth, resource APIs,
-server status or reconnect commands, or MCP access from subagents. A remote
-TUI does not read its local MCP config; the Vanora server reads the config for
-sessions it hosts. A server with invalid fields, or one that fails to start,
-initialize, or list valid tools, is skipped and reported as a structured
-warning event; other configured servers continue. The TUI sanitizes warning
-text before adding it to the transcript, non-JSON CLI mode writes sanitized
-warnings to stderr, and JSON/RPC clients receive the serialized event. MCP
-subprocess stderr is discarded. A session does not retry a server after
-startup. Child processes are killed when their session is dropped;
-process-group cleanup for shell wrappers and graceful shutdown are not
-implemented yet.
+Current boundaries:
+
+- Only user-level configuration is loaded; project MCP files and trust
+  management are not implemented.
+- OAuth discovery, login, token refresh, and protected-resource recovery are
+  not implemented. An `oauth` config entry is explicitly rejected instead of
+  being ignored.
+- The client does not open the separate GET event stream, answer
+  server-initiated JSON-RPC requests, or send DELETE to end an HTTP session.
+  It supports JSON and SSE responses to its own POST requests.
+- Expired HTTP sessions surface the server's 404 error and are not
+  automatically reinitialized. There is no reconnect or server-status command.
+- MCP servers are not inherited by subagents. A remote TUI does not load its
+  local MCP config; the Vanora server loads config for sessions it hosts.
+- A server with invalid configuration, failed initialization, or malformed
+  tool definitions is skipped with a structured warning; other servers
+  continue. A startup failure is not retried during that session.

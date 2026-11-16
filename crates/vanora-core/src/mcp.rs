@@ -1,17 +1,22 @@
-//! MCP stdio client used by the built-in tool dispatcher.
+//! MCP client used by the built-in tool dispatcher.
 //!
 //! User-level servers are configured in `~/.vanora/mcp.json` using the
-//! standard `mcpServers` shape. Only stdio servers are supported here.
+//! standard `mcpServers` shape. Stdio and Streamable HTTP servers are supported.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use reqwest::{Client as HttpClient, Response, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -25,6 +30,8 @@ use crate::{ConstrainedSampling, model::ToolSpec, tools::ToolResult};
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
 
 /// MCP stdio server definitions, loaded from `~/.vanora/mcp.json`.
@@ -52,6 +59,14 @@ pub struct McpServerConfig {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeout: Option<f64>,
+    // Recognize this field so OAuth configuration is rejected explicitly instead
+    // of being silently ignored by serde.
+    #[serde(default)]
+    pub oauth: Option<Value>,
 }
 
 impl McpConfig {
@@ -158,23 +173,21 @@ impl McpClientManager {
                     .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                 continue;
             }
-            let command = config.command.as_deref().unwrap_or_default();
-            let client =
-                match McpClient::connect(server_name, config, command, &self.working_directory)
-                    .await
-                    .with_context(|| format!("connect MCP stdio server {server_name:?}"))
-                {
-                    Ok(client) => client,
-                    Err(error) => {
-                        self.diagnostics
-                            .push(format!("MCP server {server_name:?} skipped: {error:#}"));
-                        continue;
-                    }
-                };
+            let client = match McpClient::connect(server_name, config, &self.working_directory)
+                .await
+                .with_context(|| format!("connect MCP server {server_name:?}"))
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    self.diagnostics
+                        .push(format!("MCP server {server_name:?} skipped: {error:#}"));
+                    continue;
+                }
+            };
             let tools = match client
                 .list_tools()
                 .await
-                .with_context(|| format!("list tools from MCP stdio server {server_name:?}"))
+                .with_context(|| format!("list tools from MCP server {server_name:?}"))
             {
                 Ok(tools) => tools,
                 Err(error) => {
@@ -278,21 +291,177 @@ impl McpClientManager {
     }
 }
 
-struct McpClient {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_request_id: u64,
-    poisoned: bool,
+enum McpClient {
+    Stdio(McpStdioClient),
+    Http(McpHttpClient),
 }
 
 impl McpClient {
     async fn connect(
         server_name: &str,
         config: &McpServerConfig,
-        command: &str,
         working_directory: &Path,
     ) -> Result<Self> {
+        let mut client = if config.url.is_some()
+            || matches!(
+                config.transport_type.as_deref(),
+                Some("http" | "streamable-http")
+            ) {
+            Self::Http(McpHttpClient::connect(server_name, config).await?)
+        } else {
+            Self::Stdio(McpStdioClient::connect(server_name, config, working_directory).await?)
+        };
+
+        let result = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await
+            .context("initialize MCP connection")?;
+        let selected_version = validate_initialize_result(&result)?;
+        client.set_protocol_version(selected_version);
+        client.notify("notifications/initialized").await?;
+        Ok(client)
+    }
+
+    fn set_protocol_version(&mut self, version: &str) {
+        if let Self::Http(client) = self {
+            client.protocol_version = Some(version.to_owned());
+        }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        match self {
+            Self::Stdio(client) => client.request(method, params).await,
+            Self::Http(client) => client.request(method, params).await,
+        }
+    }
+
+    async fn notify(&mut self, method: &str) -> Result<()> {
+        match self {
+            Self::Stdio(client) => client.notify(method).await,
+            Self::Http(client) => client.notify(method).await,
+        }
+    }
+
+    async fn list_tools(&mut self) -> Result<Vec<Value>> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let mut params = serde_json::Map::new();
+            if let Some(cursor_value) = &cursor {
+                params.insert("cursor".to_owned(), Value::String(cursor_value.clone()));
+            }
+            let page = self.request("tools/list", Value::Object(params)).await?;
+            let page_tools = page
+                .get("tools")
+                .and_then(Value::as_array)
+                .context("MCP tools/list result has no tools array")?;
+            tools.extend(page_tools.iter().cloned());
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            let Some(next_cursor) = cursor.as_ref() else {
+                return Ok(tools);
+            };
+            if !cursors.insert(next_cursor.clone()) {
+                bail!("MCP tools/list returned duplicate cursor {next_cursor:?}");
+            }
+        }
+        bail!("MCP tools/list exceeded {MAX_TOOL_LIST_PAGES} pages")
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        self.request("tools/call", json!({"name":name,"arguments":arguments}))
+            .await
+    }
+}
+
+fn validate_initialize_result(result: &Value) -> Result<&str> {
+    let selected_version = result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .context("MCP initialize result has no protocolVersion")?;
+    if !matches!(
+        selected_version,
+        "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05"
+    ) {
+        bail!("MCP server selected unsupported protocol version {selected_version:?}");
+    }
+    if result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .is_none()
+        || result
+            .pointer("/serverInfo/name")
+            .and_then(Value::as_str)
+            .is_none()
+        || result
+            .pointer("/serverInfo/version")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        bail!("MCP initialize result must include capabilities and serverInfo.name");
+    }
+    Ok(selected_version)
+}
+
+/// A dropped stdio request can leave a partial frame in the decoder or a
+/// partial request in the child input, so the byte stream must not be reused.
+struct PoisonOnDrop {
+    poisoned: Arc<AtomicBool>,
+    complete: bool,
+}
+
+impl PoisonOnDrop {
+    fn new(poisoned: Arc<AtomicBool>) -> Self {
+        Self {
+            poisoned,
+            complete: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.complete = true;
+    }
+}
+
+impl Drop for PoisonOnDrop {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct McpStdioClient {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_request_id: u64,
+    timeout: Duration,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl McpStdioClient {
+    async fn connect(
+        server_name: &str,
+        config: &McpServerConfig,
+        working_directory: &Path,
+    ) -> Result<Self> {
+        let command = config
+            .command
+            .as_deref()
+            .context("MCP stdio server needs a command")?;
+        let request_timeout = configured_timeout(config)?;
         let cwd = config
             .cwd
             .as_ref()
@@ -338,86 +507,66 @@ impl McpClient {
             stdin,
             stdout: BufReader::new(stdout),
             next_request_id: 1,
-            poisoned: false,
+            timeout: request_timeout,
+            poisoned: Arc::new(AtomicBool::new(false)),
         };
-
-        let result = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": LATEST_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
-                }),
-            )
-            .await
-            .context("initialize MCP connection")?;
-        let selected_version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .context("MCP initialize result has no protocolVersion")?;
-        if !matches!(
-            selected_version,
-            "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05"
-        ) {
-            bail!("MCP server selected unsupported protocol version {selected_version:?}");
-        }
-        if result
-            .get("capabilities")
-            .and_then(Value::as_object)
-            .is_none()
-            || result
-                .pointer("/serverInfo/name")
-                .and_then(Value::as_str)
-                .is_none()
-            || result
-                .pointer("/serverInfo/version")
-                .and_then(Value::as_str)
-                .is_none()
-        {
-            bail!("MCP initialize result must include capabilities and serverInfo.name");
-        }
-        client.notify("notifications/initialized").await?;
         Ok(client)
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        if self.poisoned {
+        if self.poisoned.load(Ordering::Acquire) {
             bail!("MCP connection is unusable after a previous incomplete request");
         }
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let result = timeout(REQUEST_TIMEOUT, async {
+        let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
+        let result = timeout(self.timeout, async {
             self.write_message(&request).await?;
             self.read_response(id).await
         })
         .await;
         match result {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                cancellation_guard.complete();
+                Ok(result)
+            }
             Ok(Err(error)) => {
-                if error.downcast_ref::<McpRemoteError>().is_none() {
-                    self.poisoned = true;
+                if error.downcast_ref::<McpRemoteError>().is_some() {
+                    cancellation_guard.complete();
                 }
                 Err(error)
             }
             Err(_) => {
-                self.poisoned = true;
                 bail!(
-                    "MCP request {method:?} timed out after {} seconds",
-                    REQUEST_TIMEOUT.as_secs()
+                    "MCP request {method:?} timed out after {:.3} seconds",
+                    self.timeout.as_secs_f64()
                 )
             }
         }
     }
 
     async fn notify(&mut self, method: &str) -> Result<()> {
-        timeout(
-            REQUEST_TIMEOUT,
+        if self.poisoned.load(Ordering::Acquire) {
+            bail!("MCP connection is unusable after a previous incomplete request");
+        }
+        let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
+        match timeout(
+            self.timeout,
             self.write_message(&json!({"jsonrpc":"2.0","method":method})),
         )
         .await
-        .with_context(|| format!("MCP notification {method:?} timed out"))?
+        {
+            Ok(result) => {
+                result?;
+                cancellation_guard.complete();
+                Ok(())
+            }
+            Err(_) => bail!(
+                "MCP notification {method:?} timed out after {:.3} seconds",
+                self.timeout.as_secs_f64()
+            ),
+        }
     }
 
     async fn write_message(&mut self, value: &Value) -> Result<()> {
@@ -446,7 +595,7 @@ impl McpClient {
                     .await
                     .context("read MCP stdio response")?;
                 if available.is_empty() {
-                    self.poisoned = true;
+                    self.poisoned.store(true, Ordering::Release);
                     if line.is_empty() {
                         bail!("MCP server closed stdout before replying");
                     }
@@ -455,7 +604,7 @@ impl McpClient {
                 let newline = available.iter().position(|byte| *byte == b'\n');
                 let chunk_length = newline.map_or(available.len(), |index| index + 1);
                 if line.len().saturating_add(chunk_length) > MAX_MESSAGE_BYTES {
-                    self.poisoned = true;
+                    self.poisoned.store(true, Ordering::Release);
                     bail!("MCP response exceeds {} bytes", MAX_MESSAGE_BYTES);
                 }
                 line.extend_from_slice(&available[..chunk_length]);
@@ -496,41 +645,415 @@ impl McpClient {
                 .context("MCP JSON-RPC response has no result");
         }
     }
+}
 
-    async fn list_tools(&mut self) -> Result<Vec<Value>> {
-        let mut tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut cursors = HashSet::new();
-        for _ in 0..MAX_TOOL_LIST_PAGES {
-            let mut params = serde_json::Map::new();
-            if let Some(cursor_value) = &cursor {
-                params.insert("cursor".to_owned(), Value::String(cursor_value.clone()));
+struct McpHttpClient {
+    client: HttpClient,
+    url: reqwest::Url,
+    headers: header::HeaderMap,
+    timeout: Duration,
+    next_request_id: u64,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl McpHttpClient {
+    async fn connect(server_name: &str, config: &McpServerConfig) -> Result<Self> {
+        let url_text = config
+            .url
+            .as_deref()
+            .context("MCP HTTP server needs a URL")?;
+        let url = reqwest::Url::parse(url_text)
+            .with_context(|| format!("parse URL for MCP server {server_name:?}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("MCP server URL must use http or https");
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!(
+                "MCP server URL credentials are not supported; configure an Authorization header"
+            );
+        }
+        let timeout = configured_timeout(config)?;
+        let mut headers = header::HeaderMap::new();
+        for (name, value) in &config.headers {
+            let header_name =
+                header::HeaderName::from_bytes(name.as_bytes()).with_context(|| {
+                    format!("invalid HTTP header name {name:?} for MCP server {server_name:?}")
+                })?;
+            if matches!(
+                header_name.as_str(),
+                "mcp-session-id"
+                    | "mcp-protocol-version"
+                    | "host"
+                    | "content-length"
+                    | "transfer-encoding"
+            ) {
+                bail!("HTTP header {name:?} is managed by the MCP transport");
             }
-            let page = self.request("tools/list", Value::Object(params)).await?;
-            let page_tools = page
-                .get("tools")
-                .and_then(Value::as_array)
-                .context("MCP tools/list result has no tools array")?;
-            tools.extend(page_tools.iter().cloned());
-            cursor = page
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|cursor| !cursor.is_empty())
-                .map(str::to_owned);
-            let Some(next_cursor) = cursor.as_ref() else {
-                return Ok(tools);
-            };
-            if !cursors.insert(next_cursor.clone()) {
-                bail!("MCP tools/list returned duplicate cursor {next_cursor:?}");
+            let expanded_value = expand_environment(value).with_context(|| {
+                format!("expand HTTP header {name:?} for MCP server {server_name:?}")
+            })?;
+            let mut header_value = header::HeaderValue::from_str(&expanded_value)
+                .with_context(|| format!("invalid value for HTTP header {name:?}"))?;
+            if matches!(
+                header_name.as_str(),
+                "authorization" | "proxy-authorization" | "cookie"
+            ) {
+                header_value.set_sensitive(true);
+            }
+            if headers.insert(header_name.clone(), header_value).is_some() {
+                bail!("duplicate HTTP header name {name:?} for MCP server {server_name:?}");
             }
         }
-        bail!("MCP tools/list exceeded {MAX_TOOL_LIST_PAGES} pages")
+        // Do not forward configured credentials to a different origin through a redirect.
+        let client = HttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("create MCP HTTP client")?;
+        Ok(Self {
+            client,
+            url,
+            headers,
+            timeout,
+            next_request_id: 1,
+            session_id: None,
+            protocol_version: None,
+        })
     }
 
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        self.request("tools/call", json!({"name":name,"arguments":arguments}))
-            .await
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        match timeout(self.timeout, self.post(&message, Some(id))).await {
+            Ok(result) => {
+                result?.context("MCP HTTP response did not contain the requested JSON-RPC response")
+            }
+            Err(_) => bail!(
+                "MCP HTTP request {method:?} timed out after {:.3} seconds",
+                self.timeout.as_secs_f64()
+            ),
+        }
     }
+
+    async fn notify(&mut self, method: &str) -> Result<()> {
+        let message = json!({"jsonrpc":"2.0","method":method});
+        match timeout(self.timeout, self.post(&message, None)).await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => bail!(
+                "MCP HTTP notification {method:?} timed out after {:.3} seconds",
+                self.timeout.as_secs_f64()
+            ),
+        }
+    }
+
+    async fn post(&mut self, message: &Value, expected_id: Option<u64>) -> Result<Option<Value>> {
+        let body = serde_json::to_vec(message).context("encode MCP HTTP JSON-RPC message")?;
+        if body.len() > MAX_MESSAGE_BYTES {
+            bail!("MCP HTTP request exceeds {MAX_MESSAGE_BYTES} bytes");
+        }
+        let mut headers = self.headers.clone();
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        if let Some(session_id) = &self.session_id {
+            headers.insert(
+                header::HeaderName::from_static("mcp-session-id"),
+                header::HeaderValue::from_str(session_id)
+                    .context("MCP server returned an invalid session id header")?,
+            );
+        }
+        if let Some(protocol_version) = &self.protocol_version {
+            headers.insert(
+                header::HeaderName::from_static("mcp-protocol-version"),
+                header::HeaderValue::from_str(protocol_version)
+                    .context("invalid negotiated MCP protocol version")?,
+            );
+        }
+        let mut response = self
+            .client
+            .post(self.url.clone())
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "send MCP Streamable HTTP request failed: {}",
+                    error.without_url()
+                )
+            })?;
+        if response.status().is_success()
+            && let Some(session_id) = response.headers().get("mcp-session-id")
+        {
+            let session_id = session_id
+                .to_str()
+                .context("MCP server returned a non-text session id")?;
+            if session_id.is_empty() {
+                bail!("MCP server returned an empty session id");
+            }
+            self.session_id = Some(session_id.to_owned());
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response_excerpt(&mut response, MAX_ERROR_BODY_BYTES).await;
+            let detail = describe_http_error(status, &body);
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                bail!(
+                    "{detail}; OAuth authentication is not implemented, configure static HTTP headers if supported by the server"
+                );
+            }
+            if status == reqwest::StatusCode::NOT_FOUND && self.session_id.is_some() {
+                bail!("MCP HTTP session expired (404): {detail}");
+            }
+            bail!("{detail}");
+        }
+        let Some(expected_id) = expected_id else {
+            // Notifications such as notifications/initialized have no JSON-RPC response.
+            return Ok(None);
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
+            bail!("MCP server accepted request without returning its JSON-RPC response");
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match content_type.as_str() {
+            "application/json" => read_json_response(&mut response, expected_id).await,
+            "text/event-stream" => read_sse_response(&mut response, expected_id).await,
+            _ => bail!(
+                "unsupported MCP HTTP response content type {:?}",
+                if content_type.is_empty() {
+                    "missing"
+                } else {
+                    &content_type
+                }
+            ),
+        }
+    }
+}
+
+async fn read_json_response(response: &mut Response, expected_id: u64) -> Result<Option<Value>> {
+    let body = read_response_body(response, MAX_MESSAGE_BYTES).await?;
+    let value: Value = serde_json::from_slice(&body).context("parse MCP HTTP JSON response")?;
+    let messages = value
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&value), |items| items.as_slice());
+    for message in messages {
+        if let Some(result) = parse_jsonrpc_response(message, expected_id)? {
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
+}
+
+async fn read_sse_response(response: &mut Response, expected_id: u64) -> Result<Option<Value>> {
+    let mut total_bytes = 0usize;
+    let mut line = Vec::new();
+    let mut data = Vec::new();
+    let mut data_line_count = 0usize;
+    let mut event_name = None;
+    let mut skip_leading_lf = false;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("read MCP HTTP SSE response")?
+    {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > 16 * 1024 * 1024 {
+            bail!("MCP HTTP SSE response exceeds 16 MiB");
+        }
+        for byte in chunk.iter().copied() {
+            if skip_leading_lf {
+                skip_leading_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if byte == b'\r' || byte == b'\n' {
+                if let Some(result) = process_sse_line(
+                    &line,
+                    &mut data,
+                    &mut data_line_count,
+                    &mut event_name,
+                    expected_id,
+                )? {
+                    return Ok(Some(result));
+                }
+                line.clear();
+                skip_leading_lf = byte == b'\r';
+            } else {
+                line.push(byte);
+                if line.len() > MAX_MESSAGE_BYTES {
+                    bail!("MCP HTTP SSE line exceeds {MAX_MESSAGE_BYTES} bytes");
+                }
+            }
+        }
+    }
+    if !line.is_empty()
+        && let Some(result) = process_sse_line(
+            &line,
+            &mut data,
+            &mut data_line_count,
+            &mut event_name,
+            expected_id,
+        )?
+    {
+        return Ok(Some(result));
+    }
+    if let Some(result) = dispatch_sse_event(
+        &mut data,
+        &mut data_line_count,
+        &mut event_name,
+        expected_id,
+    )? {
+        return Ok(Some(result));
+    }
+    Ok(None)
+}
+
+fn process_sse_line(
+    line: &[u8],
+    data: &mut Vec<u8>,
+    data_line_count: &mut usize,
+    event_name: &mut Option<String>,
+    expected_id: u64,
+) -> Result<Option<Value>> {
+    if line.is_empty() {
+        return dispatch_sse_event(data, data_line_count, event_name, expected_id);
+    }
+    let line = std::str::from_utf8(line).context("MCP SSE event contains invalid UTF-8")?;
+    if line.starts_with(':') {
+        return Ok(None);
+    }
+    let (field, mut value) = line
+        .split_once(':')
+        .map_or((line, ""), |(field, value)| (field, value));
+    if let Some(stripped) = value.strip_prefix(' ') {
+        value = stripped;
+    }
+    match field {
+        "data" => {
+            if *data_line_count > 0 {
+                data.push(b'\n');
+            }
+            data.extend_from_slice(value.as_bytes());
+            *data_line_count += 1;
+            if data.len() > MAX_MESSAGE_BYTES {
+                bail!("MCP HTTP SSE event exceeds {MAX_MESSAGE_BYTES} bytes");
+            }
+        }
+        "event" => *event_name = Some(value.to_owned()),
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn dispatch_sse_event(
+    data: &mut Vec<u8>,
+    data_line_count: &mut usize,
+    event_name: &mut Option<String>,
+    expected_id: u64,
+) -> Result<Option<Value>> {
+    let event_name = event_name.take();
+    if *data_line_count == 0
+        || data.is_empty()
+        || event_name.as_deref().is_some_and(|name| name != "message")
+    {
+        data.clear();
+        *data_line_count = 0;
+        return Ok(None);
+    }
+    let body = std::mem::take(data);
+    *data_line_count = 0;
+    let value: Value =
+        serde_json::from_slice(&body).context("parse MCP HTTP SSE JSON-RPC event")?;
+    parse_jsonrpc_response(&value, expected_id)
+}
+
+fn parse_jsonrpc_response(message: &Value, expected_id: u64) -> Result<Option<Value>> {
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        bail!("MCP server returned a message without jsonrpc=\"2.0\"");
+    }
+    if message.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return Ok(None);
+    }
+    match (message.get("result"), message.get("error")) {
+        (Some(result), None) => Ok(Some(result.clone())),
+        (None, Some(error)) => Err(anyhow::Error::new(McpRemoteError {
+            code: error
+                .get("code")
+                .and_then(Value::as_i64)
+                .context("MCP JSON-RPC error has no integer code")?,
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .context("MCP JSON-RPC error has no message")?
+                .to_owned(),
+        })),
+        _ => bail!("MCP JSON-RPC response must contain either result or error"),
+    }
+}
+
+async fn read_response_body(response: &mut Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("read MCP HTTP response body")?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("MCP HTTP response exceeds {max_bytes} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn response_excerpt(response: &mut Response, max_bytes: usize) -> String {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(body.len());
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if body.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&body)
+        .trim()
+        .chars()
+        .take(MAX_ERROR_MESSAGE_CHARS)
+        .collect()
+}
+
+fn describe_http_error(status: reqwest::StatusCode, excerpt: &str) -> String {
+    if excerpt.is_empty() {
+        format!("MCP HTTP request failed with status {status}")
+    } else {
+        format!("MCP HTTP request failed with status {status}: {excerpt}")
+    }
+}
+
+fn configured_timeout(config: &McpServerConfig) -> Result<Duration> {
+    let Some(seconds) = config.timeout else {
+        return Ok(REQUEST_TIMEOUT);
+    };
+    if !seconds.is_finite() || seconds <= 0.0 {
+        bail!("MCP server timeout must be a positive finite number of seconds");
+    }
+    Duration::try_from_secs_f64(seconds)
+        .context("MCP server timeout is outside the supported range")
 }
 
 #[derive(Debug)]
@@ -581,17 +1104,59 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
     {
         bail!("server name must use only ASCII letters, digits, '_' or '-'");
     }
-    if server
-        .transport_type
-        .as_deref()
-        .is_some_and(|kind| kind != "stdio")
+    configured_timeout(server)?;
+    let transport_type = server.transport_type.as_deref();
+    let is_http =
+        server.url.is_some() || matches!(transport_type, Some("http" | "streamable-http"));
+    if is_http {
+        if transport_type == Some("stdio") {
+            bail!("type \"stdio\" cannot be combined with a URL");
+        }
+        if server.command.is_some() {
+            bail!("HTTP MCP server cannot also configure a command");
+        }
+        if !server.args.is_empty() || !server.env.is_empty() || server.cwd.is_some() {
+            bail!("args, env, and cwd are only valid for stdio MCP servers");
+        }
+        if let Some(oauth) = &server.oauth {
+            if !oauth.is_null() {
+                bail!(
+                    "MCP OAuth client flow is not implemented; configure static HTTP headers if supported by the server"
+                );
+            }
+        }
+        let url = server
+            .url
+            .as_deref()
+            .context("HTTP MCP server needs a URL")?;
+        let url =
+            reqwest::Url::parse(url).context("MCP server URL must be a valid http or https URL")?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("MCP server URL must use http or https");
+        }
+        if transport_type.is_some_and(|kind| !matches!(kind, "http" | "streamable-http")) {
+            bail!("unsupported HTTP MCP transport type {transport_type:?}");
+        }
+        return Ok(());
+    }
+    if let Some(kind) = transport_type
+        && kind != "stdio"
     {
-        bail!("unsupported transport; only stdio is supported");
+        if kind == "sse" {
+            bail!("legacy SSE transport is not supported; use Streamable HTTP");
+        }
+        bail!("unsupported MCP transport type {kind:?}");
     }
-    if server.url.is_some() {
-        bail!("URL transports are not supported; only stdio is supported");
+    if !server.headers.is_empty() {
+        bail!("headers are only valid for HTTP MCP servers");
     }
-    let command = server.command.as_deref().context("needs a command")?;
+    if server.oauth.as_ref().is_some_and(|oauth| !oauth.is_null()) {
+        bail!("OAuth configuration is only valid for HTTP MCP servers");
+    }
+    let command = server
+        .command
+        .as_deref()
+        .context("needs either a command or an HTTP URL")?;
     if command.trim().is_empty() {
         bail!("command cannot be empty");
     }
