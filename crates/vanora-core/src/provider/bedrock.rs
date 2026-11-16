@@ -24,7 +24,7 @@ use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::{
     auth::AuthSchemeId,
     interceptors::{Intercept, context::BeforeDeserializationInterceptorContextRef},
-    orchestrator::HttpRequest,
+    orchestrator::{HttpRequest, HttpResponse},
     runtime_components::RuntimeComponents,
 };
 use aws_smithy_types::config_bag::ConfigBag;
@@ -50,6 +50,7 @@ const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 const NON_VISION_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
     "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
+const MAX_BEDROCK_ERROR_BODY_CHARS: usize = 4_000;
 const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
     "The compiled grammar is too large",
@@ -293,7 +294,7 @@ impl BedrockProvider {
                     disable_preferred_strict_tools = true;
                     mark_strict_tool_limits_exceeded(options.session_id.as_deref());
                 }
-                Err(error) => return Err(format_bedrock_error(&error)),
+                Err(error) => return Err(format_bedrock_sdk_error(&error)),
             }
         };
         if let Some(hook) = options.on_response.as_ref() {
@@ -1914,6 +1915,82 @@ fn format_bedrock_error(error: &(dyn std::error::Error + 'static)) -> anyhow::Er
     } else {
         anyhow!(formatted)
     }
+}
+
+fn format_bedrock_sdk_error(
+    error: &aws_smithy_runtime_api::client::result::SdkError<
+        aws_sdk_bedrockruntime::operation::converse_stream::ConverseStreamError,
+        HttpResponse,
+    >,
+) -> anyhow::Error {
+    let formatted = format_bedrock_error(error).to_string();
+    let Some(response) = error.raw_response() else {
+        return anyhow!(formatted);
+    };
+    let Some(body) = bedrock_error_body(response) else {
+        return anyhow!(formatted);
+    };
+    if formatted.contains(&body) {
+        return anyhow!(formatted);
+    }
+
+    let prefix = [
+        "Internal server error",
+        "Model stream error",
+        "Validation error",
+        "Throttling error",
+        "Service unavailable",
+    ]
+    .into_iter()
+    .find(|prefix| formatted.starts_with(&format!("{prefix}: ")))
+    .or_else(|| {
+        formatted
+            .split(": ")
+            .find(|part| part.ends_with("Exception"))
+    });
+    let core = format!("{}: {body}", response.status().as_u16());
+    let mut message = prefix.map_or(core.clone(), |prefix| format!("{prefix}: {core}"));
+    if body.to_ascii_lowercase().contains("data retention mode")
+        && !message.contains(BEDROCK_DATA_RETENTION_DOCS_URL)
+    {
+        message.push_str(" See ");
+        message.push_str(BEDROCK_DATA_RETENTION_DOCS_URL);
+        message.push_str(" for supported data retention modes.");
+    }
+    anyhow!(message)
+}
+
+fn bedrock_error_body(response: &HttpResponse) -> Option<String> {
+    let body = std::str::from_utf8(response.body().bytes()?).ok()?.trim();
+    if body.is_empty()
+        || matches!(serde_json::from_str::<Value>(body), Ok(Value::Object(object)) if object.is_empty())
+    {
+        return None;
+    }
+    Some(truncate_bedrock_error_body(body))
+}
+
+fn truncate_bedrock_error_body(body: &str) -> String {
+    let total_chars = body.encode_utf16().count();
+    if total_chars <= MAX_BEDROCK_ERROR_BODY_CHARS {
+        return body.to_owned();
+    }
+
+    let mut end = 0;
+    let mut included_chars = 0;
+    for (index, character) in body.char_indices() {
+        let width = character.len_utf16();
+        if included_chars + width > MAX_BEDROCK_ERROR_BODY_CHARS {
+            break;
+        }
+        included_chars += width;
+        end = index + character.len_utf8();
+    }
+    format!(
+        "{}... [truncated {} chars]",
+        &body[..end],
+        total_chars - MAX_BEDROCK_ERROR_BODY_CHARS
+    )
 }
 
 fn nonempty(value: Option<&str>) -> Option<String> {
