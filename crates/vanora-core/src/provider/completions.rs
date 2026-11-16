@@ -45,6 +45,26 @@ impl OpenAiCompletionsProvider {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        // Pi validates credentials before resolving compatibility, building
+        // request parameters, or invoking the payload hook.
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map_or(self.api_key.as_str(), |value| value.expose_secret());
+        let api_key = if api_key.is_empty() {
+            if has_nonempty_auth_header(options) {
+                // Pi initializes the OpenAI SDK with this fallback when a
+                // caller supplies proxy authentication through custom headers.
+                // A caller Authorization header overrides it; Cloudflare's
+                // cf-aig-authorization header is sent alongside it.
+                "unused"
+            } else {
+                bail!("No API key for provider: {}", self.provider);
+            }
+        } else {
+            api_key
+        };
+
         let request_base_url =
             resolve_completions_base_url(&self.provider, &self.base_url, options)?;
         let is_openrouter = self.provider == "openrouter"
@@ -477,23 +497,6 @@ impl OpenAiCompletionsProvider {
             hook(&mut request_body, &call_context).await?;
         }
 
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map_or(self.api_key.as_str(), |value| value.expose_secret());
-        let api_key = if api_key.is_empty() {
-            if has_nonempty_auth_header(options) {
-                // Pi initializes the OpenAI SDK with this fallback when a
-                // caller supplies proxy authentication through custom headers.
-                // A caller Authorization header overrides it; Cloudflare's
-                // cf-aig-authorization header is sent alongside it.
-                "unused"
-            } else {
-                bail!("No API key for provider: {}", self.provider);
-            }
-        } else {
-            api_key
-        };
         let headers = completions_headers(
             &self.provider,
             &request_base_url,
