@@ -162,12 +162,114 @@ pub struct ClassifierScoreQuestion {
 }
 
 /// Describes the meanings of the two boolean outcomes.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+///
+/// The input property order is retained because pi-ai passes this object through to payload
+/// hooks before JSON serialization.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClassifierBoolCriteria {
-    #[serde(rename = "true")]
     pub when_true: String,
-    #[serde(rename = "false")]
     pub when_false: String,
+    property_order: Vec<String>,
+    extra_properties: IndexMap<String, Value>,
+}
+
+impl ClassifierBoolCriteria {
+    /// Create boolean criteria using the usual `true`, then `false`, property order.
+    pub fn new(when_true: impl Into<String>, when_false: impl Into<String>) -> Self {
+        Self {
+            when_true: when_true.into(),
+            when_false: when_false.into(),
+            property_order: vec!["true".to_owned(), "false".to_owned()],
+            extra_properties: IndexMap::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassifierBoolCriteria {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CriteriaVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CriteriaVisitor {
+            type Value = ClassifierBoolCriteria;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object with string `true` and `false` criteria")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error as _;
+
+                let mut when_true = None;
+                let mut when_false = None;
+                let mut property_order = Vec::new();
+                let mut extra_properties = IndexMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !property_order.contains(&key) {
+                        property_order.push(key.clone());
+                    }
+                    match key.as_str() {
+                        "true" => when_true = Some(map.next_value::<String>()?),
+                        "false" => when_false = Some(map.next_value::<String>()?),
+                        _ => {
+                            extra_properties.insert(key, map.next_value::<Value>()?);
+                        }
+                    }
+                }
+                Ok(ClassifierBoolCriteria {
+                    when_true: when_true.ok_or_else(|| A::Error::missing_field("true"))?,
+                    when_false: when_false.ok_or_else(|| A::Error::missing_field("false"))?,
+                    property_order,
+                    extra_properties,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(CriteriaVisitor)
+    }
+}
+
+impl Serialize for ClassifierBoolCriteria {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(Some(2 + self.extra_properties.len()))?;
+        let mut emitted = Vec::<&str>::new();
+        for key in &self.property_order {
+            if emitted.contains(&key.as_str()) {
+                continue;
+            }
+            match key.as_str() {
+                "true" => map.serialize_entry("true", &self.when_true)?,
+                "false" => map.serialize_entry("false", &self.when_false)?,
+                _ => {
+                    if let Some(value) = self.extra_properties.get(key) {
+                        map.serialize_entry(key, value)?;
+                    }
+                }
+            }
+            emitted.push(key);
+        }
+        for (key, value) in [("true", &self.when_true), ("false", &self.when_false)] {
+            if !emitted.contains(&key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in &self.extra_properties {
+            if !emitted.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// One typed question sent with a classifier request.
