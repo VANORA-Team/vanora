@@ -976,6 +976,7 @@ fn bedrock_messages(
                     id,
                     content: output,
                     is_error,
+                    ..
                 }) = messages.get(index)
                 {
                     let block = ToolResultBlock::builder()
@@ -1087,6 +1088,7 @@ fn close_pending_tool_calls(
                 id: call.id.clone(),
                 content: "No result provided".to_owned(),
                 is_error: true,
+                replay: None,
             });
         }
     }

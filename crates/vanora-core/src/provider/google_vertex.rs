@@ -1164,6 +1164,7 @@ fn google_contents(
                 id,
                 content,
                 is_error,
+                ..
             } => {
                 let name = tool_names.get(id).with_context(|| {
                     format!("Google function response {id:?} has no matching function call")

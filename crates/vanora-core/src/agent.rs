@@ -12,7 +12,7 @@ use anyhow::Result;
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, PermissionMode,
     ProviderRequestOptions, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
-    model::{Message, ToolCall, UserInput},
+    model::{Message, PiInputContent, PiTextContent, PiToolResultMessage, ToolCall, UserInput},
     provider::ProviderClient,
     tools,
 };
@@ -280,7 +280,15 @@ where
 
         for (index, call) in tool_calls.iter().enumerate() {
             if cancellation.is_cancelled() {
-                finish_cancelled_tool_batch(messages, &tool_calls, index, false, persist, sink)?;
+                finish_cancelled_tool_batch(
+                    messages,
+                    &tool_calls,
+                    index,
+                    false,
+                    None,
+                    persist,
+                    sink,
+                )?;
                 return Ok(true);
             }
 
@@ -306,11 +314,7 @@ where
                 })?;
                 append_message(
                     messages,
-                    Message::ToolResult {
-                        id: call.id.clone(),
-                        content,
-                        is_error: true,
-                    },
+                    tool_result_message(call, content, true, None),
                     persist,
                 )?;
                 continue;
@@ -329,11 +333,7 @@ where
                 })?;
                 append_message(
                     messages,
-                    Message::ToolResult {
-                        id: call.id.clone(),
-                        content,
-                        is_error: true,
-                    },
+                    tool_result_message(call, content, true, None),
                     persist,
                 )?;
                 continue;
@@ -348,11 +348,7 @@ where
                 })?;
                 append_message(
                     messages,
-                    Message::ToolResult {
-                        id: call.id.clone(),
-                        content,
-                        is_error: true,
-                    },
+                    tool_result_message(call, content, true, None),
                     persist,
                 )?;
                 continue;
@@ -360,6 +356,7 @@ where
 
             let previous_goal = goal.clone();
             let previous_todos = todos.clone();
+            let tool_started_at = Instant::now();
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
@@ -379,9 +376,29 @@ where
                 ) => Some(result),
             };
             let Some(mut result) = result else {
-                finish_cancelled_tool_batch(messages, &tool_calls, index, true, persist, sink)?;
+                let duration_ms = Some(
+                    tool_started_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                );
+                finish_cancelled_tool_batch(
+                    messages,
+                    &tool_calls,
+                    index,
+                    true,
+                    duration_ms,
+                    persist,
+                    sink,
+                )?;
                 return Ok(true);
             };
+            let duration_ms = Some(
+                tool_started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
 
             // Goal state is independent session data rather than conversation
             // text. Roll back an in-memory update if the durable append fails,
@@ -409,11 +426,7 @@ where
             })?;
             append_message(
                 messages,
-                Message::ToolResult {
-                    id: call.id.clone(),
-                    content: result.content,
-                    is_error: result.is_error,
-                },
+                tool_result_message(call, result.content, result.is_error, duration_ms),
                 persist,
             )?;
         }
@@ -465,11 +478,40 @@ fn unix_timestamp_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+fn tool_result_message(
+    call: &ToolCall,
+    content: String,
+    is_error: bool,
+    duration_ms: Option<u64>,
+) -> Message {
+    let replay = PiToolResultMessage {
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        content: vec![PiInputContent::Text(PiTextContent {
+            text: content.clone(),
+            text_signature: None,
+        })],
+        details: None,
+        usage: None,
+        nested_calls: None,
+        is_error,
+        timestamp: unix_timestamp_ms(),
+        duration_ms,
+    };
+    Message::ToolResult {
+        id: call.id.clone(),
+        content,
+        is_error,
+        replay: Some(replay),
+    }
+}
+
 fn finish_cancelled_tool_batch<F>(
     messages: &mut Vec<Message>,
     calls: &[ToolCall],
     first_unfinished: usize,
     first_was_started: bool,
+    first_duration_ms: Option<u64>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
     sink: &mut F,
 ) -> Result<()>
@@ -496,11 +538,14 @@ where
         }
         append_message(
             messages,
-            Message::ToolResult {
-                id: call.id.clone(),
-                content: content.to_owned(),
-                is_error: true,
-            },
+            tool_result_message(
+                call,
+                content.to_owned(),
+                true,
+                (index == first_unfinished)
+                    .then_some(first_duration_ms)
+                    .flatten(),
+            ),
             persist,
         )?;
         sink(AgentEvent::ToolCallEnd {

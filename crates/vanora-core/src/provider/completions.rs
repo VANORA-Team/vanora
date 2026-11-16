@@ -2719,6 +2719,7 @@ fn close_pending_tool_calls(
                 id,
                 content: "No result provided".to_owned(),
                 is_error: true,
+                replay: None,
             });
         }
     }

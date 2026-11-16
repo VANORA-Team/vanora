@@ -18,7 +18,7 @@ use crate::{
     ProviderUsage, ProviderUsageCost, StandardUserAgent, StrictSampling, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessage, PiAssistantMessageDiagnostic,
-        PiStopReason, PiTextContent, PiThinkingContent, PiToolCall, ToolCall, ToolSpec,
+        PiMessage, PiStopReason, PiTextContent, PiThinkingContent, PiToolCall, ToolCall, ToolSpec,
         normalize_tool_call_arguments, parse_tool_call_arguments,
     },
     provider::SecretString,
@@ -918,16 +918,24 @@ fn pi_context(
                 id,
                 content,
                 is_error,
+                replay,
             } => {
                 existing_tool_result_ids.insert(id.clone());
-                transcript.push(json!({
-                    "role": "toolResult",
-                    "toolCallId": id,
-                    "toolName": tool_names.get(id).cloned().unwrap_or_default(),
-                    "content": [{"type": "text", "text": content}],
-                    "isError": is_error,
-                    "timestamp": 0
-                }));
+                if let Some(replay) = replay {
+                    transcript.push(
+                        serde_json::to_value(PiMessage::ToolResult((*replay).clone()))
+                            .context("encode Pi Messages tool-result replay")?,
+                    );
+                } else {
+                    transcript.push(json!({
+                        "role": "toolResult",
+                        "toolCallId": id,
+                        "toolName": tool_names.get(id).cloned().unwrap_or_default(),
+                        "content": [{"type": "text", "text": content}],
+                        "isError": is_error,
+                        "timestamp": 0
+                    }));
+                }
             }
         }
     }
@@ -997,7 +1005,8 @@ fn replay_message_value(replay: &PiAssistantMessage, provider: &str, model: &str
             })
             .collect();
     }
-    serde_json::to_value(replay).context("encode Pi Messages assistant replay")
+    serde_json::to_value(PiMessage::Assistant(replay))
+        .context("encode Pi Messages assistant replay")
 }
 
 fn replay_tool_calls(replay: &PiAssistantMessage) -> Vec<(String, String)> {

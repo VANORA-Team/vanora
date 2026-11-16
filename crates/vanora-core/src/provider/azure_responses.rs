@@ -628,6 +628,7 @@ fn prepare_azure_responses_messages(messages: &[Message]) -> Vec<Message> {
                         id: call.id.clone(),
                         content: "No result provided".to_owned(),
                         is_error: true,
+                        replay: None,
                     });
                 }
             }

@@ -203,6 +203,7 @@ impl MistralProvider {
                     id,
                     content,
                     is_error,
+                    ..
                 } => {
                     let mut tool_result = json!({
                         "role": "tool",
@@ -1199,6 +1200,7 @@ fn close_mistral_tool_calls(
                 id,
                 content: "No result provided".to_owned(),
                 is_error: true,
+                replay: None,
             });
         }
     }

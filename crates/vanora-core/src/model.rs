@@ -79,14 +79,19 @@ pub(crate) enum Message {
         id: String,
         content: String,
         is_error: bool,
+        /// Canonical Pi-shaped tool result, retained for session replay and
+        /// providers that accept structured tool-result content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<PiToolResultMessage>,
     },
 }
 
 /// Structured conversation record shaped like pi-ai's persisted `Message` union.
 ///
-/// `Message` above remains the agent loop's current, text-only compatibility
-/// representation. Provider adapters can migrate to this richer type one at a
-/// time without flattening multimodal or provider-specific replay data.
+/// `Message` above remains the agent loop's compatibility representation, with
+/// optional rich replay records for assistant and tool-result data. Provider
+/// adapters can migrate to this type without flattening multimodal or
+/// provider-specific replay data.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "role")]
 pub(crate) enum PiMessage {
