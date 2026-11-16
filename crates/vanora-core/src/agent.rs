@@ -150,28 +150,7 @@ fn retry_delay_ms(
     let backoff = RETRY_BASE_DELAY_MS
         .saturating_mul(1_u64 << exponent)
         .min(MAX_AGENT_RETRY_DELAY_MS);
-    let requested_delay = response
-        .and_then(retry_after_delay_ms)
-        .or_else(|| server_requested_retry_delay_ms(&error_text));
-    if requested_delay.is_some_and(|delay| delay > MAX_AGENT_RETRY_DELAY_MS) {
-        return None;
-    }
-    Some(backoff.max(requested_delay.unwrap_or_default()))
-}
-
-fn server_requested_retry_delay_ms(error_text: &str) -> Option<u64> {
-    let (_, requested) = error_text.split_once("server requested")?;
-    let seconds = requested
-        .trim_start()
-        .split_once('s')?
-        .0
-        .trim()
-        .parse::<f64>()
-        .ok()?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return None;
-    }
-    Some((seconds * 1_000.0).ceil().min(u64::MAX as f64) as u64)
+    Some(backoff)
 }
 
 fn is_permanent_provider_limit_error(error_text: &str) -> bool {
@@ -392,22 +371,6 @@ fn contains_context_overflow_code(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(contains_context_overflow_code),
         _ => false,
     }
-}
-
-fn retry_after_delay_ms(response: &ProviderResponse) -> Option<u64> {
-    let retry_after_ms = response
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after-ms"))
-        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
-    retry_after_ms.or_else(|| {
-        response
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
-            .map(|seconds| seconds.saturating_mul(1_000))
-    })
 }
 
 pub(super) async fn compact_manually(
