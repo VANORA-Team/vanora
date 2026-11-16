@@ -1558,11 +1558,12 @@ fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheR
                 .ok()
                 .filter(|value| !value.is_empty())
         });
-    if configured.as_deref() == Some("none") {
-        return CacheRetention::None;
-    }
-    if configured.as_deref() == Some("long") {
-        return CacheRetention::Long;
+    if let Some(configured) = configured.as_deref() {
+        return match configured {
+            "none" => CacheRetention::None,
+            "long" => CacheRetention::Long,
+            _ => CacheRetention::Short,
+        };
     }
     let pi_configured = options
         .env
