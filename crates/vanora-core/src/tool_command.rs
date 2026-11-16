@@ -86,6 +86,14 @@ pub struct ToolCommandSessionSnapshot {
 
 /// Process execution backend used by the built-in shell and process tools.
 pub trait ToolCommandExecutor: Send + Sync {
+    /// Construct an executor whose process sessions are isolated from the
+    /// parent agent and whose commands use `local_root` as their working root.
+    /// Custom executors must opt in explicitly; otherwise subagent execution
+    /// fails closed.
+    fn isolated_for(&self, _local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+        bail!("command executor does not support isolated subagent workspaces")
+    }
+
     /// Resolve a local working directory into this executor's path namespace.
     fn working_directory<'a>(&'a self, local_path: &'a Path) -> ToolCommandFuture<'a, ToolPath> {
         Box::pin(async move { Ok(ToolPath::new(local_path.to_string_lossy().into_owned())) })
@@ -176,6 +184,10 @@ pub struct LocalToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
+    fn isolated_for(&self, _local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+        Ok(Arc::new(Self::default()))
+    }
+
     fn reset_sessions(&self) {
         let sessions = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);

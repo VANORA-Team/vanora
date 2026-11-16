@@ -76,6 +76,15 @@ pub struct ToolWalkResult {
 /// The root is the configured tool workspace. Implementations must keep all
 /// resolved paths inside that workspace and enforce symlink policy themselves.
 pub trait ToolFileSystem: Send + Sync {
+    /// Return the native local path represented by `path`, when this backend
+    /// can safely provide an isolated Git worktree for subagents.
+    ///
+    /// Custom filesystems return `None` by default so subagents fail closed
+    /// instead of silently sharing a writable remote workspace.
+    fn local_path(&self, _path: &ToolPath) -> Option<PathBuf> {
+        None
+    }
+
     /// Derive a child workspace after the agent runtime has resolved and
     /// authorized a subagent working directory.
     ///
@@ -191,6 +200,10 @@ impl ToolWorkspace {
         ))
     }
 
+    pub(crate) fn local_root(&self) -> Option<PathBuf> {
+        self.file_system.local_path(&self.root)
+    }
+
     pub(crate) async fn scoped_to(&self, local_root: &Path) -> Result<Self> {
         let root = self.file_system.scope_to(&self.root, local_root).await?;
         Ok(Self {
@@ -227,6 +240,10 @@ impl ToolWorkspace {
 pub struct LocalToolFileSystem;
 
 impl ToolFileSystem for LocalToolFileSystem {
+    fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
+        Some(local_path(path))
+    }
+
     fn resolve_existing<'a>(
         &'a self,
         root: &'a ToolPath,

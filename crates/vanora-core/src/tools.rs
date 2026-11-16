@@ -3,10 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,6 +25,7 @@ use crate::{
         BackgroundSubagentManager, BackgroundSubagentResult, BackgroundSubagentSnapshot,
         BackgroundSubagentStatus, execute_subagent_invocation,
     },
+    subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agents},
     tool_command::{
         ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
@@ -215,11 +213,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. A new session cannot start while tasks are running; cancel them and wait for a terminal status first. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"type":"string","enum":["list","start","status","wait","cancel","result"]},
+                    "action":{"type":"string","enum":["list","workspaces","start","status","wait","cancel","result"]},
                     "taskId":{"type":"string","minLength":1},
                     "timeoutMs":{"type":"integer","minimum":0,"maximum":30000},
                     "agent":{"type":"string"},
@@ -231,6 +229,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 },
                 "oneOf":[
                     {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"workspaces"}},"required":["action"],"additionalProperties":false},
                     {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
                     {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
@@ -479,7 +478,7 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         ),
         "subagent" => !matches!(
             call.input.get("action").and_then(Value::as_str),
-            Some("list" | "status" | "wait" | "result")
+            Some("list" | "workspaces" | "status" | "wait" | "result")
         ),
         _ => false,
     }
@@ -533,6 +532,17 @@ async fn run_subagents(
     let action = input.get("action").and_then(Value::as_str);
     match action {
         Some("list") => return list_subagents(input, config),
+        Some("workspaces") => {
+            let managed_root = config
+                .agent_user_dir
+                .parent()
+                .context("subagent isolation requires a configured Vanora data directory")?
+                .join("subagent-worktrees");
+            return Ok((
+                crate::subagent_workspace::list_managed_workspaces(&managed_root)?,
+                false,
+            ));
+        }
         Some("status") => {
             validate_background_control_input(input, "status")?;
             let manager = background_subagents
@@ -788,43 +798,152 @@ async fn execute_subagent_work(
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
 ) -> Result<(String, bool)> {
-    let is_chain = matches!(&invocation, SubagentInvocation::Chain(_));
-    let chain_failed = Arc::new(AtomicBool::new(false));
-    let results = execute_subagent_invocation(&invocation, |task| {
-        let definition = definitions.get(&task.agent).cloned();
-        let config = config.clone();
-        let root = root.clone();
-        let workspace = workspace.clone();
-        let command_executor = Arc::clone(&command_executor);
-        let interaction = interaction.clone();
-        let cancellation = cancellation.clone();
-        let chain_failed = chain_failed.clone();
-        async move {
-            if is_chain && chain_failed.load(Ordering::Acquire) {
-                bail!("not run because an earlier chained subagent failed");
-            }
-            let definition = definition
-                .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
-            let result = run_one_subagent(
-                task,
-                definition,
+    let managed_root = config
+        .agent_user_dir
+        .parent()
+        .context("subagent isolation requires a configured Vanora data directory")?
+        .join("subagent-worktrees");
+    if cancellation.is_cancelled() {
+        bail!("subagent execution cancelled before workspace isolation");
+    }
+
+    match invocation {
+        SubagentInvocation::Parallel(tasks) => {
+            // Every parallel child creates its own branch/worktree. A failed
+            // setup is a task error; it never falls back to the parent tree.
+            let results = execute_subagent_invocation(
+                &SubagentInvocation::Parallel(tasks),
+                |task| {
+                    let definition = definitions.get(&task.agent).cloned();
+                    let root = root.clone();
+                    let workspace = workspace.clone();
+                    let command_executor = Arc::clone(&command_executor);
+                    let config = config.clone();
+                    let managed_root = managed_root.clone();
+                    let interaction = interaction.clone();
+                    let cancellation = cancellation.clone();
+                    async move {
+                        let definition = definition.ok_or_else(|| {
+                            anyhow::anyhow!("subagent {:?} was not found", task.agent)
+                        })?;
+                        let isolated = IsolatedSubagentWorkspace::prepare(
+                            &root,
+                            &workspace,
+                            &command_executor,
+                            &managed_root,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "subagent {:?} was not started because an isolated Git worktree could not be created",
+                                task.agent
+                            )
+                        })?;
+                        let result = run_isolated_subagent_task(
+                            task,
+                            definition,
+                            &isolated,
+                            &config,
+                            permission_mode,
+                            interaction.as_ref(),
+                            &cancellation,
+                        )
+                        .await;
+                        let delivery = match isolated.finish().await {
+                            Ok(delivery) => delivery,
+                            Err(error) => isolated.failure_delivery(&format!("{error:#}")),
+                        };
+                        match result {
+                            Ok(output) => Ok(format!("{output}\n\n{delivery}")),
+                            Err(error) => Err(anyhow::anyhow!("{error:#}\n\n{delivery}")),
+                        }
+                    }
+                },
+            )
+            .await?;
+            let (output, any_error) = format_subagent_results(results);
+            Ok((output, any_error))
+        }
+        invocation @ (SubagentInvocation::Single(_) | SubagentInvocation::Chain(_)) => {
+            // Single and chained tasks share one isolated branch. This keeps
+            // chain output visible to the next task without exposing the
+            // parent's working tree.
+            let isolated = IsolatedSubagentWorkspace::prepare(
                 &root,
                 &workspace,
                 &command_executor,
-                &config,
-                permission_mode,
-                interaction.as_ref(),
-                &cancellation,
+                &managed_root,
             )
-            .await;
-            if is_chain && result.is_err() {
-                chain_failed.store(true, Ordering::Release);
-            }
-            result
+            .await
+            .context(
+                "subagent was not started because an isolated Git worktree could not be created",
+            )?;
+            let results = execute_subagent_invocation(&invocation, |task| {
+                let definition = definitions.get(&task.agent).cloned();
+                let isolated = isolated.clone();
+                let config = config.clone();
+                let interaction = interaction.clone();
+                let cancellation = cancellation.clone();
+                async move {
+                    let definition = definition.ok_or_else(|| {
+                        anyhow::anyhow!("subagent {:?} was not found", task.agent)
+                    })?;
+                    run_isolated_subagent_task(
+                        task,
+                        definition,
+                        &isolated,
+                        &config,
+                        permission_mode,
+                        interaction.as_ref(),
+                        &cancellation,
+                    )
+                    .await
+                }
+            })
+            .await?;
+            let (mut output, mut any_error) = format_subagent_results(results);
+            let delivery = match isolated.finish().await {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    any_error = true;
+                    isolated.failure_delivery(&format!("{error:#}"))
+                }
+            };
+            output.push_str("\n\n");
+            output.push_str(&delivery);
+            Ok((output, any_error))
         }
-    })
-    .await?;
+    }
+}
 
+async fn run_isolated_subagent_task(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    isolated: &IsolatedSubagentWorkspace,
+    config: &SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let (child_root, child_workspace) = isolated.task_workspace(task.cwd.as_deref()).await?;
+    run_one_subagent(
+        task,
+        definition,
+        &child_root,
+        &child_workspace,
+        isolated.command_executor(),
+        isolated.worktree_root(),
+        config,
+        permission_mode,
+        interaction,
+        cancellation,
+    )
+    .await
+}
+
+fn format_subagent_results(
+    results: Vec<crate::subagent_runtime::SubagentExecutionResult<String>>,
+) -> (String, bool) {
     let mut any_error = false;
     let mut output = format!("Subagent results ({} task(s)):\n", results.len());
     for (index, result) in results.into_iter().enumerate() {
@@ -834,7 +953,7 @@ async fn execute_subagent_work(
         }
         match result.result {
             Ok(text) => {
-                output.push_str("\n");
+                output.push('\n');
                 output.push_str(&text);
             }
             Err(error) => {
@@ -845,8 +964,7 @@ async fn execute_subagent_work(
         }
         output.push('\n');
     }
-
-    Ok((output, any_error))
+    (output, any_error)
 }
 
 fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, bool)> {
@@ -1001,9 +1119,10 @@ fn append_grant_component(key: &mut String, value: &str) {
 async fn run_one_subagent(
     task: SubagentTask,
     definition: SubagentDefinition,
-    parent_root: &Path,
-    workspace: &ToolWorkspace,
+    child_root: &Path,
+    child_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
+    worktree_root: &Path,
     config: &SubagentConfig,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
@@ -1012,7 +1131,6 @@ async fn run_one_subagent(
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
     }
-    let child_root = resolve_subagent_cwd(parent_root, task.cwd.as_deref())?;
     let allowed_tools = if definition.tools.is_empty() {
         definitions()
             .into_iter()
@@ -1027,10 +1145,12 @@ async fn run_one_subagent(
     definitions_for(Some(&allowed_tools))?;
     let provider = config.provider_client(definition.model.as_deref())?;
     let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
+        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
         crate::agent::SYSTEM_PROMPT,
         definition.name,
         definition.description,
+        worktree_root.display(),
+        child_root.display(),
     );
     let system_prompt = if definition.instructions.is_empty() {
         system_prompt
@@ -1045,17 +1165,16 @@ async fn run_one_subagent(
     let mut child_goal = GoalState::default();
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
-    let mut child_mcp = McpClientManager::empty(child_root.clone());
+    let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
     let mut no_persist_message = |_message: &crate::model::Message| Ok(());
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
     let mut no_persist_todos = |_todos: &TodoState| Ok(());
     let mut sink = |_event| Ok(());
-    let child_workspace = workspace.scoped_to(&child_root).await?;
     let cancelled = crate::agent::run_prompt(
         &provider,
         &mut messages,
-        &child_root,
-        &child_workspace,
+        child_root,
+        child_workspace,
         command_executor,
         permission_mode,
         interaction,
@@ -1090,28 +1209,6 @@ async fn run_one_subagent(
             _ => None,
         })
         .context("subagent completed without a final assistant response")
-}
-
-fn resolve_subagent_cwd(parent_root: &Path, requested: Option<&Path>) -> Result<PathBuf> {
-    let candidate = match requested {
-        None => parent_root.to_path_buf(),
-        Some(path) if path.is_absolute() => path.to_path_buf(),
-        Some(path) => parent_root.join(path),
-    };
-    let canonical = candidate
-        .canonicalize()
-        .with_context(|| format!("resolve subagent cwd {}", candidate.display()))?;
-    if !canonical.starts_with(parent_root) {
-        bail!(
-            "subagent cwd {} escapes the configured tool directory {}",
-            canonical.display(),
-            parent_root.display()
-        );
-    }
-    if !canonical.is_dir() {
-        bail!("subagent cwd {} is not a directory", canonical.display());
-    }
-    Ok(canonical)
 }
 
 fn error_result(message: String) -> ToolResult {

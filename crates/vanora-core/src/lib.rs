@@ -19,6 +19,7 @@ mod model_config;
 mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
+mod subagent_workspace;
 pub mod subagents;
 pub mod todo;
 mod tool_command;
