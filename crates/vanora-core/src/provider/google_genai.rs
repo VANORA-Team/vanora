@@ -891,34 +891,53 @@ impl GoogleSseReader {
             };
             let Some(chunk) = chunk else {
                 self.finished = true;
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let frame = std::mem::take(&mut self.buffer);
-                return Ok(google_frame_data(&String::from_utf8_lossy(&frame)));
+                // @google/genai's SSE stream only emits events terminated by a
+                // blank line. It discards a trailing, unterminated frame when
+                // the response body closes.
+                self.buffer.clear();
+                return Ok(None);
             };
             self.buffer.extend_from_slice(&chunk);
         }
     }
 }
 
+const GOOGLE_SSE_DELIMITERS: &[&[u8]] = &[
+    b"\r\n\r\n",
+    b"\r\n\r",
+    b"\r\n\n",
+    b"\r\r\n",
+    b"\n\r\n",
+    b"\r\r",
+    b"\n\r",
+    b"\n\n",
+];
+
 fn google_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
     (0..buffer.len()).find_map(|index| {
-        if buffer.get(index..index + 4) == Some(b"\r\n\r\n") {
-            Some((index, 4))
-        } else if buffer.get(index..index + 2) == Some(b"\n\n") {
-            Some((index, 2))
-        } else {
-            None
-        }
+        GOOGLE_SSE_DELIMITERS.iter().find_map(|delimiter| {
+            (buffer.get(index..index + delimiter.len()) == Some(*delimiter))
+                .then_some((index, delimiter.len()))
+        })
     })
 }
 
 fn google_frame_data(frame: &str) -> Option<String> {
+    // @google/genai decodes each event with TextDecoder, which removes a UTF-8
+    // BOM at the beginning of the event.
+    let frame = frame.strip_prefix('\u{feff}').unwrap_or(frame);
     let data = frame
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .split(['\r', '\n'])
+        .filter_map(|line| {
+            if line.is_empty() || line.starts_with(':') {
+                return None;
+            }
+            let (field, value) = match line.split_once(':') {
+                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                None => (line, ""),
+            };
+            (field == "data").then_some(value)
+        })
         .collect::<Vec<_>>();
     (!data.is_empty()).then(|| data.join("\n"))
 }
