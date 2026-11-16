@@ -992,6 +992,7 @@ pub(super) fn google_identity_headers(
 fn response_metadata_from_reqwest(response: &Response) -> ProviderResponse {
     ProviderResponse {
         status: response.status().as_u16(),
+        status_text: response.status().canonical_reason().map(str::to_owned),
         headers: response
             .headers()
             .iter()
@@ -1014,10 +1015,11 @@ pub(super) async fn check_google_response(
     signal: Option<&crate::CancellationToken>,
     provider_label: &str,
 ) -> Result<GoogleResponse> {
-    if (200..300).contains(&response.status()) {
+    let metadata = response.metadata();
+    if (200..300).contains(&metadata.status) {
         return Ok(response);
     }
-    let status = response.status();
+    let status = metadata.status;
     let body = response.read_all_body(signal, provider_label).await?;
     let message = if response
         .header("content-type")
@@ -1029,14 +1031,17 @@ pub(super) async fn check_google_response(
     } else {
         // @google/genai wraps text errors in the same JSON shape before
         // raising ApiError; Pi then surfaces ApiError.message unchanged.
-        let status_text = reqwest::StatusCode::from_u16(status)
-            .ok()
-            .and_then(|status| status.canonical_reason())
-            .unwrap_or_default();
+        let status_text = metadata.status_text.unwrap_or_else(|| {
+            reqwest::StatusCode::from_u16(status)
+                .ok()
+                .and_then(|status| status.canonical_reason())
+                .unwrap_or_default()
+                .to_owned()
+        });
         format!(
             "{{\"error\":{{\"message\":{},\"code\":{status},\"status\":{}}}}}",
             serde_json::to_string(&body)?,
-            serde_json::to_string(status_text)?
+            serde_json::to_string(&status_text)?
         )
     };
     bail!("{message}")

@@ -1055,6 +1055,7 @@ impl Intercept for BedrockResponseCapture {
         if let Some(raw_response) = context.response() {
             let metadata = ProviderResponse {
                 status: raw_response.status().as_u16(),
+                status_text: raw_response.status().canonical_reason().map(str::to_owned),
                 headers: raw_response
                     .headers()
                     .iter()

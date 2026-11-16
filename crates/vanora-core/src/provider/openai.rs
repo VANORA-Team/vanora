@@ -652,6 +652,7 @@ impl OpenAiResponsesResponse {
         match self {
             Self::Reqwest(response) => ProviderResponse {
                 status: response.status().as_u16(),
+                status_text: response.status().canonical_reason().map(str::to_owned),
                 headers: response
                     .headers()
                     .iter()
@@ -665,6 +666,7 @@ impl OpenAiResponsesResponse {
             },
             Self::Injected { response, .. } => ProviderResponse {
                 status: response.metadata.status,
+                status_text: response.metadata.status_text.clone(),
                 headers: response
                     .metadata
                     .headers

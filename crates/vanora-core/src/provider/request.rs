@@ -355,6 +355,10 @@ pub struct ProviderCallContext {
 pub struct ProviderResponse {
     /// HTTP status code.
     pub status: u16,
+    /// HTTP status message when exposed by the transport. Reqwest can provide the standard
+    /// reason phrase; injected transports can preserve a custom `Response.statusText`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
     /// Response headers, normalized by the transport.
     pub headers: BTreeMap<String, String>,
 }
@@ -458,7 +462,7 @@ impl ProviderResponseBody {
 /// HTTP response returned by an injected provider transport.
 #[derive(Debug)]
 pub struct ProviderHttpResponse {
-    /// Status and headers, also supplied to on_response.
+    /// Status, status text, and headers, also supplied to on_response.
     pub metadata: ProviderResponse,
     /// Incremental response body; adapters consume chunks as they arrive.
     pub body: ProviderResponseBody,
