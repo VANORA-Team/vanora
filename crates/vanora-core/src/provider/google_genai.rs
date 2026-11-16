@@ -171,14 +171,23 @@ impl GoogleGenAiProvider {
             }
             let payload: Value =
                 serde_json::from_str(&event).context("parse Google Generative AI stream event")?;
+            if let Some(error) = payload.get("error").filter(|error| error.is_object()) {
+                let code = error.get("code").and_then(Value::as_f64);
+                if code.is_some_and(|code| (400.0..600.0).contains(&code)) {
+                    let status = error.get("status").map_or_else(
+                        || "undefined".to_owned(),
+                        |status| match status {
+                            Value::String(status) => status.clone(),
+                            status => status.to_string(),
+                        },
+                    );
+                    // @google/genai raises this before yielding the SDK chunk,
+                    // so Pi's onProviderStreamEvent does not observe API errors.
+                    bail!("got status: {status}. {payload}");
+                }
+            }
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
-            }
-            if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
-                bail!(
-                    "Google Generative AI stream error: {}",
-                    google_error_message(error)
-                );
             }
             if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_genai_usage) {
                 usage = Some(raw_usage);
@@ -958,10 +967,27 @@ pub(super) async fn check_google_response(
     let body = response
         .read_all_body(signal, "Google Generative AI")
         .await?;
-    bail!(
-        "provider returned HTTP {}: {body}",
-        google_status_label(status)
-    )
+    let message = if response
+        .header("content-type")
+        .is_some_and(|content_type| content_type.contains("application/json"))
+    {
+        serde_json::from_str::<Value>(&body)
+            .context("parse Google Generative AI error response")?
+            .to_string()
+    } else {
+        // @google/genai wraps text errors in the same JSON shape before
+        // raising ApiError; Pi then surfaces ApiError.message unchanged.
+        let status_text = reqwest::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|status| status.canonical_reason())
+            .unwrap_or_default();
+        format!(
+            "{{\"error\":{{\"message\":{},\"code\":{status},\"status\":{}}}}}",
+            serde_json::to_string(&body)?,
+            serde_json::to_string(status_text)?
+        )
+    };
+    bail!("{message}")
 }
 
 pub(super) fn google_status_label(status: u16) -> String {
@@ -1012,10 +1038,17 @@ impl GoogleSseReader {
             };
             let Some(chunk) = chunk else {
                 self.finished = true;
-                // @google/genai's SSE stream only emits events terminated by a
-                // blank line. It discards a trailing, unterminated frame when
-                // the response body closes.
-                self.buffer.clear();
+                // @google/genai 2.32.0 rejects a non-whitespace tail instead
+                // of silently accepting a stream that ended mid-event.
+                let tail = String::from_utf8_lossy(&self.buffer);
+                if !tail
+                    .trim_matches(|character: char| {
+                        character.is_whitespace() || character == '\u{feff}'
+                    })
+                    .is_empty()
+                {
+                    bail!("Incomplete JSON segment at the end");
+                }
                 return Ok(None);
             };
             self.buffer.extend_from_slice(&chunk);
@@ -1397,13 +1430,60 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
 fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
     let mut url = Url::parse(base_url.trim_end_matches('/'))
         .context("parse Google Generative AI base URL")?;
-    let method = format!("{model}:streamGenerateContent");
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Google Generative AI base URL cannot be a base"))?
-        .pop_if_empty()
-        .push("models")
-        .push(&method);
-    url.query_pairs_mut().append_pair("alt", "sse");
+
+    // Match @google/genai's tModel(): callers may pass a bare model ID or a
+    // model resource path, and reserved path/query delimiters are rejected.
+    if model.is_empty() {
+        bail!("model is required and must be a string");
+    }
+    if model.contains("..") || model.contains('?') || model.contains('&') {
+        bail!("invalid model parameter");
+    }
+    let model_path = if model.starts_with("models/") || model.starts_with("tunedModels/") {
+        model.to_owned()
+    } else {
+        format!("models/{model}")
+    };
+    let path = format!(
+        "{}/{}:streamGenerateContent",
+        url.path().trim_end_matches('/'),
+        model_path
+    );
+    url.set_path(&path);
+
+    // The SDK uses URLSearchParams.set("alt", "sse"): replace the first
+    // existing alt value and remove later duplicates, while retaining other
+    // query parameters from a custom base URL.
+    let query_pairs = url
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    let first_alt = query_pairs
+        .iter()
+        .find(|(name, _)| name == "alt")
+        .map(|(_, value)| value.as_str());
+    if first_alt != Some("sse") {
+        let mut updated_pairs = Vec::with_capacity(query_pairs.len() + 1);
+        let mut replaced_alt = false;
+        for (name, value) in query_pairs {
+            if name == "alt" {
+                if !replaced_alt {
+                    updated_pairs.push((name, "sse".to_owned()));
+                    replaced_alt = true;
+                }
+            } else {
+                updated_pairs.push((name, value));
+            }
+        }
+        if !replaced_alt {
+            updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
+        }
+        let mut query = url.query_pairs_mut();
+        query.clear();
+        for (name, value) in updated_pairs {
+            query.append_pair(&name, &value);
+        }
+    }
     Ok(url)
 }
 
@@ -1708,29 +1788,6 @@ fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
             .and_then(Value::as_u64)
             .unwrap_or_default(),
     })
-}
-
-fn google_error_message(error: &Value) -> String {
-    let error = error.get("error").unwrap_or(error);
-    if let Some(message) = error.as_str() {
-        return message.to_owned();
-    }
-    let Some(object) = error.as_object() else {
-        return error.to_string();
-    };
-    let status = object.get("status").and_then(Value::as_str);
-    let code = object.get("code").and_then(|code| match code {
-        Value::String(value) => Some(value.as_str()),
-        _ => None,
-    });
-    let message = object.get("message").and_then(Value::as_str);
-    let label = status.or(code);
-    match (label, message) {
-        (Some(label), Some(message)) => format!("{label}: {message}"),
-        (Some(label), None) => label.to_owned(),
-        (None, Some(message)) => message.to_owned(),
-        (None, None) => error.to_string(),
-    }
 }
 
 const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
