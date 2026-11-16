@@ -49,8 +49,11 @@ Use the `todo` tool to track concrete steps under the broader goal:
 Each item has a stable session-local ID, optional details, and one of `pending`,
 `in_progress`, `completed`, or `blocked` statuses. `get_state` returns the
 current list under `todos`; the tool's result is also visible in the assistant
-transcript. The TUI does not yet have a dedicated checklist panel.
+transcript. The TUI displays the state but does not provide direct checklist
+editing controls.
 
-TODO items are metadata only: they do not schedule or execute work by
-themselves. Vanora Durable, which will add restartable task execution, remains a
-separate unfinished capability.
+The TUI shows a compact goal/TODO status line; `Ctrl+O` opens the detailed
+goal and checklist view. TODO items remain metadata: they do not schedule or
+execute work by themselves. The server now has a separate Durable task service
+with a built-in `server.wait_for_signal` workflow, but TODO items are not yet
+bound to Durable task execution or recovery.
