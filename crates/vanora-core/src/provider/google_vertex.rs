@@ -810,31 +810,31 @@ fn google_thinking_budget(
 
 fn uses_google_thinking_level(model_id: &str) -> bool {
     let id = model_id.to_ascii_lowercase();
-    let gemini_three = id.strip_prefix("gemini-3").is_some_and(|tail| {
+    // Pi's shared `usesGoogleThinkingLevel` uses unanchored regexes, which
+    // also recognize provider-qualified/custom IDs such as
+    // `google/gemini-3.1-pro-preview`.
+    let gemini_three = id.match_indices("gemini-3").any(|(start, _)| {
+        let tail = &id[start + "gemini-3".len()..];
         if let Some(versioned_family) = tail.strip_prefix('.') {
             let Some((minor, family)) = versioned_family.split_once('-') else {
                 return false;
             };
             !minor.is_empty()
                 && minor.chars().all(|character| character.is_ascii_digit())
-                && (family == "pro"
-                    || family.starts_with("pro-")
-                    || family == "flash"
-                    || family.starts_with("flash-"))
+                && (family.starts_with("pro") || family.starts_with("flash"))
         } else if let Some(family) = tail.strip_prefix('-') {
-            family == "pro"
-                || family.starts_with("pro-")
-                || family == "flash"
-                || family.starts_with("flash-")
+            family.starts_with("pro") || family.starts_with("flash")
         } else {
             false
         }
     });
-    let gemini_four_or_later = id
-        .strip_prefix("gemini-")
-        .and_then(|tail| tail.split_once('-').map(|(major, _)| major))
-        .and_then(|major| major.split('.').next())
-        .is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 4));
+    let gemini_four_or_later = id.match_indices("gemini-").any(|(start, _)| {
+        let mut version = id[start + "gemini-".len()..].chars();
+        match (version.next(), version.next()) {
+            (Some('4'..='9'), _) | (Some('1'..='9'), Some('0'..='9')) => true,
+            _ => false,
+        }
+    });
     gemini_three
         || gemini_four_or_later
         || id == "gemini-flash-latest"
