@@ -14,7 +14,7 @@ use std::{
 
 use futures_util::future::try_join_all;
 use indexmap::IndexMap;
-use reqwest::{Client, StatusCode, Url, header::HeaderMap};
+use reqwest::{Client, StatusCode, header::HeaderMap};
 use serde::Serialize;
 use serde_json::{Value, json, ser::PrettyFormatter};
 use tokio::sync::OnceCell;
@@ -23,7 +23,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
     ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
     ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
-    js_ordered_entries, validate_classifier_input_supported,
+    js_ordered_entries,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -83,7 +83,6 @@ struct RequestContext<'a> {
     model: &'a ClassifierModel,
     root: String,
     client: Client,
-    headers: HeaderMap,
     options: &'a ClassifierOptions,
 }
 
@@ -92,7 +91,6 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<IndexMap<String, ClassifierAnswer>, String> {
-    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::LlamaCppClassify {
         return Err(format!(
             "Unsupported classifier API: {}",
@@ -122,7 +120,6 @@ async fn classify_request(
         return Ok(IndexMap::new());
     }
 
-    let headers = request_headers(model, options)?;
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build {LABEL} HTTP client: {error}"))?;
@@ -130,7 +127,6 @@ async fn classify_request(
         model,
         root: llama_server_root(&model.base_url),
         client,
-        headers,
         options,
     };
 
@@ -220,8 +216,6 @@ async fn post(
     observe: bool,
 ) -> Result<Value, String> {
     let endpoint = format!("{}{path}", request.root);
-    let endpoint =
-        Url::parse(&endpoint).map_err(|error| format!("invalid {LABEL} endpoint: {error}"))?;
     // Pi only runs the request hooks for `/completion`; tokenization and template
     // rendering are implementation details of this classifier API.
     let mut options = request.options.clone();
@@ -232,6 +226,9 @@ async fn post(
     let payload = prepare_classifier_payload(request.model, &options, payload)
         .await
         .map_err(|error| error.message)?;
+    // Pi runs onPayload before constructing Fetch's request headers. Keep malformed
+    // header errors from skipping the observable completion payload hook.
+    let headers = request_headers(request.model, request.options)?;
     let max_retries = request.options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let mut retry_index = 0;
 
@@ -242,8 +239,8 @@ async fn post(
         let error = match post_classifier_json(
             &request.client,
             LABEL,
-            endpoint.as_str(),
-            &request.headers,
+            &endpoint,
+            &headers,
             request.model,
             &options,
             &payload,

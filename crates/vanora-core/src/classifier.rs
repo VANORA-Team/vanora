@@ -384,6 +384,32 @@ pub(crate) fn validate_classifier_input_supported(
     Ok(())
 }
 
+/// Build the input-validation result produced by Pi's model-level classifier boundary before
+/// provider authentication or API dispatch runs.
+pub(crate) fn unsupported_classifier_input_result(
+    model: &ClassifierModel,
+    message: String,
+    aborted: bool,
+) -> ClassifierResult {
+    ClassifierResult {
+        api: model.api,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        answers: IndexMap::new(),
+        usage: None,
+        stop_reason: if aborted {
+            ClassifierStopReason::Aborted
+        } else {
+            ClassifierStopReason::Error
+        },
+        error_message: Some(message),
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or_default(),
+    }
+}
+
 /// Recursively reorder JSON objects to match JavaScript's `JSON.stringify` property order.
 pub(crate) fn js_order_classifier_value(value: Value) -> Value {
     match value {
@@ -688,7 +714,9 @@ pub(crate) fn identity_headers(
                 attribution.categories.join(","),
             );
         }
-    } else if model.provider == "nvidia" || model.base_url.contains("integrate.api.nvidia.com") {
+    } else if model.provider == "nvidia"
+        || base_url_has_hostname(&model.base_url, "integrate.api.nvidia.com")
+    {
         let mut chars = attribution.name.chars();
         let origin = chars
             .next()
@@ -697,11 +725,21 @@ pub(crate) fn identity_headers(
         headers.insert("X-BILLING-INVOKE-ORIGIN".to_owned(), origin);
     } else if model.provider == "opencode"
         || model.provider == "opencode-go"
-        || model.base_url.contains("opencode.ai")
+        || base_url_has_hostname(&model.base_url, "opencode.ai")
     {
         headers.insert("x-opencode-client".to_owned(), attribution.name);
     }
     headers
+}
+
+fn base_url_has_hostname(base_url: &str, expected: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|hostname| hostname.eq_ignore_ascii_case(expected))
+        })
+        .unwrap_or(false)
 }
 
 /// Boxed asynchronous classifier result future, kept object-safe for API dispatch.

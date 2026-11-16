@@ -495,6 +495,18 @@ pub async fn classify(
 ) -> ClassifierResult {
     use classifier::ClassifierApi;
 
+    // Pi's Models.classify validates catalog modality before resolving provider auth or dispatch.
+    if let Err(message) = classifier::validate_classifier_input_supported(model, context) {
+        return classifier::unsupported_classifier_input_result(
+            model,
+            message,
+            options
+                .signal
+                .as_ref()
+                .is_some_and(classifier::ClassifierSignal::is_aborted),
+        );
+    }
+
     match model.api {
         ClassifierApi::TypesafeSystemOne => {
             classifier_typesafe::TypesafeSystemOneClassifier

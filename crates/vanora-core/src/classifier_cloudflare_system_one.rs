@@ -11,10 +11,10 @@ use reqwest::{Client, StatusCode, Url, header::HeaderMap};
 use serde_json::{Map, Value, json};
 
 use crate::classifier::{
-    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput, ClassifierModel,
-    ClassifierOptions, ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
-    ClassifierStopReason, ClassifierUsage, identity_headers, js_order_classifier_value,
-    js_ordered_entries, parse_usage, validate_classifier_input_supported,
+    ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierImageInput,
+    ClassifierInputModality, ClassifierModel, ClassifierOptions, ClassifierProvider,
+    ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
+    identity_headers, js_order_classifier_value, js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -92,7 +92,6 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
-    validate_classifier_input_supported(model, context).map_err(ClassifierError::new)?;
     if model.api != ClassifierApi::CloudflareWorkersAiSystemOne {
         return Err(ClassifierError::new(format!(
             "Unsupported classifier API: {}",
@@ -318,6 +317,12 @@ fn make_payload(
     // request observe insertion order, including when an image form later replaces `state`.
     input.insert("state".to_owned(), Value::Null);
     input.insert("questions".to_owned(), wire_questions(&context.questions)?);
+    if !context.images.is_empty() && !model.input.contains(&ClassifierInputModality::Image) {
+        return Err(ClassifierError::new(format!(
+            "{LABEL} does not support image input for {}",
+            model.id
+        )));
+    }
     let state = js_order_classifier_value(Value::Object(context.state.clone()));
     if context.images.is_empty() {
         input.insert("state".to_owned(), state);

@@ -14,7 +14,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierClientIdentity, ClassifierContext,
     ClassifierImageInput, ClassifierModel, ClassifierOptions, ClassifierProvider,
     ClassifierQuestion, ClassifierResult, ClassifierSignal, ClassifierStopReason, ClassifierUsage,
-    js_ordered_entries, parse_usage, validate_classifier_input_supported,
+    js_ordered_entries, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -93,7 +93,6 @@ async fn classify(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
-    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::TypesafeSystemOne {
         return Err(format!("Unsupported classifier API: {}", model.api.as_str()).into());
     }
@@ -347,6 +346,16 @@ fn make_payload(
     let mut payload = Map::new();
     payload.insert("model".to_owned(), Value::String(model.id.clone()));
     let questions = wire_questions(&context.questions)?;
+    if !context.images.is_empty()
+        && !model
+            .input
+            .contains(&crate::classifier::ClassifierInputModality::Image)
+    {
+        return Err(format!(
+            "System One API does not support image input for {}",
+            model.id
+        ));
+    }
     let state = Value::Object(context.state.clone());
     // Pi lets onPayload observe the original state ordering, then JSON.stringify applies
     // JavaScript's key order. The shared request preparation mirrors that after the hook.

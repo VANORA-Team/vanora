@@ -14,7 +14,7 @@ use crate::classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierOptions,
     ClassifierProvider, ClassifierQuestion, ClassifierResult, ClassifierSignal,
     ClassifierStopReason, aborted_result, identity_headers, js_order_classifier_value,
-    js_ordered_entries, js_ordered_indexmap, parse_usage, validate_classifier_input_supported,
+    js_ordered_entries, js_ordered_indexmap, parse_usage,
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
@@ -83,7 +83,6 @@ async fn classify_request(
     context: &ClassifierContext,
     options: &ClassifierOptions,
 ) -> Result<Value, String> {
-    validate_classifier_input_supported(model, context)?;
     if model.api != ClassifierApi::OpenAiDecisions {
         return Err(format!(
             "Unsupported classifier API: {}",
