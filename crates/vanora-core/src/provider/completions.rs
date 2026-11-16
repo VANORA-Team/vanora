@@ -148,7 +148,9 @@ impl OpenAiCompletionsProvider {
 
         let mut last_was_tool_result = false;
         let mut tool_names_by_id = HashMap::<String, String>::new();
-        for message in &transcript_messages {
+        let mut message_index = 0;
+        while message_index < transcript_messages.len() {
+            let message = &transcript_messages[message_index];
             match message {
                 Message::User(content) => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
@@ -190,6 +192,7 @@ impl OpenAiCompletionsProvider {
                         }));
                     }
                     if content.is_empty() {
+                        message_index += 1;
                         continue;
                     }
                     transcript.push(json!({"role": "user", "content": content}));
@@ -240,6 +243,7 @@ impl OpenAiCompletionsProvider {
                     // message consists only of tool calls. Pi filters blank
                     // assistant text and drops records with neither text nor calls.
                     if assistant_text.is_empty() && replay_tool_calls.is_empty() {
+                        message_index += 1;
                         continue;
                     }
                     let mut assistant = json!({
@@ -377,23 +381,100 @@ impl OpenAiCompletionsProvider {
                     transcript.push(assistant);
                     last_was_tool_result = false;
                 }
-                Message::ToolResult { id, content, .. } => {
-                    let mut tool_result = json!({
-                        "role": "tool",
-                        "tool_call_id": id,
-                        "content": if content.trim().is_empty() {
-                            "(no tool output)"
-                        } else {
-                            content.as_str()
+                Message::ToolResult { .. } => {
+                    let mut image_blocks = Vec::<Value>::new();
+                    let mut next_index = message_index;
+                    while let Some(Message::ToolResult {
+                        id,
+                        content,
+                        replay,
+                        ..
+                    }) = transcript_messages.get(next_index)
+                    {
+                        let text = replay.as_ref().map_or_else(
+                            || content.clone(),
+                            |message| {
+                                message
+                                    .content
+                                    .iter()
+                                    .filter_map(|block| match block {
+                                        crate::model::PiInputContent::Text(text) => {
+                                            Some(text.text.as_str())
+                                        }
+                                        crate::model::PiInputContent::Image(_) => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            },
+                        );
+                        let has_images = replay.as_ref().is_some_and(|message| {
+                            message.content.iter().any(|block| {
+                                matches!(block, crate::model::PiInputContent::Image(_))
+                            })
+                        });
+                        let has_text = !text.trim().is_empty();
+                        let mut tool_result = json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": if has_text {
+                                text.as_str()
+                            } else if has_images {
+                                "(see attached image)"
+                            } else {
+                                "(no tool output)"
+                            }
+                        });
+                        if requires_tool_result_name {
+                            let replay_name = replay
+                                .as_ref()
+                                .map(|message| message.tool_name.as_str())
+                                .filter(|name| !name.is_empty());
+                            if let Some(name) =
+                                replay_name.or_else(|| tool_names_by_id.get(id).map(String::as_str))
+                            {
+                                tool_result["name"] = json!(name);
+                            }
                         }
-                    });
-                    if requires_tool_result_name && let Some(name) = tool_names_by_id.get(id) {
-                        tool_result["name"] = json!(name);
+                        transcript.push(tool_result);
+
+                        if supports_images {
+                            if let Some(replay) = replay {
+                                image_blocks.extend(replay.content.iter().filter_map(|block| match block {
+                                    crate::model::PiInputContent::Image(image) => Some(json!({
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": format!("data:{};base64,{}", image.mime_type, image.data)
+                                        }
+                                    })),
+                                    crate::model::PiInputContent::Text(_) => None,
+                                }));
+                            }
+                        }
+                        next_index += 1;
                     }
-                    transcript.push(tool_result);
-                    last_was_tool_result = true;
+
+                    if !image_blocks.is_empty() {
+                        if requires_assistant_after_tool_result {
+                            transcript.push(json!({
+                                "role": "assistant",
+                                "content": "I have processed the tool results."
+                            }));
+                        }
+                        let mut content = vec![json!({
+                            "type": "text",
+                            "text": "Attached image(s) from tool result:"
+                        })];
+                        content.extend(image_blocks);
+                        transcript.push(json!({"role": "user", "content": content}));
+                        last_was_tool_result = false;
+                    } else {
+                        last_was_tool_result = true;
+                    }
+                    message_index = next_index;
+                    continue;
                 }
             }
+            message_index += 1;
         }
 
         let supports_strict_mode = self

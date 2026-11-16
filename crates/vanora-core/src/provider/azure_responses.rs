@@ -146,7 +146,12 @@ impl AzureOpenAiResponsesProvider {
                     &self.model,
                     &grammar_tool_input_properties,
                 )?),
-                Message::ToolResult { id, content, .. } => {
+                Message::ToolResult {
+                    id,
+                    content,
+                    replay,
+                    ..
+                } => {
                     let (call_id, _) = split_responses_tool_call_id(id);
                     let item_type = if grammar_call_ids.contains(call_id) {
                         "custom_tool_call_output"
@@ -156,11 +161,11 @@ impl AzureOpenAiResponsesProvider {
                     input.push(json!({
                         "type": item_type,
                         "call_id": normalize_responses_id(call_id),
-                        "output": if content.trim().is_empty() {
-                            "(no tool output)"
-                        } else {
-                            content.as_str()
-                        }
+                        "output": super::openai::response_tool_result_output(
+                            content,
+                            replay.as_ref(),
+                            supports_images,
+                        )
                     }));
                 }
             }
@@ -611,10 +616,9 @@ impl AzureOpenAiResponsesProvider {
     }
 }
 
-/// Apply the transcript repair rules Pi's Responses converter can express with
-/// the current provider-neutral Message type. Rich provider identity, thinking
-/// signatures, and multimodal tool results still require the structured Pi
-/// transcript representation.
+/// Apply transcript repair rules Pi's Responses converter uses for the agent
+/// loop's provider-neutral message representation. Rich assistant and tool
+/// result content remains available through each message's replay record.
 fn prepare_azure_responses_messages(messages: &[Message]) -> Vec<Message> {
     fn close_pending_tool_calls(
         result: &mut Vec<Message>,

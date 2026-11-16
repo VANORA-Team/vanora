@@ -23,8 +23,9 @@ use crate::{
     StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
     make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
-        ToolCall, ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
+        PiToolCall, PiToolResultMessage, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        parse_tool_call_arguments,
     },
 };
 
@@ -116,6 +117,14 @@ impl OpenAiProvider {
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let replay_messages = prepare_responses_messages(messages);
+        let supports_images = crate::model_catalog::find_model(&self.provider, &self.model)
+            .is_some_and(|record| {
+                record
+                    .capabilities
+                    .input_modalities
+                    .iter()
+                    .any(|modality| modality == "image")
+            });
         let grammar_call_ids = grammar_call_ids(
             &self.provider,
             &replay_messages,
@@ -177,15 +186,15 @@ impl OpenAiProvider {
                     &self.model,
                     &grammar_tool_input_properties,
                 )?),
-                Message::ToolResult { id, content, .. } => {
+                Message::ToolResult {
+                    id,
+                    content,
+                    replay,
+                    ..
+                } => {
                     // Responses tool outputs use call_id; the optional output-item ID is
                     // carried only on the preceding function_call item.
                     let (call_id, _) = split_responses_tool_call_id(&self.provider, id);
-                    let output = if content.trim().is_empty() {
-                        "(no tool output)"
-                    } else {
-                        content.as_str()
-                    };
                     let item_type = if grammar_call_ids.contains(call_id) {
                         "custom_tool_call_output"
                     } else {
@@ -194,7 +203,7 @@ impl OpenAiProvider {
                     input.push(json!({
                         "type": item_type,
                         "call_id": normalize_responses_id(call_id),
-                        "output": output
+                        "output": response_tool_result_output(content, replay.as_ref(), supports_images)
                     }));
                 }
             }
@@ -1486,6 +1495,61 @@ pub(super) fn response_text_content(item: &Value, text: String) -> PiAssistantCo
     PiAssistantContent::Text(PiTextContent {
         text,
         text_signature: response_text_signature(item),
+    })
+}
+
+/// Convert Pi's rich tool result content to the Responses output shape.
+/// Older Vanora session records only have the flattened text projection.
+pub(super) fn response_tool_result_output(
+    legacy_content: &str,
+    replay: Option<&PiToolResultMessage>,
+    supports_images: bool,
+) -> Value {
+    let text = replay.map_or_else(
+        || legacy_content.to_owned(),
+        |message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    PiInputContent::Text(text) => Some(text.text.as_str()),
+                    PiInputContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+    );
+    let images = replay
+        .into_iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            PiInputContent::Image(image) => Some(image),
+            PiInputContent::Text(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let has_text = !text.trim().is_empty();
+
+    if supports_images && !images.is_empty() {
+        let mut output = Vec::with_capacity(images.len() + usize::from(has_text));
+        if has_text {
+            output.push(json!({"type": "input_text", "text": text}));
+        }
+        output.extend(images.into_iter().map(|image| {
+            json!({
+                "type": "input_image",
+                "detail": "auto",
+                "image_url": format!("data:{};base64,{}", image.mime_type, image.data)
+            })
+        }));
+        return Value::Array(output);
+    }
+
+    Value::String(if has_text {
+        text
+    } else if !images.is_empty() {
+        "(see attached image)".to_owned()
+    } else {
+        "(no tool output)".to_owned()
     })
 }
 

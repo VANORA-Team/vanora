@@ -176,8 +176,17 @@ impl OpenAiCodexResponsesProvider {
         // The per-call credential must still identify a ChatGPT account. A
         // generic OpenAI API key is not valid for the Codex backend.
         let account_id = extract_account_id(api_key)?;
-        let model_compat = crate::model_catalog::find_model("openai-codex", &self.model)
-            .and_then(|record| record.compat);
+        let model_record = crate::model_catalog::find_model("openai-codex", &self.model);
+        let model_compat = model_record
+            .as_ref()
+            .and_then(|record| record.compat.clone());
+        let supports_images = model_record.as_ref().is_some_and(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
         let supports_openai_grammar_tools = model_compat
             .as_ref()
             .and_then(|compat| {
@@ -188,7 +197,12 @@ impl OpenAiCodexResponsesProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let input = codex_input(messages, &grammar_tool_input_properties, &self.model)?;
+        let input = codex_input(
+            messages,
+            &grammar_tool_input_properties,
+            &self.model,
+            supports_images,
+        )?;
         let supports_strict_mode = model_compat
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
@@ -2304,6 +2318,7 @@ fn assistant_response_items(
         grammar_tool_input_properties,
         &BTreeSet::new(),
         model,
+        false,
     )
     .unwrap_or_default()
 }
@@ -2530,6 +2545,7 @@ fn codex_input(
     messages: &[Message],
     grammar_tool_input_properties: &BTreeMap<String, String>,
     model: &str,
+    supports_images: bool,
 ) -> Result<Vec<Value>> {
     let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
     let mut input = Vec::new();
@@ -2540,6 +2556,7 @@ fn codex_input(
             grammar_tool_input_properties,
             &grammar_call_ids,
             model,
+            supports_images,
         )?);
     }
     Ok(input)
@@ -2567,6 +2584,7 @@ fn codex_input_message(
     grammar_tool_input_properties: &BTreeMap<String, String>,
     grammar_call_ids: &BTreeSet<String>,
     model: &str,
+    supports_images: bool,
 ) -> Result<Vec<Value>> {
     let mut input = Vec::new();
     match message {
@@ -2605,7 +2623,12 @@ fn codex_input_message(
             model,
             grammar_tool_input_properties,
         )?),
-        Message::ToolResult { id, content, .. } => {
+        Message::ToolResult {
+            id,
+            content,
+            replay,
+            ..
+        } => {
             let (call_id, _) = split_tool_call_id(id);
             let item_type = if grammar_call_ids.contains(call_id) {
                 "custom_tool_call_output"
@@ -2615,7 +2638,11 @@ fn codex_input_message(
             input.push(json!({
                 "type": item_type,
                 "call_id": normalize_call_id(call_id),
-                "output": if content.trim().is_empty() { "(no tool output)" } else { content }
+                "output": super::openai::response_tool_result_output(
+                    content,
+                    replay.as_ref(),
+                    supports_images,
+                )
             }));
         }
     }
