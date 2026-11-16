@@ -225,23 +225,9 @@ fn now_ms() -> u64 {
 fn endpoint(base_url: &str, options: &ClassifierOptions) -> Result<Url, ClassifierError> {
     let mut resolved_base = base_url.trim_end_matches('/').to_owned();
     if resolved_base.contains(ACCOUNT_ID_PLACEHOLDER) {
-        let account_id = options
-            .env
-            .get("CLOUDFLARE_ACCOUNT_ID")
-            .cloned()
-            .or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                ClassifierError::new(
-                    "Cloudflare Workers AI requires CLOUDFLARE_ACCOUNT_ID in provider env or a resolved account URL",
-                )
-            })?;
-        resolved_base = resolved_base.replace(ACCOUNT_ID_PLACEHOLDER, &account_id);
-    }
-    if resolved_base.contains("{CLOUDFLARE_") {
-        return Err(ClassifierError::new(
-            "Cloudflare Workers AI base URL contains an unresolved Cloudflare account placeholder",
-        ));
+        if let Some(account_id) = options.env.get("CLOUDFLARE_ACCOUNT_ID") {
+            resolved_base = resolved_base.replace(ACCOUNT_ID_PLACEHOLDER, account_id);
+        }
     }
 
     let base = Url::parse(&format!("{resolved_base}/"))
@@ -320,6 +306,9 @@ fn make_payload(
             .unwrap_or(detected_opt_in);
 
     let mut input = Map::new();
+    // Match system-one-shared.ts's wireRequest property order. Payload hooks and the encoded
+    // request observe insertion order, including when an image form later replaces `state`.
+    input.insert("state".to_owned(), Value::Null);
     input.insert("questions".to_owned(), wire_questions(&context.questions)?);
     let state = js_order_classifier_value(Value::Object(context.state.clone()));
     if context.images.is_empty() {
