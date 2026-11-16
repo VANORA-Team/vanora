@@ -1,12 +1,13 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use indexmap::IndexMap;
 use reqwest::{
     Client, Response,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -97,10 +98,10 @@ enum AnthropicThreadFallback {
     Disable,
 }
 
-static ANTHROPIC_THREAD_STATE: OnceLock<Mutex<HashMap<String, AnthropicThreadState>>> =
+static ANTHROPIC_THREAD_STATE: OnceLock<Mutex<IndexMap<String, AnthropicThreadState>>> =
     OnceLock::new();
-fn anthropic_thread_state() -> &'static Mutex<HashMap<String, AnthropicThreadState>> {
-    ANTHROPIC_THREAD_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+fn anthropic_thread_state() -> &'static Mutex<IndexMap<String, AnthropicThreadState>> {
+    ANTHROPIC_THREAD_STATE.get_or_init(|| Mutex::new(IndexMap::new()))
 }
 
 fn set_anthropic_thread_state(session_id: &str, state: AnthropicThreadState) {
@@ -109,13 +110,8 @@ fn set_anthropic_thread_state(session_id: &str, state: AnthropicThreadState) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     states.remove(session_id);
     states.insert(session_id.to_owned(), state);
-    if states.len() > MAX_THREAD_STATE_ENTRIES
-        && let Some(oldest_other_session) = states
-            .keys()
-            .find(|key| key.as_str() != session_id)
-            .cloned()
-    {
-        states.remove(&oldest_other_session);
+    if states.len() > MAX_THREAD_STATE_ENTRIES {
+        states.shift_remove_index(0);
     }
 }
 
