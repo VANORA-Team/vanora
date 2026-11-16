@@ -5,7 +5,8 @@ use std::io::Cursor;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{
-    DynamicImage, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType,
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
+    imageops::FilterType, metadata::Orientation,
 };
 
 pub(crate) const IMAGE_TYPE_SNIFF_BYTES: usize = 4_100;
@@ -62,7 +63,25 @@ pub(crate) fn process_image(bytes: &[u8], mime_type: &str) -> Result<ProcessedIm
     limits.max_image_height = Some(100_000);
     limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
     reader.limits(limits);
-    let decoded = reader.decode().context("decode image")?;
+    let mut decoder = reader.into_decoder().context("create image decoder")?;
+    let orientation = match mime_type {
+        "image/jpeg" => decoder.orientation().unwrap_or(Orientation::NoTransforms),
+        "image/webp" => decoder
+            .exif_metadata()
+            .ok()
+            .flatten()
+            .and_then(|exif| {
+                let tiff = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif.as_slice());
+                Orientation::from_exif_chunk(tiff)
+            })
+            .unwrap_or(Orientation::NoTransforms),
+        _ => Orientation::NoTransforms,
+    };
+    let mut decoded = DynamicImage::from_decoder(decoder).context("decode image")?;
+    // Pi applies EXIF orientation before calculating resize dimensions and encoding a resized
+    // image. Preserve the original bytes when they already fit, but orient decoded pixels before
+    // any re-encoding so a resize does not bake in the camera's unrotated pixel layout.
+    decoded.apply_orientation(orientation);
     let original_width = decoded.width();
     let original_height = decoded.height();
 
