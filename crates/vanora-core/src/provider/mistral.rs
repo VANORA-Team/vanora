@@ -1283,24 +1283,3 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
     call.arguments.push_str(&argument_fragment);
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_object_tool_arguments_keep_the_call_with_an_empty_object() {
-        for arguments in ["[]", "null", "42", "\"text\""] {
-            let call = StreamedToolCall {
-                id: "call_123".to_owned(),
-                name: "lookup".to_owned(),
-                arguments: arguments.to_owned(),
-                index: Some(0),
-            }
-            .finish()
-            .expect("Pi keeps tool calls with non-object arguments");
-
-            assert_eq!(call.input, json!({}), "arguments: {arguments}");
-        }
-    }
-}

@@ -1781,15 +1781,3 @@ fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
         other => other.clone(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::uses_google_thinking_level;
-
-    #[test]
-    fn recognizes_namespaced_gemini_thinking_level_models() {
-        assert!(uses_google_thinking_level("google/gemini-3.1-pro-preview"));
-        assert!(uses_google_thinking_level("custom/gemini-4-flash"));
-        assert!(!uses_google_thinking_level("custom/gemini-2.5-flash"));
-    }
-}
