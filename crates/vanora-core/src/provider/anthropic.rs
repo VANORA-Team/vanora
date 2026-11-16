@@ -1,7 +1,7 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1110,19 +1110,78 @@ impl AnthropicProvider {
 
 fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> {
     let mut result = Vec::new();
+    let mut pending_tool_calls = Vec::<String>::new();
+    let mut existing_tool_result_ids = HashSet::<String>::new();
+    let mut last_wire_message_is_tool_result = false;
+
+    let append_tool_results =
+        |result: &mut Vec<Value>, blocks: Vec<Value>, last_is_tool_result: &mut bool| {
+            if blocks.is_empty() {
+                return;
+            }
+            if *last_is_tool_result
+                && let Some(last_message) = result.last_mut()
+                && let Some(content) = last_message
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+            {
+                content.extend(blocks);
+            } else {
+                result.push(json!({"role": "user", "content": blocks}));
+            }
+            *last_is_tool_result = true;
+        };
+
+    let close_pending_tool_calls =
+        |result: &mut Vec<Value>,
+         pending: &mut Vec<String>,
+         existing: &mut HashSet<String>,
+         last_is_tool_result: &mut bool| {
+            let mut synthetic = Vec::new();
+            for id in pending.drain(..) {
+                if !existing.contains(&id) {
+                    synthetic.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": "No result provided",
+                        "is_error": true
+                    }));
+                }
+            }
+            existing.clear();
+            append_tool_results(result, synthetic, last_is_tool_result);
+        };
+
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
             Message::User(content) => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                    &mut last_wire_message_is_tool_result,
+                );
+                last_wire_message_is_tool_result = false;
                 if !content.trim().is_empty() {
                     result.push(json!({"role": "user", "content": content}));
                 }
                 index += 1;
             }
             Message::UserWithImages { text, images } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                    &mut last_wire_message_is_tool_result,
+                );
+                last_wire_message_is_tool_result = false;
                 let mut content = Vec::new();
                 if !text.trim().is_empty() {
                     content.push(json!({"type": "text", "text": text}));
+                }
+                if content.is_empty() && !images.is_empty() {
+                    content.push(json!({"type": "text", "text": "(see attached image)"}));
                 }
                 for image in images {
                     content.push(json!({
@@ -1136,12 +1195,27 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                 }
                 if !content.is_empty() {
                     result.push(json!({"role": "user", "content": content}));
+                    last_wire_message_is_tool_result = false;
                 }
                 index += 1;
             }
             Message::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                stop_reason,
+                ..
             } => {
+                close_pending_tool_calls(
+                    &mut result,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                    &mut last_wire_message_is_tool_result,
+                );
+                last_wire_message_is_tool_result = false;
+                if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    index += 1;
+                    continue;
+                }
                 let mut content = Vec::new();
                 if !text.trim().is_empty() {
                     content.push(json!({"type": "text", "text": text}));
@@ -1158,6 +1232,7 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                         "name": name,
                         "input": call.input
                     }));
+                    pending_tool_calls.push(normalize_tool_call_id(&call.id));
                 }
                 if !content.is_empty() {
                     result.push(json!({"role": "assistant", "content": content}));
@@ -1173,18 +1248,26 @@ fn anthropic_messages(messages: &[Message], is_oauth_token: bool) -> Vec<Value> 
                     ..
                 }) = messages.get(index)
                 {
+                    let normalized_id = normalize_tool_call_id(id);
                     content.push(json!({
                         "type": "tool_result",
-                        "tool_use_id": normalize_tool_call_id(id),
+                        "tool_use_id": normalized_id,
                         "content": output,
                         "is_error": is_error
                     }));
+                    existing_tool_result_ids.insert(normalized_id);
                     index += 1;
                 }
-                result.push(json!({"role": "user", "content": content}));
+                append_tool_results(&mut result, content, &mut last_wire_message_is_tool_result);
             }
         }
     }
+    close_pending_tool_calls(
+        &mut result,
+        &mut pending_tool_calls,
+        &mut existing_tool_result_ids,
+        &mut last_wire_message_is_tool_result,
+    );
     result
 }
 
