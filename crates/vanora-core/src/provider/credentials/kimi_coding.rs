@@ -27,6 +27,10 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
         }
         let response = client
             .post(format!("{host}/api/oauth/token"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[
                 ("client_id", CLIENT_ID),
@@ -43,7 +47,8 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
             }
         };
         let status = response.status();
-        let body = response.json::<Value>().await.ok();
+        // Pi's readJson() treats non-object JSON values as an unreadable body.
+        let body = response.json::<Value>().await.ok().filter(Value::is_object);
         if status.is_success() {
             return parse_token(body.as_ref());
         }
@@ -87,30 +92,37 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
 }
 
 fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
-    let payload = payload.context("Kimi Code token refresh response was not a JSON object")?;
-    let access = require_string(payload, "access_token")?;
-    let refresh = require_string(payload, "refresh_token")?;
+    let payload = payload.filter(Value::is_object);
+    let access = payload
+        .and_then(|payload| payload.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let refresh = payload
+        .and_then(|payload| payload.get("refresh_token"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
     let expires_in = payload
-        .get("expires_in")
+        .and_then(|payload| payload.get("expires_in"))
         .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .context("Kimi Code token refresh response missing fields: invalid expires_in")?;
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let (Some(access), Some(refresh), Some(expires_in)) = (access, refresh, expires_in) else {
+        let json = payload
+            .map(Value::to_string)
+            .unwrap_or_else(|| "null".to_owned());
+        bail!("Kimi Code token refresh response missing fields: {json}");
+    };
     let expires = super::now_millis()?
-        .saturating_add((expires_in * 1000.0).round() as u128)
+        // Pi stores Date.now() + expires_in * 1000 without rounding. The
+        // shared Rust credential format stores whole milliseconds, so truncate
+        // the fractional millisecond as the closest representable equivalent.
+        .saturating_add((expires_in * 1000.0) as u128)
         .try_into()
         .context("Kimi Code OAuth refresh expiry is out of range")?;
-    Ok(RefreshedToken::new(access, refresh, expires))
-}
-
-fn require_string(payload: &Value, field: &str) -> Result<String> {
-    payload
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .with_context(|| {
-            format!("Kimi Code token refresh response missing fields: invalid {field}")
-        })
+    Ok(RefreshedToken::new(
+        access.to_owned(),
+        refresh.to_owned(),
+        expires,
+    ))
 }
 
 fn oauth_host() -> String {
