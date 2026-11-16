@@ -62,14 +62,18 @@ struct FederationCacheState {
 
 struct FederationCacheSlotInner {
     state: Mutex<FederationCacheState>,
+    // Retain custom transport identity so its allocation address cannot be
+    // reused while the corresponding cache key remains live.
+    _transport_identity: Option<Arc<dyn ProviderTransport>>,
 }
 
 type FederationCacheSlot = Arc<FederationCacheSlotInner>;
 
 impl FederationCacheSlotInner {
-    fn new() -> Self {
+    fn new(transport_identity: Option<Arc<dyn ProviderTransport>>) -> Self {
         Self {
             state: Mutex::new(FederationCacheState::default()),
+            _transport_identity: transport_identity,
         }
     }
 }
@@ -114,7 +118,10 @@ fn federation_token_cache() -> &'static StdMutex<HashMap<String, FederationCache
     FEDERATION_TOKEN_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-fn federation_cache_slot(key: &str) -> FederationCacheSlot {
+fn federation_cache_slot(
+    key: &str,
+    transport_identity: Option<Arc<dyn ProviderTransport>>,
+) -> FederationCacheSlot {
     let mut cache = federation_token_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -123,14 +130,14 @@ fn federation_cache_slot(key: &str) -> FederationCacheSlot {
     }
     cache
         .entry(key.to_owned())
-        .or_insert_with(|| Arc::new(FederationCacheSlotInner::new()))
+        .or_insert_with(|| Arc::new(FederationCacheSlotInner::new(transport_identity)))
         .clone()
 }
 
 /// Resolve an Anthropic workload-identity token and cache it in memory. Tokens
 /// inside the SDK's 30–120 second advisory window are returned while a
 /// deduplicated background refresh is scheduled. The cache key contains only a
-/// hash of the base URL and federation configuration.
+/// hash of the base URL, federation configuration, and custom transport identity.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_federated_token(
     client: &Client,
@@ -145,6 +152,9 @@ pub(super) async fn resolve_federated_token(
     timeout: Duration,
     signal: Option<&CancellationToken>,
 ) -> Result<(String, String)> {
+    let transport_identity = transport
+        .as_ref()
+        .map(|transport| Arc::as_ptr(transport) as *const () as usize);
     let key = federation_cache_key(
         base_url,
         federation_rule_id,
@@ -152,8 +162,9 @@ pub(super) async fn resolve_federated_token(
         service_account_id,
         workspace_id,
         identity_token_file,
+        transport_identity,
     );
-    let slot = federation_cache_slot(&key);
+    let slot = federation_cache_slot(&key, transport.clone());
     let mut state = lock_cache_slot(&slot, signal).await?;
     let now = super::now_millis()?;
     let refresh = FederationRefreshRequest {
@@ -360,6 +371,7 @@ fn federation_cache_key(
     service_account_id: Option<&str>,
     workspace_id: Option<&str>,
     identity_token_file: &str,
+    transport_identity: Option<usize>,
 ) -> String {
     let mut digest = Sha256::new();
     for value in [
@@ -372,6 +384,13 @@ fn federation_cache_key(
     ] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
+    }
+    match transport_identity {
+        Some(identity) => {
+            digest.update([1]);
+            digest.update(identity.to_be_bytes());
+        }
+        None => digest.update([0]),
     }
     digest
         .finalize()
