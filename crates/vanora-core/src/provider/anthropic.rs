@@ -284,6 +284,49 @@ fn anthropic_thread_fallback(status: u16, body: &str) -> Option<AnthropicThreadF
     (status == 400 && message.contains("thread")).then_some(AnthropicThreadFallback::Disable)
 }
 
+fn anthropic_http_error_message(status: u16, body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let fallback_message = parsed
+        .as_ref()
+        .filter(|value| !anthropic_js_truthy(value))
+        .map(|_| body)
+        .or_else(|| parsed.is_none().then_some(body))
+        .filter(|message| !message.is_empty());
+    let sdk_message = parsed
+        .as_ref()
+        .and_then(|value| match value {
+            Value::Object(object) => object
+                .get("message")
+                .filter(|message| anthropic_js_truthy(message))
+                .map(|message| match message {
+                    Value::String(message) => message.clone(),
+                    message => message.to_string(),
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .filter(|value| anthropic_js_truthy(value))
+                .map(Value::to_string)
+        })
+        .or_else(|| fallback_message.map(str::to_owned));
+    match sdk_message {
+        Some(message) if !message.is_empty() => format!("{status} {message}"),
+        _ => format!("{status} status code (no body)"),
+    }
+}
+
+fn anthropic_js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_none_or(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
 fn anthropic_reply_message(completion: &Completion, is_oauth_token: bool) -> Option<Value> {
     let mut content = Vec::new();
     if !completion.text.trim().is_empty() {
@@ -946,7 +989,7 @@ impl AnthropicProvider {
                     set_anthropic_thread_state(&session_id, AnthropicThreadState::Off);
                     prepared_thread = None;
                 }
-                None => bail!("provider returned HTTP {status}: {error_body}"),
+                None => bail!("{}", anthropic_http_error_message(status, &error_body)),
             }
         }
         if let Some(hook) = options.on_response.as_ref() {
