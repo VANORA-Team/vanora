@@ -549,4 +549,10 @@ pub(crate) struct Completion {
     /// Whether the provider explicitly marked the response as ending the turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_turn: Option<bool>,
+    /// Provider-specific reasoning level reported by the response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_thinking_level: Option<String>,
+    /// Diagnostics attached to the provider response, such as gateway rewrites.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<PiAssistantMessageDiagnostic>,
 }

@@ -1,6 +1,9 @@
 //! Native Pi Messages streaming adapter, used by Radius and compatible gateways.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{
@@ -14,7 +17,8 @@ use crate::{
     ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     ProviderUsageCost, StandardUserAgent, UserAgentMode,
     model::{
-        Completion, Message, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
+        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, normalize_tool_call_arguments,
         parse_tool_call_arguments,
     },
     provider::SecretString,
@@ -243,10 +247,14 @@ impl PiMessagesProvider {
         let mut text_blocks = BTreeMap::<usize, String>::new();
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_tools = BTreeMap::<usize, PartialToolCall>::new();
+        let mut rich_content = BTreeMap::<usize, PiAssistantContent>::new();
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
         let mut response_id = None;
+        let mut response_model = None;
+        let mut provider_thinking_level = None;
+        let mut diagnostics = Vec::new();
         let mut content_indices = ContentIndexTracker::default();
         let mut event_stream = PiMessagesSseReader::new(response);
         while let Some(raw) = event_stream
@@ -277,6 +285,13 @@ impl PiMessagesProvider {
                     tool_calls.remove(&index);
                     partial_tools.remove(&index);
                     text_blocks.insert(index, String::new());
+                    rich_content.insert(
+                        index,
+                        PiAssistantContent::Text(PiTextContent {
+                            text: String::new(),
+                            text_signature: None,
+                        }),
+                    );
                 }
                 "text_delta" => {
                     let index = event_index(&event)?;
@@ -289,6 +304,10 @@ impl PiMessagesProvider {
                         .get_mut(&index)
                         .context("Pi Messages text delta arrived before its start")?
                         .push_str(delta);
+                    let Some(PiAssistantContent::Text(block)) = rich_content.get_mut(&index) else {
+                        bail!("Pi Messages text delta targets a non-text content block");
+                    };
+                    block.text.push_str(delta);
                     if !delta.is_empty() {
                         on_text(delta)?;
                     }
@@ -296,14 +315,22 @@ impl PiMessagesProvider {
                 "text_end" => {
                     let index = event_index(&event)?;
                     content_indices.require(index, ContentKind::Text)?;
-                    let content = event
+                    let text = event
                         .get("content")
                         .and_then(Value::as_str)
                         .context("Pi Messages text end is missing content")?;
                     *text_blocks
                         .get_mut(&index)
                         .context("Pi Messages text end arrived before its start")? =
-                        content.to_owned();
+                        text.to_owned();
+                    let Some(PiAssistantContent::Text(block)) = rich_content.get_mut(&index) else {
+                        bail!("Pi Messages text end targets a non-text content block");
+                    };
+                    block.text = text.to_owned();
+                    block.text_signature = event
+                        .get("contentSignature")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                 }
                 "thinking_start" => {
                     let index = event_index(&event)?;
@@ -311,11 +338,45 @@ impl PiMessagesProvider {
                     text_blocks.remove(&index);
                     tool_calls.remove(&index);
                     partial_tools.remove(&index);
+                    rich_content.insert(
+                        index,
+                        PiAssistantContent::Thinking(PiThinkingContent {
+                            thinking: String::new(),
+                            thinking_signature: None,
+                            redacted: None,
+                        }),
+                    );
                 }
-                "thinking_delta" | "thinking_end" => {
+                "thinking_delta" => {
                     let index = event_index(&event)?;
                     content_indices.require(index, ContentKind::Thinking)?;
-                    // The shared Message type has no reasoning block or signature slot.
+                    let delta = event
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .context("Pi Messages thinking delta is missing delta")?;
+                    let Some(PiAssistantContent::Thinking(block)) = rich_content.get_mut(&index)
+                    else {
+                        bail!("Pi Messages thinking delta targets a non-thinking content block");
+                    };
+                    block.thinking.push_str(delta);
+                }
+                "thinking_end" => {
+                    let index = event_index(&event)?;
+                    content_indices.require(index, ContentKind::Thinking)?;
+                    let value = event
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .context("Pi Messages thinking end is missing content")?;
+                    let Some(PiAssistantContent::Thinking(block)) = rich_content.get_mut(&index)
+                    else {
+                        bail!("Pi Messages thinking end targets a non-thinking content block");
+                    };
+                    block.thinking = value.to_owned();
+                    block.thinking_signature = event
+                        .get("contentSignature")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    block.redacted = event.get("redacted").and_then(Value::as_bool);
                 }
                 "toolcall_start" => {
                     let index = event_index(&event)?;
@@ -323,6 +384,20 @@ impl PiMessagesProvider {
                     text_blocks.remove(&index);
                     tool_calls.remove(&index);
                     partial_tools.insert(index, PartialToolCall::from_start(&event)?);
+                    let partial = partial_tools
+                        .get(&index)
+                        .context("Pi Messages tool-call start was not retained")?;
+                    rich_content.insert(
+                        index,
+                        PiAssistantContent::ToolCall(PiToolCall {
+                            id: partial.id.clone(),
+                            name: partial.name.clone(),
+                            arguments: serde_json::Map::new(),
+                            thought_signature: None,
+                            namespace: None,
+                            arguments_error: None,
+                        }),
+                    );
                 }
                 "toolcall_delta" => {
                     let index = event_index(&event)?;
@@ -346,7 +421,25 @@ impl PiMessagesProvider {
                     let partial = partial_tools
                         .get(&index)
                         .context("Pi Messages tool-call end arrived before its start")?;
-                    tool_calls.insert(index, parse_tool_call(call, Some(partial))?);
+                    let parsed = parse_tool_call(call, Some(partial))?;
+                    tool_calls.insert(index, parsed.clone());
+                    rich_content.insert(
+                        index,
+                        PiAssistantContent::ToolCall(PiToolCall {
+                            id: parsed.id,
+                            name: parsed.name,
+                            arguments: parsed.input.as_object().cloned().unwrap_or_default(),
+                            thought_signature: call
+                                .get("thoughtSignature")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            namespace: call
+                                .get("namespace")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            arguments_error: parsed.arguments_error,
+                        }),
+                    );
                     partial_tools.remove(&index);
                 }
                 "done" => {
@@ -363,6 +456,22 @@ impl PiMessagesProvider {
                         .get("responseId")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    response_model = event
+                        .get("responseModel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    provider_thinking_level = event
+                        .get("providerThinkingLevel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(details) = event.get("rewrite").and_then(Value::as_object) {
+                        diagnostics.push(PiAssistantMessageDiagnostic {
+                            r#type: "pi_messages_rewrite".to_owned(),
+                            timestamp: unix_time_ms(),
+                            error: None,
+                            details: Some(details.clone()),
+                        });
+                    }
                     usage = event.get("usage").and_then(pi_usage);
                     // Pi's stream converter keeps an open tool-call block when the
                     // backend terminates before toolcall_end. Parse its final raw
@@ -371,14 +480,28 @@ impl PiMessagesProvider {
                     for (index, partial) in std::mem::take(&mut partial_tools) {
                         let (input, arguments_error) =
                             parse_tool_call_arguments(&partial.arguments);
+                        let arguments = input.as_object().cloned().unwrap_or_default();
+                        let id = partial.id;
+                        let name = partial.name;
                         tool_calls.insert(
                             index,
                             ToolCall {
-                                id: partial.id,
-                                name: partial.name,
+                                id: id.clone(),
+                                name: name.clone(),
                                 input,
-                                arguments_error,
+                                arguments_error: arguments_error.clone(),
                             },
+                        );
+                        rich_content.insert(
+                            index,
+                            PiAssistantContent::ToolCall(PiToolCall {
+                                id,
+                                name,
+                                arguments,
+                                thought_signature: None,
+                                namespace: None,
+                                arguments_error,
+                            }),
                         );
                     }
                     terminal = true;
@@ -415,6 +538,10 @@ impl PiMessagesProvider {
             cost_multiplier: None,
             stop_reason,
             response_id,
+            content: rich_content.into_values().collect(),
+            response_model,
+            provider_thinking_level,
+            diagnostics,
             ..Completion::default()
         })
     }
@@ -929,6 +1056,13 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
             .and_then(Value::as_u64)
             .unwrap_or_default(),
     })
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
 }
 
 fn pi_usage_cost(value: &Value) -> Option<ProviderUsageCost> {
