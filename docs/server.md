@@ -1,9 +1,16 @@
 # Vanora server mode
 
-`vanora serve` runs persistent, headless `AgentSession` workers in one long-lived
-process. The CLI exposes them through HTTP (HTTPS when TLS is configured) and
-WebSocket routes. A WebSocket carries `vanora-protocol` RPC records,
-interaction requests and replies, and runtime events.
+`vanora serve` is one long-lived, headless server process. It hosts persistent
+`AgentSession` workers as in-process async tasks, one per session; it does not
+spawn a separate server process for every session. Each worker serializes work
+for its own session, while different sessions can make progress independently.
+The CLI exposes them through HTTP (HTTPS when TLS is configured) and WebSocket
+routes. A WebSocket carries `vanora-protocol` RPC records, interaction requests
+and replies, and runtime events.
+
+The local TUI can run `AgentSession` directly and does not need `vanora serve`.
+A remote TUI is a protocol client: the server process owns the session runtime,
+provider calls, and tool execution; the TUI sends commands and renders events.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
