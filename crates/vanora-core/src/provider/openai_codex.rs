@@ -277,9 +277,13 @@ impl OpenAiCodexResponsesProvider {
             api: "openai-codex-responses".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
+        if options.on_payload.is_some() {
             await_codex_future(
-                hook(&mut request_body, &call_context),
+                crate::provider::request::apply_on_payload_hook(
+                    options.on_payload.as_ref(),
+                    &mut request_body,
+                    &call_context,
+                ),
                 None,
                 options.signal.as_ref(),
                 None,

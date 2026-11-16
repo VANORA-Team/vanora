@@ -270,9 +270,12 @@ impl AzureOpenAiResponsesProvider {
             api: "azure-openai-responses".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut request_body, &call_context).await?;
-        }
+        crate::provider::request::apply_on_payload_hook(
+            options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
         let defaults = azure_request_headers(&base_url, api_key, options.identity.as_ref())?;
         let body =
             serde_json::to_vec(&request_body).context("encode Azure OpenAI Responses request")?;

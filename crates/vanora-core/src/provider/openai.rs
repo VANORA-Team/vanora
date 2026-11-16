@@ -309,9 +309,12 @@ impl OpenAiProvider {
             api: "openai-responses".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(on_payload) = &options.on_payload {
-            on_payload(&mut request_body, &call_context).await?;
-        }
+        crate::provider::request::apply_on_payload_hook(
+            options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
         let headers = responses_headers(
             &self.provider,
             &self.base_url,

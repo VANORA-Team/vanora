@@ -486,9 +486,12 @@ impl OpenAiCompletionsProvider {
             api: "openai-completions".to_owned(),
             model: self.model.clone(),
         };
-        if let Some(hook) = options.on_payload.as_ref() {
-            hook(&mut request_body, &call_context).await?;
-        }
+        crate::provider::request::apply_on_payload_hook(
+            options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
 
         let headers = completions_headers(
             &self.provider,
