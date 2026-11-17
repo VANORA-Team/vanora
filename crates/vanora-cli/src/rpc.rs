@@ -12,18 +12,18 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
-    ImageContent, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    SessionForkPosition, SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    BashExecutionResult, ImageContent, InteractionIdAllocator,
+    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
+    QueueMode, RawImageContent, RetryControlHandle, SessionForkPosition, SessionNameHandle,
+    SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponseMessage, RpcCommand, RpcInputRecord,
-    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    InteractionResolvedType, InteractionResponseMessage, RpcBashExecutionHandle, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
     SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
@@ -44,6 +44,10 @@ struct PendingInteractionState {
 
 enum InputRecord {
     Record(RpcInputRecord),
+    BashFinished {
+        id: Option<String>,
+        result: std::result::Result<BashExecutionResult, String>,
+    },
     ParseError(String),
     ReadError(String),
     Eof,
@@ -366,11 +370,12 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
+    let bash_executor = agent.rpc_bash_execution_handle();
     let session_name = agent.session_name_control_handle();
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
-    spawn_input_reader(input_sender);
+    spawn_input_reader(input_sender.clone());
     // Keep IDs unique across prompts so a delayed reply cannot target a newer request.
     let interaction_ids = InteractionIdAllocator::new();
 
@@ -391,6 +396,9 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         &output,
                         session_reader.as_ref(),
                         &session_name,
+                        &bash_control,
+                        bash_executor.clone(),
+                        input_sender.clone(),
                         &mut input_receiver,
                     )
                     .await?
@@ -398,29 +406,21 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         break;
                     }
                     session_reader = agent.session_read_handle();
+                    flush_rpc_bash_results(agent, &output)?;
                 } else if let RpcCommand::Bash {
                     id,
                     command,
                     exclude_from_context,
                 } = command
                 {
-                    let eof = run_bash(
-                        agent,
-                        &queue,
-                        &output,
+                    spawn_rpc_bash(
+                        bash_executor.clone(),
+                        input_sender.clone(),
+                        Arc::clone(&output),
                         id,
                         command,
                         exclude_from_context,
-                        session_reader.as_ref(),
-                        &bash_control,
-                        &session_name,
-                        &mut input_receiver,
-                    )
-                    .await?;
-                    session_reader = agent.session_read_handle();
-                    if eof {
-                        break;
-                    }
+                    );
                 } else if let RpcCommand::Prompt {
                     id,
                     message,
@@ -457,6 +457,9 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         session_reader.clone(),
                         retry_control.clone(),
                         session_name.clone(),
+                        bash_control.clone(),
+                        bash_executor.clone(),
+                        input_sender.clone(),
                         &mut input_receiver,
                     )
                     .await;
@@ -474,11 +477,17 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     if eof {
                         break;
                     }
+                    flush_rpc_bash_results(agent, &output)?;
                     session_reader = agent.session_read_handle();
                 } else {
                     handle_idle_command(command, agent, &queue, &output).await?;
                     session_reader = agent.session_read_handle();
                 }
+            }
+            Some(InputRecord::BashFinished { id, result }) => {
+                flush_rpc_bash_results(agent, &output)?;
+                write_bash_result(&output, id, result)?;
+                session_reader = agent.session_read_handle();
             }
             Some(InputRecord::ParseError(error)) => {
                 write_failure(
@@ -503,24 +512,63 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
 
     queue.abort();
     queue.wait_for_idle().await;
+    bash_control.abort_bash();
+    bash_control.wait_for_idle().await;
+    flush_rpc_bash_results(agent, &output)?;
+    while let Ok(record) = input_receiver.try_recv() {
+        if let InputRecord::BashFinished { id, result } = record {
+            write_bash_result(&output, id, result)?;
+        }
+    }
     agent.clear_interaction_client();
     Ok(())
 }
 
-async fn run_bash(
-    agent: &mut AgentSession,
-    queue: &AgentQueueHandle,
-    output: &Output,
+fn spawn_rpc_bash(
+    executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
+    output: Output,
     id: Option<String>,
     command: String,
     exclude_from_context: bool,
-    session_reader: Option<&SessionReadHandle>,
-    bash_control: &BashControlHandle,
-    session_name: &SessionNameHandle,
-    input: &mut mpsc::UnboundedReceiver<InputRecord>,
-) -> Result<bool> {
-    let command_id = id.clone();
-    let event_command = command.clone();
+) {
+    let bash_task = executor.start(command, exclude_from_context);
+    tokio::spawn(async move {
+        let event_id = id.clone();
+        let event_output = Arc::clone(&output);
+        let mut on_output = |delta: &str| -> Result<()> {
+            let mut event = json!({
+                "type": "bash_execution_update",
+                "delta": delta,
+            });
+            if let Some(id) = &event_id {
+                event["id"] = json!(id);
+            }
+            write_record(&event_output, &RpcOutputRecord::Event(event))
+        };
+        let result = bash_task
+            .execute_and_record(&mut on_output)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = input_sender.send(InputRecord::BashFinished { id, result });
+    });
+}
+
+fn write_bash_result(
+    output: &Output,
+    id: Option<String>,
+    result: std::result::Result<BashExecutionResult, String>,
+) -> Result<()> {
+    match result {
+        Ok(result) => write_response(
+            output,
+            RpcResponse::success(id, "bash", Some(serde_json::to_value(result)?)),
+        ),
+        Err(error) => write_failure(output, id, "bash", error),
+    }
+}
+
+fn flush_rpc_bash_results(agent: &mut AgentSession, output: &Output) -> Result<()> {
     let mut event_mapper = PiJsonEventMapper::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
         for value in event_mapper.map(event)? {
@@ -528,103 +576,8 @@ async fn run_bash(
         }
         Ok(())
     };
-    let mut on_output = |chunk: &str| -> Result<()> {
-        let mut event = json!({
-            "type": "bash_execution_update",
-            "command": event_command.clone(),
-            "output": chunk,
-        });
-        if let Some(id) = &command_id {
-            event["id"] = json!(id);
-        }
-        write_record(output, &RpcOutputRecord::Event(event))
-    };
-
-    let (result, eof) = {
-        let bash_future =
-            agent.execute_bash_rpc(&command, exclude_from_context, &mut on_output, &mut sink);
-        tokio::pin!(bash_future);
-        let mut eof = false;
-        let result = loop {
-            if eof {
-                break bash_future.await;
-            }
-            tokio::select! {
-                biased;
-                result = &mut bash_future => break result,
-                record = input.recv() => {
-                    match record {
-                        Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
-                        Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id }))) => {
-                            bash_control.abort_bash();
-                            write_response(output, RpcResponse::success(id, "abort_bash", None))?;
-                        }
-                        Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }))) => {
-                            match session_name.set(&name) {
-                                Ok(()) => write_response(output, RpcResponse::success(id, "set_session_name", None))?,
-                                Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}"))?,
-                            }
-                        }
-                        Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }))) => {
-                            write_export_html_response(output, id, output_path.as_deref(), session_reader)?;
-                        }
-                        Some(InputRecord::Record(RpcInputRecord::Command(command @ (
-                            RpcCommand::GetState { .. }
-                            | RpcCommand::GetMessages { .. }
-                            | RpcCommand::GetForkMessages { .. }
-                            | RpcCommand::GetEntries { .. }
-                            | RpcCommand::GetTree { .. }
-                            | RpcCommand::GetLastAssistantText { .. }
-                            | RpcCommand::GetSessionStats { .. }
-                            | RpcCommand::GetCommands { .. }
-                        )))) => {
-                            let response = session_read_response(
-                                &command,
-                                session_reader,
-                                Some(&queue.snapshot()),
-                            ).expect("matched session read command");
-                            write_response(output, response)?;
-                        }
-                        Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                            write_failure(
-                                output,
-                                command.id().map(str::to_owned),
-                                command.command_name(),
-                                "cannot modify the session while direct bash is running; retry after it settles",
-                            )?;
-                        }
-                        Some(InputRecord::ParseError(error)) => write_failure(
-                            output,
-                            None,
-                            "parse",
-                            format!("failed to parse command: {error}"),
-                        )?,
-                        Some(InputRecord::ReadError(error)) => {
-                            write_failure(output, None, "input", format!("could not read stdin: {error}"))?;
-                            bash_control.abort_bash();
-                            eof = true;
-                        }
-                        Some(InputRecord::Eof) | None => {
-                            bash_control.abort_bash();
-                            eof = true;
-                        }
-                    }
-                }
-            }
-        };
-        (result, eof)
-    };
-
-    drop(on_output);
-    drop(sink);
-    match result {
-        Ok(result) => write_response(
-            output,
-            RpcResponse::success(id, "bash", Some(serde_json::to_value(result)?)),
-        )?,
-        Err(error) => write_failure(output, id, "bash", format!("{error:#}"))?,
-    }
-    Ok(eof)
+    agent.flush_rpc_bash_results(&mut sink)?;
+    Ok(())
 }
 
 async fn run_compact(
@@ -635,6 +588,9 @@ async fn run_compact(
     output: &Output,
     session_reader: Option<&SessionReadHandle>,
     session_name: &SessionNameHandle,
+    bash_control: &BashControlHandle,
+    bash_executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
 ) -> Result<bool> {
     let compact_future = agent.compact(custom_instructions.as_deref());
@@ -664,7 +620,21 @@ async fn run_compact(
                         write_response(output, RpcResponse::success(id, "abort_retry", None))?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id }))) => {
+                        bash_control.abort_bash();
                         write_response(output, RpcResponse::success(id, "abort_bash", None))?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Bash { id, command, exclude_from_context }))) => {
+                        spawn_rpc_bash(
+                            bash_executor.clone(),
+                            input_sender.clone(),
+                            Arc::clone(output),
+                            id,
+                            command,
+                            exclude_from_context,
+                        );
+                    }
+                    Some(InputRecord::BashFinished { id, result }) => {
+                        write_bash_result(output, id, result)?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }))) => {
                         match session_name.set(&name) {
@@ -954,6 +924,9 @@ async fn run_prompt(
     session_reader: Option<SessionReadHandle>,
     retry_control: RetryControlHandle,
     session_name: SessionNameHandle,
+    bash_control: BashControlHandle,
+    bash_executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &mut mpsc::UnboundedReceiver<InputRecord>,
 ) -> Result<(bool, Option<PendingNewSession>)> {
     let (result, accepted, eof, new_session) = {
@@ -1003,6 +976,9 @@ async fn run_prompt(
                                     session_reader.as_ref(),
                                     &retry_control,
                                     &session_name,
+                                    &bash_control,
+                                    &bash_executor,
+                                    &input_sender,
                                     &mut new_session,
                                 ).await?;
                                 if is_new_session {
@@ -1010,6 +986,9 @@ async fn run_prompt(
                                     close_pending_interactions(&pending, &output)?;
                                     input_closed = true;
                                 }
+                            }
+                            Some(InputRecord::BashFinished { id, result }) => {
+                                write_bash_result(&output, id, result)?;
                             }
                             Some(InputRecord::ParseError(error)) => {
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
@@ -1056,6 +1035,9 @@ async fn handle_running_command(
     session_reader: Option<&SessionReadHandle>,
     retry_control: &RetryControlHandle,
     session_name: &SessionNameHandle,
+    bash_control: &BashControlHandle,
+    bash_executor: &RpcBashExecutionHandle,
+    input_sender: &mpsc::UnboundedSender<InputRecord>,
     pending_new_session: &mut Option<PendingNewSession>,
 ) -> Result<()> {
     match command {
@@ -1143,7 +1125,23 @@ async fn handle_running_command(
             write_response(output, RpcResponse::success(id, "abort_retry", None))
         }
         RpcCommand::AbortBash { id } => {
+            bash_control.abort_bash();
             write_response(output, RpcResponse::success(id, "abort_bash", None))
+        }
+        RpcCommand::Bash {
+            id,
+            command,
+            exclude_from_context,
+        } => {
+            spawn_rpc_bash(
+                bash_executor.clone(),
+                input_sender.clone(),
+                Arc::clone(output),
+                id,
+                command,
+                exclude_from_context,
+            );
+            Ok(())
         }
         RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
             Ok(()) => write_response(output, RpcResponse::success(id, "set_session_name", None)),
@@ -1194,12 +1192,6 @@ async fn handle_running_command(
             id,
             "set_auto_retry",
             "cannot set auto retry while the session is running; retry after it settles",
-        ),
-        RpcCommand::Bash { id, .. } => write_failure(
-            output,
-            id,
-            "bash",
-            "cannot execute direct bash while the session is running; retry after it settles",
         ),
         RpcCommand::Compact { id, .. } => write_failure(
             output,

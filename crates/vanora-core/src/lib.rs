@@ -663,45 +663,113 @@ impl RetryControlHandle {
     }
 }
 
-/// Cloneable control for aborting a direct RPC bash command.
-#[derive(Clone, Default)]
-pub struct BashControlHandle(Arc<Mutex<Option<CancellationToken>>>);
+#[derive(Default)]
+struct BashControlState {
+    next_id: u64,
+    active: HashMap<u64, CancellationToken>,
+    completed: VecDeque<PendingRpcBashResult>,
+}
+
+/// Cloneable control for aborting direct RPC bash commands.
+#[derive(Clone)]
+pub struct BashControlHandle {
+    state: Arc<Mutex<BashControlState>>,
+    active_count: watch::Sender<usize>,
+}
 
 impl BashControlHandle {
-    fn begin_bash(&self) -> CancellationToken {
+    fn begin_bash(&self) -> (u64, CancellationToken) {
         let token = CancellationToken::new();
-        *self
-            .0
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.clone());
-        token
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = loop {
+            state.next_id = state.next_id.wrapping_add(1).max(1);
+            if !state.active.contains_key(&state.next_id) {
+                break state.next_id;
+            }
+        };
+        state.active.insert(id, token.clone());
+        self.active_count.send_replace(state.active.len());
+        (id, token)
     }
 
-    fn clear_bash(&self) {
-        *self
-            .0
+    fn clear_bash(&self, id: u64) {
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active.remove(&id);
+        self.active_count.send_replace(state.active.len());
     }
 
-    /// Abort the currently running direct bash command, if there is one.
-    pub fn abort_bash(&self) {
-        let token = self
-            .0
+    fn queue_completed(
+        &self,
+        command: String,
+        exclude_from_context: bool,
+        result: BashExecutionResult,
+    ) {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(token) = token {
+            .completed
+            .push_back(PendingRpcBashResult {
+                command,
+                exclude_from_context,
+                result,
+            });
+    }
+
+    fn take_completed(&self) -> Vec<PendingRpcBashResult> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .completed
+            .drain(..)
+            .collect()
+    }
+
+    /// Abort every currently running direct bash command.
+    pub fn abort_bash(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for token in state.active.values() {
             token.cancel();
+        }
+    }
+
+    /// Wait until all direct bash commands have stopped.
+    pub async fn wait_for_idle(&self) {
+        let mut active_count = self.active_count.subscribe();
+        loop {
+            if *active_count.borrow_and_update() == 0 {
+                return;
+            }
+            if active_count.changed().await.is_err() {
+                return;
+            }
         }
     }
 }
 
-struct BashControlGuard(BashControlHandle);
+impl Default for BashControlHandle {
+    fn default() -> Self {
+        let (active_count, _) = watch::channel(0);
+        Self {
+            state: Arc::new(Mutex::new(BashControlState::default())),
+            active_count,
+        }
+    }
+}
+
+struct BashControlGuard(BashControlHandle, u64);
 
 impl Drop for BashControlGuard {
     fn drop(&mut self) {
-        self.0.clear_bash();
+        self.0.clear_bash(self.1);
     }
 }
 
@@ -1537,6 +1605,92 @@ pub struct BashExecutionResult {
     pub full_output_path: Option<String>,
 }
 
+struct PendingRpcBashResult {
+    command: String,
+    exclude_from_context: bool,
+    result: BashExecutionResult,
+}
+
+/// Cloneable executor for direct JSONL RPC bash commands. It can run shell
+/// work while an agent request holds the mutable session, then queues the
+/// completed result for the session's next safe transcript boundary.
+#[derive(Clone)]
+pub struct RpcBashExecutionHandle {
+    tool_dir: PathBuf,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    control: BashControlHandle,
+}
+
+impl RpcBashExecutionHandle {
+    /// Reserve a command synchronously before spawning it so shutdown and
+    /// abort can observe it even if its future has not been polled yet.
+    pub fn start(
+        &self,
+        command: impl Into<String>,
+        exclude_from_context: bool,
+    ) -> RpcBashExecutionTask {
+        let (id, cancellation) = self.control.begin_bash();
+        RpcBashExecutionTask {
+            command: command.into(),
+            exclude_from_context,
+            tool_dir: self.tool_dir.clone(),
+            command_executor: Arc::clone(&self.command_executor),
+            control: self.control.clone(),
+            cancellation,
+            _guard: BashControlGuard(self.control.clone(), id),
+        }
+    }
+}
+
+/// One registered direct RPC bash command.
+pub struct RpcBashExecutionTask {
+    command: String,
+    exclude_from_context: bool,
+    tool_dir: PathBuf,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    control: BashControlHandle,
+    cancellation: CancellationToken,
+    _guard: BashControlGuard,
+}
+
+impl RpcBashExecutionTask {
+    async fn run<F>(&self, on_output: &mut F) -> Result<BashExecutionResult>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+    {
+        tools::run_rpc_bash(
+            &self.command,
+            &self.tool_dir,
+            self.command_executor.as_ref(),
+            &self.cancellation,
+            on_output,
+        )
+        .await
+    }
+
+    /// Execute a command, stream each observed output delta, and queue its
+    /// result to be appended to the conversation at a safe boundary.
+    pub async fn execute_and_record<F>(&self, on_output: &mut F) -> Result<BashExecutionResult>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+    {
+        let result = self.run(on_output).await?;
+        self.control.queue_completed(
+            self.command.clone(),
+            self.exclude_from_context,
+            result.clone(),
+        );
+        Ok(result)
+    }
+
+    async fn execute<F>(self, on_output: &mut F) -> Result<BashExecutionResult>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+    {
+        self.run(on_output).await
+    }
+}
+
 /// A headless conversation runtime. Frontends own presentation and send prompts
 /// through this object; conversation state remains in the shared core.
 pub struct AgentSession {
@@ -1634,6 +1788,83 @@ fn append_session_entry(
     snapshot.active_leaf = Some(entry.id);
     snapshot.entries.push(entry.clone());
     Ok(entry)
+}
+
+fn persist_rpc_bash_result<F>(
+    completed: PendingRpcBashResult,
+    messages: &mut Vec<model::Message>,
+    retry_excluded_messages: &mut std::collections::HashSet<usize>,
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    sink: &mut F,
+) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    let context_output = if completed.result.output.is_empty() {
+        "(no output)"
+    } else {
+        &completed.result.output
+    };
+    let message = model::Message::User(format!(
+        "Ran `{}`\n```\n{context_output}\n```",
+        completed.command
+    ));
+    let message_index = messages.len();
+    let message_entry = append_session_entry(
+        persistence,
+        read_snapshot,
+        "message",
+        serde_json::to_value(&message)?,
+    )?;
+    messages.push(message.clone());
+    if completed.exclude_from_context {
+        append_session_entry(
+            persistence,
+            read_snapshot,
+            "context_edit",
+            serde_json::json!({
+                "excludeEntryIds": [message_entry.id.to_string()],
+                "reason": "rpc_bash_excluded",
+            }),
+        )?;
+        retry_excluded_messages.insert(message_index);
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    sink(AgentEvent::MessageEnd {
+        message: message.pi_event_value(timestamp)?,
+    })?;
+    Ok(())
+}
+
+fn persist_completed_rpc_bash_results<F>(
+    control: &BashControlHandle,
+    messages: &mut Vec<model::Message>,
+    retry_excluded_messages: &mut std::collections::HashSet<usize>,
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    sink: &mut F,
+) -> Result<usize>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    let completed = control.take_completed();
+    let count = completed.len();
+    for result in completed {
+        persist_rpc_bash_result(
+            result,
+            messages,
+            retry_excluded_messages,
+            persistence,
+            read_snapshot,
+            sink,
+        )?;
+    }
+    Ok(count)
 }
 
 fn terminal_failure_assistant_message(
@@ -2886,6 +3117,48 @@ impl AgentSession {
         self.bash_control.clone()
     }
 
+    /// Return a cloneable executor for direct RPC bash commands. Unlike the
+    /// session methods, this handle can run while a prompt owns `&mut self`.
+    pub fn rpc_bash_execution_handle(&self) -> RpcBashExecutionHandle {
+        RpcBashExecutionHandle {
+            tool_dir: self.tool_dir.clone(),
+            command_executor: Arc::clone(&self.command_executor),
+            control: self.bash_control.clone(),
+        }
+    }
+
+    /// Persist completed direct RPC bash results that finished while a
+    /// frontend was using a cloneable execution handle.
+    pub fn flush_rpc_bash_results<F>(&mut self, sink: &mut F) -> Result<usize>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        let completed = self.bash_control.take_completed();
+        let count = completed.len();
+        for result in completed {
+            self.record_rpc_bash_result(result, sink)?;
+        }
+        Ok(count)
+    }
+
+    fn record_rpc_bash_result<F>(
+        &mut self,
+        completed: PendingRpcBashResult,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
+        persist_rpc_bash_result(
+            completed,
+            &mut self.messages,
+            &mut self.retry_excluded_messages,
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            sink,
+        )
+    }
+
     /// Execute one direct RPC bash command, persist its result in the active
     /// conversation, and stream output chunks to the caller.
     pub async fn execute_bash_rpc<F, E>(
@@ -2899,56 +3172,19 @@ impl AgentSession {
         F: FnMut(&str) -> Result<()> + Send,
         E: FnMut(AgentEvent) -> Result<()> + Send,
     {
-        if self.queue.snapshot().running {
-            anyhow::bail!("cannot execute direct bash while the agent is running");
-        }
-        let cancellation = self.bash_control.begin_bash();
-        let _guard = BashControlGuard(self.bash_control.clone());
-        self.queue.start(cancellation.clone())?;
-        let _queue_guard = QueueRunGuard(self.queue.clone());
-        let result = tools::run_rpc_bash(
-            command,
-            &self.tool_dir,
-            self.command_executor.as_ref(),
-            &cancellation,
-            on_output,
-        )
-        .await?;
-
-        let context_output = if result.output.is_empty() {
-            "(no output)"
-        } else {
-            &result.output
-        };
-        let message = model::Message::User(format!("Ran `{command}`\n```\n{context_output}\n```"));
-        let message_index = self.messages.len();
-        let message_entry = append_session_entry(
-            self.persistence.as_ref(),
-            &self.read_snapshot,
-            "message",
-            serde_json::to_value(&message)?,
+        let execution = self.rpc_bash_execution_handle();
+        let result = execution
+            .start(command.to_owned(), exclude_from_context)
+            .execute(on_output)
+            .await?;
+        self.record_rpc_bash_result(
+            PendingRpcBashResult {
+                command: command.to_owned(),
+                exclude_from_context,
+                result: result.clone(),
+            },
+            sink,
         )?;
-        self.messages.push(message.clone());
-        if exclude_from_context {
-            append_session_entry(
-                self.persistence.as_ref(),
-                &self.read_snapshot,
-                "context_edit",
-                serde_json::json!({
-                    "excludeEntryIds": [message_entry.id.to_string()],
-                    "reason": "rpc_bash_excluded",
-                }),
-            )?;
-            self.retry_excluded_messages.insert(message_index);
-        }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        sink(AgentEvent::MessageEnd {
-            message: message.pi_event_value(timestamp)?,
-        })?;
         Ok(result)
     }
 
@@ -3134,7 +3370,6 @@ impl AgentSession {
             result
         };
         let result = async {
-            tracked_sink(AgentEvent::AgentStart)?;
             let Self {
                 provider,
                 tool_dir,
@@ -3154,8 +3389,10 @@ impl AgentSession {
                 subagent_config,
                 background_subagents,
                 request_options,
+                bash_control,
                 ..
             } = self;
+            tracked_sink(AgentEvent::AgentStart)?;
             // MCP startup can spend up to the configured timeout per server.
             // Keep abort responsive during that setup, then let the normal
             // cancelled prompt path persist the user input and close events.
@@ -3266,10 +3503,26 @@ impl AgentSession {
                     // that completion marker before releasing idle waiters so
                     // headless consumers can settle the prompt consistently.
                     tracked_sink(AgentEvent::AgentEnd)?;
+                    persist_completed_rpc_bash_results(
+                        bash_control,
+                        messages,
+                        retry_excluded_messages,
+                        persistence.as_ref(),
+                        read_snapshot,
+                        &mut tracked_sink,
+                    )?;
                     return Ok(true);
                 }
 
                 tracked_sink(AgentEvent::AgentEnd)?;
+                persist_completed_rpc_bash_results(
+                    bash_control,
+                    messages,
+                    retry_excluded_messages,
+                    persistence.as_ref(),
+                    read_snapshot,
+                    &mut tracked_sink,
+                )?;
                 if queue.settle_if_empty() {
                     return Ok(false);
                 }
@@ -3290,6 +3543,7 @@ impl AgentSession {
         // observe a settled queue while its final lifecycle event is pending.
         match result {
             Ok(aborted) => {
+                self.flush_rpc_bash_results(&mut tracked_sink)?;
                 let settled = tracked_sink(AgentEvent::AgentSettled { aborted });
                 queue.finish();
                 settled?;
@@ -3355,6 +3609,7 @@ impl AgentSession {
                 if !sink_failed.get() && pass_open.get() {
                     let _ = tracked_sink(AgentEvent::AgentEnd);
                 }
+                let _ = self.flush_rpc_bash_results(&mut tracked_sink);
                 if !sink_failed.get() {
                     let _ = tracked_sink(AgentEvent::AgentSettled {
                         aborted: cancellation.is_cancelled(),
