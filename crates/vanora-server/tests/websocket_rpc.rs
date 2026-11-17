@@ -2,7 +2,12 @@ mod common;
 
 #[cfg(unix)]
 use std::collections::HashMap;
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    net::Ipv4Addr,
+    time::Duration,
+};
 
 use common::test_config;
 use serde_json::json;
@@ -12,7 +17,7 @@ use vanora_client::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionReader, RemoteSessionUpdate,
 };
-use vanora_core::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora_core::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionEventEnvelope,
 };
@@ -475,5 +480,131 @@ async fn resync_restores_a_deep_active_branch_from_one_snapshot() {
     .await
     .expect("recover session on the same branch");
     coordinator.close().await.expect("close coordinator");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
+    const ENTRY_COUNT: usize = 4_000;
+    const SESSION_NAME: &str = "Renamed deep session";
+
+    let server = TestServer::start().await;
+    let store = SessionStore::project(server.directory.path());
+    let session = store
+        .create(SessionMetadata::new(json!({
+            "provider": "openai", "model": "chat-latest",
+        })))
+        .expect("create session header");
+    let session_id = session.id.to_string();
+    // Write the versioned fixture in one pass. Each entry's parent has already
+    // been written, matching append order on disk.
+    let path = store.sessions_dir().join(format!("{session_id}.jsonl"));
+    let mut fixture = BufWriter::new(File::create(path).expect("open session fixture"));
+    let mut write_record = |record| {
+        serde_json::to_writer(&mut fixture, &record).expect("write record");
+        writeln!(fixture).expect("terminate record");
+    };
+    write_record(json!({
+        "type": "header", "version": 1, "id": session.id,
+        "created_at_ms": session.created_at_ms, "metadata": session.metadata,
+    }));
+    let mut entry_ids = Vec::with_capacity(ENTRY_COUNT);
+    let mut parent_id = None;
+    for index in 0..ENTRY_COUNT {
+        let id = EntryId::new();
+        write_record(json!({
+            "type": "entry", "version": 1,
+            "entry": {
+                "id": id, "parent_id": parent_id, "created_at_ms": session.created_at_ms,
+                "kind": "message", "data": {"type": "user", "payload": format!("message {index}")},
+            },
+        }));
+        entry_ids.push(id.to_string());
+        parent_id = Some(id);
+    }
+    write_record(json!({"type": "active_leaf", "version": 1, "entry_id": parent_id}));
+    fixture.flush().expect("finish session fixture");
+    drop(fixture);
+
+    let leaf_id = entry_ids.last().expect("fixture leaf");
+    let client = server.client(OWNER_TOKEN);
+    let snapshot = client
+        .session_snapshot(&session_id)
+        .await
+        .expect("load full HTTP snapshot");
+    assert_eq!(snapshot.entries.entries.len(), ENTRY_COUNT);
+    assert_eq!(snapshot.entries.leaf_id.as_ref(), Some(leaf_id));
+    assert_eq!(snapshot.state.message_count, ENTRY_COUNT);
+    for (entry, id) in snapshot.entries.entries.iter().zip(&entry_ids) {
+        assert_eq!(entry["id"], id.as_str());
+    }
+
+    let (mut writer, mut reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("attach to deep session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some("state".to_owned()),
+        }))
+        .await
+        .expect("query state");
+    let state = next_success(&mut reader).await;
+    assert_eq!(state.id.as_deref(), Some("state"));
+    let data = state.data.expect("session state");
+    assert_eq!(data["sessionId"], session_id);
+    assert_eq!(data["messageCount"], ENTRY_COUNT);
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetEntries {
+            id: Some("tail".to_owned()),
+            since: Some(entry_ids[ENTRY_COUNT - 3].clone()),
+        }))
+        .await
+        .expect("request flat history tail");
+    let tail = next_success(&mut reader).await;
+    assert_eq!(tail.id.as_deref(), Some("tail"));
+    assert_eq!(
+        tail.data.expect("flat entry suffix"),
+        json!({"entries": &snapshot.entries.entries[ENTRY_COUNT - 2..], "leafId": leaf_id})
+    );
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetTree {
+            id: Some("tree".to_owned()),
+        }))
+        .await
+        .expect("request deep tree");
+    let tree = next_response(&mut reader).await;
+    assert_eq!(tree.id.as_deref(), Some("tree"));
+    assert!(!tree.success);
+    let error = tree
+        .error
+        .expect("deep tree read must describe its failure");
+    assert!(error.contains("get_entries"), "{error}");
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetSessionName {
+            id: Some("rename".to_owned()),
+            name: SESSION_NAME.to_owned(),
+        }))
+        .await
+        .expect("rename over the same connection");
+    let rename = next_success(&mut reader).await;
+    assert_eq!(rename.id.as_deref(), Some("rename"));
+    writer.close().await.expect("close session socket");
+
+    let (mut writer, mut reader) = client
+        .connect_session_after(&session_id, Some(snapshot.cursor))
+        .await
+        .expect("reconnect from snapshot cursor")
+        .into_parts();
+    let replay = next_name_event(&mut reader, SESSION_NAME).await;
+    assert_eq!(replay.session_id, session_id);
+    assert!(replay.replayed);
+    assert!(replay.cursor > snapshot.cursor);
+
+    writer.close().await.expect("close reconnected socket");
     server.stop().await;
 }
