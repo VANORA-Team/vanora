@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::types::signal_memo_name;
@@ -1263,12 +1264,13 @@ fn validate_pending_entry(
     if entry.kind.trim().is_empty() || entry.conversation_id != conversation_id {
         bail!("task phase created an invalid transcript entry");
     }
-    if let Some(task_id) = entry.by_task_id {
-        if task_id != owner_task_id && !pending_task_ids.contains(&task_id) {
-            let task = load_task(transaction, task_id)?;
-            if task.conversation_id != conversation_id {
-                bail!("entry task attribution belongs to another conversation");
-            }
+    if let Some(task_id) = entry.by_task_id
+        && task_id != owner_task_id
+        && !pending_task_ids.contains(&task_id)
+    {
+        let task = load_task(transaction, task_id)?;
+        if task.conversation_id != conversation_id {
+            bail!("entry task attribution belongs to another conversation");
         }
     }
     if let Some(head) = entry.head

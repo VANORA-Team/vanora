@@ -380,25 +380,26 @@ async fn run_actor(
         };
 
         let mut snapshot = None;
-        if needs_snapshot && let Err(error) = start_snapshot(&mut writer, &mut snapshot).await {
-            if !emit(&updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
-                return;
-            }
+        if needs_snapshot
+            && let Err(error) = start_snapshot(&mut writer, &mut snapshot).await
+            && !emit(&updates, RemoteSessionUpdate::SnapshotFailed { error }).await
+        {
+            return;
         }
 
-        match run_connected(
-            &session_id,
+        match run_connected(ConnectedRun {
+            session_id: &session_id,
             resume_after,
             previously_connected,
-            &mut cursor,
-            &mut needs_snapshot,
-            &mut writer,
-            &mut reader,
-            &mut commands,
-            &updates,
-            &mut outstanding,
-            &mut snapshot,
-        )
+            cursor: &mut cursor,
+            needs_snapshot: &mut needs_snapshot,
+            writer: &mut writer,
+            reader: &mut reader,
+            commands: &mut commands,
+            updates: &updates,
+            outstanding: &mut outstanding,
+            snapshot: &mut snapshot,
+        })
         .await
         {
             ActorExit::Closed => {
@@ -426,19 +427,34 @@ async fn run_actor(
     }
 }
 
-async fn run_connected(
-    session_id: &str,
+struct ConnectedRun<'a> {
+    session_id: &'a str,
     resume_after: Option<u64>,
     previously_connected: bool,
-    cursor: &mut Option<u64>,
-    needs_snapshot: &mut bool,
-    writer: &mut RemoteSessionWriter,
-    reader: &mut RemoteSessionReader,
-    commands: &mut mpsc::Receiver<ActorCommand>,
-    updates: &mpsc::Sender<RemoteSessionUpdate>,
-    outstanding: &mut HashMap<(String, String), OutstandingRequest>,
-    snapshot: &mut Option<SnapshotAssembly>,
-) -> ActorExit {
+    cursor: &'a mut Option<u64>,
+    needs_snapshot: &'a mut bool,
+    writer: &'a mut RemoteSessionWriter,
+    reader: &'a mut RemoteSessionReader,
+    commands: &'a mut mpsc::Receiver<ActorCommand>,
+    updates: &'a mpsc::Sender<RemoteSessionUpdate>,
+    outstanding: &'a mut HashMap<(String, String), OutstandingRequest>,
+    snapshot: &'a mut Option<SnapshotAssembly>,
+}
+
+async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
+    let ConnectedRun {
+        session_id,
+        resume_after,
+        previously_connected,
+        cursor,
+        needs_snapshot,
+        writer,
+        reader,
+        commands,
+        updates,
+        outstanding,
+        snapshot,
+    } = context;
     let mut stream_ready = false;
     let mut stable = false;
     let mut resync_pending = false;
@@ -586,17 +602,18 @@ async fn run_connected(
                             return ActorExit::Closed;
                         }
                     }
-                    if *needs_snapshot && snapshot.is_none() {
-                        if let Err(error) = start_snapshot(writer, snapshot).await {
-                            if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
-                                return ActorExit::Closed;
-                            }
-                            if require_snapshot_before_ready {
-                                return ActorExit::Disconnected {
-                                    error: "could not request the required session recovery snapshot".to_owned(),
-                                    stable,
-                                };
-                            }
+                    if *needs_snapshot
+                        && snapshot.is_none()
+                        && let Err(error) = start_snapshot(writer, snapshot).await
+                    {
+                        if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
+                            return ActorExit::Closed;
+                        }
+                        if require_snapshot_before_ready {
+                            return ActorExit::Disconnected {
+                                error: "could not request the required session recovery snapshot".to_owned(),
+                                stable,
+                            };
                         }
                     }
                 }
@@ -652,7 +669,7 @@ async fn run_connected(
                                         return ActorExit::Closed;
                                     }
                                 }
-                                if !emit(updates, RemoteSessionUpdate::Snapshot(value)).await {
+                                if !emit(updates, RemoteSessionUpdate::Snapshot(*value)).await {
                                     return ActorExit::Closed;
                                 }
                             }
@@ -740,7 +757,7 @@ fn track_idempotent_command(
                 "request ID {request_id:?} is already used by an unacknowledged different RPC payload"
             ));
         }
-        let key = (**key).clone();
+        let key = (*key).clone();
         let next_key = (command.command_name().to_owned(), id.to_owned());
         if key != next_key && outstanding.contains_key(&next_key) {
             return Err(format!(
@@ -865,7 +882,7 @@ async fn start_snapshot(
 enum SnapshotResponse {
     Ignored,
     Partial,
-    Complete(RemoteSessionSnapshot),
+    Complete(Box<RemoteSessionSnapshot>),
     Failed(String),
 }
 
@@ -934,13 +951,13 @@ fn snapshot_response(
         return SnapshotResponse::Partial;
     }
     let progress = assembly.take().expect("complete snapshot remains present");
-    SnapshotResponse::Complete(RemoteSessionSnapshot {
+    SnapshotResponse::Complete(Box::new(RemoteSessionSnapshot {
         session_id: session_id.to_owned(),
         cursor,
         state: progress.state.expect("complete snapshot has state"),
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
-    })
+    }))
 }
 
 impl SnapshotField {
@@ -957,7 +974,7 @@ fn validate_request(request_id: &str, command: &RpcCommand) -> Result<()> {
     if request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
         bail!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
     }
-    if command.id().map_or(true, str::is_empty) {
+    if command.id().is_none_or(str::is_empty) {
         bail!("retry-safe command requires a non-empty RPC response correlation ID");
     }
     if is_internal_snapshot_id(command.id()) {

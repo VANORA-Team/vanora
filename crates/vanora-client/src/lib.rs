@@ -3,7 +3,7 @@
 //! The transport carries the shared `vanora-protocol` records without coupling
 //! this client to the TUI's local session worker or presentation state.
 
-use std::{error::Error, fmt, str::FromStr, sync::Arc};
+use std::{error::Error, fmt, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};

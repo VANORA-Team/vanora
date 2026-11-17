@@ -774,8 +774,7 @@ impl Harness {
             active: self.active.clone(),
             task_id: task.id,
         };
-        let result = self.drive_task(&mut task, receiver).await;
-        result
+        self.drive_task(&mut task, receiver).await
     }
 
     async fn drive_task(
