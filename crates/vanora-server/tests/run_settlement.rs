@@ -22,7 +22,7 @@ use vanora_client::{
 use vanora_core::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionEventEnvelope, SessionRunOutcome,
-    SessionRunSummary, SessionSnapshotResponse,
+    SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
 };
 use vanora_server::{DurableManager, SessionManager, serve};
 
@@ -188,7 +188,7 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
 }
 
 #[test]
-fn abort_during_image_preflight_prevents_provider_request() {
+fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
     tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
@@ -222,7 +222,7 @@ fn abort_during_image_preflight_prevents_provider_request() {
                 .expect("worker startup timeout")
                 .expect("worker is ready");
 
-            // Saturate the blocking pool so the abort runs before image normalization.
+            // Hold image normalization while the session handles queued commands.
             let (started, blocking_started) = oneshot::channel();
             let (release, blocked) = oneshot::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -243,44 +243,59 @@ fn abort_during_image_preflight_prevents_provider_request() {
                 })],
                 streaming_behavior: None,
             });
+            let follow_up_text = "Keep the description brief.";
+            let follow_up = RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("follow-up".to_owned()),
+                message: follow_up_text.to_owned(),
+                images: Vec::new(),
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+            });
+            let get_state = RpcInputRecord::Command(RpcCommand::GetState {
+                id: Some("preflight-state".to_owned()),
+            });
             let abort = RpcInputRecord::Command(RpcCommand::Abort {
                 id: Some("abort-preflight".to_owned()),
             });
-            let (prompt, abort, preflight) = timeout(WAIT, async {
+            let (prompt, preflight, follow_up, state, abort, ()) = timeout(WAIT, async {
                 tokio::join!(
                     biased;
                     session.request(prompt),
+                    session.snapshot(),
+                    session.request(follow_up),
+                    session.request(get_state),
                     session.request(abort),
                     async {
-                        let snapshot = session.snapshot().await;
+                        // Wait for the worker to process the abort before releasing normalization.
+                        session.snapshot().await.expect("snapshot after processing abort");
                         release.send(()).expect("release blocking worker");
-                        snapshot
                     },
                 )
             })
             .await
-            .expect("prompt and abort settle");
+            .expect("queued commands and prompt settle");
             blocker.await.expect("join blocking worker");
 
             let preflight = preflight.expect("snapshot during preflight");
             let active = preflight.active_run.expect("preflight belongs to active run");
             assert_eq!(active.prompt_id.as_deref(), Some("image-prompt"));
             assert_eq!(active.turn, None);
-            assert_eq!(preflight.state.is_busy, Some(false));
+            assert_eq!(preflight.state.is_busy, Some(true));
+            assert_eq!(preflight.state.pending_message_count, Some(0));
 
-            let Some(RpcOutputRecord::Response(prompt)) = prompt.expect("prompt response") else {
-                panic!("expected prompt response record");
-            };
-            assert!(prompt.success, "{:?}", prompt.error);
-            assert_eq!(prompt.id.as_deref(), Some("image-prompt"));
-            let disposition = prompt.data.expect("prompt disposition");
+            let accepted = successful_command_response(prompt.expect("prompt response"), "image-prompt");
+            let disposition = accepted.data.expect("prompt disposition");
             assert_eq!(disposition["disposition"], "started");
             assert_eq!(disposition["runId"], active.run_id);
-            let Some(RpcOutputRecord::Response(abort)) = abort.expect("abort response") else {
-                panic!("expected abort response record");
-            };
-            assert!(abort.success, "{:?}", abort.error);
-            assert_eq!(abort.id.as_deref(), Some("abort-preflight"));
+            let queued = successful_command_response(follow_up.expect("follow-up response"), "follow-up");
+            let disposition = queued.data.expect("queued prompt disposition");
+            assert_eq!(disposition["disposition"], "queued");
+            assert_eq!(disposition["runId"], active.run_id);
+            let state = successful_command_response(state.expect("get state response"), "preflight-state");
+            let state = state.data.expect("preflight session state");
+            assert_eq!(state["isBusy"], true);
+            assert_eq!(state["pendingMessageCount"], 1);
+            successful_command_response(abort.expect("abort response"), "abort-preflight");
+
             let snapshot = session.snapshot().await.expect("snapshot after abort response");
             assert_eq!(
                 snapshot.last_run,
@@ -290,11 +305,40 @@ fn abort_during_image_preflight_prevents_provider_request() {
                 })
             );
             assert!(snapshot.active_run.is_none());
+            assert_eq!(snapshot.state.is_busy, Some(true));
+            assert_eq!(snapshot.state.pending_message_count, Some(1));
+
+            let cleared = session
+                .request(RpcInputRecord::Command(RpcCommand::ClearQueue {
+                    id: Some("clear-follow-up".to_owned()),
+                }))
+                .await
+                .expect("clear pending follow-up");
+            let cleared = successful_command_response(cleared, "clear-follow-up");
+            assert_eq!(
+                cleared.data.expect("cleared queue"),
+                json!({ "steering": [], "followUp": [follow_up_text] })
+            );
+            let snapshot = session.snapshot().await.expect("snapshot after clear queue");
+            assert_eq!(snapshot.state.is_busy, Some(false));
+            assert_eq!(snapshot.state.pending_message_count, Some(0));
             assert_eq!(replies.lock().expect("model replies").len(), 1);
 
             sessions.shutdown_workers().await.expect("stop session worker");
             model_task.abort();
         });
+}
+
+fn successful_command_response(
+    record: Option<RpcOutputRecord>,
+    id: &str,
+) -> vanora_protocol::RpcResponse {
+    let Some(RpcOutputRecord::Response(response)) = record else {
+        panic!("expected command response for {id}");
+    };
+    assert_eq!(response.id.as_deref(), Some(id));
+    assert!(response.success, "{:?}", response.error);
+    response
 }
 
 struct TestServer {
