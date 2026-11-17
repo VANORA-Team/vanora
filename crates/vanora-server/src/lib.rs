@@ -2539,14 +2539,12 @@ async fn run_bash(
     session_name: &SessionNameHandle,
 ) {
     let command_id = id.clone();
-    let event_command = command.clone();
     let result = {
         let mut sink = |event| emit(events, event);
         let mut on_output = |chunk: &str| -> Result<()> {
             let mut value = json!({
                 "type": "bash_execution_update",
-                "command": event_command.clone(),
-                "output": chunk,
+                "delta": chunk,
             });
             if let Some(id) = &command_id {
                 value["id"] = json!(id);
