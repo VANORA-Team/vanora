@@ -2393,6 +2393,10 @@ fn apply_responses_options(
             .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
         let effort = if configuration_update_effort.is_some() {
             Some(CONFIGURATION_UPDATE_REQUEST_EFFORT.to_owned())
+        } else if options.reasoning.is_none() && reasoning_summary.is_some() {
+            // Pi uses the literal medium effort when a summary alone enables
+            // reasoning; it does not resolve this fallback through the model map.
+            Some("medium".to_owned())
         } else {
             requested_reasoning
                 .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map))
