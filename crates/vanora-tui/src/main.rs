@@ -2543,6 +2543,7 @@ struct App {
     remote_turn_uncertain: bool,
     interaction_input: String,
     interaction_cursor: usize,
+    interaction_vertical_column: Option<usize>,
     interaction_choice: usize,
     remote_access: Option<RemoteAccess>,
     access_panel: Option<AccessPanel>,
@@ -2979,6 +2980,7 @@ impl App {
             remote_turn_uncertain: false,
             interaction_input: String::new(),
             interaction_cursor: 0,
+            interaction_vertical_column: None,
             interaction_choice: 0,
             remote_access: None,
             access_panel: None,
@@ -4581,6 +4583,7 @@ impl App {
     fn reset_interaction_input(&mut self) {
         self.interaction_input.clear();
         self.interaction_cursor = 0;
+        self.interaction_vertical_column = None;
         self.interaction_choice = 0;
     }
 
@@ -5299,6 +5302,46 @@ impl App {
         self.interaction_cursor = self.interaction_input[..byte + ch.len_utf8()]
             .graphemes(true)
             .count();
+        self.interaction_vertical_column = None;
+    }
+
+    fn move_interaction_cursor_to_visual_row(&mut self, layout: &PromptLayout, direction: i8) {
+        let target_row = if direction < 0 {
+            layout.cursor_row.saturating_sub(1)
+        } else {
+            layout.cursor_row + 1
+        };
+        let target_column = self
+            .interaction_vertical_column
+            .unwrap_or(layout.cursor_column);
+        let target_cursor = layout
+            .cursor_positions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (row, column))| (*row == target_row).then_some((index, *column)))
+            .min_by_key(|(_, column)| column.abs_diff(target_column))
+            .map(|(index, _)| index);
+        if let Some(index) = target_cursor {
+            self.interaction_cursor = index;
+            self.interaction_vertical_column = Some(target_column);
+        }
+    }
+
+    fn move_interaction_cursor_to_line_boundary(&mut self, to_start: bool) {
+        let graphemes = self.interaction_input.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.interaction_cursor.min(graphemes.len());
+        self.interaction_cursor = if to_start {
+            graphemes[..cursor]
+                .iter()
+                .rposition(|grapheme| *grapheme == "\n")
+                .map_or(0, |index| index + 1)
+        } else {
+            graphemes[cursor..]
+                .iter()
+                .position(|grapheme| *grapheme == "\n")
+                .map_or(graphemes.len(), |offset| cursor + offset)
+        };
+        self.interaction_vertical_column = None;
     }
 
     fn insert_prompt_paste(&mut self, raw_text: &str) {
@@ -5359,6 +5402,7 @@ impl App {
             .map_or(self.interaction_input.len(), |(byte, _)| *byte);
         self.interaction_input.replace_range(start..end, "");
         self.interaction_cursor = self.interaction_input[..start].graphemes(true).count();
+        self.interaction_vertical_column = None;
     }
 
     fn delete_interaction_at_cursor(&mut self) {
@@ -5375,6 +5419,7 @@ impl App {
             .unwrap_or(self.interaction_input.len());
         if let Some(start) = start {
             self.interaction_input.replace_range(start..end, "");
+            self.interaction_vertical_column = None;
         }
     }
 }
@@ -6505,8 +6550,7 @@ async fn main() -> Result<()> {
                             false,
                         );
                     } else {
-                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                        for ch in normalize_bracketed_paste(&text).chars() {
                             tabs[active_tab].app.insert_interaction_char(ch);
                         }
                     }
@@ -11373,6 +11417,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             match kind {
                 Some(InteractionKind::Question { choices, .. }) => match key.code {
                     KeyCode::Esc => Action::Cancel,
+                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        app.insert_interaction_char('\n');
+                        Action::None
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.insert_interaction_char('\n');
+                        Action::None
+                    }
                     KeyCode::Enter => {
                         let answer = if app.interaction_input.trim().is_empty() {
                             choices
@@ -11389,18 +11441,31 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             Action::Respond(InteractionResponse::Answer(answer))
                         }
                     }
-                    KeyCode::Up if !choices.is_empty() => {
+                    KeyCode::Up if app.interaction_input.is_empty() && !choices.is_empty() => {
                         app.interaction_choice = app.interaction_choice.saturating_sub(1);
                         Action::None
                     }
-                    KeyCode::Down if !choices.is_empty() => {
+                    KeyCode::Down if app.interaction_input.is_empty() && !choices.is_empty() => {
                         app.interaction_choice =
                             (app.interaction_choice + 1).min(choices.len() - 1);
+                        Action::None
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let layout = layout_prompt_input(
+                            &app.interaction_input,
+                            app.interaction_cursor,
+                            input_width,
+                        );
+                        app.move_interaction_cursor_to_visual_row(
+                            &layout,
+                            if key.code == KeyCode::Up { -1 } else { 1 },
+                        );
                         Action::None
                     }
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         app.interaction_input.clear();
                         app.interaction_cursor = 0;
+                        app.interaction_vertical_column = None;
                         Action::None
                     }
                     KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -11417,19 +11482,21 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     }
                     KeyCode::Left => {
                         app.interaction_cursor = app.interaction_cursor.saturating_sub(1);
+                        app.interaction_vertical_column = None;
                         Action::None
                     }
                     KeyCode::Right => {
                         app.interaction_cursor = (app.interaction_cursor + 1)
                             .min(app.interaction_input.graphemes(true).count());
+                        app.interaction_vertical_column = None;
                         Action::None
                     }
                     KeyCode::Home => {
-                        app.interaction_cursor = 0;
+                        app.move_interaction_cursor_to_line_boundary(true);
                         Action::None
                     }
                     KeyCode::End => {
-                        app.interaction_cursor = app.interaction_input.graphemes(true).count();
+                        app.move_interaction_cursor_to_line_boundary(false);
                         Action::None
                     }
                     KeyCode::PageUp => {
@@ -11930,11 +11997,20 @@ fn draw(
     let input_width = safe_width.saturating_sub(input_label_width).max(1);
     let prompt_layout =
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, input_width));
+    let interaction_layout = (app.state == RunState::AwaitingInteraction
+        && app.access_panel.is_none()
+        && app.theme_picker.is_none()
+        && !app.is_view_only()
+        && app
+            .current_interaction()
+            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. })))
+    .then(|| layout_prompt_input(&app.interaction_input, app.interaction_cursor, input_width));
     let max_input_rows = (usize::from(safe_height) / 3)
         .max(1)
         .min(usize::from(safe_height).saturating_sub(5).max(1));
     let input_rows = prompt_layout
         .as_ref()
+        .or(interaction_layout.as_ref())
         .map_or(1, |layout| layout.lines.len().min(max_input_rows));
     let autocomplete_rows = if editing_prompt {
         app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
@@ -12073,7 +12149,9 @@ fn draw(
                         sanitize_terminal_text(choice)
                     ));
                 }
-                display_text.push_str("Type a custom answer or use ↑/↓ and Enter.\n");
+                display_text.push_str(
+                    "Type a custom answer · Shift+Enter for a new line · Enter to answer.\n",
+                );
             }
             InteractionKind::Permission { tool_name, input } => {
                 let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
@@ -12392,26 +12470,61 @@ fn draw(
             RunState::AwaitingInteraction => {
                 match app.current_interaction().map(UiInteractionRequest::kind) {
                     Some(InteractionKind::Question { .. }) => {
-                        let label = "? ";
-                        let input_width = safe_width.saturating_sub(display_width(label)).max(1);
-                        let input = sanitize_single_line(&app.interaction_input);
-                        let (visible, cursor_col) =
-                            visible_input(&input, app.interaction_cursor, input_width);
-                        let (visible, _) =
-                            render_prompt_line_with_fake_cursor(&visible, cursor_col);
-                        queue!(
-                            stdout,
-                            MoveTo(0, input_row),
-                            Print(label),
-                            Print(visible),
-                            MoveTo(
-                                display_width(label)
-                                    .saturating_add(cursor_col)
-                                    .min(safe_width.saturating_sub(1))
-                                    as u16,
-                                input_row
-                            )
-                        )?;
+                        if let Some(layout) = &interaction_layout {
+                            let scroll = layout
+                                .cursor_row
+                                .saturating_sub(input_rows.saturating_sub(1));
+                            for visible_row in 0..input_rows {
+                                let line_index = scroll + visible_row;
+                                let Some(line) = layout.lines.get(line_index) else {
+                                    break;
+                                };
+                                let label = if line_index == 0 {
+                                    "? "
+                                } else if visible_row == 0 && scroll > 0 {
+                                    "↑ "
+                                } else {
+                                    "  "
+                                };
+                                let line = sanitize_single_line(line);
+                                let line_width = display_width(&line);
+                                let (line, cursor_width) = if line_index == layout.cursor_row {
+                                    render_prompt_line_with_fake_cursor(&line, layout.cursor_column)
+                                } else {
+                                    (line, 0)
+                                };
+                                let padding = safe_width.saturating_sub(
+                                    display_width(label) + line_width + cursor_width,
+                                );
+                                queue!(
+                                    stdout,
+                                    MoveTo(
+                                        0,
+                                        input_start_row
+                                            .saturating_add(visible_row)
+                                            .min(usize::from(u16::MAX))
+                                            as u16
+                                    ),
+                                    Print(label),
+                                    Print(line),
+                                    Print(" ".repeat(padding))
+                                )?;
+                            }
+                            let cursor_row = layout.cursor_row.saturating_sub(scroll);
+                            queue!(
+                                stdout,
+                                MoveTo(
+                                    display_width("? ")
+                                        .saturating_add(layout.cursor_column)
+                                        .min(safe_width.saturating_sub(1))
+                                        as u16,
+                                    input_start_row
+                                        .saturating_add(cursor_row)
+                                        .min(usize::from(u16::MAX))
+                                        as u16
+                                )
+                            )?;
+                        }
                     }
                     Some(InteractionKind::Permission { .. }) => {
                         queue!(
@@ -13686,31 +13799,6 @@ fn render_prompt_line_with_fake_cursor(line: &str, cursor_column: usize) -> (Str
         cursor_width = 1;
     }
     (rendered, cursor_width)
-}
-
-fn visible_input(input: &str, cursor: usize, width: usize) -> (String, usize) {
-    let graphemes = input.graphemes(true).collect::<Vec<_>>();
-    let cursor = cursor.min(graphemes.len());
-    let mut start = 0usize;
-    let mut cursor_width = graphemes[..cursor]
-        .iter()
-        .map(|grapheme| grapheme.width())
-        .sum::<usize>();
-    while cursor_width >= width && start < cursor {
-        cursor_width = cursor_width.saturating_sub(graphemes[start].width());
-        start += 1;
-    }
-    let mut visible = String::new();
-    let mut visible_width = 0usize;
-    for grapheme in graphemes.into_iter().skip(start) {
-        let grapheme_width = grapheme.width();
-        if visible_width + grapheme_width > width {
-            break;
-        }
-        visible.push_str(grapheme);
-        visible_width += grapheme_width;
-    }
-    (visible, cursor_width)
 }
 
 fn display_width(text: &str) -> usize {
