@@ -71,7 +71,8 @@ use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
     RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
-    SessionListItem, SessionStatsTokens, StreamingBehavior, serialized_json_size,
+    SessionListItem, SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior,
+    serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -168,9 +169,35 @@ struct EventJournalSnapshot {
     gap: bool,
 }
 
-struct WorkerRequest {
+enum WorkerRequest {
+    Rpc(WorkerRpcRequest),
+    Snapshot(oneshot::Sender<Result<SessionSnapshotResponse>>),
+}
+
+struct WorkerRpcRequest {
     record: RpcInputRecord,
     response: oneshot::Sender<WorkerReply>,
+}
+
+impl WorkerRequest {
+    /// Handle a snapshot in the worker's command order, or return the RPC
+    /// for the current operation to dispatch.
+    fn handle_snapshot(
+        self,
+        reader: Option<&SessionReadHandle>,
+        queue: &AgentQueueHandle,
+        events: &SessionEventHub,
+    ) -> Option<WorkerRpcRequest> {
+        match self {
+            Self::Rpc(request) => Some(request),
+            Self::Snapshot(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(capture_session_snapshot(reader, queue, events));
+                }
+                None
+            }
+        }
+    }
 }
 
 type WorkerReply = Result<Option<RpcOutputRecord>, String>;
@@ -180,7 +207,7 @@ fn enqueue_worker_request(
     record: RpcInputRecord,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
-    permit.send(WorkerRequest { record, response });
+    permit.send(WorkerRequest::Rpc(WorkerRpcRequest { record, response }));
     reply
 }
 
@@ -821,6 +848,10 @@ impl SessionEventHub {
         Ok(())
     }
 
+    fn cursor(&self) -> u64 {
+        mutex_lock(&self.journal).cursor
+    }
+
     fn snapshot(&self, after: Option<u64>) -> EventJournalSnapshot {
         let journal = mutex_lock(&self.journal);
         // The sender serializes journal append and broadcast while holding the
@@ -1299,8 +1330,7 @@ impl std::error::Error for SessionAccessError {
     }
 }
 
-/// Reject a session WebSocket with a body a client can display and a status
-/// that distinguishes a missing session from a restore that may succeed later.
+/// Distinguish a missing session from one whose worker could not be restored.
 fn session_access_error_response(error: SessionAccessError) -> Response {
     let (status, code, retryable) = match &error {
         SessionAccessError::NotFound(_) => (StatusCode::NOT_FOUND, "session_not_found", false),
@@ -1310,10 +1340,10 @@ fn session_access_error_response(error: SessionAccessError) -> Response {
             true,
         ),
     };
-    session_handshake_error_response(status, code, &error.to_string(), retryable)
+    session_http_error_response(status, code, &error.to_string(), retryable)
 }
 
-fn session_handshake_error_response(
+fn session_http_error_response(
     status: StatusCode,
     code: &'static str,
     message: &str,
@@ -1567,6 +1597,18 @@ impl SessionHandle {
             .await
             .map_err(anyhow::Error::msg)
     }
+
+    /// Capture state, history, and the event cursor at one point in the worker.
+    pub async fn snapshot(&self) -> Result<SessionSnapshotResponse> {
+        let (reply, snapshot) = oneshot::channel();
+        self.commands
+            .send(WorkerRequest::Snapshot(reply))
+            .await
+            .context("session worker is no longer available")?;
+        snapshot
+            .await
+            .context("session worker dropped the snapshot request")?
+    }
 }
 
 #[derive(Clone)]
@@ -1707,6 +1749,10 @@ async fn serve_inner(
         )
         .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/v2/sessions/{session_id}/snapshot",
+            get(get_session_snapshot),
+        )
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
         .route(
             "/v2/sessions/{session_id}/grants",
@@ -2298,6 +2344,84 @@ fn parse_session_id(raw_session_id: &str) -> Result<SessionId, StatusCode> {
     SessionId::from_str(raw_session_id).map_err(|_| StatusCode::NOT_FOUND)
 }
 
+enum SessionHttpError {
+    InvalidSessionId,
+    Status(StatusCode),
+    Access(SessionAccessError),
+}
+
+impl From<StatusCode> for SessionHttpError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for SessionHttpError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::InvalidSessionId => session_http_error_response(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "Invalid session ID",
+                false,
+            ),
+            Self::Status(status) => status.into_response(),
+            Self::Access(error) => session_access_error_response(error),
+        }
+    }
+}
+
+async fn get_session_snapshot(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate(&headers, &state)?;
+    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let snapshot = session.snapshot().await;
+    // A grant can expire or be revoked while the worker is producing data.
+    recheck_session_grant(&principal, session.session_id(), &state.grants)?;
+    let snapshot =
+        snapshot.map_err(|error| SessionHttpError::Access(SessionAccessError::Failed(error)))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response())
+}
+
+async fn attach_http_session(
+    state: &ServerState,
+    principal: &AuthenticatedPrincipal,
+    raw_session_id: &str,
+) -> Result<SessionHandle, SessionHttpError> {
+    let session_id =
+        parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    if let AuthenticatedPrincipal::Grant { grant, .. } = principal
+        && grant.session_id != session_id
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let session = state
+        .sessions
+        .attach_session(session_id)
+        .await
+        .map_err(SessionHttpError::Access)?;
+    recheck_session_grant(principal, session_id, &state.grants)?;
+    Ok(session)
+}
+
+fn recheck_session_grant(
+    principal: &AuthenticatedPrincipal,
+    session_id: SessionId,
+    grants: &SessionGrantStore,
+) -> Result<(), StatusCode> {
+    if matches!(principal, AuthenticatedPrincipal::Grant { .. })
+        && active_grant_for_connection(principal, session_id, grants)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_none()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
 fn ensure_session_exists(
     sessions: &SessionManager,
     session_id: SessionId,
@@ -2318,11 +2442,11 @@ async fn session_websocket(
     Query(resume): Query<SessionWebSocketQuery>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
     let revocations = state.grant_revocations.subscribe();
     if headers.contains_key(header::ORIGIN) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
     let requested_protocols = headers
         .get("sec-websocket-protocol")
@@ -2333,36 +2457,10 @@ async fn session_websocket(
         .map(str::trim)
         .any(|protocol| protocol == WEBSOCKET_SUBPROTOCOL)
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let session_id = match parse_session_id(&raw_session_id) {
-        Ok(session_id) => session_id,
-        Err(status) => {
-            return Ok(session_handshake_error_response(
-                status,
-                "session_not_found",
-                "Invalid session ID",
-                false,
-            ));
-        }
-    };
-    if let AuthenticatedPrincipal::Grant { grant, .. } = &principal
-        && grant.session_id != session_id
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let session = match state.sessions.attach_session(session_id).await {
-        Ok(session) => session,
-        Err(error) => return Ok(session_access_error_response(error)),
-    };
-    if matches!(&principal, AuthenticatedPrincipal::Grant { .. })
-        && active_grant_for_connection(&principal, session_id, &state.grants)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .is_none()
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
     let sessions = state.sessions.clone();
     let grants = Arc::clone(&state.grants);
     Ok(websocket
@@ -3520,6 +3618,13 @@ async fn wait_for_worker_shutdown(shutdown: &mut watch::Receiver<bool>) {
 }
 
 fn reject_worker_request(request: WorkerRequest, reason: &str) {
+    let request = match request {
+        WorkerRequest::Rpc(request) => request,
+        WorkerRequest::Snapshot(reply) => {
+            let _ = reply.send(Err(anyhow::Error::msg(reason.to_owned())));
+            return;
+        }
+    };
     match request.record {
         RpcInputRecord::InteractionResponse(_) => {
             let _ = request.response.send(Ok(None));
@@ -3571,6 +3676,10 @@ async fn run_worker(
                 };
                 request
             }
+        };
+        let Some(request) = request.handle_snapshot(session_reader.as_ref(), &queue, &events)
+        else {
+            continue;
         };
         match request.record {
             RpcInputRecord::InteractionResponse(message) => {
@@ -3777,6 +3886,9 @@ async fn run_bash(params: RunBashParams<'_>) {
                         bash_control.abort_bash();
                         continue;
                     };
+                    let Some(request) = request.handle_snapshot(session_reader, queue, events) else {
+                        continue;
+                    };
                     match request.record {
                         RpcInputRecord::InteractionResponse(_) => {
                             let _ = request.response.send(Ok(None));
@@ -3905,6 +4017,9 @@ async fn run_compact(params: RunCompactParams<'_>) {
                 let Some(request) = request else {
                     commands_open = false;
                     queue.abort();
+                    continue;
+                };
+                let Some(request) = request.handle_snapshot(session_reader, queue, events) else {
                     continue;
                 };
                 match request.record {
@@ -4488,7 +4603,10 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                         queue.abort();
                         continue;
                     };
-                    let WorkerRequest { record, response } = request;
+                    let Some(WorkerRpcRequest { record, response }) =
+                        request.handle_snapshot(session_reader, queue, events) else {
+                            continue;
+                        };
                     match record {
                         RpcInputRecord::InteractionResponse(message) => {
                             resolve_interaction(message, &pending, events);
@@ -4812,6 +4930,53 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
     }
 }
 
+fn capture_session_snapshot(
+    reader: Option<&SessionReadHandle>,
+    queue: &AgentQueueHandle,
+    events: &SessionEventHub,
+) -> Result<SessionSnapshotResponse> {
+    // Persistent writes and cursor-bearing events originate in this worker.
+    // Its other futures cannot advance while this synchronous read runs.
+    // Pending interactions are cursorless and sent separately on attach.
+    let snapshot = reader
+        .context("session snapshot requires a persistent session")?
+        .load_flat()?;
+    let state = session_state_from_snapshot(&snapshot, Some(&queue.snapshot()));
+    Ok(SessionSnapshotResponse {
+        protocol_version: PROTOCOL_VERSION,
+        cursor: events.cursor(),
+        state,
+        entries: GetEntriesResult {
+            entries: snapshot.entries,
+            leaf_id: snapshot.active_leaf,
+        },
+    })
+}
+
+fn session_state_from_snapshot(
+    snapshot: &SessionReadSnapshot,
+    queue: Option<&AgentQueueSnapshot>,
+) -> RpcSessionState {
+    RpcSessionState {
+        session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
+        session_name: snapshot.session_name.clone(),
+        model: snapshot.model.clone().map(public_model_info),
+        message_count: snapshot.message_count,
+        is_busy: queue.map(|queue| {
+            queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
+        }),
+        pending_message_count: queue
+            .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
+        steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
+        follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
+        thinking_level: rpc_thinking_level(snapshot.thinking_selection),
+        auto_compaction_enabled: snapshot.auto_compaction_enabled,
+        auto_retry_enabled: snapshot.auto_retry_enabled,
+        goal: snapshot.goal.clone(),
+        todos: snapshot.todos.clone(),
+    }
+}
+
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
@@ -4825,24 +4990,9 @@ fn session_read_response(
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
-                Ok(serde_json::to_value(RpcSessionState {
-                    session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
-                    session_name: snapshot.session_name.clone(),
-                    model: snapshot.model,
-                    message_count: snapshot.message_count,
-                    is_busy: queue.map(|queue| {
-                        queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
-                    }),
-                    pending_message_count: queue
-                        .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
-                    steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
-                    follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
-                    thinking_level: rpc_thinking_level(snapshot.thinking_selection),
-                    auto_compaction_enabled: snapshot.auto_compaction_enabled,
-                    auto_retry_enabled: snapshot.auto_retry_enabled,
-                    goal: snapshot.goal,
-                    todos: snapshot.todos,
-                })?)
+                Ok(serde_json::to_value(session_state_from_snapshot(
+                    &snapshot, queue,
+                ))?)
             }),
         ),
         RpcCommand::GetMessages { id } => (
