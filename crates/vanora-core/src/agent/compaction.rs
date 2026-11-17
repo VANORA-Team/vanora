@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 use crate::{
-    CancellationToken, CompactionActivityGuard, ProviderRequestOptions,
+    CancellationToken, CompactionActivityGuard, CompactionReason, ProviderRequestOptions,
     model::{
         COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Message,
         PiAssistantContent, codex_server_compaction_checkpoint,
@@ -58,12 +58,27 @@ pub(super) enum CompactionOutcome {
     Cancelled,
 }
 
+#[derive(Clone)]
 pub(super) struct CompactionDetails {
+    pub first_kept_message_index: Option<usize>,
     pub summary: Option<String>,
     pub tokens_before: u64,
     pub estimated_tokens_after: u64,
     pub retained_messages: usize,
     pub usage: Option<crate::ProviderUsage>,
+}
+
+pub(super) enum CompactionLifecycleEvent {
+    Start {
+        reason: CompactionReason,
+    },
+    End {
+        reason: CompactionReason,
+        details: Option<Box<CompactionDetails>>,
+        aborted: bool,
+        will_retry: bool,
+        error_message: Option<String>,
+    },
 }
 
 /// Compact an over-budget context before the next assistant request.
@@ -86,6 +101,7 @@ pub(super) async fn compact_if_needed(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
+    events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
 ) -> Result<CompactionOutcome> {
     if !enabled {
         return Ok(CompactionOutcome::Unchanged);
@@ -103,6 +119,9 @@ pub(super) async fn compact_if_needed(
         None,
         false,
         persist,
+        CompactionReason::Threshold,
+        false,
+        events,
     )
     .await
 }
@@ -121,6 +140,8 @@ pub(super) async fn compact_after_overflow(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
+    will_retry: bool,
+    events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
 ) -> Result<CompactionOutcome> {
     compact_context(
         provider,
@@ -135,6 +156,9 @@ pub(super) async fn compact_after_overflow(
         None,
         true,
         persist,
+        CompactionReason::Overflow,
+        will_retry,
+        events,
     )
     .await
 }
@@ -175,6 +199,9 @@ pub(super) async fn compact_manually(
         custom_instructions,
         true,
         persist,
+        CompactionReason::Manual,
+        false,
+        &mut |_| Ok(()),
     )
     .await?
     {
@@ -198,6 +225,9 @@ async fn compact_context(
     custom_instructions: Option<&str>,
     force: bool,
     persist: &mut impl FnMut(&Message) -> Result<()>,
+    reason: CompactionReason,
+    will_retry: bool,
+    events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
 ) -> Result<CompactionOutcome> {
     let custom_instructions =
         custom_instructions.filter(|instructions| !instructions.trim().is_empty());
@@ -240,11 +270,13 @@ async fn compact_context(
         return Ok(CompactionOutcome::Unchanged);
     }
 
-    if cancellation.is_cancelled() {
-        return Ok(CompactionOutcome::Cancelled);
-    }
+    let compaction_guard = CompactionActivityGuard::enter(compaction_active);
+    events(CompactionLifecycleEvent::Start { reason })?;
 
-    let _compaction_guard = CompactionActivityGuard::enter(compaction_active);
+    let outcome: Result<CompactionOutcome> = async {
+        if cancellation.is_cancelled() {
+            return Ok(CompactionOutcome::Cancelled);
+        }
 
     // Codex's Responses V2 compaction preserves its context as an opaque
     // server-issued replay item. Keep the same local threshold and recent-tail
@@ -314,6 +346,7 @@ async fn compact_context(
         let estimated_tokens_after =
             estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
         return Ok(CompactionOutcome::Compacted(CompactionDetails {
+            first_kept_message_index: retained_source_start,
             summary: None,
             tokens_before,
             estimated_tokens_after,
@@ -325,7 +358,16 @@ async fn compact_context(
     // If the Codex server call failed, fall back to a Pi-style local summary
     // over the original transcript (or the latest local checkpoint), omitting
     // opaque remote records that another provider cannot interpret.
-    let local_context = project_context_excluding(messages, ("", "", ""), excluded_messages);
+    let local_projected_context = project_context_with_source_indices(messages, ("", "", ""))
+        .into_iter()
+        .filter(|(_, source_index)| {
+            source_index.is_none_or(|index| !excluded_messages.contains(&index))
+        })
+        .collect::<Vec<_>>();
+    let local_context = local_projected_context
+        .iter()
+        .map(|(message, _)| message.clone())
+        .collect::<Vec<_>>();
     let previous_summary =
         latest_checkpoint(messages, ("", "", "")).and_then(|(_, checkpoint)| match checkpoint {
             Checkpoint::Local(checkpoint) => Some(checkpoint.summary),
@@ -345,6 +387,9 @@ async fn compact_context(
         .map(|turn_start| &local_context[turn_start..cut.first_kept])
         .unwrap_or(&local_context[0..0]);
     let retained_messages = retained_message_count_from(&local_context, cut.first_kept);
+    let first_kept_message_index = local_projected_context
+        .get(cut.first_kept)
+        .and_then(|(_, source_index)| *source_index);
     if history_to_summarize.is_empty() && turn_prefix.is_empty() {
         return Ok(CompactionOutcome::Unchanged);
     }
@@ -436,12 +481,59 @@ async fn compact_context(
     let estimated_tokens_after =
         estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
     Ok(CompactionOutcome::Compacted(CompactionDetails {
+        first_kept_message_index,
         summary: Some(summary),
         tokens_before,
         estimated_tokens_after,
         retained_messages,
         usage,
     }))
+    }
+    .await;
+
+    drop(compaction_guard);
+    let end = match &outcome {
+        Ok(CompactionOutcome::Compacted(details)) => CompactionLifecycleEvent::End {
+            reason,
+            details: Some(Box::new(details.clone())),
+            aborted: false,
+            will_retry,
+            error_message: None,
+        },
+        Ok(CompactionOutcome::Cancelled) => CompactionLifecycleEvent::End {
+            reason,
+            details: None,
+            aborted: true,
+            will_retry: false,
+            error_message: None,
+        },
+        Ok(CompactionOutcome::Unchanged) => CompactionLifecycleEvent::End {
+            reason,
+            details: None,
+            aborted: false,
+            will_retry: false,
+            error_message: None,
+        },
+        Err(error) => {
+            let aborted = cancellation.is_cancelled();
+            let error_message = (!aborted).then(|| match reason {
+                CompactionReason::Manual => format!("Compaction failed: {error:#}"),
+                CompactionReason::Threshold => format!("Auto-compaction failed: {error:#}"),
+                CompactionReason::Overflow => {
+                    format!("Context overflow recovery failed: {error:#}")
+                }
+            });
+            CompactionLifecycleEvent::End {
+                reason,
+                details: None,
+                aborted,
+                will_retry: false,
+                error_message,
+            }
+        }
+    };
+    events(end)?;
+    outcome
 }
 
 /// Project the append-only transcript while omitting failed provider attempts

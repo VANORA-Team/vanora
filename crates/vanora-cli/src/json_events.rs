@@ -222,6 +222,46 @@ impl PiJsonEventMapper {
                 }
                 records.push(record);
             }
+            AgentEvent::CompactionStart { reason } => {
+                records.push(json!({
+                    "type": "compaction_start",
+                    "reason": reason,
+                }));
+            }
+            AgentEvent::CompactionEnd {
+                reason,
+                result,
+                aborted,
+                will_retry,
+                error_message,
+            } => {
+                let mut record = json!({
+                    "type": "compaction_end",
+                    "reason": reason,
+                    "aborted": aborted,
+                    "willRetry": will_retry,
+                });
+                if let Some(result) = result {
+                    let mut pi_result = json!({
+                        "tokensBefore": result.tokens_before,
+                        "estimatedTokensAfter": result.estimated_tokens_after,
+                    });
+                    if let Some(summary) = result.summary {
+                        pi_result["summary"] = json!(summary);
+                    }
+                    if let Some(entry_id) = result.first_kept_entry_id {
+                        pi_result["firstKeptEntryId"] = json!(entry_id);
+                    }
+                    if let Some(usage) = result.usage {
+                        pi_result["usage"] = pi_usage(&usage);
+                    }
+                    record["result"] = pi_result;
+                }
+                if let Some(error_message) = error_message {
+                    record["errorMessage"] = json!(error_message);
+                }
+                records.push(record);
+            }
             AgentEvent::TurnEnd {
                 message,
                 tool_results,
@@ -430,6 +470,29 @@ fn empty_usage() -> Value {
     })
 }
 
+fn pi_usage(usage: &vanora_core::ProviderUsage) -> Value {
+    let cost = usage.cost.as_ref().map_or_else(
+        || json!({"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}),
+        |cost| {
+            json!({
+                "input": cost.input,
+                "output": cost.output,
+                "cacheRead": cost.cache_read,
+                "cacheWrite": cost.cache_write,
+                "total": cost.total,
+            })
+        },
+    );
+    json!({
+        "input": usage.input_tokens,
+        "output": usage.output_tokens,
+        "cacheRead": usage.cache_read_tokens,
+        "cacheWrite": usage.cache_write_tokens,
+        "totalTokens": usage.total_tokens,
+        "cost": cost,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +535,68 @@ mod tests {
                 })
                 .unwrap(),
             vec![json!({"type": "session_info_changed", "name": "work"})],
+        );
+    }
+
+    #[test]
+    fn compaction_events_match_pi_json_shapes() {
+        let mut mapper = PiJsonEventMapper::default();
+
+        assert_eq!(
+            mapper
+                .map(AgentEvent::CompactionStart {
+                    reason: vanora_core::CompactionReason::Threshold,
+                })
+                .unwrap(),
+            vec![json!({"type": "compaction_start", "reason": "threshold"})],
+        );
+        assert_eq!(
+            mapper
+                .map(AgentEvent::CompactionEnd {
+                    reason: vanora_core::CompactionReason::Overflow,
+                    result: Some(vanora_core::ManualCompactionResult {
+                        summary: Some("summary".to_owned()),
+                        tokens_before: 150_000,
+                        estimated_tokens_after: 32_000,
+                        first_kept_entry_id: Some("entry-1".to_owned()),
+                        retained_messages: 3,
+                        usage: None,
+                    }),
+                    aborted: false,
+                    will_retry: true,
+                    error_message: None,
+                })
+                .unwrap(),
+            vec![json!({
+                "type": "compaction_end",
+                "reason": "overflow",
+                "result": {
+                    "summary": "summary",
+                    "firstKeptEntryId": "entry-1",
+                    "tokensBefore": 150_000,
+                    "estimatedTokensAfter": 32_000,
+                },
+                "aborted": false,
+                "willRetry": true,
+            })],
+        );
+        assert_eq!(
+            mapper
+                .map(AgentEvent::CompactionEnd {
+                    reason: vanora_core::CompactionReason::Manual,
+                    result: None,
+                    aborted: false,
+                    will_retry: false,
+                    error_message: Some("Compaction failed: provider error".to_owned()),
+                })
+                .unwrap(),
+            vec![json!({
+                "type": "compaction_end",
+                "reason": "manual",
+                "aborted": false,
+                "willRetry": false,
+                "errorMessage": "Compaction failed: provider error",
+            })],
         );
     }
 }

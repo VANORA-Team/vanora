@@ -470,6 +470,8 @@ pub struct CompactResult {
     pub summary: Option<String>,
     pub tokens_before: u64,
     pub estimated_tokens_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_kept_entry_id: Option<String>,
     pub retained_messages: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,

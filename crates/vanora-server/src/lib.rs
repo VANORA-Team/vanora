@@ -3763,7 +3763,8 @@ async fn run_compact(params: RunCompactParams<'_>) {
         model_snapshot,
     } = params;
     let _operation_guard = operation_gate.lock().await;
-    let compact_future = agent.compact(custom_instructions.as_deref());
+    let mut sink = |event| emit(events, event);
+    let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
     tokio::pin!(compact_future);
     let mut abort_responses = AbortResponses::new();
     let mut commands_open = true;
@@ -3890,6 +3891,7 @@ fn compact_result_value(
         summary: result.summary,
         tokens_before: result.tokens_before,
         estimated_tokens_after: result.estimated_tokens_after,
+        first_kept_entry_id: result.first_kept_entry_id,
         retained_messages: result.retained_messages,
         usage,
     })

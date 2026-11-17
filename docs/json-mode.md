@@ -30,6 +30,8 @@ use Pi's event names and message shapes:
 - `message_start`, `message_update`, and `message_end` for actual user,
   assistant, and tool-result messages
 - `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`
+- `compaction_start` and `compaction_end` for threshold, overflow, and manual
+  context compaction
 - `turn_end` with the final assistant `message` and its `toolResults`
 
 An assistant `message_start` is emitted when its provider request begins. The
@@ -40,6 +42,13 @@ Pi-shaped message. User image blocks and tool-result messages use Pi's
 Tool execution events pair with their tool-result message. `durationMs` and the
 tool-result `durationMs` are omitted when validation, permission checks, or
 unknown-tool checks stop dispatch before the tool runs.
+
+Compaction events follow Pi's JSON event shape. The end event carries a result
+on success, `aborted: true` when cancelled, or `errorMessage` when it fails;
+successful overflow recovery sets `willRetry: true`. A result includes the
+summary when locally generated, the first retained session entry ID when one
+exists, token estimates, and provider usage when available. Manual compaction
+events are emitted by RPC `compact` commands.
 
 Streaming `message_update` records contain `usage` and
 `assistantMessageEvent`, without a cumulative assistant snapshot. OpenAI

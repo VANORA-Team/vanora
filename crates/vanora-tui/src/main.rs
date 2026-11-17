@@ -10653,6 +10653,7 @@ fn compact_result_from_core(result: vanora_core::ManualCompactionResult) -> Comp
         summary: result.summary,
         tokens_before: result.tokens_before,
         estimated_tokens_after: result.estimated_tokens_after,
+        first_kept_entry_id: result.first_kept_entry_id,
         retained_messages: result.retained_messages,
         usage,
     }

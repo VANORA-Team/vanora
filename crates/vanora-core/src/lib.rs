@@ -1596,6 +1596,18 @@ pub enum AgentEvent {
     SessionInfoChanged {
         name: Option<String>,
     },
+    CompactionStart {
+        reason: CompactionReason,
+    },
+    CompactionEnd {
+        reason: CompactionReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<ManualCompactionResult>,
+        aborted: bool,
+        will_retry: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+    },
     TurnEnd {
         turn: usize,
         tool_calls: usize,
@@ -1630,6 +1642,15 @@ pub enum AgentEvent {
     AgentSettled {
         aborted: bool,
     },
+}
+
+/// Why the agent is compacting its current conversation context.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
 }
 
 /// A cloneable signal that asks an in-flight agent prompt to stop.
@@ -1828,6 +1849,9 @@ pub struct ManualCompactionResult {
     pub tokens_before: u64,
     /// Estimated projected context size after the checkpoint is stored.
     pub estimated_tokens_after: u64,
+    /// First retained session entry, when the compaction keeps a message tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_kept_entry_id: Option<String>,
     /// Number of prior conversation messages retained outside the summary.
     pub retained_messages: usize,
     /// Usage reported by the summary or provider-native compaction call.
@@ -1881,6 +1905,32 @@ fn append_session_entry(
     snapshot.active_leaf = Some(entry.id);
     snapshot.entries.push(entry.clone());
     Ok(entry)
+}
+
+fn active_message_entry_ids(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+) -> Result<Vec<EntryId>> {
+    let entry_ids = if let Some(persistence) = persistence {
+        let snapshot = persistence.store.load(persistence.id)?;
+        snapshot
+            .active_branch()?
+            .into_iter()
+            .filter(|entry| entry.kind == "message")
+            .map(|entry| entry.id)
+            .collect()
+    } else {
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot
+            .active_branch()?
+            .into_iter()
+            .filter(|entry| entry.kind == "message")
+            .map(|entry| entry.id)
+            .collect()
+    };
+    Ok(entry_ids)
 }
 
 fn persist_rpc_bash_result<F>(
@@ -3740,25 +3790,7 @@ impl AgentSession {
             }
             let persistence = persistence.as_ref();
             let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
-            let initial_message_entry_ids = if let Some(persistence) = persistence {
-                persistence
-                    .store
-                    .load(persistence.id)?
-                    .active_branch()?
-                    .into_iter()
-                    .filter(|entry| entry.kind == "message")
-                    .map(|entry| entry.id)
-                    .collect::<Vec<_>>()
-            } else {
-                read_snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .active_branch()?
-                    .into_iter()
-                    .filter(|entry| entry.kind == "message")
-                    .map(|entry| entry.id)
-                    .collect::<Vec<_>>()
-            };
+            let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
             let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
             let mut persist = |message: &model::Message| -> Result<()> {
                 let entry = append_session_entry(
@@ -3862,6 +3894,7 @@ impl AgentSession {
                     &retry_control,
                     retry_excluded_messages,
                     &mut persist_retry_exclusion,
+                    &session_message_entry_ids,
                     &mut tracked_sink,
                 )
                 .await?;
@@ -4021,12 +4054,30 @@ impl AgentSession {
         &mut self,
         custom_instructions: Option<&str>,
     ) -> Result<ManualCompactionResult> {
+        self.compact_with_events(custom_instructions, &mut |_| Ok(()))
+            .await
+    }
+
+    /// Compact the current conversation and report its lifecycle through the sink.
+    pub async fn compact_with_events<F>(
+        &mut self,
+        custom_instructions: Option<&str>,
+        sink: &mut F,
+    ) -> Result<ManualCompactionResult>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
         let cancellation = CancellationToken::new();
         self.queue.start(cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
-        let _run_guard = QueueRunGuard(self.queue.clone());
+        let run_guard = QueueRunGuard(self.queue.clone());
 
-        tokio::select! {
+        sink(AgentEvent::CompactionStart {
+            reason: CompactionReason::Manual,
+        })?;
+
+        let result = async {
+            tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 let _ = self.mcp.take_diagnostics();
@@ -4035,33 +4086,59 @@ impl AgentSession {
             result = self
                 .mcp
                 .connect(self.permission_mode, self.interaction.as_ref()) => result?,
+            }
+            let _ = self.mcp.take_diagnostics();
+            let persistence = self.persistence.as_ref();
+            let read_snapshot = &self.read_snapshot;
+            let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
+            let mut persist = |message: &model::Message| -> Result<()> {
+                append_session_entry(
+                    persistence,
+                    read_snapshot,
+                    "message",
+                    serde_json::to_value(message)?,
+                )?;
+                Ok(())
+            };
+            agent::compact_manually(
+                &self.provider,
+                &mut self.messages,
+                &self.mcp,
+                &self.system_prompt,
+                &cancellation,
+                &self.request_options,
+                self.auto_retry_enabled,
+                compaction_active.as_ref(),
+                &self.retry_excluded_messages,
+                custom_instructions,
+                &message_entry_ids,
+                &mut persist,
+            )
+            .await
         }
-        let _ = self.mcp.take_diagnostics();
-        let persistence = self.persistence.as_ref();
-        let read_snapshot = &self.read_snapshot;
-        let mut persist = |message: &model::Message| -> Result<()> {
-            append_session_entry(
-                persistence,
-                read_snapshot,
-                "message",
-                serde_json::to_value(message)?,
-            )?;
-            Ok(())
-        };
-        agent::compact_manually(
-            &self.provider,
-            &mut self.messages,
-            &self.mcp,
-            &self.system_prompt,
-            &cancellation,
-            &self.request_options,
-            self.auto_retry_enabled,
-            compaction_active.as_ref(),
-            &self.retry_excluded_messages,
-            custom_instructions,
-            &mut persist,
-        )
-        .await
+        .await;
+
+        drop(run_guard);
+        match &result {
+            Ok(compaction) => sink(AgentEvent::CompactionEnd {
+                reason: CompactionReason::Manual,
+                result: Some(compaction.clone()),
+                aborted: false,
+                will_retry: false,
+                error_message: None,
+            })?,
+            Err(error) => {
+                let aborted = cancellation.is_cancelled();
+                sink(AgentEvent::CompactionEnd {
+                    reason: CompactionReason::Manual,
+                    result: None,
+                    aborted,
+                    will_retry: false,
+                    error_message: (!aborted).then(|| format!("Compaction failed: {error:#}")),
+                })?;
+            }
+        }
+        result
     }
 
     /// Number of normalized records retained in this in-memory conversation.

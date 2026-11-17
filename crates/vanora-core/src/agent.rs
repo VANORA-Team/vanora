@@ -460,6 +460,7 @@ async fn compact_and_retry_overflow<F>(
     persist: &mut impl FnMut(&Message) -> Result<()>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
     recovery_attempted: &mut bool,
+    message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
     sink: &mut F,
 ) -> Result<OverflowRecoveryOutcome>
 where
@@ -473,6 +474,12 @@ where
     sink(AgentEvent::Warning {
         message: "The provider response could not fit the context window; compacting the failed attempt out of context and retrying once.".to_owned(),
     })?;
+    let mut compaction_events = |event| {
+        sink(compaction_lifecycle_event_to_agent_event(
+            event,
+            message_entry_ids,
+        ))
+    };
     let outcome = compaction::compact_after_overflow(
         provider,
         messages,
@@ -484,8 +491,11 @@ where
         compaction_active,
         retry_excluded_messages,
         persist,
+        true,
+        &mut compaction_events,
     )
     .await?;
+    drop(compaction_events);
     match outcome {
         compaction::CompactionOutcome::Compacted(_) => {
             sink(AgentEvent::AgentStart)?;
@@ -504,6 +514,51 @@ where
     }
 }
 
+fn compaction_lifecycle_event_to_agent_event(
+    event: compaction::CompactionLifecycleEvent,
+    message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
+) -> AgentEvent {
+    match event {
+        compaction::CompactionLifecycleEvent::Start { reason } => {
+            AgentEvent::CompactionStart { reason }
+        }
+        compaction::CompactionLifecycleEvent::End {
+            reason,
+            details,
+            aborted,
+            will_retry,
+            error_message,
+        } => {
+            let result = details.map(|details| {
+                let first_kept_entry_id = details.first_kept_message_index.and_then(|index| {
+                    message_entry_ids.and_then(|entry_ids| {
+                        entry_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(index)
+                            .copied()
+                    })
+                });
+                crate::ManualCompactionResult {
+                    summary: details.summary,
+                    tokens_before: details.tokens_before,
+                    estimated_tokens_after: details.estimated_tokens_after,
+                    first_kept_entry_id: first_kept_entry_id.map(|id| id.to_string()),
+                    retained_messages: details.retained_messages,
+                    usage: details.usage,
+                }
+            });
+            AgentEvent::CompactionEnd {
+                reason,
+                result,
+                aborted,
+                will_retry,
+                error_message,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
@@ -516,6 +571,7 @@ pub(super) async fn compact_manually(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
+    message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
     let tool_specs = current_model_tool_specs(messages, mcp, None)?;
@@ -537,6 +593,10 @@ pub(super) async fn compact_manually(
         summary: details.summary,
         tokens_before: details.tokens_before,
         estimated_tokens_after: details.estimated_tokens_after,
+        first_kept_entry_id: details
+            .first_kept_message_index
+            .and_then(|index| message_entry_ids.get(index).copied())
+            .map(|id| id.to_string()),
         retained_messages: details.retained_messages,
         usage: details.usage,
     })
@@ -686,6 +746,7 @@ where
         &retry_control,
         &mut retry_excluded_messages,
         &mut persist_retry_exclusion,
+        None,
         sink,
     )
     .await
@@ -725,6 +786,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
+    message_entry_ids: &Mutex<Vec<crate::EntryId>>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -763,6 +825,7 @@ where
         retry_control,
         retry_excluded_messages,
         persist_retry_exclusion,
+        Some(message_entry_ids),
         sink,
     )
     .await
@@ -802,6 +865,7 @@ async fn run_prompt_inner<F>(
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
+    message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -869,6 +933,12 @@ where
             .map(|()| true);
         }
 
+        let mut compaction_events = |event| {
+            sink(compaction_lifecycle_event_to_agent_event(
+                event,
+                message_entry_ids,
+            ))
+        };
         let compaction = compaction::compact_if_needed(
             auto_compaction_enabled,
             provider,
@@ -881,8 +951,10 @@ where
             compaction_active,
             retry_excluded_messages,
             persist,
+            &mut compaction_events,
         )
         .await?;
+        drop(compaction_events);
         if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
             return finish_cancelled(
                 messages,
@@ -1175,6 +1247,7 @@ where
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
+                    message_entry_ids,
                     sink,
                 )
                 .await?;
@@ -1305,6 +1378,7 @@ where
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
+                    message_entry_ids,
                     sink,
                 )
                 .await?;
@@ -1331,6 +1405,12 @@ where
                 sink(AgentEvent::Warning {
                     message: "The response reported usage above the model context window; compacting the conversation before it continues.".to_owned(),
                 })?;
+                let mut compaction_events = |event| {
+                    sink(compaction_lifecycle_event_to_agent_event(
+                        event,
+                        message_entry_ids,
+                    ))
+                };
                 let outcome = compaction::compact_after_overflow(
                     provider,
                     messages,
@@ -1342,8 +1422,11 @@ where
                     compaction_active,
                     retry_excluded_messages,
                     persist,
+                    false,
+                    &mut compaction_events,
                 )
                 .await?;
+                drop(compaction_events);
                 match outcome {
                     compaction::CompactionOutcome::Compacted(_) => {
                         compacted_after_reported_overflow = true;
@@ -1362,7 +1445,13 @@ where
             // persists a checkpoint immediately when the final response
             // crosses the threshold and no queued prompt starts another run.
             if !compacted_after_reported_overflow {
-                match compaction::compact_if_needed(
+                let mut compaction_events = |event| {
+                    sink(compaction_lifecycle_event_to_agent_event(
+                        event,
+                        message_entry_ids,
+                    ))
+                };
+                let compaction = compaction::compact_if_needed(
                     auto_compaction_enabled,
                     provider,
                     messages,
@@ -1374,9 +1463,11 @@ where
                     compaction_active,
                     retry_excluded_messages,
                     persist,
+                    &mut compaction_events,
                 )
-                .await?
-                {
+                .await?;
+                drop(compaction_events);
+                match compaction {
                     compaction::CompactionOutcome::Unchanged
                     | compaction::CompactionOutcome::Compacted(_) => {}
                     compaction::CompactionOutcome::Cancelled => {
@@ -1798,6 +1889,7 @@ where
                 persist,
                 persist_retry_exclusion,
                 &mut overflow_recovery_attempted,
+                message_entry_ids,
                 sink,
             )
             .await?;
@@ -2514,4 +2606,44 @@ fn append_message(
     persist(&message)?;
     messages.push(message);
     Ok(())
+}
+
+#[cfg(test)]
+mod compaction_event_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_result_resolves_first_kept_message_to_session_entry() {
+        let entry_ids = Mutex::new(vec![crate::EntryId::new(), crate::EntryId::new()]);
+        let expected_entry_id = entry_ids.lock().unwrap()[1].to_string();
+        let event = compaction_lifecycle_event_to_agent_event(
+            compaction::CompactionLifecycleEvent::End {
+                reason: crate::CompactionReason::Threshold,
+                details: Some(Box::new(compaction::CompactionDetails {
+                    first_kept_message_index: Some(1),
+                    summary: Some("summary".to_owned()),
+                    tokens_before: 100,
+                    estimated_tokens_after: 25,
+                    retained_messages: 1,
+                    usage: None,
+                })),
+                aborted: false,
+                will_retry: false,
+                error_message: None,
+            },
+            Some(&entry_ids),
+        );
+
+        let AgentEvent::CompactionEnd {
+            result: Some(result),
+            ..
+        } = event
+        else {
+            panic!("expected a completed compaction event");
+        };
+        assert_eq!(
+            result.first_kept_entry_id.as_deref(),
+            Some(expected_entry_id.as_str())
+        );
+    }
 }

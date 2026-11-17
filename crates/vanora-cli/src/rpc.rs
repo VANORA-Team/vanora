@@ -786,7 +786,14 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         input_sender,
         input,
     } = params;
-    let compact_future = agent.compact(custom_instructions.as_deref());
+    let mut event_mapper = PiJsonEventMapper::default();
+    let mut sink = |event| {
+        for value in event_mapper.map(event)? {
+            write_record(output, &RpcOutputRecord::Event(value))?;
+        }
+        Ok(())
+    };
+    let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
     tokio::pin!(compact_future);
     let mut abort_ids = Vec::new();
     let mut eof = false;
@@ -926,6 +933,7 @@ fn compact_result_value(result: ManualCompactionResult) -> Result<serde_json::Va
         summary: result.summary,
         tokens_before: result.tokens_before,
         estimated_tokens_after: result.estimated_tokens_after,
+        first_kept_entry_id: result.first_kept_entry_id,
         retained_messages: result.retained_messages,
         usage,
     })?)
