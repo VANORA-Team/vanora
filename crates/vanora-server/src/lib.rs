@@ -17,7 +17,9 @@ mod session_requests;
 
 use active_run::ActiveRun;
 use compaction_activity::{CompactionEvents, CompactionUpdate};
-pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
+pub use durable::{
+    AGENT_TASK_KIND, DurableManager, DurableSubmission, DurableTaskKind, WAIT_FOR_SIGNAL_TASK_KIND,
+};
 use rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
     RpcRequestStore, RpcRequestStoreFactory,
@@ -2373,9 +2375,15 @@ async fn durable_task_kinds(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
+    let task_kinds = state
+        .durable
+        .task_kinds()
+        .iter()
+        .map(|kind| json!({ "kind": kind.kind, "version": kind.version }))
+        .collect::<Vec<_>>();
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "taskKinds": [{ "kind": WAIT_FOR_SIGNAL_TASK_KIND, "version": 1 }],
+        "taskKinds": task_kinds,
     })))
 }
 
@@ -2399,19 +2407,14 @@ async fn submit_durable_task(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     if let Some(request_id) = request.request_id.as_deref() {
-        match state.durable.replay_or_conflict(
+        match state.durable.replay(
             request_id,
             &request.kind,
             &request.input,
             request.background,
             request.abandon_on_restart,
         ) {
-            Ok(Some(task)) => {
-                return Ok(Json(json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "task": task,
-                })));
-            }
+            Ok(Some(submitted)) => return Ok(Json(durable_submission_value(submitted))),
             Ok(None) => {}
             Err(error) if error.downcast_ref::<TaskRequestConflict>().is_some() => {
                 return Err(StatusCode::CONFLICT);
@@ -2423,7 +2426,7 @@ async fn submit_durable_task(
         .durable
         .validate_submission(&request.kind, &request.input)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let task = state
+    let submitted = state
         .durable
         .submit_with_request_id(
             request.request_id,
@@ -2439,10 +2442,16 @@ async fn submit_durable_task(
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         })?;
-    Ok(Json(json!({
+    Ok(Json(durable_submission_value(submitted)))
+}
+
+fn durable_submission_value(submitted: DurableSubmission) -> serde_json::Value {
+    json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "task": task,
-    })))
+        "task": submitted.task,
+        "submission": submitted.submission,
+        "entry": submitted.entry,
+    })
 }
 
 async fn list_durable_tasks(

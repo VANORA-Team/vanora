@@ -625,8 +625,10 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     {
         config.thinking_selection = selection;
     }
-    let durable =
-        vanora_server::DurableManager::open(args.runtime.tool_dir.join(".vanora/durable.sqlite"))?;
+    let durable = vanora_server::DurableManager::open_with_agent(
+        args.runtime.tool_dir.join(".vanora/durable.sqlite"),
+        &config,
+    )?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
