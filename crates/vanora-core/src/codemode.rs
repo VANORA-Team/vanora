@@ -5,22 +5,25 @@
 //! so every nested call uses the normal permission and cancellation path.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    io::Write,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant as StdInstant},
 };
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tempfile::Builder as TempFileBuilder;
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot},
-    time::{sleep, sleep_until},
+    sync::{mpsc, oneshot},
+    time::{Instant as TokioInstant, sleep, sleep_until},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -28,29 +31,141 @@ use crate::{
     AgentEvent, CancellationToken, GoalState, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig, TodoState,
     ToolCommandExecutor, ToolWorkspace,
+    codemode_declarations::{
+        describe_output, render_tool_sample, render_tool_section, to_codemode_identifier,
+    },
     mcp::McpClientManager,
-    model::{PiInputContent, ToolCall, ToolSpec},
+    model::{PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec},
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_SOURCE_BYTES: usize = 128 * 1024;
-const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_STACK_BYTES: usize = 256 * 1024;
-const MAX_TOOL_CALLS: usize = 64;
+const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STACK_BYTES: usize = 512 * 1024;
 const MAX_TOOL_QUEUE: usize = 8;
-const MAX_NESTED_ARGUMENTS_BYTES: usize = 256 * 1024;
-const MAX_RESULT_BYTES: usize = 64 * 1024;
-const MAX_CODEMODE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CODEMODE_IMAGE_ITEMS: usize = 16;
 const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
 const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+const MAX_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
+const MAX_OUTPUT_ITEMS: usize = 100_000;
 const CODEMODE_STORE_PERMISSION_KEY: &str = "codemode_store";
 const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
-const MAX_ACTIVE_RUNTIMES: usize = 2;
-static RUNTIME_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+const STALLED_IDLE_GRACE: Duration = Duration::from_millis(500);
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
+const CHARS_PER_TOKEN: usize = 4;
+const DEFAULT_MAX_CODEMODE_WORKERS: usize = 2;
+const CODEMODE_WORKER_WAIT: Duration = Duration::from_secs(60);
+const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
+const DEFAULT_INLINE_BUDGET: usize = 3_000;
+const PRELUDE_SOURCE: &str = include_str!("codemode_prelude.js");
+
+#[derive(Default)]
+struct WorkerPool {
+    active: usize,
+    waiters: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+static WORKER_POOL: OnceLock<Mutex<WorkerPool>> = OnceLock::new();
+static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct WorkerSlot;
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        release_worker();
+    }
+}
+
+struct WaiterGuard {
+    id: u64,
+    granted: bool,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if !self.granted {
+            remove_waiter(self.id);
+        }
+    }
+}
+
+fn remove_waiter(id: u64) {
+    let Some(pool) = WORKER_POOL.get() else {
+        return;
+    };
+    let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.waiters.retain(|(waiter_id, _)| *waiter_id != id);
+}
+
+fn max_codemode_workers() -> usize {
+    std::env::var("PI_CODEMODE_MAX_WORKERS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| {
+            value.is_finite() && *value > 0.0 && value.fract() == 0.0 && *value <= usize::MAX as f64
+        })
+        .map(|value| value as usize)
+        .unwrap_or(DEFAULT_MAX_CODEMODE_WORKERS)
+}
+
+enum WorkerAdmissionError {
+    Aborted,
+    TimedOut,
+}
+
+async fn acquire_worker_slot(
+    deadline: Option<TokioInstant>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<WorkerSlot, WorkerAdmissionError> {
+    let pool = WORKER_POOL.get_or_init(|| Mutex::new(WorkerPool::default()));
+    let (sender, receiver) = oneshot::channel();
+    let waiter_id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.active < max_codemode_workers() {
+            pool.active += 1;
+            return Ok(WorkerSlot);
+        }
+        pool.waiters.push_back((waiter_id, sender));
+    }
+    let mut waiter = WaiterGuard {
+        id: waiter_id,
+        granted: false,
+    };
+
+    let wait_deadline = deadline.map_or_else(
+        || TokioInstant::now() + CODEMODE_WORKER_WAIT,
+        |deadline| deadline.min(TokioInstant::now() + CODEMODE_WORKER_WAIT),
+    );
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(WorkerAdmissionError::Aborted),
+        _ = sleep_until(wait_deadline) => Err(WorkerAdmissionError::TimedOut),
+        result = receiver => match result {
+            Ok(()) => {
+                waiter.granted = true;
+                Ok(WorkerSlot)
+            }
+            Err(_) => Err(WorkerAdmissionError::TimedOut),
+        },
+    }
+}
+
+fn release_worker() {
+    let Some(pool) = WORKER_POOL.get() else {
+        return;
+    };
+    let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.active = pool.active.saturating_sub(1);
+    while pool.active < max_codemode_workers() {
+        let Some((_, waiter)) = pool.waiters.pop_front() else {
+            break;
+        };
+        pool.active += 1;
+        if waiter.send(()).is_err() {
+            pool.active -= 1;
+        }
+    }
+}
 
 pub(crate) type CodeModeStore = BTreeMap<String, Value>;
 
@@ -78,15 +193,23 @@ pub(crate) fn apply_store_writes(store: &mut CodeModeStore, writes: &StoreWrites
 }
 
 fn validate_store(store: &CodeModeStore) -> Result<()> {
-    for value in store.values() {
+    let mut total = 0usize;
+    for (key, value) in store {
         let serialized = serde_json::to_string(value)?;
-        if serialized.encode_utf16().count() > MAX_STORE_VALUE_CHARS {
-            bail!("a serialized value exceeds the 256 Ki character limit");
+        let value_chars = serialized.encode_utf16().count();
+        if value_chars > MAX_STORE_VALUE_CHARS {
+            bail!(
+                "store({key:?}) value has {value_chars} characters of JSON, more than the limit of {MAX_STORE_VALUE_CHARS}"
+            );
         }
+        total = total
+            .saturating_add(key.encode_utf16().count())
+            .saturating_add(value_chars);
     }
-    let serialized = serde_json::to_string(store)?;
-    if serialized.encode_utf16().count() > MAX_STORE_TOTAL_CHARS {
-        bail!("the serialized store exceeds the 1 Mi character limit");
+    if total > MAX_STORE_TOTAL_CHARS {
+        bail!(
+            "store is full: stored values would exceed {MAX_STORE_TOTAL_CHARS} characters of JSON"
+        );
     }
     Ok(())
 }
@@ -144,16 +267,39 @@ async fn authorize_store_writes(
 struct ToolManifestEntry {
     name: String,
     js_name: String,
+    #[serde(skip_serializing)]
     description: String,
+    sample: String,
     #[serde(skip_serializing)]
     input_schema: Value,
+    #[serde(skip_serializing)]
+    namespace: Option<String>,
+}
+
+impl ToolManifestEntry {
+    fn from_spec(tool: &ToolSpec) -> Self {
+        let output_schema = tool_output_schema(&tool.name);
+        let sample = render_tool_sample(
+            &tool.name,
+            &tool.description,
+            &tool.input_schema,
+            &output_schema,
+        );
+        Self {
+            name: tool.name.clone(),
+            js_name: to_codemode_identifier(&tool.name),
+            description: tool.description.clone(),
+            sample,
+            input_schema: tool.input_schema.clone(),
+            namespace: mcp_namespace(&tool.name).map(str::to_owned),
+        }
+    }
 }
 
 struct ToolSearchEntry {
     name: String,
     js_name: String,
-    description: String,
-    input_schema: Value,
+    sample: String,
     search_text: String,
     namespace: Option<String>,
 }
@@ -168,18 +314,16 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
             &mut parts,
             &mut seen_refs,
         );
-        let namespace = mcp_namespace(&tool.name).map(str::to_owned);
         Self {
             name: tool.name.clone(),
             js_name: tool.js_name.clone(),
-            description: tool.description.clone(),
-            input_schema: tool.input_schema.clone(),
+            sample: tool.sample.clone(),
             search_text: parts
                 .into_iter()
                 .filter(|part| !part.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join(" "),
-            namespace,
+            namespace: tool.namespace.clone(),
         }
     }
 }
@@ -190,15 +334,7 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
 pub(crate) fn search_tool_specs(query: &str, limit: usize, tools: &[ToolSpec]) -> Vec<usize> {
     let entries = tools
         .iter()
-        .map(|tool| {
-            let manifest = ToolManifestEntry {
-                name: tool.name.clone(),
-                js_name: to_js_identifier(&tool.name),
-                description: tool.description.clone(),
-                input_schema: tool.input_schema.clone(),
-            };
-            ToolSearchEntry::from(&manifest)
-        })
+        .map(|tool| ToolSearchEntry::from(&ToolManifestEntry::from_spec(tool)))
         .collect::<Vec<_>>();
     rank_tools(query, None, limit, &entries)
 }
@@ -236,6 +372,21 @@ struct BridgeReply {
     error: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodeModeNestedCall {
+    id: String,
+    name: String,
+    args: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+}
+
 struct PendingCallGuard(Arc<AtomicUsize>);
 
 impl PendingCallGuard {
@@ -253,7 +404,15 @@ impl Drop for PendingCallGuard {
 
 struct ParsedSource {
     code: String,
-    timeout: Duration,
+    timeout: Option<Duration>,
+    max_output_tokens: usize,
+}
+
+enum ScriptFailure {
+    Script(String),
+    Timeout,
+    Aborted,
+    Sandbox(String),
 }
 
 /// Run a script while servicing each nested call through the built-in tool
@@ -286,15 +445,9 @@ pub(crate) async fn execute(
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
     };
-    if source.len() > MAX_SOURCE_BYTES {
-        return error_result(format!(
-            "codemode source exceeds the {} KiB limit",
-            MAX_SOURCE_BYTES / 1024
-        ));
-    }
     let parsed = match parse_source(source) {
         Ok(source) => source,
-        Err(error) => return error_result(format!("codemode source error: {error:#}")),
+        Err(error) => return error_result(format!("{error:#}")),
     };
 
     let mut definitions = match tools::definitions_for(allowed_tools) {
@@ -315,12 +468,7 @@ pub(crate) async fn execute(
         // `tool_search` changes the model's declared tool loadout; it is not a
         // script-callable operation, matching Pi's model-only tool.
         .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"))
-        .map(|tool| ToolManifestEntry {
-            name: tool.name.clone(),
-            js_name: to_js_identifier(&tool.name),
-            description: tool.description.clone(),
-            input_schema: tool.input_schema.clone(),
-        })
+        .map(|tool| ToolManifestEntry::from_spec(&tool))
         .collect::<Vec<_>>();
     let available = manifest
         .iter()
@@ -328,42 +476,62 @@ pub(crate) async fn execute(
         .collect::<HashSet<_>>();
 
     let started_at = StdInstant::now();
-    let runtime_slots = RUNTIME_SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_ACTIVE_RUNTIMES)));
-    let stop_at = tokio::time::Instant::now() + parsed.timeout;
-    let permit = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return error_result("codemode execution was cancelled while waiting for a runtime slot"),
-        _ = sleep_until(stop_at) => return error_result("codemode timed out while waiting for a runtime slot"),
-        permit = Arc::clone(runtime_slots).acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => return error_result("codemode runtime admission is unavailable"),
-        },
+    let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
+    let worker = match acquire_worker_slot(deadline, cancellation).await {
+        Ok(worker) => worker,
+        Err(WorkerAdmissionError::Aborted) => {
+            return worker_admission_result(
+                started_at,
+                "Script aborted: Execution aborted".to_owned(),
+            );
+        }
+        Err(WorkerAdmissionError::TimedOut) => {
+            let message = match parsed.timeout {
+                Some(timeout) if timeout <= CODEMODE_WORKER_WAIT => format!(
+                    "Script timed out: Execution timed out after {} ms while waiting for a free codemode worker",
+                    timeout.as_millis()
+                ),
+                _ => format!(
+                    "No codemode worker became free within {} seconds. All {} workers, shared by every session in this process, are held by other scripts. Retry after they finish.",
+                    CODEMODE_WORKER_WAIT.as_secs(),
+                    max_codemode_workers()
+                ),
+            };
+            return worker_admission_result(started_at, message);
+        }
     };
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
     let pending_calls = Arc::new(AtomicUsize::new(0));
-    let tool_calls = Arc::new(AtomicUsize::new(0));
-    let deadline = stop_at;
-    let runtime_deadline = started_at + parsed.timeout;
-    let runtime_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let call_ids = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(AtomicBool::new(false));
+    let last_activity = Arc::new(AtomicU64::new(0));
+    let activity_epoch = StdInstant::now();
+    let runtime_stopped = Arc::new(AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
-    let runtime_stopped_for_worker = Arc::clone(&runtime_stopped);
-    let worker_pending_calls = Arc::clone(&pending_calls);
-    let worker_tool_calls = Arc::clone(&tool_calls);
-    let worker_cancellation = cancellation.clone();
     let codemode_store_json = match serde_json::to_string(codemode_store) {
         Ok(json) => json,
         Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
     };
+    let started_for_worker = Arc::clone(&started);
+    let last_activity_for_worker = Arc::clone(&last_activity);
+    let pending_calls_for_worker = Arc::clone(&pending_calls);
+    let call_ids_for_worker = Arc::clone(&call_ids);
+    let runtime_stopped_for_worker = Arc::clone(&runtime_stopped);
+    let worker_cancellation = cancellation.clone();
     let script = tokio::task::spawn_blocking(move || {
-        let _runtime_slot = permit;
+        let _worker = worker;
         let worker_runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
         {
             Ok(runtime) => runtime,
-            Err(error) => return Err(anyhow::anyhow!("create isolated script executor: {error}")),
+            Err(error) => {
+                return Err(ScriptFailure::Sandbox(format!(
+                    "create isolated script executor: {error}"
+                )));
+            }
         };
         worker_runtime.block_on(run_script(
             parsed.code,
@@ -371,19 +539,23 @@ pub(crate) async fn execute(
             codemode_store_json,
             sender,
             output_sender,
-            worker_pending_calls,
-            worker_tool_calls,
+            pending_calls_for_worker,
+            call_ids_for_worker,
+            started_for_worker,
+            last_activity_for_worker,
+            activity_epoch,
             worker_cancellation,
-            runtime_deadline,
+            deadline,
             runtime_stopped_for_worker,
             stop_receiver,
         ))
     });
     tokio::pin!(script);
     let mut stop_sender = Some(stop_sender);
-    let mut nested_image_bytes = 0usize;
     let mut output_events = ToolOutputEventEmitter::new(call_id);
     let mut output_receiver_open = true;
+    let mut streamed_output = String::new();
+    let mut calls: Vec<CodeModeNestedCall> = Vec::new();
 
     let response = loop {
         tokio::select! {
@@ -391,32 +563,54 @@ pub(crate) async fn execute(
             output = output_receiver.recv(), if output_receiver_open => {
                 match output {
                     Some(output) => {
+                        streamed_output.push_str(&output);
                         if let Err(error) = output_events.push(&output, emit_event) {
                             stop_runtime(&runtime_stopped, &mut stop_sender);
-                            break Err(error.context("could not emit CodeMode output"));
+                            break Err(ScriptFailure::Sandbox(format!(
+                                "could not emit CodeMode output: {error:#}"
+                            )));
                         }
                     }
                     None => output_receiver_open = false,
                 }
             }
             result = &mut script => {
-                break result
-                    .context("isolated script task failed")
-                    .and_then(|result| result);
+                break match result {
+                    Ok(result) => result,
+                    Err(error) => Err(ScriptFailure::Sandbox(format!(
+                        "isolated script task failed: {error}"
+                    ))),
+                };
             }
             nested = receiver.recv() => {
                 let Some(nested) = nested else {
-                    break Err(anyhow::anyhow!("JavaScript runtime stopped before the script completed"));
+                    break Err(ScriptFailure::Sandbox(
+                        "JavaScript runtime stopped before the script completed".to_owned(),
+                    ));
                 };
                 if !available.contains(&nested.name) {
                     let _ = nested.reply.send(BridgeReply {
                         ok: false,
                         value: None,
-                        error: Some(format!("tool {:?} is not available inside codemode", nested.name)),
+                        error: Some(format!(
+                            "tool {:?} is not available inside codemode",
+                            nested.name
+                        )),
                     });
                     continue;
                 }
 
+                let record_index = calls.len();
+                calls.push(CodeModeNestedCall {
+                    id: nested.id.clone(),
+                    name: nested.name.clone(),
+                    args: preview_json(&nested.input),
+                    status: "running".to_owned(),
+                    duration_ms: None,
+                    error: None,
+                    cost: None,
+                });
+                let nested_started_at = StdInstant::now();
                 let nested_call = ToolCall {
                     id: nested.id,
                     name: nested.name,
@@ -429,12 +623,26 @@ pub(crate) async fn execute(
                 let result = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
+                        calls[record_index].status = "cancelled".to_owned();
+                        calls[record_index].duration_ms = Some(
+                            nested_started_at
+                                .elapsed()
+                                .as_millis()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
                         stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(anyhow::anyhow!("codemode execution was cancelled"));
+                        break Err(ScriptFailure::Aborted);
                     }
-                    _ = sleep_until(deadline) => {
+                    _ = until_deadline(deadline) => {
+                        calls[record_index].status = "cancelled".to_owned();
+                        calls[record_index].duration_ms = Some(
+                            nested_started_at
+                                .elapsed()
+                                .as_millis()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
                         stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(anyhow::anyhow!("codemode timed out while waiting for a nested tool"));
+                        break Err(ScriptFailure::Timeout);
                     }
                     result = Box::pin(tools::execute(
                         &nested_call,
@@ -489,8 +697,20 @@ pub(crate) async fn execute(
                         todos: todos.clone(),
                     })
                 {
+                    calls[record_index].status = "error".to_owned();
+                    calls[record_index].duration_ms = Some(
+                        nested_started_at
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
+                    calls[record_index].error = Some(format!(
+                        "could not emit goal/TODO state change: {error:#}"
+                    ));
                     stop_runtime(&runtime_stopped, &mut stop_sender);
-                    break Err(error.context("could not emit goal/TODO state change"));
+                    break Err(ScriptFailure::Sandbox(format!(
+                        "could not emit goal/TODO state change: {error:#}"
+                    )));
                 }
                 if !persistence_errors.is_empty() {
                     result.content = format!(
@@ -500,8 +720,33 @@ pub(crate) async fn execute(
                     );
                     result.is_error = true;
                 }
+
+                calls[record_index].duration_ms = Some(
+                    nested_started_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                );
+                calls[record_index].status = if result.is_error {
+                    if cancellation.is_cancelled() {
+                        "cancelled".to_owned()
+                    } else {
+                        "error".to_owned()
+                    }
+                } else {
+                    "ok".to_owned()
+                };
+                if result.is_error {
+                    let error = if result.content.is_empty() {
+                        format!("Tool {:?} failed", nested_call.name)
+                    } else {
+                        result.content.clone()
+                    };
+                    calls[record_index].error = Some(truncate_chars(&error, 500));
+                }
+
                 let image = result.content_blocks.iter().find_map(|block| match block {
-                    PiInputContent::Image(image) => Some(image),
+                    PiInputContent::Image(image) => Some(image.clone()),
                     PiInputContent::Text(_) => None,
                 });
                 let reply = if let Some(value) = result.codemode_value {
@@ -509,12 +754,6 @@ pub(crate) async fn execute(
                         ok: true,
                         value: Some(value),
                         error: None,
-                    }
-                } else if result.is_error {
-                    BridgeReply {
-                        ok: false,
-                        value: None,
-                        error: Some(result.content),
                     }
                 } else if let Some(resource_result) = result
                     .details
@@ -526,29 +765,22 @@ pub(crate) async fn execute(
                         value: Some(resource_result.clone()),
                         error: None,
                     }
+                } else if result.is_error {
+                    BridgeReply {
+                        ok: false,
+                        value: None,
+                        error: Some(result.content),
+                    }
                 } else if let Some(image) = image {
-                    let image_bytes = image.data.len();
-                    if nested_image_bytes.saturating_add(image_bytes) > MAX_CODEMODE_IMAGE_BYTES {
-                        BridgeReply {
-                            ok: false,
-                            value: None,
-                            error: Some(format!(
-                                "nested image data exceeded the {} MiB CodeMode limit",
-                                MAX_CODEMODE_IMAGE_BYTES / (1024 * 1024)
-                            )),
-                        }
-                    } else {
-                        nested_image_bytes += image_bytes;
-                        BridgeReply {
-                            ok: true,
-                            value: Some(serde_json::json!({
-                                "type": "image",
-                                "data": image.data,
-                                "mimeType": image.mime_type,
-                                "note": result.content,
-                            })),
-                            error: None,
-                        }
+                    BridgeReply {
+                        ok: true,
+                        value: Some(serde_json::json!({
+                            "type": "image",
+                            "data": image.data,
+                            "mimeType": image.mime_type,
+                            "note": result.content,
+                        })),
+                        error: None,
                     }
                 } else {
                     BridgeReply {
@@ -561,164 +793,420 @@ pub(crate) async fn execute(
             }
             _ = cancellation.cancelled() => {
                 stop_runtime(&runtime_stopped, &mut stop_sender);
-                break Err(anyhow::anyhow!("codemode execution was cancelled"));
+                break Err(ScriptFailure::Aborted);
             }
-            _ = sleep_until(deadline) => {
+            _ = until_deadline(deadline) => {
                 stop_runtime(&runtime_stopped, &mut stop_sender);
-                break Err(anyhow::anyhow!("codemode execution timed out"));
+                break Err(ScriptFailure::Timeout);
             }
             _ = sleep(STALLED_CHECK_INTERVAL), if pending_calls.load(Ordering::Acquire) == 0 => {
-                stop_runtime(&runtime_stopped, &mut stop_sender);
-                break Err(anyhow::anyhow!(
-                    "script is waiting on a promise that cannot settle; timers and external I/O are unavailable"
-                ));
+                if started.load(Ordering::Acquire) {
+                    let idle = activity_epoch
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64;
+                    let last = last_activity.load(Ordering::Acquire);
+                    if idle.saturating_sub(last) >= STALLED_IDLE_GRACE.as_millis() as u64 {
+                        stop_runtime(&runtime_stopped, &mut stop_sender);
+                        break Err(ScriptFailure::Script(
+                            "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
+                        ));
+                    }
+                }
             }
         }
     };
 
-    let response = match response {
-        Ok(response) => match serde_json::from_str::<Value>(&response) {
-            Ok(response) => response,
+    for call in &mut calls {
+        if call.status == "running" {
+            call.status = "cancelled".to_owned();
+        }
+    }
+
+    let wall_time = started_at.elapsed().as_secs_f64();
+    let mut succeeded = false;
+    let mut text_items = Vec::new();
+    let mut console_items = Vec::new();
+    let mut images = Vec::new();
+    let error;
+
+    match response {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(response) => {
+                succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
+                text_items = response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                console_items = response
+                    .get("consoleOutput")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                match response_images(&response) {
+                    Ok(parsed_images) => images = parsed_images,
+                    Err(message) => return error_result(message),
+                }
+                error = response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if succeeded && let Some(value) = response.get("value") {
+                    let rendered = match value {
+                        Value::String(text) => text.clone(),
+                        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+                    };
+                    text_items.push(rendered.clone());
+                    if let Err(error) = output_events.push(&format!("{rendered}\n"), emit_event) {
+                        return error_result(format!("could not emit CodeMode output: {error:#}"));
+                    }
+                }
+                if succeeded && let Some(raw_writes) = response.get("storeWrites") {
+                    let writes = match serde_json::from_value::<StoreWrites>(raw_writes.clone()) {
+                        Ok(writes) => writes,
+                        Err(error) => {
+                            return error_result(format!(
+                                "codemode returned invalid store updates: {error}"
+                            ));
+                        }
+                    };
+                    if !writes.is_empty() {
+                        let mut updated_store = codemode_store.clone();
+                        apply_store_writes(&mut updated_store, &writes);
+                        if let Err(error) = validate_store(&updated_store) {
+                            return error_result(format!(
+                                "codemode store update was rejected: {error:#}"
+                            ));
+                        }
+                        if let Err(error) = authorize_store_writes(
+                            &writes,
+                            permission_mode,
+                            interaction,
+                            session_allowed_tools,
+                        )
+                        .await
+                        {
+                            return error_result(format!(
+                                "codemode store update was not authorized: {error:#}"
+                            ));
+                        }
+                        if let Err(error) = persist_codemode_store(&writes) {
+                            return error_result(format!(
+                                "could not persist CodeMode store: {error:#}"
+                            ));
+                        }
+                        *codemode_store = updated_store;
+                    }
+                }
+            }
             Err(error) => {
                 return error_result(format!(
                     "codemode returned an invalid runtime result: {error}"
                 ));
             }
         },
-        Err(error) => return error_result(format!("codemode runtime error: {error:#}")),
-    };
-    let succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
-    if succeeded && let Some(raw_writes) = response.get("storeWrites") {
-        let writes = match serde_json::from_value::<StoreWrites>(raw_writes.clone()) {
-            Ok(writes) => writes,
-            Err(error) => {
-                return error_result(format!("codemode returned invalid store updates: {error}"));
-            }
-        };
-        if !writes.is_empty() {
-            let mut updated_store = codemode_store.clone();
-            apply_store_writes(&mut updated_store, &writes);
-            if let Err(error) = validate_store(&updated_store) {
-                return error_result(format!("codemode store update was rejected: {error:#}"));
-            }
-            if let Err(error) =
-                authorize_store_writes(&writes, permission_mode, interaction, session_allowed_tools)
-                    .await
-            {
-                return error_result(format!(
-                    "codemode store update was not authorized: {error:#}"
-                ));
-            }
-            if let Err(error) = persist_codemode_store(&writes) {
-                return error_result(format!("could not persist CodeMode store: {error:#}"));
-            }
-            *codemode_store = updated_store;
+        Err(ScriptFailure::Script(message)) => {
+            error = Some(message);
         }
-    }
-    let elapsed_seconds = started_at.elapsed().as_secs_f64();
-    let mut output = format!(
-        "{}\nWall time {:.1} seconds\nOutput:\n",
-        if succeeded {
-            "Script completed"
-        } else {
-            "Script failed"
-        },
-        elapsed_seconds,
-    );
-
-    let mut text_items = response
-        .get("output")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let console_output = response
-        .get("consoleOutput")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>();
-    if let Some(value) = response.get("value") {
-        let rendered = match value {
-            Value::String(text) => text.clone(),
-            other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
-        };
-        text_items.push(rendered.clone());
-        if let Err(error) = output_events.push(&format!("{rendered}\n"), emit_event) {
-            return error_result(format!("could not emit CodeMode output: {error:#}"));
+        Err(ScriptFailure::Timeout) => {
+            error = Some(match parsed.timeout {
+                Some(timeout) => format!(
+                    "Script timed out: Execution timed out after {} ms",
+                    timeout.as_millis()
+                ),
+                None => "Script timed out: Execution timed out".to_owned(),
+            });
+        }
+        Err(ScriptFailure::Aborted) => {
+            error = Some("Script aborted: Execution aborted".to_owned());
+        }
+        Err(ScriptFailure::Sandbox(message)) => {
+            error = Some(format!("Script sandbox failed: {message}"));
         }
     }
 
-    let text_item_count = text_items.len();
-    for (index, text) in text_items.into_iter().enumerate() {
-        if text_item_count > 1 {
-            output.push_str(&format!("==> text {}/{text_item_count} <==\n", index + 1));
-        }
-        output.push_str(&text);
-        output.push('\n');
-    }
-    if !console_output.is_empty() {
-        output.push_str("<console_output>\n");
-        for line in console_output {
-            output.push_str(line);
-            output.push('\n');
-        }
-        output.push_str("</console_output>\n");
-    }
-    if !succeeded {
-        let message = response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("JavaScript execution failed");
-        output.push_str("Script error:\n");
-        output.push_str(message);
-        output.push('\n');
-        if let Err(error) = output_events.push(&format!("Script error:\n{message}\n"), emit_event) {
-            return error_result(format!("could not emit CodeMode output: {error:#}"));
-        }
+    if !succeeded && text_items.is_empty() && !streamed_output.is_empty() {
+        text_items.push(streamed_output);
     }
 
     if let Err(error) = output_events.finish(emit_event) {
         return error_result(format!("could not emit CodeMode output: {error:#}"));
     }
 
-    let mut content_blocks = Vec::new();
-    if succeeded && let Some(images) = response.get("imageOutput").and_then(Value::as_array) {
-        if images.len() > MAX_CODEMODE_IMAGE_ITEMS {
-            return error_result("codemode returned too many images");
-        }
-        let mut image_bytes = 0usize;
-        for image in images {
-            match serde_json::from_value::<PiInputContent>(image.clone()) {
-                Ok(PiInputContent::Image(image)) => {
-                    image_bytes = image_bytes.saturating_add(image.data.len());
-                    if image_bytes > MAX_CODEMODE_IMAGE_BYTES {
-                        return error_result("codemode image output exceeded the 8 MiB limit");
-                    }
-                    content_blocks.push(PiInputContent::Image(image));
-                }
-                Ok(PiInputContent::Text(_)) => {
-                    return error_result("codemode returned text in its image output");
-                }
-                Err(error) => {
-                    return error_result(format!(
-                        "codemode returned an invalid image block: {error}"
-                    ));
-                }
+    finish_codemode_result(
+        succeeded,
+        wall_time,
+        text_items,
+        console_items,
+        images,
+        error,
+        &calls,
+        parsed.max_output_tokens,
+    )
+}
+
+fn worker_admission_result(started_at: StdInstant, error: String) -> ToolResult {
+    let wall_time = started_at.elapsed().as_secs_f64();
+    ToolResult {
+        content: format!(
+            "Script failed\nWall time {wall_time:.1} seconds\nOutput:\nScript error:\n{error}\n\nThe script did not start.\n"
+        ),
+        is_error: true,
+        content_blocks: Vec::new(),
+        details: Some(serde_json::json!({"calls": []})),
+        codemode_value: None,
+    }
+}
+
+fn response_images(response: &Value) -> std::result::Result<Vec<PiImageContent>, String> {
+    let Some(images) = response.get("imageOutput").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::with_capacity(images.len());
+    for image in images {
+        match serde_json::from_value::<PiInputContent>(image.clone()) {
+            Ok(PiInputContent::Image(image)) => result.push(image),
+            Ok(PiInputContent::Text(_)) => {
+                return Err("codemode returned text in its image output".to_owned());
+            }
+            Err(error) => {
+                return Err(format!("codemode returned an invalid image block: {error}"));
             }
         }
     }
+    Ok(result)
+}
 
-    let (content, details) = truncate_output(output);
+#[allow(clippy::too_many_arguments)]
+fn finish_codemode_result(
+    succeeded: bool,
+    wall_time_seconds: f64,
+    text_items: Vec<String>,
+    console_items: Vec<String>,
+    images: Vec<PiImageContent>,
+    error: Option<String>,
+    calls: &[CodeModeNestedCall],
+    max_output_tokens: usize,
+) -> ToolResult {
+    let header = format!(
+        "{}\nWall time {wall_time_seconds:.1} seconds\nOutput:\n",
+        if succeeded {
+            "Script completed"
+        } else {
+            "Script failed"
+        }
+    );
+    let mut body = String::new();
+    let total = text_items.len();
+    for (index, text) in text_items.into_iter().enumerate() {
+        if total > 1 {
+            body.push_str(&format!("==> text {}/{total} <==\n", index + 1));
+        }
+        push_body_line(&mut body, &text);
+    }
+    if !console_items.is_empty() {
+        push_body_line(&mut body, "<console_output>");
+        for line in console_items {
+            body.push_str(&line);
+            body.push('\n');
+        }
+        push_body_line(&mut body, "</console_output>");
+    }
+    if let Some(error) = error {
+        push_body_line(&mut body, "Script error:");
+        push_body_line(&mut body, &error);
+        body.push('\n');
+        push_body_line(&mut body, &format_call_summary(calls));
+    }
+
+    let (body, full_output_path) = truncate_codemode_output(body, max_output_tokens);
+    let content = format!("{header}{body}");
+    let content_blocks = save_images(images);
+    let mut details = serde_json::json!({"calls": calls});
+    if let Some(path) = full_output_path {
+        details["fullOutputPath"] = Value::String(path);
+    }
     ToolResult {
         content,
         is_error: !succeeded,
         content_blocks,
-        details,
+        details: Some(details),
         codemode_value: None,
+    }
+}
+
+fn push_body_line(body: &mut String, line: &str) {
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(line);
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+}
+
+fn format_call_summary(calls: &[CodeModeNestedCall]) -> String {
+    if calls.is_empty() {
+        return "No tool calls were made.".to_owned();
+    }
+    format!(
+        "Tool calls made before the failure (they are not undone): {}",
+        calls
+            .iter()
+            .map(|call| format!("{} ({})", call.name, call.status))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn truncate_codemode_output(text: String, max_output_tokens: usize) -> (String, Option<String>) {
+    let budget = max_output_tokens.saturating_mul(CHARS_PER_TOKEN);
+    let total = text.encode_utf16().count();
+    if total <= budget {
+        return (text, None);
+    }
+    let head_chars = budget / 2;
+    let tail_chars = budget - head_chars;
+    let removed = total.saturating_sub(head_chars + tail_chars);
+    let head = slice_head(&text, head_chars);
+    let tail = slice_tail(&text, tail_chars);
+    let mut truncated = format!(
+        "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}…{} tokens truncated…{}",
+        total.div_ceil(CHARS_PER_TOKEN),
+        text.split('\n').count(),
+        head,
+        removed.div_ceil(CHARS_PER_TOKEN),
+        tail
+    );
+    match write_codemode_output_file(&text) {
+        Ok(path) => {
+            truncated.push_str(&format!(
+                "\n\n[Full output: {path} (read with offset/limit)]"
+            ));
+            (truncated, Some(path))
+        }
+        Err(error) => {
+            truncated.push_str(&format!("\n\n[Could not save the full output: {error}]"));
+            (truncated, None)
+        }
+    }
+}
+
+fn slice_head(text: &str, max_chars: usize) -> &str {
+    for (count, (index, _)) in text.char_indices().enumerate() {
+        if count == max_chars {
+            return &text[..index];
+        }
+    }
+    text
+}
+
+fn slice_tail(text: &str, max_chars: usize) -> &str {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let skip = total - max_chars;
+    let index = text
+        .char_indices()
+        .nth(skip)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    &text[index..]
+}
+
+fn write_codemode_output_file(text: &str) -> std::io::Result<String> {
+    let mut file = TempFileBuilder::new()
+        .prefix("vanora-codemode-")
+        .suffix(".txt")
+        .tempfile()?;
+    file.as_file_mut().write_all(text.as_bytes())?;
+    let (file, path) = file.keep().map_err(|error| error.error)?;
+    drop(file);
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn save_images(images: Vec<PiImageContent>) -> Vec<PiInputContent> {
+    let mut blocks = Vec::with_capacity(images.len() * 2);
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for image in images {
+        let label = if let Some(label) = labels.get(&image.data) {
+            label.clone()
+        } else {
+            let label = save_image_label(&image);
+            labels.insert(image.data.clone(), label.clone());
+            label
+        };
+        blocks.push(PiInputContent::Text(PiTextContent {
+            text: label,
+            text_signature: None,
+        }));
+        blocks.push(PiInputContent::Image(image));
+    }
+    blocks
+}
+
+fn save_image_label(image: &PiImageContent) -> String {
+    let bytes = STANDARD.decode(&image.data);
+    let size = bytes.as_ref().map_or(0, Vec::len);
+    let kind = format!("{}, {}", image.mime_type, tools::format_size(size));
+    let extension = match image.mime_type.as_str() {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        _ => {
+            return format!(
+                "[Image ({kind}) could not be saved: no file extension for image type {}]",
+                image.mime_type
+            );
+        }
+    };
+    match write_codemode_image_file(bytes.as_deref().unwrap_or_default(), extension) {
+        Ok(path) => format!("[Image saved to {path} ({kind})]"),
+        Err(error) => format!("[Image ({kind}) could not be saved: {error}]"),
+    }
+}
+
+fn write_codemode_image_file(bytes: &[u8], extension: &str) -> std::io::Result<String> {
+    let mut file = TempFileBuilder::new()
+        .prefix("vanora-codemode-")
+        .suffix(extension)
+        .tempfile()?;
+    file.as_file_mut().write_all(bytes)?;
+    let (file, path) = file.keep().map_err(|error| error.error)?;
+    drop(file);
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn preview_json(value: &Value) -> String {
+    let rendered = serde_json::to_string(value).unwrap_or_default();
+    truncate_chars(&rendered, 200)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated = text
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect::<String>();
+    truncated.push_str("...");
+    truncated
+}
+
+async fn until_deadline(deadline: Option<TokioInstant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -730,35 +1218,51 @@ async fn run_script(
     sender: mpsc::Sender<NestedToolCall>,
     output_sender: mpsc::UnboundedSender<String>,
     pending_calls: Arc<AtomicUsize>,
-    tool_calls: Arc<AtomicUsize>,
+    call_ids: Arc<AtomicUsize>,
+    started: Arc<AtomicBool>,
+    last_activity: Arc<AtomicU64>,
+    activity_epoch: StdInstant,
     cancellation: CancellationToken,
-    deadline: StdInstant,
-    runtime_stopped: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Option<TokioInstant>,
+    runtime_stopped: Arc<AtomicBool>,
     mut stop_receiver: oneshot::Receiver<()>,
-) -> Result<String> {
-    let runtime = AsyncRuntime::new().context("create QuickJS runtime")?;
+) -> std::result::Result<String, ScriptFailure> {
+    let runtime = AsyncRuntime::new()
+        .map_err(|error| ScriptFailure::Sandbox(format!("create QuickJS runtime: {error}")))?;
     runtime.set_memory_limit(MAX_MEMORY_BYTES).await;
     runtime.set_max_stack_size(MAX_STACK_BYTES).await;
+    let last_activity_for_interrupt = Arc::clone(&last_activity);
     runtime
         .set_interrupt_handler(Some(Box::new(move || {
+            last_activity_for_interrupt.store(
+                activity_epoch
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+                Ordering::Release,
+            );
             cancellation.is_cancelled()
                 || runtime_stopped.load(Ordering::Acquire)
-                || StdInstant::now() >= deadline
+                || deadline.is_some_and(|deadline| TokioInstant::now() >= deadline)
         })))
         .await;
-    let context = AsyncContext::full(&runtime)
-        .await
-        .context("create isolated QuickJS context")?;
+    let context = AsyncContext::full(&runtime).await.map_err(|error| {
+        ScriptFailure::Sandbox(format!("create isolated QuickJS context: {error}"))
+    })?;
     let discovery_tools = Arc::new(
         manifest
             .iter()
             .map(ToolSearchEntry::from)
             .collect::<Vec<_>>(),
     );
-    let manifest_json = serde_json::to_string(&manifest).context("serialize built-in tool list")?;
-    let store_json_literal = serde_json::to_string(&codemode_store_json)
-        .context("serialize CodeMode store for JavaScript")?;
-    let code_literal = serde_json::to_string(&code).context("serialize CodeMode source")?;
+    let manifest_json = serde_json::to_string(&manifest).map_err(|error| {
+        ScriptFailure::Sandbox(format!("serialize built-in tool list: {error}"))
+    })?;
+    let store_json_literal = serde_json::to_string(&codemode_store_json).map_err(|error| {
+        ScriptFailure::Sandbox(format!("serialize CodeMode store for JavaScript: {error}"))
+    })?;
+    let code_literal = serde_json::to_string(&code)
+        .map_err(|error| ScriptFailure::Sandbox(format!("serialize CodeMode source: {error}")))?;
     let source = runtime_source(&manifest_json, &store_json_literal, &code_literal);
 
     context
@@ -766,7 +1270,8 @@ async fn run_script(
             let output_sender = output_sender.clone();
             let output_bridge = Function::new(ctx.clone(), move |output: String| {
                 output_sender.send(output).is_ok()
-            })?;
+            })
+            .map_err(|error| ScriptFailure::Sandbox(format!("create output bridge: {error}")))?;
             let bridge = Function::new(
                 ctx.clone(),
                 Async(move |name: String, arguments_json: String| {
@@ -775,10 +1280,15 @@ async fn run_script(
                         arguments_json,
                         sender.clone(),
                         Arc::clone(&pending_calls),
-                        Arc::clone(&tool_calls),
+                        Arc::clone(&call_ids),
                     )
                 }),
-            )?;
+            )
+            .map_err(|error| ScriptFailure::Sandbox(format!("create tool bridge: {error}")))?;
+            let started_bridge = Function::new(ctx.clone(), move || {
+                started.store(true, Ordering::Release);
+            })
+            .map_err(|error| ScriptFailure::Sandbox(format!("create start bridge: {error}")))?;
             let discovery_tools = Arc::clone(&discovery_tools);
             let discovery = Function::new(
                 ctx.clone(),
@@ -789,23 +1299,40 @@ async fn run_script(
                         discovery_tools.as_slice(),
                     )
                 },
-            )?;
+            )
+            .map_err(|error| ScriptFailure::Sandbox(format!("create discovery bridge: {error}")))?;
             ctx.globals()
-                .set("__vanoraCodeModeOutput", output_bridge)?;
-            ctx.globals().set("__vanoraCodeModeBridge", bridge)?;
+                .set("__vanoraCodeModeOutput", output_bridge)
+                .map_err(|error| {
+                    ScriptFailure::Sandbox(format!("install output bridge: {error}"))
+                })?;
             ctx.globals()
-                .set("__vanoraCodeModeDiscovery", discovery)?;
-            let promise = ctx.eval_promise(source)?;
+                .set("__vanoraCodeModeBridge", bridge)
+                .map_err(|error| ScriptFailure::Sandbox(format!("install tool bridge: {error}")))?;
+            ctx.globals()
+                .set("__vanoraCodeModeDiscovery", discovery)
+                .map_err(|error| {
+                    ScriptFailure::Sandbox(format!("install discovery bridge: {error}"))
+                })?;
+            ctx.globals()
+                .set("__vanoraCodeModeStarted", started_bridge)
+                .map_err(|error| {
+                    ScriptFailure::Sandbox(format!("install start bridge: {error}"))
+                })?;
+            let promise = ctx
+                .eval_promise(source)
+                .map_err(|error| ScriptFailure::Script(error.to_string()))?;
             tokio::select! {
                 biased;
                 result = promise.into_future::<String>() => {
-                    result.catch(&ctx).map_err(|error| error.throw(&ctx))
+                    result
+                        .catch(&ctx)
+                        .map_err(|error| ScriptFailure::Script(error.throw(&ctx).to_string()))
                 },
-                _ = &mut stop_receiver => Err(rquickjs::Exception::throw_message(&ctx, "script runtime stopped")),
+                _ = &mut stop_receiver => Err(ScriptFailure::Aborted),
             }
         })
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 async fn invoke_tool(
@@ -813,28 +1340,8 @@ async fn invoke_tool(
     arguments_json: String,
     sender: mpsc::Sender<NestedToolCall>,
     pending_calls: Arc<AtomicUsize>,
-    tool_calls: Arc<AtomicUsize>,
+    call_ids: Arc<AtomicUsize>,
 ) -> rquickjs::Result<String> {
-    let call_number = tool_calls.fetch_add(1, Ordering::AcqRel) + 1;
-    if call_number > MAX_TOOL_CALLS {
-        return Ok(encode_bridge_reply(BridgeReply {
-            ok: false,
-            value: None,
-            error: Some(format!(
-                "script exceeded the limit of {MAX_TOOL_CALLS} nested tool calls"
-            )),
-        }));
-    }
-    if arguments_json.len() > MAX_NESTED_ARGUMENTS_BYTES {
-        return Ok(encode_bridge_reply(BridgeReply {
-            ok: false,
-            value: None,
-            error: Some(format!(
-                "nested tool arguments exceed the {} KiB limit",
-                MAX_NESTED_ARGUMENTS_BYTES / 1024
-            )),
-        }));
-    }
     let input = match serde_json::from_str::<Value>(&arguments_json) {
         Ok(Value::Object(input)) => Value::Object(input),
         Ok(_) => {
@@ -855,6 +1362,7 @@ async fn invoke_tool(
 
     let _pending = PendingCallGuard::new(pending_calls);
     let (reply, result) = oneshot::channel();
+    let call_number = call_ids.fetch_add(1, Ordering::AcqRel) + 1;
     let nested = NestedToolCall {
         id: format!("codemode-{call_number}"),
         name,
@@ -882,10 +1390,7 @@ fn encode_bridge_reply(reply: BridgeReply) -> String {
     })
 }
 
-fn stop_runtime(
-    runtime_stopped: &std::sync::atomic::AtomicBool,
-    stop_sender: &mut Option<oneshot::Sender<()>>,
-) {
+fn stop_runtime(runtime_stopped: &AtomicBool, stop_sender: &mut Option<oneshot::Sender<()>>) {
     runtime_stopped.store(true, Ordering::Release);
     if let Some(sender) = stop_sender.take() {
         let _ = sender.send(());
@@ -893,174 +1398,240 @@ fn stop_runtime(
 }
 
 fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> String {
-    format!(
-        r#"(async () => {{
-const __bridge = globalThis.__vanoraCodeModeBridge;
-delete globalThis.__vanoraCodeModeBridge;
-const __outputEvent = globalThis.__vanoraCodeModeOutput;
-delete globalThis.__vanoraCodeModeOutput;
-const __discovery = globalThis.__vanoraCodeModeDiscovery;
-delete globalThis.__vanoraCodeModeDiscovery;
-delete globalThis.WebAssembly;
-const __manifest = {manifest_json};
-const __jsonParse = JSON.parse;
-const __jsonStringify = JSON.stringify;
-const __store = new Map(Object.entries(__jsonParse({store_json_literal})).map(([key, value]) => [key, __jsonStringify(value)]));
-const __originalStoreKeys = new Set(__store.keys());
-const __storeWrites = new Map();
-const __storeDeletes = new Set();
-const __MAX_STORE_VALUE_CHARS = {max_store_value_chars};
-const __MAX_STORE_TOTAL_CHARS = {max_store_total_chars};
-const __MAX_IMAGE_OUTPUT_BYTES = {max_image_output_bytes};
-const __MAX_IMAGE_OUTPUT_ITEMS = {max_image_output_items};
-function store(key, value) {{
-    if (typeof key !== "string") throw new TypeError("store key must be a string");
-    if (value === undefined) {{
-        __store.delete(key);
-        __storeWrites.delete(key);
-        if (__originalStoreKeys.has(key)) __storeDeletes.add(key);
-        else __storeDeletes.delete(key);
-        return;
-    }}
-    let serialized;
-    try {{
-        serialized = __jsonStringify(value);
-    }} catch (error) {{
-        throw new TypeError(`store value is not JSON serializable: ${{error}}`);
-    }}
-    if (serialized === undefined) throw new TypeError("store value is not JSON serializable");
-    if (serialized.length > __MAX_STORE_VALUE_CHARS) throw new RangeError("store value exceeds the 256 Ki character limit");
-    const previous = __store.get(key);
-    __store.set(key, serialized);
-    const total = __jsonStringify(Object.fromEntries([...__store].map(([itemKey, itemValue]) => [itemKey, __jsonParse(itemValue)]))).length;
-    if (total > __MAX_STORE_TOTAL_CHARS) {{
-        if (previous === undefined) __store.delete(key);
-        else __store.set(key, previous);
-        throw new RangeError("store exceeds the 1 Mi character limit");
-    }}
-    __storeWrites.set(key, serialized);
-    __storeDeletes.delete(key);
-}}
-function load(key) {{
-    if (typeof key !== "string") throw new TypeError("load key must be a string");
-    const serialized = __store.get(key);
-    return serialized === undefined ? undefined : __jsonParse(serialized);
-}}
-function __discover(operation, args) {{
-    const result = __jsonParse(__discovery(operation, __jsonStringify(args)));
-    if (!result.ok) throw new TypeError(result.error || "tool discovery failed");
-    return result.value;
-}}
-async function searchTools(query, options = {{}}) {{
-    return __discover("searchTools", [query, options]);
-}}
-async function describeTool(name) {{
-    return __discover("describeTool", [name]);
-}}
-async function describeNamespace(name) {{
-    return __discover("describeNamespace", [name]);
-}}
-const __output = [];
-const __consoleOutput = [];
-let __outputSize = 0;
-let __fatalOutputError;
-const __MAX_OUTPUT_CHARS = 16 * 1024;
-const __imageOutput = [];
-let __imageOutputSize = 0;
-function __render(value) {{
-    if (typeof value === "string") return value;
-    if (value instanceof Error) return value.stack || `${{value.name}}: ${{value.message}}`;
-    if (value === undefined) return "undefined";
-    try {{
-        const json = __jsonStringify(value);
-        return json === undefined ? String(value) : json;
-    }} catch (_) {{
-        return String(value);
-    }}
-}}
-function __emit(value) {{
-    const rendered = __render(value);
-    __outputSize += rendered.length;
-    if (__outputSize > __MAX_OUTPUT_CHARS || __output.length + __consoleOutput.length >= 128) {{
-        __fatalOutputError = "script output exceeded the 16 Ki character or 128 item limit";
-        throw new RangeError(__fatalOutputError);
-    }}
-    __output.push(rendered);
-    __outputEvent(rendered + "\n");
-}}
-function __emitConsole(values) {{
-    const rendered = values.map(__render).join(" ");
-    __outputSize += rendered.length;
-    if (__outputSize > __MAX_OUTPUT_CHARS || __output.length + __consoleOutput.length >= 128) {{
-        __fatalOutputError = "script output exceeded the 16 Ki character or 128 item limit";
-        throw new RangeError(__fatalOutputError);
-    }}
-    __consoleOutput.push(rendered);
-    __outputEvent(rendered + "\n");
-}}
-const text = value => __emit(value);
-function image(value) {{
-    if (!value || value.type !== "image" || typeof value.data !== "string" || typeof value.mimeType !== "string") {{
-        throw new TypeError("image() expects an image block returned by a tool");
-    }}
-    if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(value.mimeType)) {{
-        throw new TypeError(`image() does not support ${{value.mimeType}}`);
-    }}
-    if (__imageOutput.length >= __MAX_IMAGE_OUTPUT_ITEMS) {{
-        __fatalOutputError = `script image output exceeded the ${{__MAX_IMAGE_OUTPUT_ITEMS}} image limit`;
-        throw new RangeError(__fatalOutputError);
-    }}
-    if (__imageOutputSize + value.data.length > __MAX_IMAGE_OUTPUT_BYTES) {{
-        __fatalOutputError = `script image output exceeded the ${{__MAX_IMAGE_OUTPUT_BYTES / (1024 * 1024)}} MiB limit`;
-        throw new RangeError(__fatalOutputError);
-    }}
-    if (typeof value.note === "string" && value.note.length > 0) __emit(value.note);
-    __imageOutput.push({{ type: "image", data: value.data, mimeType: value.mimeType }});
-    __imageOutputSize += value.data.length;
-}}
-const console = Object.freeze(Object.fromEntries(
-    ["log", "info", "warn", "error", "debug"].map(level => [level, (...values) => __emitConsole(values)])
-));
-const tools = Object.create(null);
-const ALL_TOOLS = [];
-for (const item of __manifest) {{
-    const invoke = async (...args) => {{
-        if (__fatalOutputError) throw new RangeError(__fatalOutputError);
-        const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {{}} : args[0]));
-        const result = __jsonParse(raw);
-        if (!result.ok) throw new Error(result.error || "nested tool call failed");
-        return result.value;
-    }};
-    if (!(item.js_name in tools)) {{
-        tools[item.js_name] = invoke;
-        ALL_TOOLS.push(Object.freeze({{ name: item.js_name, description: item.description }}));
-    }}
-    if (!(item.name in tools)) tools[item.name] = invoke;
-}}
-Object.freeze(tools);
-Object.freeze(ALL_TOOLS);
-const __exit = Object.freeze({{}});
-function exit() {{ throw __exit; }}
-let __value;
-const __AsyncFunction = Object.getPrototypeOf(async function() {{}}).constructor;
-const __run = new __AsyncFunction("tools", "ALL_TOOLS", "searchTools", "describeTool", "describeNamespace", "text", "image", "console", "store", "load", "exit", {code});
-try {{
-    __value = await __run(tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, text, image, console, store, load, exit);
-}} catch (error) {{
-    if (error !== __exit) {{
-        return __jsonStringify({{ ok: false, output: __output, consoleOutput: __consoleOutput, error: __render(error) }});
-    }}
-}}
-if (__fatalOutputError) return __jsonStringify({{ ok: false, output: __output, consoleOutput: __consoleOutput, error: __fatalOutputError }});
-const __storeSet = Object.create(null);
-for (const [key, serialized] of __storeWrites) __storeSet[key] = __jsonParse(serialized);
-return __jsonStringify({{ ok: true, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, storeWrites: {{ set: __storeSet, delete: [...__storeDeletes] }}, ...(typeof __value === "undefined" ? {{}} : {{ value: __value }}) }});
-}})()"#,
-        max_store_value_chars = MAX_STORE_VALUE_CHARS,
-        max_store_total_chars = MAX_STORE_TOTAL_CHARS,
-        max_image_output_bytes = MAX_CODEMODE_IMAGE_BYTES,
-        max_image_output_items = MAX_CODEMODE_IMAGE_ITEMS,
+    let max_store_value_chars = MAX_STORE_VALUE_CHARS.to_string();
+    let max_store_total_chars = MAX_STORE_TOTAL_CHARS.to_string();
+    let max_output_chars = MAX_OUTPUT_CHARS.to_string();
+    let max_output_items = MAX_OUTPUT_ITEMS.to_string();
+    render_prelude(
+        PRELUDE_SOURCE,
+        &[
+            ("__VANORA_MANIFEST__", manifest_json),
+            ("__VANORA_STORE__", store_json_literal),
+            ("__VANORA_CODE__", code),
+            ("__VANORA_MAX_STORE_VALUE_CHARS__", &max_store_value_chars),
+            ("__VANORA_MAX_STORE_TOTAL_CHARS__", &max_store_total_chars),
+            ("__VANORA_MAX_OUTPUT_CHARS__", &max_output_chars),
+            ("__VANORA_MAX_OUTPUT_ITEMS__", &max_output_items),
+        ],
     )
+}
+
+fn render_prelude(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let next = replacements
+            .iter()
+            .filter_map(|(key, value)| rest.find(key).map(|index| (index, *key, *value)))
+            .min_by_key(|(index, _, _)| *index);
+        let Some((index, key, value)) = next else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..index]);
+        output.push_str(value);
+        rest = &rest[index + key.len()..];
+    }
+    output
+}
+
+fn tool_output_schema(name: &str) -> Value {
+    match name {
+        "bash" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "output": {"type": "string"},
+                "truncated": {"type": "boolean"},
+                "full_output_path": {"type": "string"},
+                "exit_code": {"type": "number"},
+                "wall_time_seconds": {"type": "number"}
+            },
+            "required": ["output", "truncated", "exit_code", "wall_time_seconds"]
+        }),
+        "read" => serde_json::json!({
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "type": {"const": "image"},
+                        "data": {"type": "string"},
+                        "mimeType": {"type": "string"},
+                        "note": {"type": "string"}
+                    },
+                    "required": ["type", "data", "mimeType", "note"]
+                }
+            ]
+        }),
+        "list_mcp_resources" | "list_mcp_resource_templates" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "resources": {"type": "array", "items": {}},
+                "resourceTemplates": {"type": "array", "items": {}},
+                "nextCursor": {"type": "string"}
+            }
+        }),
+        "read_mcp_resource" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string"},
+                "uri": {"type": "string"},
+                "contents": {"type": "array", "items": {}}
+            },
+            "required": ["server", "uri", "contents"]
+        }),
+        name if name.starts_with("mcp__") => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "content": {"type": "array", "items": {}},
+                "structuredContent": {},
+                "isError": {"type": "boolean"}
+            },
+            "required": ["content"],
+            "additionalProperties": true
+        }),
+        _ => serde_json::json!({"type": "string"}),
+    }
+}
+
+const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.
+- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
+- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
+
+fn describe_codemode_globals() -> String {
+    [
+        "Globals:",
+        "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
+        "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
+        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.",
+    ]
+    .join("\n")
+}
+
+pub(crate) fn create_description(listed: &[ToolSpec]) -> String {
+    let mut sections = vec![
+        CODEMODE_DESCRIPTION_INTRO.to_owned(),
+        describe_codemode_globals(),
+    ];
+    if listed.is_empty() {
+        return sections.join("\n\n");
+    }
+
+    let mut groups: BTreeMap<Option<String>, Vec<CatalogEntry>> = BTreeMap::new();
+    for tool in listed {
+        let namespace = mcp_namespace(&tool.name).map(str::to_owned);
+        let output_schema = tool_output_schema(&tool.name);
+        let section = render_tool_section(
+            &tool.name,
+            &tool.description,
+            &tool.input_schema,
+            &output_schema,
+        );
+        let cost = section.chars().count().div_ceil(CHARS_PER_TOKEN);
+        groups.entry(namespace).or_default().push(CatalogEntry {
+            name: tool.name.clone(),
+            section,
+            cost,
+        });
+    }
+    let groups = groups
+        .into_iter()
+        .map(|(namespace, entries)| CatalogGroup { namespace, entries })
+        .collect::<Vec<_>>();
+    let shown = select_catalog(&groups, DEFAULT_INLINE_BUDGET);
+    let mut tool_sections = vec!["Nested tools:".to_owned()];
+    for group in &groups {
+        let visible = group
+            .entries
+            .iter()
+            .filter(|entry| shown.contains(&entry.name))
+            .collect::<Vec<_>>();
+        if let Some(namespace) = &group.namespace {
+            let listing = if visible.len() == group.entries.len() {
+                ""
+            } else if visible.is_empty() {
+                " (tools not listed)"
+            } else {
+                " (some tools not listed)"
+            };
+            tool_sections.push(format!("## {namespace}{listing}"));
+        }
+        for entry in visible {
+            tool_sections.push(entry.section.clone());
+        }
+    }
+    sections.push(tool_sections.join("\n\n"));
+    sections.join("\n\n")
+}
+
+#[derive(Clone)]
+struct CatalogEntry {
+    name: String,
+    section: String,
+    cost: usize,
+}
+
+struct CatalogGroup {
+    namespace: Option<String>,
+    entries: Vec<CatalogEntry>,
+}
+
+fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
+    let mut queues = groups
+        .iter()
+        .map(|group| {
+            let mut entries = group.entries.clone();
+            entries.sort_by_key(|entry| entry.cost);
+            entries.into_iter().collect::<VecDeque<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut shown = HashSet::new();
+    let mut remaining = budget;
+    loop {
+        let mut placed = false;
+        for queue in &mut queues {
+            let Some(next) = queue.front() else {
+                continue;
+            };
+            if next.cost > remaining {
+                queue.clear();
+                continue;
+            }
+            remaining -= next.cost;
+            if let Some(entry) = queue.pop_front() {
+                shown.insert(entry.name);
+                placed = true;
+            }
+        }
+        if !placed {
+            break;
+        }
+    }
+    shown
+}
+
+/// Add the model-facing CodeMode description and the `Codemode:` call hints to
+/// declared tools. `listed` is the set of tools the CodeMode description lists:
+/// tools with `codemode` exposure, which are not declared directly.
+pub(crate) fn apply_model_tool_descriptions(tool_specs: &mut [ToolSpec], listed: &[ToolSpec]) {
+    if !tool_specs.iter().any(|tool| tool.name == "codemode") {
+        return;
+    }
+    let description = create_description(listed);
+    for tool in tool_specs.iter_mut() {
+        if tool.name == "codemode" {
+            tool.description = description.clone();
+            continue;
+        }
+        if tool.name == "tool_search" || tool.description.contains("Codemode: `tools.") {
+            continue;
+        }
+        let output = describe_output(&tool.name, &tool_output_schema(&tool.name));
+        tool.description.push_str(&format!(
+            "\n\nCodemode: `tools.{}(args)` resolves to {output}.",
+            to_codemode_identifier(&tool.name)
+        ));
+    }
 }
 
 fn encode_discovery_response(
@@ -1121,8 +1692,7 @@ fn discover(
                     let tool = &tools[index];
                     serde_json::json!({
                         "name": tool.js_name,
-                        "toolName": tool.name,
-                        "description": tool.description.trim().lines().next().unwrap_or_default(),
+                        "description": tool.sample,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1136,14 +1706,7 @@ fn discover(
             Ok(tools
                 .iter()
                 .find(|tool| tool.name == name || tool.js_name == name)
-                .map(|tool| {
-                    serde_json::json!({
-                        "name": tool.js_name,
-                        "toolName": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema,
-                    })
-                }))
+                .map(|tool| Value::String(tool.sample.clone())))
         }
         "describeNamespace" => {
             let name = arguments
@@ -1318,16 +1881,17 @@ fn rank_tools(
 }
 
 fn namespace_matches(namespace: &str, query: &str) -> bool {
-    let query_identifier = to_js_identifier(query);
-    let namespace_identifier = to_js_identifier(namespace);
+    let query_identifier = to_codemode_identifier(query);
+    let namespace_identifier = to_codemode_identifier(namespace);
     namespace == query
         || namespace_identifier == query_identifier
         || format!("mcp__{namespace}") == query
-        || to_js_identifier(&format!("mcp__{namespace}")) == query_identifier
+        || to_codemode_identifier(&format!("mcp__{namespace}")) == query_identifier
 }
 
 fn normalize_search_name(name: &str) -> String {
-    name.chars()
+    name.trim()
+        .chars()
         .flat_map(char::to_lowercase)
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
@@ -1355,9 +1919,8 @@ fn append_schema_search_text(
         return;
     };
     if let Some(reference) = object.get("$ref").and_then(Value::as_str)
-        && let Some(pointer) = reference.strip_prefix('#')
         && seen_refs.insert(reference.to_owned())
-        && let Some(target) = root.pointer(pointer)
+        && let Some(target) = crate::codemode_declarations::resolve_schema_ref(reference, root)
     {
         append_schema_search_text(target, root, parts, seen_refs);
     }
@@ -1451,7 +2014,9 @@ fn stem_search_term(term: &str) -> String {
 
 fn parse_source(source: &str) -> Result<ParsedSource> {
     if source.trim().is_empty() {
-        bail!("expected non-empty JavaScript source");
+        bail!(
+            "Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {{\"max_output_tokens\": 1000}}`."
+        );
     }
     let lines = source.split('\n').collect::<Vec<_>>();
     if let Some(line) = lines
@@ -1461,92 +2026,76 @@ fn parse_source(source: &str) -> Result<ParsedSource> {
         .find(|(_, line)| line.trim_start().starts_with("// @options:"))
         .map(|(index, _)| index + 1)
     {
-        bail!("the `// @options:` directive must be on the first line (found line {line})");
+        bail!(
+            "The // @options: line must be the first line of the input; found one on line {line}"
+        );
     }
 
     let first_line = lines[0].trim_end_matches('\r').trim_start();
     let Some(directive) = first_line.strip_prefix("// @options:") else {
         return Ok(ParsedSource {
             code: source.to_owned(),
-            timeout: DEFAULT_TIMEOUT,
+            timeout: None,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         });
     };
     let newline = source
         .find('\n')
-        .context("the options directive must be followed by JavaScript source")?;
+        .context("The @options line must be followed by JavaScript source on subsequent lines")?;
     let code = &source[newline..];
     if code.trim().is_empty() {
-        bail!("the options directive must be followed by JavaScript source");
+        bail!("The @options line must be followed by JavaScript source on subsequent lines");
     }
 
-    let options: Value = serde_json::from_str(directive.trim())
-        .context("the options directive must contain a JSON object")?;
-    let fields = options
-        .as_object()
-        .context("the options directive must contain a JSON object")?;
+    let directive = directive.trim();
+    if directive.is_empty() {
+        bail!(
+            "@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`"
+        );
+    }
+    let options: Value = serde_json::from_str(directive).map_err(|error| {
+        anyhow::anyhow!(
+            "@options must be valid JSON with supported fields `max_output_tokens` and `timeout_ms`: {error}"
+        )
+    })?;
+    let fields = options.as_object().context(
+        "@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`",
+    )?;
     for name in fields.keys() {
-        if name != "timeout_ms" {
-            bail!("codemode currently supports only the `timeout_ms` source option; got {name:?}");
+        if !matches!(name.as_str(), "max_output_tokens" | "timeout_ms") {
+            bail!("@options only supports `max_output_tokens` and `timeout_ms`; got `{name}`");
         }
     }
+    let max_output_tokens = match fields.get("max_output_tokens") {
+        None => DEFAULT_MAX_OUTPUT_TOKENS,
+        Some(value) => {
+            let value = value
+                .as_u64()
+                .filter(|value| *value <= 9_007_199_254_740_991)
+                .context(
+                    "@options field `max_output_tokens` must be a non-negative safe integer",
+                )?;
+            usize::try_from(value).unwrap_or(usize::MAX)
+        }
+    };
     let timeout = match fields.get("timeout_ms") {
-        None => DEFAULT_TIMEOUT,
+        None => None,
         Some(value) => {
             let millis = value
                 .as_u64()
-                .filter(|millis| *millis > 0)
-                .context("`timeout_ms` must be a positive integer")?;
-            let requested = Duration::from_millis(millis);
-            if requested > MAX_TIMEOUT {
-                bail!("`timeout_ms` cannot exceed {} ms", MAX_TIMEOUT.as_millis());
-            }
-            requested
+                .filter(|millis| *millis > 0 && *millis <= MAX_TIMEOUT_MS)
+                .context(format!(
+                    "@options field `timeout_ms` must be a positive integer up to {MAX_TIMEOUT_MS}"
+                ))?;
+            Some(Duration::from_millis(millis))
         }
     };
 
     Ok(ParsedSource {
         code: code.to_owned(),
         timeout,
+        max_output_tokens,
     })
-}
-
-fn to_js_identifier(name: &str) -> String {
-    let mut identifier = String::new();
-    for character in name.chars() {
-        let valid = if identifier.is_empty() {
-            character.is_ascii_alphabetic() || character == '_' || character == '$'
-        } else {
-            character.is_ascii_alphanumeric() || character == '_' || character == '$'
-        };
-        identifier.push(if valid { character } else { '_' });
-    }
-    if identifier.is_empty() {
-        "_".to_owned()
-    } else {
-        identifier
-    }
-}
-
-fn truncate_output(mut output: String) -> (String, Option<Value>) {
-    if output.len() <= MAX_RESULT_BYTES {
-        return (output, None);
-    }
-    let total_bytes = output.len();
-    let total_lines = output.lines().count();
-    let mut end = MAX_RESULT_BYTES.saturating_sub("\n[output truncated]".len());
-    while !output.is_char_boundary(end) {
-        end -= 1;
-    }
-    let omitted_bytes = total_bytes.saturating_sub(end);
-    let omitted_lines = total_lines.saturating_sub(output[..end].lines().count());
-    output.truncate(end);
-    output.push_str("\n[output truncated]");
-    let details = tools::truncation_details(
-        omitted_bytes,
-        Some(omitted_lines),
-        "CodeMode output is retained within its result limit; the complete output was not saved.",
-    );
-    (output, details)
 }
 
 fn error_result(content: impl Into<String>) -> ToolResult {

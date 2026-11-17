@@ -8,6 +8,7 @@ mod classifier_openai_decisions;
 mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
+mod codemode_declarations;
 mod context_files;
 pub mod durable_agent;
 mod export_html;

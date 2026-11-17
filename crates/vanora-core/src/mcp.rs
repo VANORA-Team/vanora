@@ -953,6 +953,15 @@ impl McpClientManager {
         unreachable!("resource retry loop always returns or retries once")
     }
 
+    /// MCP tools that only scripts reach, listed by the CodeMode description.
+    pub(crate) fn codemode_definitions(&self) -> Vec<ToolSpec> {
+        self.definitions
+            .iter()
+            .filter(|tool| self.exposures.get(&tool.name) == Some(&McpToolExposure::Codemode))
+            .cloned()
+            .collect()
+    }
+
     /// MCP tools declared immediately to the model.
     pub(crate) fn direct_definitions(&self) -> Vec<ToolSpec> {
         self.definitions

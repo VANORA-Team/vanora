@@ -435,7 +435,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode".to_owned(),
-            description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, find tools with `await searchTools(query, { limit?, namespace? })`, inspect one with `await describeTool(name)`, or list an MCP server's tools with `await describeNamespace(name)`. For images, `const img = await tools.read({ path: 'file.png' }); image(img);` — reading an image returns an `{ type: 'image', data, mimeType, note }` block, and `image()` adds it to the model-visible result. Do not print image data with `text`, `console`, or `return`; image output is bounded. Report text with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.".to_owned(),
+            description: crate::codemode::create_description(&[]),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -586,7 +586,7 @@ pub(crate) async fn execute(
                 model_image_resize,
             ))
             .await;
-            return finalize_tool_result(result);
+            return result;
         }
         "subagent" => {
             return match Box::pin(run_subagents(
@@ -3246,7 +3246,7 @@ impl LossyUtf8Length {
     }
 }
 
-fn format_size(bytes: usize) -> String {
+pub(crate) fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
     } else if bytes < 1024 * 1024 {
@@ -4588,6 +4588,7 @@ async fn run_shell(
 ) -> Result<ToolResult> {
     let command_text = string_arg(input, "command")?;
     let timeout = bash_timeout(input)?;
+    let started_at = Instant::now();
     let working_directory = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -4599,6 +4600,7 @@ async fn run_shell(
             command_text,
             working_directory,
             timeout,
+            started_at,
             executor,
             cancellation,
             call_id,
@@ -4621,10 +4623,12 @@ async fn run_shell(
 
 /// Run a command to completion while streaming its output. CodeMode nested
 /// calls use this path because a script awaits the finished result.
+#[allow(clippy::too_many_arguments)]
 async fn run_shell_to_completion(
     command_text: &str,
     working_directory: crate::tool_fs::ToolPath,
     timeout: Option<Duration>,
+    started_at: Instant,
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
     call_id: &str,
@@ -4679,6 +4683,7 @@ async fn run_shell_to_completion(
     output_events.push(&final_output, emit_event)?;
     output_events.finish(emit_event)?;
     let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
+    let raw_display_output = combined.clone();
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
@@ -4715,6 +4720,15 @@ async fn run_shell_to_completion(
         }
         Some(Ok(exit_code)) => exit_code,
     };
+    let structured_output = exit_code.map(|exit_code| {
+        build_bash_structured_output(
+            raw_display_output,
+            full_output_path.as_deref(),
+            truncation.truncated,
+            exit_code,
+            started_at.elapsed(),
+        )
+    });
     if exit_code != Some(0) {
         let status = exit_code.map_or_else(
             || "Command terminated without an exit code".to_owned(),
@@ -4724,7 +4738,10 @@ async fn run_shell_to_completion(
             combined.push_str("(no output)");
         }
         append_bash_status(&mut combined, &status);
-        return Ok(tool_error_result(combined, details));
+        return Ok(match structured_output {
+            Some(value) => tool_error_result_with_codemode(combined, details, value),
+            None => tool_error_result(combined, details),
+        });
     }
     if combined.is_empty() {
         combined.push_str("(no output)");
@@ -4734,7 +4751,7 @@ async fn run_shell_to_completion(
         is_error: false,
         content_blocks: Vec::new(),
         details,
-        codemode_value: None,
+        codemode_value: structured_output,
     })
 }
 
@@ -4985,6 +5002,20 @@ fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
     }
 }
 
+fn tool_error_result_with_codemode(
+    content: String,
+    details: Option<Value>,
+    codemode_value: Value,
+) -> ToolResult {
+    ToolResult {
+        content,
+        is_error: true,
+        content_blocks: Vec::new(),
+        details,
+        codemode_value: Some(codemode_value),
+    }
+}
+
 fn append_bash_status(output: &mut String, status: &str) {
     if output.is_empty() {
         output.push_str(status);
@@ -4992,6 +5023,55 @@ fn append_bash_status(output: &mut String, status: &str) {
         output.push_str("\n\n");
         output.push_str(status);
     }
+}
+
+const STRUCTURED_BASH_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+
+fn build_bash_structured_output(
+    display_output: String,
+    full_output_path: Option<&str>,
+    display_truncated: bool,
+    exit_code: i32,
+    wall_time: Duration,
+) -> Value {
+    let (output, truncated) = match full_output_path {
+        Some(path) if display_truncated => {
+            read_structured_output(path, STRUCTURED_BASH_OUTPUT_MAX_BYTES)
+                .unwrap_or((display_output, false))
+        }
+        _ => (display_output, false),
+    };
+    let mut value = json!({
+        "output": output,
+        "truncated": truncated,
+        "exit_code": exit_code,
+        "wall_time_seconds": (wall_time.as_secs_f64() * 10.0).round() / 10.0,
+    });
+    if truncated && let Some(path) = full_output_path {
+        value["full_output_path"] = json!(path);
+    }
+    value
+}
+
+fn read_structured_output(path: &str, max_bytes: usize) -> std::io::Result<(String, bool)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() <= max_bytes {
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), false));
+    }
+    let head_bytes = max_bytes / 2;
+    let tail_bytes = max_bytes - head_bytes;
+    let head = String::from_utf8_lossy(&bytes[..head_bytes]);
+    let tail = &bytes[bytes.len() - tail_bytes..];
+    let mut tail_start = 0;
+    while tail_start < tail.len() && (tail[tail_start] & 0xc0) == 0x80 {
+        tail_start += 1;
+    }
+    let tail = String::from_utf8_lossy(&tail[tail_start..]);
+    let omitted = bytes.len() - head_bytes - tail_bytes;
+    Ok((
+        format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+        true,
+    ))
 }
 
 fn bash_output_truncation_details(

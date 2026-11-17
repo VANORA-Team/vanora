@@ -1980,6 +1980,12 @@ pub(crate) fn current_model_tool_specs(
             tool_specs.push((*tool).clone());
         }
     }
+    let codemode_listed = mcp
+        .codemode_definitions()
+        .into_iter()
+        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+        .collect::<Vec<_>>();
+    crate::codemode::apply_model_tool_descriptions(&mut tool_specs, &codemode_listed);
     Ok(tool_specs)
 }
 
