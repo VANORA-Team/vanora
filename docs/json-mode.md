@@ -166,3 +166,35 @@ Explicit paths take precedence over project templates, which take precedence
 over user templates. `--no-prompt-templates` skips both default directories.
 Restart the CLI or RPC process to load file changes. Template files may be
 up to 1 MiB, and expanded text may be up to 24 MiB.
+
+## Skills
+
+A skill bundles instructions and optional supporting files. For example, save
+this as `<tool-dir>/.vanora/skills/review/SKILL.md`.
+
+```markdown
+---
+name: review
+description: Review Rust changes for correctness and edge cases.
+---
+Read references/checklist.md before reviewing the change.
+```
+
+The model receives the name, description, and file location. It can use
+`read` to load the instructions when they fit the task. To invoke a skill
+directly, run `vanora '/skill:review check the retry logic'` or send that text
+as a JSONL RPC prompt. Vanora appends the arguments to the instructions and
+stores the expanded message in the session transcript.
+`disable-model-invocation: true` keeps a skill available by explicit command
+and omits it from the model's skill list.
+
+The CLI searches `.vanora/skills/` and `.agents/skills/` under the working
+directory, then the matching directories under the user's home. Use
+`--skill PATH` repeatedly to add Markdown files or directories.
+Explicit paths take precedence, followed by project and then user skills.
+`--no-skills` skips the default directories. Restart the process to reload
+the catalog and manually invoked instructions.
+
+The `read` tool can load a selected skill's bundled files by absolute path.
+A standalone or explicitly selected Markdown file grants read access to that
+file. Tool calls in skill instructions use the session's permission policy.

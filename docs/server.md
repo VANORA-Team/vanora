@@ -628,7 +628,7 @@ is written on the CLI/server host; a remote client receives the server-side
 path. Parent directories must already exist. Session grants cannot export files;
 the owner token is required.
 
-`get_commands` lists the server's Markdown prompt templates.
+`get_commands` lists the server's Markdown prompt templates and skills.
 The server loads `<tool-dir>/.vanora/prompts/` and any paths specified on
 `vanora serve` with `--prompt-template`. Start with `--no-prompt-templates`
 to skip the project directory. Templates are loaded at startup, and every
@@ -655,6 +655,15 @@ See [Prompt templates](json-mode.md#prompt-templates) for file syntax.
   ]
 }
 ```
+
+Skill entries use names such as `skill:review` and have `source: "skill"`.
+The server discovers skills in `<tool-dir>/.vanora/skills/` and
+`<tool-dir>/.agents/skills/`, alongside paths supplied with `--skill`.
+`--no-skills` skips project discovery. The catalog is shared by all of the
+server's session workers. Send `/skill:review` in the message field to invoke
+that skill. Both grant types can list commands, and a matching full grant
+or the owner can use a command to send a prompt. See [Skills](json-mode.md#skills)
+for file syntax.
 
 The TUI displays events from every client on the shared session. It uses
 `runId` to update a local prompt's lifecycle state; if a runtime event arrives
