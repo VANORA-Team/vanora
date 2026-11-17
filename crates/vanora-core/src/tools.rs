@@ -163,6 +163,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
+            execution_mode: None,
         },
         ToolSpec {
             name: "grep".to_owned(),
@@ -182,18 +183,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             constrained_sampling: None,
+            execution_mode: None,
         },
         ToolSpec {
             name: "find".to_owned(),
             description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth."},"path":{"type":"string","description":"Directory to search in (default: current directory)."},"limit":{"type":"number","description":"Maximum number of results (default: 1000)."}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
+            execution_mode: None,
         },
         ToolSpec {
             name: "ls".to_owned(),
             description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; at most 100000 directory entries are scanned, so very large directories may return a partial sorted listing.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)."},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)."}},"additionalProperties":false}),
             constrained_sampling: None,
+            execution_mode: None,
         },
         ToolSpec {
             name: "bash".to_owned(),
@@ -202,6 +206,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
+            execution_mode: None,
         },
         ToolSpec {
             name: "process".to_owned(),
@@ -225,6 +230,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             constrained_sampling: None,
+            execution_mode: None,
         },
         ToolSpec {
             name: "edit".to_owned(),
@@ -313,6 +319,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
+            execution_mode: None,
         },
         ToolSpec {
             name: "write".to_owned(),
@@ -321,12 +328,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
+            execution_mode: None,
         },
         ToolSpec {
             name: "ask".to_owned(),
             description: "Ask the user a question and wait for their answer. Optionally provide choices.".to_owned(),
             input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
             constrained_sampling: None,
+            execution_mode: None,
         },
         ToolSpec {
             name: "goal".to_owned(),
@@ -357,6 +366,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "todo".to_owned(),
@@ -381,6 +391,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "subagent".to_owned(),
@@ -413,12 +424,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties":false
             }),
             constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "codemode".to_owned(),
             description: "Run JavaScript in an isolated QuickJS sandbox. Call tools with `await tools.<name>(args)`, inspect `ALL_TOOLS`, find tools with `await searchTools(query, { limit?, namespace? })`, inspect one with `await describeTool(name)`, or list an MCP server's tools with `await describeNamespace(name)`. For images, `const img = await tools.read({ path: 'file.png' }); image(img);` — reading an image returns an `{ type: 'image', data, mimeType, note }` block, and `image()` adds it to the model-visible result. Do not print image data with `text`, `console`, or `return`; image output is bounded. Report text with `text(value)`, `console.log(...)`, or `return value`. Use `store(key, value)` and `load(key)` for JSON-compatible conversation state; `store(key, undefined)` deletes a key, and writes persist only when the script succeeds. Nested tool calls use normal permission checks. The script has no filesystem, network, module loader, Node APIs, timers, or arbitrary host APIs.".to_owned(),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "tool_search".to_owned(),
@@ -433,6 +446,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "additionalProperties":false
             }),
             constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
     ]
 }

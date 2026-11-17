@@ -504,6 +504,7 @@ impl McpClientManager {
                     description,
                     input_schema,
                     constrained_sampling: None::<ConstrainedSampling>,
+                    execution_mode: None,
                 });
                 exposures.insert(exposed_name.clone(), exposure);
                 routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));

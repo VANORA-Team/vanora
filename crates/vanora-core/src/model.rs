@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-use crate::ProviderUsage;
+use crate::{ProviderUsage, ToolExecutionMode};
 
 /// Base64-encoded image content accepted by a provider request.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1245,6 +1245,10 @@ pub(crate) struct ToolSpec {
     pub description: String,
     pub input_schema: Value,
     pub constrained_sampling: Option<crate::ConstrainedSampling>,
+    /// Per-tool scheduler metadata. Pi treats any sequential call in a batch
+    /// as a request to run the entire batch sequentially; a parallel setting
+    /// does not override a globally sequential configuration.
+    pub execution_mode: Option<ToolExecutionMode>,
 }
 
 /// Complete provider output in both Pi's ordered assistant-content form and

@@ -1272,9 +1272,11 @@ where
         } else {
             Vec::new()
         };
-        let has_sequential_tool = tool_calls
-            .iter()
-            .any(|call| tool_requires_sequential_execution(&call.name));
+        let has_sequential_tool = tool_calls.iter().any(|call| {
+            tool_specs.iter().any(|tool| {
+                tool.name == call.name && tool.execution_mode == Some(ToolExecutionMode::Sequential)
+            })
+        });
         let parallel_tool_batch = tool_execution_mode == ToolExecutionMode::Parallel
             && !has_sequential_tool
             && tool_calls.iter().all(|call| {
@@ -1711,15 +1713,6 @@ fn current_model_tool_specs(
         }
     }
     Ok(tool_specs)
-}
-
-/// Vanora tools that borrow mutable session state use Pi's per-tool sequential
-/// override semantics. The remaining built-ins do not borrow that shared state.
-fn tool_requires_sequential_execution(name: &str) -> bool {
-    matches!(
-        name,
-        "goal" | "todo" | "codemode" | "subagent" | "tool_search"
-    )
 }
 
 fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
