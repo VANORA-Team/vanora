@@ -336,7 +336,15 @@ pub(crate) async fn execute(
     if !is_known_tool {
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
-    if let Err(error) = authorize(call, permission_mode, interaction, session_allowed_tools).await {
+    if let Err(error) = authorize(
+        call,
+        permission_mode,
+        interaction,
+        session_allowed_tools,
+        cancellation,
+    )
+    .await
+    {
         return error_result(format!("tool permission error: {error:#}"));
     }
     *execution_started_at = Some(Instant::now());
@@ -358,7 +366,7 @@ pub(crate) async fn execute(
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace).await,
         "edit" => edit_file(&call.input, workspace).await,
-        "bash" => run_shell(&call.input, root, command_executor.as_ref()).await,
+        "bash" => run_shell(&call.input, root, command_executor.as_ref(), cancellation).await,
         "process" => run_process(&call.input, root, command_executor.as_ref()).await,
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
@@ -433,6 +441,7 @@ async fn authorize(
     mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
     if !is_side_effecting(call) || mode == PermissionMode::Allow {
         return Ok(());
@@ -455,13 +464,20 @@ async fn authorize(
             call.name
         )
     })?;
-    let response = interaction
-        .request(InteractionKind::Permission {
-            tool_name: call.name.clone(),
-            input: call.input.clone(),
-        })
-        .await
-        .context("permission request failed; refusing to run the tool")?;
+    let permission_request = interaction.request(InteractionKind::Permission {
+        tool_name: call.name.clone(),
+        input: call.input.clone(),
+    });
+    let response = if call.name == "bash" {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            response = permission_request => response,
+        }
+    } else {
+        permission_request.await
+    }
+    .context("permission request failed; refusing to run the tool")?;
 
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
@@ -2988,26 +3004,33 @@ async fn run_shell(
     input: &Value,
     root: &Path,
     executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
 ) -> Result<String> {
     let command_text = string_arg(input, "command")?;
-    let working_directory = executor.working_directory(root).await?;
+    let working_directory = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        result = executor.working_directory(root) => result?,
+    };
     let mut output = BashOutputAccumulator::default();
     let mut decoder = LossyUtf8Stream::default();
-    let exit_code = {
+    let execution = {
         let mut on_output = |bytes: &[u8]| -> Result<()> {
             output.push(&decoder.push(bytes));
             Ok(())
         };
-        executor
-            .execute_combined_stream(
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = executor.execute_combined_stream(
                 ToolCommandRequest {
                     command: command_text.to_owned(),
                     working_directory,
                     timeout: BASH_TIMEOUT,
                 },
                 &mut on_output as &mut ToolCommandOutputCallback<'_>,
-            )
-            .await?
+            ) => Some(result),
+        }
     };
     output.push(&decoder.finish());
     let (mut combined, truncation) = output.finish();
@@ -3015,6 +3038,24 @@ async fn run_shell(
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
+
+    let exit_code = match execution {
+        None => {
+            if combined.is_empty() {
+                bail!("Operation aborted");
+            }
+            combined.push_str("\ncommand interrupted by user");
+            bail!("{combined}");
+        }
+        Some(Err(error)) => {
+            if combined.is_empty() {
+                return Err(error);
+            }
+            combined.push_str(&format!("\ncommand failed: {error:#}"));
+            bail!("{combined}");
+        }
+        Some(Ok(exit_code)) => exit_code,
+    };
     if exit_code != Some(0) {
         let status = exit_code.map_or_else(
             || "terminated by signal".to_owned(),
