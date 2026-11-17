@@ -722,6 +722,7 @@ async fn snapshot_precedes_replayed_events_and_ready() {
         vec![json!("first"), json!("snapshot-name")]
     );
     assert_eq!(snapshot.tree.leaf_id.as_deref(), Some("chosen"));
+    assert!(snapshot.flat_entries.is_none());
     assert_eq!(
         snapshot.tree.tree[0]["children"][0]["entry"]["id"],
         "chosen"
@@ -758,6 +759,114 @@ async fn snapshot_precedes_replayed_events_and_ready() {
             .await
             .is_err()
     );
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn serve_linear_snapshot(depth: usize) -> (RemoteServerClient, JoinHandle<()>) {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+        let entries = (0..depth)
+            .map(|index| {
+                json!({
+                    "id": index.to_string(),
+                    "parent_id": index.checked_sub(1).map(|parent| parent.to_string()),
+                    "kind": "message",
+                    "data": index,
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "cursor": 80,
+            "state": {"sessionId": SESSION_ID, "messageCount": depth},
+            "entries": entries,
+            "leafId": (depth - 1).to_string(),
+        });
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &body.to_string(),
+        )
+        .await;
+        let mut socket = accept_websocket(&listener, Some(80)).await;
+        socket_event(&mut socket, 81, "following_snapshot").await;
+        socket_event(&mut socket, 81, "server_event_stream_ready").await;
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+    (client, server)
+}
+
+#[tokio::test]
+async fn coordinator_preserves_nested_tree_for_an_82_entry_branch() {
+    let (client, server) = serve_linear_snapshot(82).await;
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, Some(80)).await;
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected the history snapshot");
+    };
+    assert!(snapshot.flat_entries.is_none());
+    assert_eq!(snapshot.tree.leaf_id.as_deref(), Some("81"));
+    let mut branch = snapshot.tree.tree.as_slice();
+    for index in 0..82 {
+        let [node] = branch else {
+            panic!("expected one nested node at entry {index}");
+        };
+        assert_eq!(node["entry"]["id"], index.to_string());
+        assert_eq!(node["entry"]["data"], index);
+        branch = node["children"].as_array().expect("nested children");
+    }
+    assert!(branch.is_empty());
+
+    expect_event(&mut coordinator, 81, "following_snapshot").await;
+    expect_ready(&mut coordinator, 81, RemoteSessionContinuity::Initial).await;
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn coordinator_drops_a_deep_flat_snapshot_and_keeps_receiving_events() {
+    const DEPTH: usize = 40_000;
+    let (client, server) = serve_linear_snapshot(DEPTH).await;
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, Some(80)).await;
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected the deep history snapshot");
+    };
+    assert_eq!(snapshot.cursor, Some(80));
+    assert_eq!(snapshot.messages.messages.len(), DEPTH);
+    assert_eq!(snapshot.messages.messages[0], 0);
+    assert_eq!(snapshot.messages.messages[DEPTH - 1], DEPTH - 1);
+    assert_eq!(snapshot.tree.leaf_id, Some((DEPTH - 1).to_string()));
+    assert!(snapshot.tree.tree.is_empty());
+    let flat = snapshot
+        .flat_entries
+        .as_ref()
+        .expect("deep history entries");
+    assert_eq!(flat.leaf_id, snapshot.tree.leaf_id);
+    assert_eq!(flat.entries.len(), DEPTH);
+    assert_eq!(flat.entries[0]["id"], "0");
+    assert!(flat.entries[0]["parent_id"].is_null());
+    assert_eq!(flat.entries[DEPTH - 1]["id"], (DEPTH - 1).to_string());
+    assert_eq!(
+        flat.entries[DEPTH - 1]["parent_id"],
+        (DEPTH - 2).to_string()
+    );
+
+    tokio::spawn(async move { drop(snapshot) }).await.unwrap();
+
+    expect_event(&mut coordinator, 81, "following_snapshot").await;
+    expect_ready(&mut coordinator, 81, RemoteSessionContinuity::Initial).await;
     coordinator.close().await.unwrap();
     timeout(Duration::from_secs(5), server)
         .await
@@ -870,6 +979,7 @@ async fn legacy_snapshot_waits_for_all_three_read_responses() {
         panic!("expected the legacy snapshot");
     };
     assert!(snapshot.cursor.is_none());
+    assert!(snapshot.flat_entries.is_none());
     assert!(snapshot.active_run.is_none());
     assert!(snapshot.last_run.is_none());
     assert!(matches!(

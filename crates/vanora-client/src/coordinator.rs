@@ -24,9 +24,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
-    GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, RpcResponse, RpcSessionState,
-    SessionActiveRun, SessionRunSummary, SessionSnapshotResponse, serialized_json_size,
+    GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
+    MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
+    RpcResponse, RpcSessionState, SessionActiveRun, SessionRunSummary, SessionSnapshotResponse,
+    serialized_json_size,
 };
 
 use crate::{
@@ -40,6 +41,8 @@ const MAX_OUTSTANDING_REQUESTS: usize = 256;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const SNAPSHOT_ID_PREFIX: &str = "vanora-client-internal-snapshot";
+// A serde_json tree uses the native stack when cloned, formatted or dropped.
+const MAX_NESTED_SNAPSHOT_DEPTH: usize = 128;
 
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -276,7 +279,13 @@ pub struct RemoteSessionSnapshot {
     pub cursor: Option<u64>,
     pub state: RpcSessionState,
     pub messages: GetMessagesResult,
+    /// Nested entries and the active leaf. For deep HTTP snapshots,
+    /// use [`Self::flat_entries`] and read the leaf here or in the flat history.
+    /// The nested list is empty in that case.
     pub tree: GetTreeResult,
+    /// Complete append-ordered entries and the active leaf when a projected
+    /// HTTP history has more than 128 entries along a branch.
+    pub flat_entries: Option<GetEntriesResult>,
     /// Replace displayed prompt activity with this state before applying later events.
     pub active_run: Option<SessionActiveRun>,
     /// Most recent terminal prompt run recorded at the snapshot cursor.
@@ -372,8 +381,9 @@ fn project_snapshot(
 ) -> Result<RemoteSessionSnapshot> {
     let entries = response.entries.entries;
     let leaf_id = response.entries.leaf_id;
-    let mut indices = HashMap::with_capacity(entries.len());
+    let mut indices = HashMap::<&str, (usize, usize)>::with_capacity(entries.len());
     let mut parents = Vec::with_capacity(entries.len());
+    let mut can_nest = true;
     for (index, entry) in entries.iter().enumerate() {
         let id = entry
             .get("id")
@@ -389,20 +399,23 @@ fn project_snapshot(
             }
             Some(_) => bail!("session snapshot entry {id} has an invalid parent ID"),
         };
-        if indices.insert(id, index).is_some() {
+        let depth = parent.map_or(1, |(_, depth)| depth + 1);
+        can_nest &= depth <= MAX_NESTED_SNAPSHOT_DEPTH;
+        if indices.insert(id, (index, depth)).is_some() {
             bail!("session snapshot contains duplicate entry ID {id}");
         }
         if entry.get("kind").and_then(Value::as_str).is_none() || entry.get("data").is_none() {
             bail!("session snapshot entry {id} is missing its kind or data");
         }
-        parents.push(parent);
+        parents.push(parent.map(|(index, _)| index));
     }
 
     let mut current = match leaf_id.as_deref() {
         Some(id) => Some(
-            *indices
+            indices
                 .get(id)
-                .context("session snapshot leaf is missing")?,
+                .context("session snapshot leaf is missing")?
+                .0,
         ),
         None => None,
     };
@@ -419,23 +432,34 @@ fn project_snapshot(
     }
     messages.reverse();
 
-    // Parent entries precede their children. Build nodes from the bottom up
-    // and move each subtree into its parent without serializing it again.
-    let mut children = vec![Vec::new(); entries.len()];
-    let mut tree = Vec::new();
-    for (index, entry) in entries.into_iter().enumerate().rev() {
-        let mut subtree = std::mem::take(&mut children[index]);
-        subtree.reverse();
-        let node = Value::Object(Map::from_iter([
-            ("entry".to_owned(), entry),
-            ("children".to_owned(), Value::Array(subtree)),
-        ]));
-        match parents[index] {
-            Some(parent) => children[parent].push(node),
-            None => tree.push(node),
+    let (tree, flat_entries) = if can_nest {
+        // Parent entries precede their children. Build nodes from the bottom up
+        // and move each subtree into its parent without serializing it again.
+        let mut children = vec![Vec::new(); entries.len()];
+        let mut tree = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate().rev() {
+            let mut subtree = std::mem::take(&mut children[index]);
+            subtree.reverse();
+            let node = Value::Object(Map::from_iter([
+                ("entry".to_owned(), entry),
+                ("children".to_owned(), Value::Array(subtree)),
+            ]));
+            match parents[index] {
+                Some(parent) => children[parent].push(node),
+                None => tree.push(node),
+            }
         }
-    }
-    tree.reverse();
+        tree.reverse();
+        (tree, None)
+    } else {
+        (
+            Vec::new(),
+            Some(GetEntriesResult {
+                entries,
+                leaf_id: leaf_id.clone(),
+            }),
+        )
+    };
 
     Ok(RemoteSessionSnapshot {
         session_id: session_id.to_owned(),
@@ -443,6 +467,7 @@ fn project_snapshot(
         state: response.state,
         messages: GetMessagesResult { messages },
         tree: GetTreeResult { tree, leaf_id },
+        flat_entries,
         active_run: response.active_run,
         last_run: response.last_run,
     })
@@ -1070,6 +1095,7 @@ fn legacy_snapshot_response(
         state: progress.state.expect("complete snapshot has state"),
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
+        flat_entries: None,
         active_run: None,
         last_run: None,
     }))
