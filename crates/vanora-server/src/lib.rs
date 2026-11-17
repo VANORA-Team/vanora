@@ -1373,6 +1373,7 @@ async fn serve_inner(
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
+    sessions.ensure_rpc_request_store()?;
     let sessions_for_shutdown = sessions.clone();
     let grants = SessionGrantStore::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
