@@ -3195,6 +3195,13 @@ fn emit_session_info_changed(events: &SessionEventHub, name: Option<String>) {
     let _ = emit(events, AgentEvent::SessionInfoChanged { name });
 }
 
+fn emit_session_thinking_level_changed(events: &SessionEventHub, level: &str) {
+    let _ = events.publish(RpcOutputRecord::Event(json!({
+        "type": "session_thinking_level_changed",
+        "level": level,
+    })));
+}
+
 fn emit_prompt_event<T: Serialize>(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
@@ -3912,6 +3919,18 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     }
 }
 
+fn rpc_thinking_level_name(level: RpcThinkingLevel) -> &'static str {
+    match level {
+        RpcThinkingLevel::Off => "off",
+        RpcThinkingLevel::Minimal => "minimal",
+        RpcThinkingLevel::Low => "low",
+        RpcThinkingLevel::Medium => "medium",
+        RpcThinkingLevel::High => "high",
+        RpcThinkingLevel::Xhigh => "xhigh",
+        RpcThinkingLevel::Max => "max",
+    }
+}
+
 async fn handle_idle_command(
     command: RpcCommand,
     agent: &mut AgentSession,
@@ -3986,8 +4005,17 @@ async fn handle_idle_command(
             Ok(Some(success(id, "set_follow_up_mode", None)))
         }
         RpcCommand::SetThinkingLevel { id, level } => {
+            let previous = agent.thinking_selection();
             match agent.set_thinking_selection(core_thinking_selection(level)) {
-                Ok(()) => Ok(Some(success(id, "set_thinking_level", None))),
+                Ok(()) => {
+                    let current = agent.thinking_selection();
+                    if previous != current
+                        && let Some(level) = rpc_thinking_level(current)
+                    {
+                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+                    }
+                    Ok(Some(success(id, "set_thinking_level", None)))
+                }
                 Err(error) => Ok(Some(failure(
                     id,
                     "set_thinking_level",
@@ -3996,11 +4024,14 @@ async fn handle_idle_command(
             }
         }
         RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
-            Ok(Some(level)) => Ok(Some(success(
-                id,
-                "cycle_thinking_level",
-                Some(json!({ "level": level })),
-            ))),
+            Ok(Some(level)) => {
+                emit_session_thinking_level_changed(events, &level);
+                Ok(Some(success(
+                    id,
+                    "cycle_thinking_level",
+                    Some(json!({ "level": level })),
+                )))
+            }
             Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
             Err(error) => Ok(Some(failure(
                 id,
@@ -4034,6 +4065,7 @@ async fn handle_idle_command(
         }
         RpcCommand::CycleModel { id } => {
             let previous = agent.model_info().ok().map(public_model_info);
+            let previous_thinking_selection = agent.thinking_selection();
             match agent.cycle_model().await {
                 Ok(mut result) => {
                     model_snapshot.refresh(agent).await;
@@ -4051,6 +4083,12 @@ async fn handle_idle_command(
                                 "model": model,
                             })));
                         }
+                    }
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection
+                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
+                    {
+                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
                     }
                     Ok(Some(success(id, "cycle_model", result)))
                 }
