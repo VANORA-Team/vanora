@@ -187,6 +187,116 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
     let _ = model_task.await;
 }
 
+#[test]
+fn abort_during_image_preflight_prevents_provider_request() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("build test runtime")
+        .block_on(async {
+            let directory =
+                tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind model stub");
+            let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let replies = Arc::new(Mutex::new(VecDeque::from([completion(FINAL_TEXT, None)])));
+            let routes = Router::new()
+                .route("/v1/chat/completions", post(model_reply))
+                .with_state(Arc::clone(&replies));
+            let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
+            let mut config = test_config(
+                directory.path(),
+                "openai/gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            );
+            config.provider = "openrouter".parse().expect("OpenRouter provider");
+            config.api = Some(ProviderApi::OpenAiCompletions);
+            config.base_url = Some(model_url.clone());
+            config.base_url_override = Some(model_url);
+            let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
+            let session = sessions.create_session().expect("create session");
+            timeout(WAIT, session.snapshot())
+                .await
+                .expect("worker startup timeout")
+                .expect("worker is ready");
+
+            // Saturate the blocking pool so the abort runs before image normalization.
+            let (started, blocking_started) = oneshot::channel();
+            let (release, blocked) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.blocking_recv();
+            });
+            timeout(WAIT, blocking_started)
+                .await
+                .expect("blocking worker startup timeout")
+                .expect("hold blocking worker");
+
+            let prompt = RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("image-prompt".to_owned()),
+                message: "Describe this pixel.".to_owned(),
+                images: vec![json!({
+                    "type": "image", "mimeType": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+                })],
+                streaming_behavior: None,
+            });
+            let abort = RpcInputRecord::Command(RpcCommand::Abort {
+                id: Some("abort-preflight".to_owned()),
+            });
+            let (prompt, abort, preflight) = timeout(WAIT, async {
+                tokio::join!(
+                    biased;
+                    session.request(prompt),
+                    session.request(abort),
+                    async {
+                        let snapshot = session.snapshot().await;
+                        release.send(()).expect("release blocking worker");
+                        snapshot
+                    },
+                )
+            })
+            .await
+            .expect("prompt and abort settle");
+            blocker.await.expect("join blocking worker");
+
+            let preflight = preflight.expect("snapshot during preflight");
+            let active = preflight.active_run.expect("preflight belongs to active run");
+            assert_eq!(active.prompt_id.as_deref(), Some("image-prompt"));
+            assert_eq!(active.turn, None);
+            assert_eq!(preflight.state.is_busy, Some(false));
+
+            let Some(RpcOutputRecord::Response(prompt)) = prompt.expect("prompt response") else {
+                panic!("expected prompt response record");
+            };
+            assert!(prompt.success, "{:?}", prompt.error);
+            assert_eq!(prompt.id.as_deref(), Some("image-prompt"));
+            let disposition = prompt.data.expect("prompt disposition");
+            assert_eq!(disposition["disposition"], "started");
+            assert_eq!(disposition["runId"], active.run_id);
+            let Some(RpcOutputRecord::Response(abort)) = abort.expect("abort response") else {
+                panic!("expected abort response record");
+            };
+            assert!(abort.success, "{:?}", abort.error);
+            assert_eq!(abort.id.as_deref(), Some("abort-preflight"));
+            let snapshot = session.snapshot().await.expect("snapshot after abort response");
+            assert_eq!(
+                snapshot.last_run,
+                Some(SessionRunSummary {
+                    run_id: active.run_id,
+                    outcome: SessionRunOutcome::Aborted,
+                })
+            );
+            assert!(snapshot.active_run.is_none());
+            assert_eq!(replies.lock().expect("model replies").len(), 1);
+
+            sessions.shutdown_workers().await.expect("stop session worker");
+            model_task.abort();
+        });
+}
+
 struct TestServer {
     url: String,
     shutdown: oneshot::Sender<()>,

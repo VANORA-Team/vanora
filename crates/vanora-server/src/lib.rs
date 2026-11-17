@@ -57,11 +57,12 @@ use tokio::{
 };
 use uuid::Uuid;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle, EntryId,
-    ImageContent, InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
-    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    ModelConfig, ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
+    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
+    CancellationToken, EntryId, ImageContent, InteractionClient, InteractionIdAllocator,
+    InteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
+    ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RunConfig,
+    SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
     SessionReadSnapshot, SessionSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
     configured_chat_models_with_config, parse_image_contents,
 };
@@ -4978,7 +4979,14 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     };
 
     let result = {
-        let prompt_future = agent.prompt_with_raw_images(prompt, images, &mut sink);
+        // Image normalization starts before core registers the token with the queue.
+        let prompt_cancellation = CancellationToken::new();
+        let prompt_future = agent.prompt_with_raw_images_with_cancel(
+            prompt,
+            images,
+            &prompt_cancellation,
+            &mut sink,
+        );
         tokio::pin!(prompt_future);
         let mut commands_open = true;
         let mut shutdown_open = true;
@@ -4990,12 +4998,12 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                     shutdown_open = false;
                     commands_open = false;
                     queue.clear_queue();
-                    queue.abort();
+                    prompt_cancellation.cancel();
                 }
                 request = commands.recv(), if commands_open => {
                     let Some(request) = request else {
                         commands_open = false;
-                        queue.abort();
+                        prompt_cancellation.cancel();
                         continue;
                     };
                     let Some(WorkerRpcRequest { record, response }) =
@@ -5012,6 +5020,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                                 response,
                                 command,
                                 queue,
+                                prompt_cancellation: &prompt_cancellation,
                                 pending: &pending,
                                 events,
                                 run_id: &run_id,
@@ -5075,6 +5084,7 @@ struct HandleRunningCommandParams<'a> {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     command: RpcCommand,
     queue: &'a AgentQueueHandle,
+    prompt_cancellation: &'a CancellationToken,
     pending: &'a PendingInteractions,
     events: &'a SessionEventHub,
     run_id: &'a str,
@@ -5091,6 +5101,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         response,
         command,
         queue,
+        prompt_cancellation,
         pending,
         events,
         run_id,
@@ -5187,7 +5198,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         }
         RpcCommand::Abort { id } => {
             close_pending_interactions(pending, events);
-            queue.abort();
+            prompt_cancellation.cancel();
             abort_responses.push((id, response));
         }
         RpcCommand::AbortRetry { id } => {
@@ -5304,7 +5315,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 return;
             }
             close_pending_interactions(pending, events);
-            queue.abort();
+            prompt_cancellation.cancel();
             *pending_compaction = Some(PendingManualCompaction {
                 id,
                 custom_instructions,
