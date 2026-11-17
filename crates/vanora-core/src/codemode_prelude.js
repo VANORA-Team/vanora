@@ -5,6 +5,8 @@ const __outputEvent = globalThis.__vanoraCodeModeOutput;
 delete globalThis.__vanoraCodeModeOutput;
 const __discovery = globalThis.__vanoraCodeModeDiscovery;
 delete globalThis.__vanoraCodeModeDiscovery;
+const __modelBridge = globalThis.__vanoraCodeModeModels;
+delete globalThis.__vanoraCodeModeModels;
 const __started = globalThis.__vanoraCodeModeStarted;
 delete globalThis.__vanoraCodeModeStarted;
 delete globalThis.WebAssembly;
@@ -78,6 +80,19 @@ async function describeTool(name) {
 async function describeNamespace(name) {
     return __discover("describeNamespace", [name]);
 }
+async function __model(operation, args) {
+    const raw = await __modelBridge(operation, __jsonStringify(args));
+    const result = __jsonParse(raw);
+    if (!result.ok) throw new Error(result.error || "model call failed");
+    return result.value;
+}
+const models = Object.freeze({
+    getModelsOfType: async (type, provider) => __model("getModelsOfType", [type, provider]),
+    getAvailableOfType: async (type, provider) => __model("getAvailableOfType", [type, provider]),
+    getModelOfType: async (type, provider, id) => __model("getModelOfType", [type, provider, id]),
+    classify: async (model, context) => __model("classify", [model, context]),
+    generateImages: async (model, context) => __model("generateImages", [model, context]),
+});
 const __output = [];
 const __consoleOutput = [];
 const __imageOutput = [];
@@ -249,6 +264,7 @@ Object.defineProperty(globalThis, "load", { value: load, enumerable: true });
 Object.defineProperty(globalThis, "searchTools", { value: searchTools, enumerable: true });
 Object.defineProperty(globalThis, "describeTool", { value: describeTool, enumerable: true });
 Object.defineProperty(globalThis, "describeNamespace", { value: describeNamespace, enumerable: true });
+Object.defineProperty(globalThis, "models", { value: models, enumerable: true });
 const __exit = Object.freeze({});
 function exit() {
     if (__finished) return;

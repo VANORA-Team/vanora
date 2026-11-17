@@ -69,8 +69,8 @@ pub use mcp::{McpConfig, McpServerConfig, McpToolExposure};
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
-    ModelInputLimits, ModelRecord, PromptCacheLifetimes, find_classifier_model, find_image_model,
-    find_static_model, image_models, replace_dynamic_provider_classifier_models,
+    ModelInputLimits, ModelRecord, PromptCacheLifetimes, classifier_models, find_classifier_model,
+    find_image_model, find_static_model, image_models, replace_dynamic_provider_classifier_models,
     replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_image_models,
     static_models,
 };

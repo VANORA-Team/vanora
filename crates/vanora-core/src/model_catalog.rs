@@ -340,6 +340,35 @@ pub fn select_initial_chat_model<'a>(
         .or_else(|| available.first().copied())
 }
 
+/// Return classifier models currently known to the runtime, optionally for one provider.
+pub fn classifier_models(provider: Option<&str>) -> Vec<ClassifierModel> {
+    let mut models = static_catalog()
+        .classifiers
+        .iter()
+        .filter(|model| provider.is_none_or(|provider| model.provider == provider))
+        .cloned()
+        .collect::<Vec<_>>();
+    let snapshots = dynamic_provider_classifier_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (snapshot_provider, snapshot_models) in snapshots.iter() {
+        if provider.is_some_and(|provider| snapshot_provider != provider) {
+            continue;
+        }
+        for model in snapshot_models {
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|existing| existing.provider == model.provider && existing.id == model.id)
+            {
+                *existing = model.clone();
+            } else {
+                models.push(model.clone());
+            }
+        }
+    }
+    models
+}
+
 /// All image models in the Pi catalog revision pinned by its Nix build.
 pub fn static_image_models() -> &'static [ImagesModel] {
     &static_catalog().images

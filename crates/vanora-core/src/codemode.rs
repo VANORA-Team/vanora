@@ -24,21 +24,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::Builder as TempFileBuilder;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     time::{Instant as TokioInstant, sleep, sleep_until},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    AgentEvent, CancellationToken, GoalState, InteractionClient, InteractionKind,
-    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig, TodoState,
-    ToolCommandExecutor, ToolWorkspace,
+    AgentEvent, CancellationToken, ClassifierContext, ClassifierOptions, GoalState,
+    InteractionClient, InteractionKind, InteractionResponse, ModelConfig, PermissionDecision,
+    PermissionMode, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    classifier::ClassifierSignal,
+    classify,
     codemode_declarations::{
         describe_output, render_tool_sample, render_tool_section, to_codemode_identifier,
     },
+    images::{ImagesContext, ImagesOptions},
     mcp::McpClientManager,
     model::{PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec},
+    model_catalog::{classifier_models, image_models},
+    provider::{
+        all_providers, configured_chat_models_with_config, provider_spec, resolve_provider_auth,
+    },
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
@@ -392,8 +399,22 @@ struct NestedToolCall {
     reply: oneshot::Sender<BridgeReply>,
 }
 
+struct ModelCall {
+    operation: String,
+    arguments: Value,
+    reply: oneshot::Sender<BridgeReply>,
+}
+
 type NestedCallFuture<'a> =
     BoxFuture<'a, (usize, oneshot::Sender<BridgeReply>, ToolResult, StdInstant)>;
+type ModelCallFuture<'a> = BoxFuture<
+    'a,
+    (
+        Option<usize>,
+        oneshot::Sender<BridgeReply>,
+        ModelCallOutcome,
+    ),
+>;
 
 #[derive(Serialize)]
 struct BridgeReply {
@@ -447,6 +468,496 @@ enum ScriptFailure {
     Timeout,
     Aborted,
     Sandbox(String),
+}
+
+const MAX_CONCURRENT_MODEL_CALLS: usize = 4;
+
+struct CodeModeModelRuntime {
+    config: ModelConfig,
+    cancellation: CancellationToken,
+    semaphore: Arc<Semaphore>,
+}
+
+struct ModelCallOutcome {
+    reply: BridgeReply,
+    status: &'static str,
+    error: Option<String>,
+    cost: Option<f64>,
+}
+
+impl ModelCallOutcome {
+    fn ok(value: Value) -> Self {
+        Self {
+            reply: BridgeReply {
+                ok: true,
+                value: Some(value),
+                error: None,
+            },
+            status: "ok",
+            error: None,
+            cost: None,
+        }
+    }
+
+    fn error(message: String) -> Self {
+        Self {
+            reply: BridgeReply {
+                ok: false,
+                value: None,
+                error: Some(message.clone()),
+            },
+            status: "error",
+            error: Some(message),
+            cost: None,
+        }
+    }
+
+    fn model_result(value: Value) -> Self {
+        let status = match value
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("error")
+        {
+            "stop" => "ok",
+            "aborted" => "cancelled",
+            _ => "error",
+        };
+        let error = value
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let cost = value.pointer("/usage/cost/total").and_then(Value::as_f64);
+        Self {
+            reply: BridgeReply {
+                ok: true,
+                value: Some(value),
+                error: None,
+            },
+            status,
+            error,
+            cost,
+        }
+    }
+}
+
+impl CodeModeModelRuntime {
+    fn new(cancellation: &CancellationToken) -> Self {
+        Self {
+            config: ModelConfig::load_default().unwrap_or_default(),
+            cancellation: cancellation.clone(),
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MODEL_CALLS)),
+        }
+    }
+
+    fn provider_ids(&self) -> Vec<String> {
+        let mut ids = all_providers()
+            .iter()
+            .map(|provider| provider.id.to_owned())
+            .collect::<Vec<_>>();
+        for id in self.config.provider_ids() {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        ids
+    }
+
+    fn model_type(value: Option<&Value>) -> Result<&'static str, String> {
+        match value.and_then(Value::as_str) {
+            Some("chat") => Ok("chat"),
+            Some("image") => Ok("image"),
+            Some("classifier") => Ok("classifier"),
+            Some(other) => Err(format!(
+                "Unknown model type {other:?}. Use \"chat\", \"image\", or \"classifier\"."
+            )),
+            None => Err("model type must be a string".to_owned()),
+        }
+    }
+
+    fn optional_provider(value: Option<&Value>) -> Result<Option<&str>, String> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(provider)) => Ok(Some(provider)),
+            Some(_) => Err("provider must be a string".to_owned()),
+        }
+    }
+
+    fn model_json(value: Value, model_type: &str) -> Value {
+        let mut object = value.as_object().cloned().unwrap_or_default();
+        object.remove("headers");
+        object.insert("type".to_owned(), Value::String(model_type.to_owned()));
+        Value::Object(object)
+    }
+
+    fn models_of_type(&self, model_type: &str, provider: Option<&str>) -> Result<Value, String> {
+        let models = match model_type {
+            "chat" => {
+                let providers = provider
+                    .map_or_else(|| self.provider_ids(), |provider| vec![provider.to_owned()]);
+                let mut models = Vec::new();
+                for provider in providers {
+                    for model in self
+                        .config
+                        .chat_models(&provider)
+                        .map_err(|error| format!("{error:#}"))?
+                    {
+                        models.push(Self::model_json(
+                            model
+                                .to_pi_model_value()
+                                .map_err(|error| error.to_string())?,
+                            "chat",
+                        ));
+                    }
+                }
+                models
+            }
+            "classifier" => classifier_models(provider)
+                .into_iter()
+                .map(|model| {
+                    serde_json::to_value(model)
+                        .map(|value| Self::model_json(value, "classifier"))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            "image" => image_models(provider)
+                .into_iter()
+                .map(|model| {
+                    serde_json::to_value(model)
+                        .map(|value| Self::model_json(value, "image"))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => unreachable!(),
+        };
+        Ok(Value::Array(models))
+    }
+
+    fn model_of_type(
+        &self,
+        model_type: &str,
+        provider: &str,
+        id: &str,
+    ) -> Result<Option<Value>, String> {
+        let model = match model_type {
+            "chat" => self
+                .config
+                .chat_models(provider)
+                .map_err(|error| format!("{error:#}"))?
+                .into_iter()
+                .find(|model| model.id == id)
+                .map(|model| {
+                    model
+                        .to_pi_model_value()
+                        .map(|value| Self::model_json(value, "chat"))
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?,
+            "classifier" => classifier_models(Some(provider))
+                .into_iter()
+                .find(|model| model.id == id)
+                .map(|model| {
+                    serde_json::to_value(model)
+                        .map(|value| Self::model_json(value, "classifier"))
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?,
+            "image" => image_models(Some(provider))
+                .into_iter()
+                .find(|model| model.id == id)
+                .map(|model| {
+                    serde_json::to_value(model)
+                        .map(|value| Self::model_json(value, "image"))
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?,
+            _ => unreachable!(),
+        };
+        Ok(model)
+    }
+
+    async fn available_of_type(
+        &self,
+        model_type: &str,
+        provider: Option<&str>,
+    ) -> Result<Value, String> {
+        match model_type {
+            "chat" => {
+                let filter = match provider {
+                    Some(provider) => match self
+                        .config
+                        .provider_kind(provider)
+                        .map_err(|error| format!("{error:#}"))?
+                    {
+                        Some(provider) => Some(provider),
+                        None => return Ok(Value::Array(Vec::new())),
+                    },
+                    None => None,
+                };
+                let configured = configured_chat_models_with_config(
+                    filter,
+                    None,
+                    None,
+                    None,
+                    Some(&self.config),
+                )
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+                let models = configured
+                    .into_iter()
+                    .flat_map(|provider| provider.models)
+                    .map(|model| {
+                        model
+                            .to_pi_model_value()
+                            .map(|value| Self::model_json(value, "chat"))
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::Array(models))
+            }
+            "classifier" | "image" => {
+                let providers = provider
+                    .map_or_else(|| self.provider_ids(), |provider| vec![provider.to_owned()]);
+                let mut models = Vec::new();
+                for provider in providers {
+                    let Some(spec) = provider_spec(&provider) else {
+                        continue;
+                    };
+                    let apis = if model_type == "classifier" {
+                        spec.classifier_apis
+                    } else {
+                        spec.image_apis
+                    };
+                    if apis.is_empty() {
+                        continue;
+                    }
+                    let Some(kind) = self
+                        .config
+                        .provider_kind(&provider)
+                        .map_err(|error| format!("{error:#}"))?
+                    else {
+                        continue;
+                    };
+                    let auth = resolve_provider_auth(kind, None, None, false)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    if !auth.configured {
+                        continue;
+                    }
+                    if model_type == "classifier" {
+                        for model in classifier_models(Some(&provider)) {
+                            if apis.contains(&model.api.as_str()) {
+                                models.push(Self::model_json(
+                                    serde_json::to_value(model)
+                                        .map_err(|error| error.to_string())?,
+                                    "classifier",
+                                ));
+                            }
+                        }
+                    } else {
+                        for model in image_models(Some(&provider)) {
+                            if apis.contains(&model.api.as_str()) {
+                                models.push(Self::model_json(
+                                    serde_json::to_value(model)
+                                        .map_err(|error| error.to_string())?,
+                                    "image",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Array(models))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn model_ref(value: &Value) -> Result<(&str, &str), String> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "model must be an object with provider and id".to_owned())?;
+        let provider = object
+            .get("provider")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "model.provider must be a string".to_owned())?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "model.id must be a string".to_owned())?;
+        Ok((provider, id))
+    }
+
+    async fn classify_model(&self, model: &Value, context: &Value) -> Result<Value, String> {
+        let (provider, id) = Self::model_ref(model)?;
+        let model = classifier_models(Some(provider))
+            .into_iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| format!("Unknown classifier model \"{provider}/{id}\"."))?;
+        let spec =
+            provider_spec(provider).ok_or_else(|| format!("Unknown provider: {provider}"))?;
+        if !spec.classifier_apis.contains(&model.api.as_str()) {
+            return Err(format!(
+                "Provider {provider} does not support classifier model {id}"
+            ));
+        }
+        let kind = self
+            .config
+            .provider_kind(provider)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| format!("Unknown provider: {provider}"))?;
+        let auth = resolve_provider_auth(kind, None, None, false)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        if !auth.configured {
+            return Err(format!("Provider is not configured: {provider}"));
+        }
+        let context: ClassifierContext = serde_json::from_value(context.clone())
+            .map_err(|error| format!("models.classify() invalid context: {error}"))?;
+        let signal = ClassifierSignal::new();
+        let options = ClassifierOptions {
+            api_key: Some(auth.api_key),
+            env: auth.request_options.env.unwrap_or_default(),
+            headers: auth.request_options.headers.unwrap_or_default(),
+            timeout: auth.request_options.timeout_ms.map(Duration::from_millis),
+            max_retries: auth.request_options.max_retries,
+            max_retry_delay: auth
+                .request_options
+                .max_retry_delay_ms
+                .map(Duration::from_millis),
+            temperature: auth.request_options.temperature,
+            signal: Some(signal.clone()),
+            ..ClassifierOptions::default()
+        };
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())?;
+        let classify = classify(&model, &context, &options);
+        tokio::pin!(classify);
+        let result = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {
+                signal.abort();
+                classify.await
+            }
+            result = &mut classify => result,
+        };
+        serde_json::to_value(result).map_err(|error| error.to_string())
+    }
+
+    async fn generate_images_model(&self, model: &Value, context: &Value) -> Result<Value, String> {
+        let (provider, id) = Self::model_ref(model)?;
+        let model = image_models(Some(provider))
+            .into_iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| format!("Unknown image model \"{provider}/{id}\"."))?;
+        let spec =
+            provider_spec(provider).ok_or_else(|| format!("Unknown provider: {provider}"))?;
+        if !spec.image_apis.contains(&model.api.as_str()) {
+            return Err(format!(
+                "Provider {provider} does not support image model {id}"
+            ));
+        }
+        let kind = self
+            .config
+            .provider_kind(provider)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| format!("Unknown provider: {provider}"))?;
+        let auth = resolve_provider_auth(kind, None, None, false)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        if !auth.configured {
+            return Err(format!("Provider is not configured: {provider}"));
+        }
+        let context: ImagesContext = serde_json::from_value(context.clone())
+            .map_err(|error| format!("models.generateImages() invalid context: {error}"))?;
+        let options = ImagesOptions {
+            api_key: Some(auth.api_key),
+            env: auth.request_options.env,
+            headers: auth.request_options.headers.unwrap_or_default(),
+            timeout: auth.request_options.timeout_ms.map(Duration::from_millis),
+            max_retries: auth.request_options.max_retries,
+            max_retry_delay: auth
+                .request_options
+                .max_retry_delay_ms
+                .map(Duration::from_millis),
+            cancellation: Some(self.cancellation.clone()),
+            ..ImagesOptions::default()
+        };
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())?;
+        let result =
+            crate::images::generate_images_with_pi_credentials(&model, &context, &options).await;
+        serde_json::to_value(result).map_err(|error| error.to_string())
+    }
+
+    async fn handle(&self, operation: &str, arguments: &Value) -> Result<ModelCallOutcome, String> {
+        let arguments = arguments
+            .as_array()
+            .ok_or_else(|| "model arguments must be an array".to_owned())?;
+        match operation {
+            "getModelsOfType" => {
+                let model_type = Self::model_type(arguments.first())?;
+                let provider = Self::optional_provider(arguments.get(1))?;
+                Ok(ModelCallOutcome::ok(
+                    self.models_of_type(model_type, provider)?,
+                ))
+            }
+            "getAvailableOfType" => {
+                let model_type = Self::model_type(arguments.first())?;
+                let provider = Self::optional_provider(arguments.get(1))?;
+                Ok(ModelCallOutcome::ok(
+                    self.available_of_type(model_type, provider).await?,
+                ))
+            }
+            "getModelOfType" => {
+                let model_type = Self::model_type(arguments.first())?;
+                let provider = arguments.get(1).and_then(Value::as_str).ok_or_else(|| {
+                    "models.getModelOfType(type, provider, id) expects three strings".to_owned()
+                })?;
+                let id = arguments.get(2).and_then(Value::as_str).ok_or_else(|| {
+                    "models.getModelOfType(type, provider, id) expects three strings".to_owned()
+                })?;
+                let value = self.model_of_type(model_type, provider, id)?;
+                Ok(ModelCallOutcome {
+                    reply: BridgeReply {
+                        ok: true,
+                        value,
+                        error: None,
+                    },
+                    status: "ok",
+                    error: None,
+                    cost: None,
+                })
+            }
+            "classify" => {
+                let model = arguments
+                    .first()
+                    .ok_or_else(|| "models.classify() expects a model".to_owned())?;
+                let context = arguments
+                    .get(1)
+                    .ok_or_else(|| "models.classify() expects a context".to_owned())?;
+                Ok(ModelCallOutcome::model_result(
+                    self.classify_model(model, context).await?,
+                ))
+            }
+            "generateImages" => {
+                let model = arguments
+                    .first()
+                    .ok_or_else(|| "models.generateImages() expects a model".to_owned())?;
+                let context = arguments
+                    .get(1)
+                    .ok_or_else(|| "models.generateImages() expects a context".to_owned())?;
+                Ok(ModelCallOutcome::model_result(
+                    self.generate_images_model(model, context).await?,
+                ))
+            }
+            _ => Err(format!("unknown model operation {operation:?}")),
+        }
+    }
 }
 
 /// Run a script while servicing each nested call through the built-in tool
@@ -545,6 +1056,7 @@ pub(crate) async fn execute(
     };
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
+    let (model_sender, mut model_receiver) = mpsc::channel::<ModelCall>(MAX_TOOL_QUEUE);
     let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
     let pending_calls = Arc::new(AtomicUsize::new(0));
     let call_ids = Arc::new(AtomicUsize::new(0));
@@ -581,6 +1093,7 @@ pub(crate) async fn execute(
             manifest,
             codemode_store_json,
             sender,
+            model_sender,
             output_sender,
             pending_calls_for_worker,
             call_ids_for_worker,
@@ -603,6 +1116,9 @@ pub(crate) async fn execute(
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
+    let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation));
+    let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
+    let mut model_call_count = 0usize;
 
     let response = loop {
         tokio::select! {
@@ -651,6 +1167,58 @@ pub(crate) async fn execute(
                         cancellation.is_cancelled(),
                     );
                     let _ = reply_sender.send(reply);
+                }
+            }
+            model = model_receiver.recv() => {
+                let Some(model) = model else {
+                    break Err(ScriptFailure::Sandbox(
+                        "model bridge stopped before the script completed".to_owned(),
+                    ));
+                };
+                let record_index = if matches!(model.operation.as_str(), "classify" | "generateImages") {
+                    let name = format!("models.{}", model.operation);
+                    let started_at = StdInstant::now();
+                    let index = calls.len();
+                    calls.push(CodeModeNestedCall {
+                        id: format!("{call_id}/{name}/{model_call_count}"),
+                        name,
+                        args: model_args_preview(&model.arguments),
+                        status: "running".to_owned(),
+                        duration_ms: None,
+                        error: None,
+                        cost: None,
+                        started_at,
+                    });
+                    model_call_count += 1;
+                    Some(index)
+                } else {
+                    None
+                };
+                let runtime = Arc::clone(&model_runtime);
+                model_running.push(Box::pin(async move {
+                    let outcome = runtime
+                        .handle(&model.operation, &model.arguments)
+                        .await
+                        .unwrap_or_else(ModelCallOutcome::error);
+                    (record_index, model.reply, outcome)
+                }));
+            }
+            model_completed = model_running.next(), if !model_running.is_empty() => {
+                if let Some((record_index, reply_sender, outcome)) = model_completed {
+                    if let Some(index) = record_index {
+                        let record = &mut calls[index];
+                        record.duration_ms = Some(
+                            record
+                                .started_at
+                                .elapsed()
+                                .as_millis()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
+                        record.status = outcome.status.to_owned();
+                        record.error = outcome.error.map(|error| truncate_chars(&error, 500));
+                        record.cost = outcome.cost;
+                    }
+                    let _ = reply_sender.send(outcome.reply);
                 }
             }
             nested = receiver.recv() => {
@@ -1380,6 +1948,7 @@ async fn run_script(
     manifest: Vec<ToolManifestEntry>,
     codemode_store_json: String,
     sender: mpsc::Sender<NestedToolCall>,
+    model_sender: mpsc::Sender<ModelCall>,
     output_sender: mpsc::UnboundedSender<String>,
     pending_calls: Arc<AtomicUsize>,
     call_ids: Arc<AtomicUsize>,
@@ -1436,6 +2005,7 @@ async fn run_script(
                 output_sender.send(output).is_ok()
             })
             .map_err(|error| ScriptFailure::Sandbox(format!("create output bridge: {error}")))?;
+            let model_pending_calls = Arc::clone(&pending_calls);
             let bridge = Function::new(
                 ctx.clone(),
                 Async(move |name: String, arguments_json: String| {
@@ -1449,6 +2019,18 @@ async fn run_script(
                 }),
             )
             .map_err(|error| ScriptFailure::Sandbox(format!("create tool bridge: {error}")))?;
+            let model_bridge = Function::new(
+                ctx.clone(),
+                Async(move |operation: String, arguments_json: String| {
+                    invoke_model(
+                        operation,
+                        arguments_json,
+                        model_sender.clone(),
+                        Arc::clone(&model_pending_calls),
+                    )
+                }),
+            )
+            .map_err(|error| ScriptFailure::Sandbox(format!("create model bridge: {error}")))?;
             let started_bridge = Function::new(ctx.clone(), move || {
                 started.store(true, Ordering::Release);
             })
@@ -1477,6 +2059,11 @@ async fn run_script(
                 .set("__vanoraCodeModeDiscovery", discovery)
                 .map_err(|error| {
                     ScriptFailure::Sandbox(format!("install discovery bridge: {error}"))
+                })?;
+            ctx.globals()
+                .set("__vanoraCodeModeModels", model_bridge)
+                .map_err(|error| {
+                    ScriptFailure::Sandbox(format!("install model bridge: {error}"))
                 })?;
             ctx.globals()
                 .set("__vanoraCodeModeStarted", started_bridge)
@@ -1546,6 +2133,51 @@ async fn invoke_tool(
         error: Some("nested tool call was cancelled".to_owned()),
     });
     Ok(encode_bridge_reply(reply))
+}
+
+async fn invoke_model(
+    operation: String,
+    arguments_json: String,
+    sender: mpsc::Sender<ModelCall>,
+    pending_calls: Arc<AtomicUsize>,
+) -> rquickjs::Result<String> {
+    let arguments = serde_json::from_str::<Value>(&arguments_json).unwrap_or(Value::Null);
+    let _pending = PendingCallGuard::new(pending_calls);
+    let (reply, result) = oneshot::channel();
+    let call = ModelCall {
+        operation,
+        arguments,
+        reply,
+    };
+    if sender.send(call).await.is_err() {
+        return Ok(encode_bridge_reply(BridgeReply {
+            ok: false,
+            value: None,
+            error: Some("model dispatcher is no longer available".to_owned()),
+        }));
+    }
+    let reply = result.await.unwrap_or_else(|_| BridgeReply {
+        ok: false,
+        value: None,
+        error: Some("model call was cancelled".to_owned()),
+    });
+    Ok(encode_bridge_reply(reply))
+}
+
+fn model_args_preview(arguments: &Value) -> String {
+    let Some(model) = arguments.as_array().and_then(|arguments| arguments.first()) else {
+        return String::new();
+    };
+    let provider = model
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = model.get("id").and_then(Value::as_str).unwrap_or_default();
+    if provider.is_empty() && id.is_empty() {
+        String::new()
+    } else {
+        format!("{provider}/{id}")
+    }
 }
 
 fn encode_bridge_reply(reply: BridgeReply) -> String {
@@ -1658,7 +2290,7 @@ fn tool_output_schema(name: &str) -> Value {
     }
 }
 
-const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.
+const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.
 - `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
 - Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
 
@@ -1668,6 +2300,7 @@ fn describe_codemode_globals() -> String {
         "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
         "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
         "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.",
+        "- `models`: classifiers and image generation.",
     ]
     .join("\n")
 }
