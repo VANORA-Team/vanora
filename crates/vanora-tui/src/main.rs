@@ -508,6 +508,12 @@ enum PromptAction {
     Yank,
 }
 
+#[derive(Clone, Copy)]
+enum PromptJumpDirection {
+    Forward,
+    Backward,
+}
+
 struct StreamingToolCall {
     id: String,
     name: String,
@@ -2325,6 +2331,7 @@ struct App {
     prompt_kill_ring: VecDeque<String>,
     last_prompt_action: PromptAction,
     prompt_yank_byte_range: Option<(usize, usize)>,
+    prompt_jump: Option<PromptJumpDirection>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<PromptHistoryDraft>,
@@ -2737,6 +2744,7 @@ impl App {
             prompt_kill_ring: VecDeque::new(),
             last_prompt_action: PromptAction::Other,
             prompt_yank_byte_range: None,
+            prompt_jump: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -2962,6 +2970,7 @@ impl App {
         self.cursor = 0;
         self.prompt_pastes.clear();
         self.prompt_paste_counter = 0;
+        self.prompt_jump = None;
         self.exit_prompt_history_browsing();
     }
 
@@ -4613,6 +4622,75 @@ impl App {
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
+    }
+
+    fn jump_prompt_to_char(&mut self, target: &str, direction: PromptJumpDirection) {
+        self.last_prompt_edit_was_word = false;
+        self.reset_prompt_action();
+        self.prompt_vertical_column = None;
+
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let mut line_starts = vec![0];
+        for (index, grapheme) in graphemes.iter().enumerate() {
+            if *grapheme == "\n" {
+                line_starts.push(index + 1);
+            }
+        }
+        let current_line = line_starts
+            .partition_point(|start| *start <= cursor)
+            .saturating_sub(1);
+
+        let mut found = None;
+        match direction {
+            PromptJumpDirection::Forward => {
+                for line_index in current_line..line_starts.len() {
+                    let start = line_starts[line_index];
+                    let end = line_starts
+                        .get(line_index + 1)
+                        .map_or(graphemes.len(), |next_start| next_start - 1);
+                    let search_start = if line_index == current_line {
+                        cursor.saturating_add(1).max(start)
+                    } else {
+                        start
+                    };
+                    if let Some(index) =
+                        (search_start.min(end)..end).find(|index| graphemes[*index] == target)
+                    {
+                        found = Some(index);
+                        break;
+                    }
+                }
+            }
+            PromptJumpDirection::Backward => {
+                for line_index in (0..=current_line).rev() {
+                    let start = line_starts[line_index];
+                    let end = line_starts
+                        .get(line_index + 1)
+                        .map_or(graphemes.len(), |next_start| next_start - 1);
+                    let search_end = if line_index == current_line {
+                        cursor.min(end)
+                    } else {
+                        end
+                    };
+                    if let Some(index) = (start..search_end)
+                        .rev()
+                        .find(|index| graphemes[*index] == target)
+                    {
+                        found = Some(index);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(index) = found {
+            let snap_direction = match direction {
+                PromptJumpDirection::Forward => 1,
+                PromptJumpDirection::Backward => -1,
+            };
+            self.cursor = self.snap_prompt_cursor_to_paste_marker(index, snap_direction);
+        }
     }
 
     fn delete_prompt_word_before_cursor(&mut self) {
@@ -9121,6 +9199,17 @@ fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
+fn prompt_jump_direction(key: &KeyEvent) -> Option<PromptJumpDirection> {
+    if key.code != KeyCode::Char(']') || !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        Some(PromptJumpDirection::Backward)
+    } else {
+        Some(PromptJumpDirection::Forward)
+    }
+}
+
 fn replace_backslash_enter_with_newline(app: &mut App) -> bool {
     let cursor = app.cursor.min(app.prompt.graphemes(true).count());
     if app.prompt.graphemes(true).take(cursor).last() != Some("\\") {
@@ -9207,6 +9296,25 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         return Action::None;
     }
 
+    if let Some(direction) = app.prompt_jump {
+        if !prompt_editor_active(app) {
+            app.prompt_jump = None;
+        } else if prompt_jump_direction(&key).is_some() {
+            app.prompt_jump = None;
+            return Action::None;
+        } else if let KeyCode::Char(character) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            app.prompt_jump = None;
+            app.jump_prompt_to_char(&character.to_string(), direction);
+            return Action::None;
+        } else {
+            app.prompt_jump = None;
+        }
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
@@ -9285,6 +9393,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
             _ => {}
         }
+    }
+
+    if prompt_editor_active(app)
+        && let Some(direction) = prompt_jump_direction(&key)
+    {
+        app.prompt_jump = Some(direction);
+        return Action::None;
     }
 
     if key.code == KeyCode::F(4) && app.state != RunState::AwaitingInteraction {
