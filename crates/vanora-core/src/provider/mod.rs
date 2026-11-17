@@ -736,6 +736,7 @@ impl ProviderClient {
                 | ChatApi::OpenAiResponses
                 | ChatApi::AzureOpenAiResponses
                 | ChatApi::OpenAiCodexResponses
+                | ChatApi::PiMessages
         ) && crate::model_catalog::find_model(&self.provider_id, &self.model)
             .and_then(|record| record.compat)
             .and_then(|compat| {
@@ -887,6 +888,7 @@ impl ProviderClient {
                 "temperature",
                 "max_tokens",
                 "tool_choice",
+                "mid_convo",
                 "reasoning",
                 "cache_retention",
                 "session_id",

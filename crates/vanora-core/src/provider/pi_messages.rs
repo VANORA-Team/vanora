@@ -79,7 +79,14 @@ impl PiMessagesProvider {
             bail!("No API key provided for provider \"{}\"", self.provider);
         }
 
-        let context = pi_context(messages, system, tools, &self.provider, &self.model)?;
+        let context = pi_context(
+            messages,
+            system,
+            tools,
+            &self.provider,
+            &self.model,
+            request_options.mid_convo.as_deref(),
+        )?;
         let mut endpoint_url =
             reqwest::Url::parse(&format!("{}/messages", self.base_url.trim_end_matches('/')))
                 .context("invalid Pi Messages endpoint URL")?;
@@ -966,6 +973,7 @@ fn pi_context(
     tools: &[ToolSpec],
     provider: &str,
     model: &str,
+    updates: Option<&[super::request::MidConvoUpdate]>,
 ) -> Result<Value> {
     let tool_definitions = tools.iter().map(pi_tool_definition).collect::<Vec<_>>();
     let mut transcript = Vec::new();
@@ -1120,6 +1128,31 @@ fn pi_context(
         &mut pending_tool_calls,
         &mut existing_tool_result_ids,
     );
+    // This API forwards the transcript as-is, so later system messages keep their
+    // instruction text, named sections, and tool changes instead of being folded.
+    for update in updates.unwrap_or_default() {
+        let mut message = json!({
+            "role": "system",
+            "content": update.text,
+            "timestamp": 0
+        });
+        if !update.sections.is_empty() {
+            message["sections"] = json!(update.sections);
+        }
+        if !update.tools_added.is_empty() {
+            message["toolsAdded"] = json!(update.tools_added);
+        }
+        if !update.tools_removed.is_empty() {
+            message["toolsRemoved"] = json!(
+                update
+                    .tools_removed
+                    .iter()
+                    .map(|name| json!({"name": name}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        transcript.push(message);
+    }
     Ok(json!({"messages": transcript}))
 }
 
