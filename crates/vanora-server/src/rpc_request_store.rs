@@ -1,7 +1,8 @@
-//! Persistent RPC request claims, session run outcomes, and archives.
+//! Persistent RPC request claims and session lifecycle metadata.
 //!
-//! SQLite holds request fingerprints and lifecycle metadata. The in-memory
-//! ledger handles replaying responses within the same server process.
+//! SQLite holds request fingerprints, creation reservations, run outcomes,
+//! and archives. The in-memory ledger handles replaying RPC responses within
+//! the same server process.
 
 use std::{
     collections::HashMap,
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 use vanora_core::SessionId;
 use vanora_protocol::{SessionRunOutcome, SessionRunSummary};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
 pub(super) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
@@ -52,6 +53,14 @@ const SESSION_ARCHIVE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS session_archives (
     session_id TEXT NOT NULL PRIMARY KEY,
     archived_at_ms INTEGER NOT NULL CHECK (archived_at_ms >= 0)
+);
+"#;
+
+const SESSION_REQUEST_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_requests (
+    request_key BLOB NOT NULL PRIMARY KEY CHECK (length(request_key) = 32),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    session_id TEXT NOT NULL UNIQUE
 );
 "#;
 
@@ -108,6 +117,12 @@ pub(super) enum PersistentClaim {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SessionRequestReservation {
+    Reserved(SessionId),
+    Conflict,
+}
+
 impl RpcRequestStore {
     /// Open the store and convert leftover in-flight claims into unknown
     /// outcomes. A duplicate of either state is rejected without execution.
@@ -145,12 +160,13 @@ impl RpcRequestStore {
         let schema_version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match schema_version {
-            0 | 1 | 2 | SCHEMA_VERSION => {
+            0 | 1 | 2 | 3 | SCHEMA_VERSION => {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute_batch(SCHEMA_SQL)?;
                 transaction.execute_batch(SESSION_RUN_SCHEMA_SQL)?;
                 transaction.execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)?;
+                transaction.execute_batch(SESSION_REQUEST_SCHEMA_SQL)?;
                 if schema_version != SCHEMA_VERSION {
                     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 }
@@ -247,6 +263,51 @@ impl RpcRequestStore {
         )?;
         transaction.commit()?;
         Ok(PersistentClaim::New)
+    }
+
+    /// Commit a destination ID for a creation request before writing the session file.
+    pub(super) fn reserve_session_request(
+        &self,
+        request_id: &str,
+        fingerprint: [u8; 32],
+    ) -> Result<SessionRequestReservation> {
+        let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT fingerprint, session_id FROM session_requests WHERE request_key = ?1",
+                params![request_key.as_slice()],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+
+        let reservation = if let Some((stored_fingerprint, session_id)) = existing {
+            let stored_fingerprint: [u8; 32] = stored_fingerprint
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if stored_fingerprint == fingerprint {
+                SessionRequestReservation::Reserved(
+                    session_id.parse().context("parse reserved session ID")?,
+                )
+            } else {
+                SessionRequestReservation::Conflict
+            }
+        } else {
+            let session_id = SessionId::new();
+            transaction.execute(
+                "INSERT INTO session_requests (request_key, fingerprint, session_id)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    request_key.as_slice(),
+                    fingerprint.as_slice(),
+                    session_id.to_string(),
+                ],
+            )?;
+            SessionRequestReservation::Reserved(session_id)
+        };
+        transaction.commit()?;
+        Ok(reservation)
     }
 
     /// Mark a claimed request as completed before sending its response.
@@ -539,6 +600,125 @@ mod tests {
                 run_id: run_id.to_owned(),
                 outcome: SessionRunOutcome::Aborted,
             })
+        );
+    }
+
+    #[test]
+    fn upgrades_version_three_and_preserves_runtime_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requests.sqlite");
+        let session_id = SessionId::new();
+        let request_id = "existing-request";
+        let fingerprint = [63; 32];
+        let run_id = "finished-run";
+        let archived_at = 123;
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA_SQL).unwrap();
+            connection.execute_batch(SESSION_RUN_SCHEMA_SQL).unwrap();
+            connection
+                .execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)
+                .unwrap();
+            connection.pragma_update(None, "user_version", 3).unwrap();
+            let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
+            let session_id = session_id.to_string();
+            connection
+                .execute(
+                    "INSERT INTO rpc_requests (session_id, request_key, fingerprint, state, updated_at_ms)
+                     VALUES (?1, ?2, ?3, 'completed', ?4)",
+                    params![
+                        session_id,
+                        request_key.as_slice(),
+                        fingerprint.as_slice(),
+                        now_ms().unwrap(),
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_runs (session_id, last_run_id, last_outcome)
+                     VALUES (?1, ?2, 'completed')",
+                    params![session_id, run_id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)",
+                    params![session_id, archived_at],
+                )
+                .unwrap();
+        }
+
+        let store = RpcRequestStore::open(&path).unwrap();
+        let version: i64 = store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(matches!(
+            store.claim(session_id, request_id, fingerprint).unwrap(),
+            PersistentClaim::Existing {
+                fingerprint: stored,
+                state: ExistingRequestState::CompletedWithoutCachedResponse
+            } if stored == fingerprint
+        ));
+        assert_eq!(
+            store.recover_session_run(session_id).unwrap(),
+            Some(SessionRunSummary {
+                run_id: run_id.to_owned(),
+                outcome: SessionRunOutcome::Completed,
+            })
+        );
+        assert_eq!(store.archived_at(session_id).unwrap(), Some(archived_at));
+        assert!(matches!(
+            store.reserve_session_request(request_id, fingerprint).unwrap(),
+            SessionRequestReservation::Reserved(id) if id != session_id
+        ));
+    }
+
+    #[test]
+    fn reserves_one_session_id_per_request_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requests.sqlite");
+        let fingerprint = [91; 32];
+        let request_id = "create-or-fork";
+        let first = {
+            let store = RpcRequestStore::open(&path).unwrap();
+            let first = store
+                .reserve_session_request(request_id, fingerprint)
+                .unwrap();
+            assert!(matches!(first, SessionRequestReservation::Reserved(_)));
+            assert_eq!(
+                store
+                    .reserve_session_request(request_id, fingerprint)
+                    .unwrap(),
+                first
+            );
+            first
+        };
+
+        let store = RpcRequestStore::open(&path).unwrap();
+        assert_eq!(
+            store.reserve_session_request(request_id, [92; 32]).unwrap(),
+            SessionRequestReservation::Conflict
+        );
+        assert_eq!(
+            store
+                .reserve_session_request(request_id, fingerprint)
+                .unwrap(),
+            first
+        );
+        let second = store
+            .reserve_session_request("another-request", fingerprint)
+            .unwrap();
+        assert!(matches!(second, SessionRequestReservation::Reserved(_)));
+        assert_ne!(first, second);
+        assert_eq!(
+            store
+                .reserve_session_request("another-request", fingerprint)
+                .unwrap(),
+            second
         );
     }
 
