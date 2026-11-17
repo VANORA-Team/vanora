@@ -175,6 +175,7 @@ by route.
 | --- | --- | --- | --- |
 | `GET` | `/v2/health` | Public | Return status and numeric protocol version. |
 | `GET` | `/v2/access` | Owner or grant | Identify the authenticated principal and, for a grant, its session and permission. |
+| `GET` | `/v2/models` | Owner or full grant | List provider models currently available to the server process. |
 | `GET` | `/v2/sessions` | Owner or grant | List persisted session IDs; a grant sees only its granted session. |
 | `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
@@ -194,9 +195,37 @@ by route.
 protocol version, and returns the server's health status for App startup and
 connection monitoring.
 
-`vanora-client::RemoteServerClient` wraps these owner-only routes with methods
-for listing registered kinds/tasks, submitting or reading a task, requesting
-abort, delivering a signal, and reading transcript entries. Its
+`RemoteServerClient::list_models()` reads the server's authenticated model
+catalog for model pickers in remote clients. It returns models the server can
+currently authenticate, rather than every model in the bundled catalog. Each
+entry's Pi-shaped metadata subset contains `provider`, `id`, `name`, `api`,
+`reasoning`, `input`, `contextWindow`, and `maxTokens`; for example:
+
+```json
+{
+  "protocolVersion": 4,
+  "models": [
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-example",
+      "name": "Claude Sonnet Example",
+      "api": "anthropic-messages",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "contextWindow": 200000,
+      "maxTokens": 8192
+    }
+  ]
+}
+```
+
+It never returns API keys, request headers, base URLs, or provider request
+options. Owner tokens and full session grants may list models; view-only grants
+cannot.
+
+`vanora-client::RemoteServerClient` wraps the Durable owner-only routes with
+methods for listing registered kinds/tasks, submitting or reading a task,
+requesting abort, delivering a signal, and reading transcript entries. Its
 `RemoteDurableTask` and `RemoteDurableEntry` types use JSON values for task
 input/state and entry payloads; the client crate does not depend on the Durable
 runtime or claim support for workflows that the connected server has not
