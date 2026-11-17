@@ -58,6 +58,12 @@ for session workers to persist cancellation results. Workers that exceed that
 deadline are aborted. Session history remains on disk and can be reopened after
 restart; in-memory event cursors and queued input do not survive a restart, so
 clients must resynchronize state and resubmit work that was not completed.
+An abrupt process crash cannot write the graceful-cancellation boundary: after
+restart, a session resumes from the entries that reached its session file, but
+the server does not replay an unfinished prompt or infer that its external tool
+side effects did not happen. A client that did not receive `session_settled`
+must reload the session history and let the user decide whether to submit work
+again; the RPC request ledger also does not survive a process restart.
 
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
 the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
@@ -344,6 +350,12 @@ with a numeric ID and either `question` or `permission` kind. Reply with an
 `answer` or `permission` response. The server emits `interaction_resolved`
 when the request is answered or closed. A `view` grant receives request
 notifications but cannot send interaction responses; a `full` grant can.
+Disconnecting every WebSocket client does not cancel an accepted run or its
+pending `ask`/permission request. The worker keeps waiting without a timeout;
+an owner or a matching `full` grant can reconnect and resolve the pending
+request. A graceful server shutdown cancels the worker and closes its pending
+interactions. A process crash loses them, and they are not recreated when the
+session is reopened.
 
 ## Reconnect and resynchronization
 
