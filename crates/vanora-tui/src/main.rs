@@ -1122,22 +1122,17 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
-fn parse_tui_session_name_command(
-    prompt: &str,
-) -> Option<std::result::Result<SessionNameRequest, String>> {
+fn parse_tui_session_name_command(prompt: &str) -> Option<SessionNameRequest> {
     let command = prompt.trim();
-    let argument = prompt.trim_start().strip_prefix("/name")?;
+    let argument = command.strip_prefix("/name")?;
     if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
     let name = argument.trim();
-    if !argument.is_empty() && name.is_empty() {
-        return Some(Err("Session name cannot be empty".to_owned()));
-    }
-    Some(Ok(SessionNameRequest {
+    Some(SessionNameRequest {
         command: command.to_owned(),
         name: (!name.is_empty()).then(|| name.to_owned()),
-    }))
+    })
 }
 
 fn handle_tui_session_name_command(
@@ -1147,13 +1142,6 @@ fn handle_tui_session_name_command(
 ) -> bool {
     let Some(request) = parse_tui_session_name_command(prompt) else {
         return false;
-    };
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => {
-            app.status = error;
-            return true;
-        }
     };
     if request.name.is_some() && app.is_view_only() {
         app.status = "View-only guest · session name changes are disabled".to_owned();
@@ -2924,13 +2912,7 @@ impl App {
                     self.session_name = Some(name.clone());
                     let safe_name = sanitize_terminal_text(&name);
                     self.status = if changed {
-                        if self.remote_access.is_some() {
-                            format!(
-                                "Session name set to {safe_name} · other tabs on this remote session share it"
-                            )
-                        } else {
-                            format!("Session name set to {safe_name}")
-                        }
+                        format!("Session name set: {safe_name}")
                     } else {
                         format!("Session name: {safe_name}")
                     };
@@ -2942,8 +2924,7 @@ impl App {
                     }
                 } else if error.is_none() {
                     self.session_name = None;
-                    self.status =
-                        "This session has no display name · use /name <name> to set one".to_owned();
+                    self.status = "Usage: /name <name>".to_owned();
                     if self.prompt.trim() == command {
                         self.prompt.clear();
                         self.cursor = 0;
@@ -7996,18 +7977,6 @@ enum AccessAction {
     AcknowledgeToken,
 }
 
-fn submitted_prompt(app: &App) -> String {
-    let prompt = app.prompt.trim_start();
-    let is_session_name_command = prompt.strip_prefix("/name").is_some_and(|argument| {
-        argument.is_empty() || argument.chars().next().is_some_and(char::is_whitespace)
-    });
-    if is_session_name_command {
-        prompt.to_owned()
-    } else {
-        app.prompt.trim().to_owned()
-    }
-}
-
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -8136,7 +8105,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
-                let prompt = submitted_prompt(app);
+                let prompt = app.prompt.trim().to_owned();
                 if parse_tui_session_name_command(&prompt).is_some()
                     || parse_tui_model_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
@@ -8185,7 +8154,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Enter => {
-                let prompt = submitted_prompt(app);
+                let prompt = app.prompt.trim().to_owned();
                 if app.state == RunState::Running {
                     Action::Submit(prompt)
                 } else if prompt.is_empty() && app.pending_images.is_empty() {
