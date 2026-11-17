@@ -78,6 +78,7 @@ pub(super) async fn compact_if_needed(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -92,6 +93,7 @@ pub(super) async fn compact_if_needed(
         tools,
         cancellation,
         request_options,
+        auto_retry_enabled,
         compaction_active,
         excluded_messages,
         None,
@@ -111,6 +113,7 @@ pub(super) async fn compact_after_overflow(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -122,6 +125,7 @@ pub(super) async fn compact_after_overflow(
         tools,
         cancellation,
         request_options,
+        auto_retry_enabled,
         compaction_active,
         excluded_messages,
         None,
@@ -140,6 +144,7 @@ pub(super) async fn compact_manually(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
@@ -160,6 +165,7 @@ pub(super) async fn compact_manually(
         tools,
         cancellation,
         request_options,
+        auto_retry_enabled,
         compaction_active,
         excluded_messages,
         custom_instructions,
@@ -182,6 +188,7 @@ async fn compact_context(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
@@ -335,7 +342,15 @@ async fn compact_context(
         };
     let (summary, usage) = if turn_prefix.is_empty() {
         let prompt = summary_prompt(history_to_summarize, custom_instructions);
-        match generate_summary(provider, prompt, cancellation, request_options).await? {
+        match generate_summary(
+            provider,
+            prompt,
+            cancellation,
+            request_options,
+            auto_retry_enabled,
+        )
+        .await?
+        {
             SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
             SummaryResult::Complete { summary, usage } => (summary, usage),
         }
@@ -344,7 +359,15 @@ async fn compact_context(
             ("No prior history.".to_owned(), None)
         } else {
             let prompt = summary_prompt(history_to_summarize, custom_instructions);
-            match generate_summary(provider, prompt, cancellation, request_options).await? {
+            match generate_summary(
+                provider,
+                prompt,
+                cancellation,
+                request_options,
+                auto_retry_enabled,
+            )
+            .await?
+            {
                 SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
                 SummaryResult::Complete { summary, usage } => (summary, usage),
             }
@@ -357,13 +380,18 @@ async fn compact_context(
                 .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
                 .unwrap_or_default(),
         );
-        let (turn_summary, turn_usage) =
-            match generate_summary(provider, turn_prefix_prompt, cancellation, request_options)
-                .await?
-            {
-                SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
-                SummaryResult::Complete { summary, usage } => (summary, usage),
-            };
+        let (turn_summary, turn_usage) = match generate_summary(
+            provider,
+            turn_prefix_prompt,
+            cancellation,
+            request_options,
+            auto_retry_enabled,
+        )
+        .await?
+        {
+            SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
+            SummaryResult::Complete { summary, usage } => (summary, usage),
+        };
         (
             format!("{history_summary}\n\n---\n\n**Turn Context (split turn):**\n\n{turn_summary}"),
             combine_summary_usage(history_usage, turn_usage),
@@ -934,6 +962,7 @@ async fn generate_summary(
     prompt: String,
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
 ) -> Result<SummaryResult> {
     let mut summary_options = request_options.clone();
     summary_options.tool_choice = None;
@@ -962,25 +991,29 @@ async fn generate_summary(
             }
         };
         let retry_observation = retry_response.take();
-        let retry_delay = match &completion {
-            Some(Err(error)) => super::retry_delay_ms(
-                &format!("{error:#}"),
-                Some(error),
-                &retry_observation,
-                retry_attempt.saturating_add(1),
-            ),
-            Some(Ok(completion)) if completion.stop_reason.as_deref() == Some("error") => {
-                super::retry_delay_ms(
-                    completion
-                        .error_message
-                        .as_deref()
-                        .unwrap_or("provider request failed"),
-                    None,
+        let retry_delay = if auto_retry_enabled {
+            match &completion {
+                Some(Err(error)) => super::retry_delay_ms(
+                    &format!("{error:#}"),
+                    Some(error),
                     &retry_observation,
                     retry_attempt.saturating_add(1),
-                )
+                ),
+                Some(Ok(completion)) if completion.stop_reason.as_deref() == Some("error") => {
+                    super::retry_delay_ms(
+                        completion
+                            .error_message
+                            .as_deref()
+                            .unwrap_or("provider request failed"),
+                        None,
+                        &retry_observation,
+                        retry_attempt.saturating_add(1),
+                    )
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         if let Some(delay_ms) = retry_delay {
             retry_attempt = retry_attempt.saturating_add(1);

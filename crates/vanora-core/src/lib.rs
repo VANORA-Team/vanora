@@ -4055,6 +4055,7 @@ impl AgentSession {
             &self.system_prompt,
             &cancellation,
             &self.request_options,
+            self.auto_retry_enabled,
             compaction_active.as_ref(),
             &self.retry_excluded_messages,
             custom_instructions,
