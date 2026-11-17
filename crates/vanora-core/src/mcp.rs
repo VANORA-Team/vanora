@@ -41,6 +41,7 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
+const MAX_RESOURCE_LIST_PAGES: usize = 100;
 const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// MCP server definitions loaded from user and trusted project configuration.
@@ -374,6 +375,7 @@ pub(crate) struct McpClientManager {
     definitions: Vec<ToolSpec>,
     exposures: HashMap<String, McpToolExposure>,
     routes: HashMap<String, (usize, String)>,
+    resource_servers: Vec<usize>,
     diagnostics: Vec<String>,
     connected: bool,
 }
@@ -388,6 +390,7 @@ impl McpClientManager {
             definitions: Vec::new(),
             exposures: HashMap::new(),
             routes: HashMap::new(),
+            resource_servers: Vec::new(),
             diagnostics: Vec::new(),
             connected: false,
         }
@@ -416,6 +419,7 @@ impl McpClientManager {
         let mut definitions = Vec::new();
         let mut exposures = HashMap::new();
         let mut routes = HashMap::new();
+        let mut resource_servers = Vec::new();
         let mut used_names = HashSet::new();
 
         for (server_name, error) in &self.config.invalid_servers {
@@ -433,31 +437,44 @@ impl McpClientManager {
                     .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                 continue;
             }
-            let client = match McpClient::connect(server_name, config, &self.working_directory)
-                .await
-                .with_context(|| format!("connect MCP server {server_name:?}"))
-            {
-                Ok(client) => client,
-                Err(error) => {
-                    self.diagnostics
-                        .push(format!("MCP server {server_name:?} skipped: {error:#}"));
-                    continue;
+            let (client, capabilities) =
+                match McpClient::connect(server_name, config, &self.working_directory)
+                    .await
+                    .with_context(|| format!("connect MCP server {server_name:?}"))
+                {
+                    Ok(client) => client,
+                    Err(error) => {
+                        self.diagnostics
+                            .push(format!("MCP server {server_name:?} skipped: {error:#}"));
+                        continue;
+                    }
+                };
+            let tools = if capabilities.tools {
+                match client
+                    .list_tools()
+                    .await
+                    .with_context(|| format!("list tools from MCP server {server_name:?}"))
+                {
+                    Ok(tools) => tools,
+                    Err(error) => {
+                        self.diagnostics
+                            .push(format!("MCP server {server_name:?} skipped: {error:#}"));
+                        continue;
+                    }
                 }
+            } else {
+                Vec::new()
             };
-            let tools = match client
-                .list_tools()
-                .await
-                .with_context(|| format!("list tools from MCP server {server_name:?}"))
-            {
-                Ok(tools) => tools,
-                Err(error) => {
-                    self.diagnostics
-                        .push(format!("MCP server {server_name:?} skipped: {error:#}"));
-                    continue;
-                }
-            };
+            if !capabilities.tools && !capabilities.resources {
+                continue;
+            }
             let client_index = clients.len();
             let server_exposure = config.exposure.unwrap_or_default();
+            let server_is_visible = server_exposure != McpToolExposure::Hidden
+                || config
+                    .tool_exposure
+                    .values()
+                    .any(|exposure| *exposure != McpToolExposure::Hidden);
 
             let malformed_tool = tools.iter().find_map(|tool| {
                 if !tool.is_object() {
@@ -509,6 +526,9 @@ impl McpClientManager {
                 exposures.insert(exposed_name.clone(), exposure);
                 routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
             }
+            if capabilities.resources && server_is_visible {
+                resource_servers.push(client_index);
+            }
             clients.push(Arc::new(Mutex::new(client)));
             client_configs.push((server_name.clone(), config.clone()));
         }
@@ -518,6 +538,14 @@ impl McpClientManager {
         self.definitions = definitions;
         self.exposures = exposures;
         self.routes = routes;
+        self.resource_servers = resource_servers;
+        if !self.resource_servers.is_empty() {
+            for tool in mcp_resource_tool_definitions() {
+                self.exposures
+                    .insert(tool.name.clone(), McpToolExposure::Direct);
+                self.definitions.push(tool);
+            }
+        }
         self.connected = true;
         Ok(())
     }
@@ -643,6 +671,249 @@ impl McpClientManager {
         &self.definitions
     }
 
+    pub(crate) fn resource_tools_available(&self) -> bool {
+        !self.resource_servers.is_empty()
+    }
+
+    /// List resources from one MCP server, or every resource from every
+    /// non-hidden server. A server-specific request returns one page so the
+    /// caller can pass `nextCursor` back to continue.
+    pub(crate) async fn list_resources(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        self.list_resource_collection("resources/list", "resources", server, cursor, cancellation)
+            .await
+    }
+
+    pub(crate) async fn list_resource_templates(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        self.list_resource_collection(
+            "resources/templates/list",
+            "resourceTemplates",
+            server,
+            cursor,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn list_resource_collection(
+        &self,
+        method: &str,
+        collection_key: &str,
+        server: Option<&str>,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        if let Some(server) = server {
+            let client_index = self.resource_server_index(server)?;
+            let mut page = self
+                .resource_page(client_index, method, collection_key, cursor, cancellation)
+                .await?;
+            let items = page[collection_key]
+                .as_array_mut()
+                .context("validated MCP resource page lost its collection")?;
+            for item in items {
+                annotate_resource_server(item, server)?;
+                omit_resource_icons(item);
+            }
+            let object = page
+                .as_object_mut()
+                .context("MCP resource page must be an object")?;
+            object.insert("server".to_owned(), Value::String(server.to_owned()));
+            return Ok(page);
+        }
+        if cursor.is_some() {
+            bail!("MCP resource cursor requires a server name");
+        }
+
+        let mut all_items = Vec::new();
+        for &client_index in &self.resource_servers {
+            let server_name = self.client_configs[client_index].0.as_str();
+            let mut next_cursor = None;
+            let mut seen_cursors = HashSet::new();
+            for _ in 0..MAX_RESOURCE_LIST_PAGES {
+                let page = self
+                    .resource_page(
+                        client_index,
+                        method,
+                        collection_key,
+                        next_cursor.as_deref(),
+                        cancellation,
+                    )
+                    .await?;
+                let page_items = page[collection_key]
+                    .as_array()
+                    .context("validated MCP resource page lost its collection")?;
+                for item in page_items {
+                    let mut item = item.clone();
+                    annotate_resource_server(&mut item, server_name)?;
+                    omit_resource_icons(&mut item);
+                    all_items.push(item);
+                }
+                next_cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(str::to_owned);
+                let Some(next) = next_cursor.as_ref() else {
+                    break;
+                };
+                if !seen_cursors.insert(next.clone()) {
+                    bail!("MCP server {server_name:?} returned duplicate cursor {next:?}");
+                }
+                if seen_cursors.len() == MAX_RESOURCE_LIST_PAGES {
+                    bail!(
+                        "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
+                    );
+                }
+            }
+            if next_cursor.is_some() {
+                bail!(
+                    "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
+                );
+            }
+        }
+        Ok(json!({collection_key: all_items}))
+    }
+
+    async fn resource_page(
+        &self,
+        client_index: usize,
+        method: &str,
+        collection_key: &str,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        let mut params = serde_json::Map::new();
+        if let Some(cursor) = cursor {
+            params.insert("cursor".to_owned(), Value::String(cursor.to_owned()));
+        }
+        let page = self
+            .request_resource(client_index, method, Value::Object(params), cancellation)
+            .await?;
+        let items = page
+            .get(collection_key)
+            .and_then(Value::as_array)
+            .with_context(|| format!("MCP {method} result has no {collection_key} array"))?;
+        if items.iter().any(|item| !item.is_object()) {
+            bail!("MCP {method} result contains a non-object {collection_key} entry");
+        }
+        if let Some(next_cursor) = page.get("nextCursor")
+            && !next_cursor.is_null()
+            && !next_cursor.is_string()
+        {
+            bail!("MCP {method} result nextCursor must be a string");
+        }
+
+        let mut page = page;
+        let items = page[collection_key]
+            .as_array_mut()
+            .context("MCP resource page collection must be an array")?;
+        items.retain(|item| !is_mcp_app_resource(item));
+        Ok(page)
+    }
+
+    pub(crate) async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        if uri.starts_with("ui://") {
+            bail!("MCP App resources are not rendered by Vanora");
+        }
+        let client_index = self.resource_server_index(server)?;
+        let result = self
+            .request_resource(
+                client_index,
+                "resources/read",
+                json!({"uri": uri}),
+                cancellation,
+            )
+            .await?;
+        let contents = result
+            .get("contents")
+            .and_then(Value::as_array)
+            .context("MCP resources/read result has no contents array")?;
+        if contents
+            .iter()
+            .any(|item| !item.is_object() || item.get("uri").and_then(Value::as_str).is_none())
+        {
+            bail!("MCP resources/read result contains an invalid content entry");
+        }
+
+        let mut result = result;
+        let contents = result["contents"]
+            .as_array_mut()
+            .context("validated MCP resource contents were not an array")?;
+        contents.retain(|item| !is_mcp_app_resource(item));
+        Ok(result)
+    }
+
+    fn resource_server_index(&self, server: &str) -> Result<usize> {
+        self.resource_servers
+            .iter()
+            .copied()
+            .find(|index| self.client_configs[*index].0 == server)
+            .with_context(|| {
+                format!("MCP server {server:?} is not connected with visible resources")
+            })
+    }
+
+    async fn request_resource(
+        &self,
+        client_index: usize,
+        method: &str,
+        params: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        if cancellation.is_cancelled() {
+            bail!("MCP resource request aborted");
+        }
+        let mut client = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("MCP resource request aborted"),
+            client = self.clients[client_index].lock() => client,
+        };
+
+        if client.is_poisoned() {
+            let (server_name, config) = self.client_configs[client_index].clone();
+            let reconnect = McpClient::connect(&server_name, &config, &self.working_directory);
+            let (reconnected, capabilities) = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("MCP resource request aborted"),
+                result = reconnect => result.with_context(|| {
+                    format!("reconnect MCP server {server_name:?}")
+                })?,
+            };
+            if !capabilities.resources {
+                bail!("MCP server {server_name:?} no longer advertises resources");
+            }
+            *client = reconnected;
+        }
+
+        for attempt in 0..=1 {
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("MCP resource request aborted"),
+                result = client.request(method, params.clone()) => result,
+            };
+            match result {
+                Err(error) if attempt == 0 && is_retryable_resource_http_error(&error) => continue,
+                result => return result,
+            }
+        }
+        unreachable!("resource retry loop always returns or retries once")
+    }
+
     /// MCP tools declared immediately to the model.
     pub(crate) fn direct_definitions(&self) -> Vec<ToolSpec> {
         self.definitions
@@ -712,7 +983,7 @@ impl McpClientManager {
                 }),
             };
             match reconnect {
-                Ok(reconnected) => *client = reconnected,
+                Ok((reconnected, _)) => *client = reconnected,
                 Err(error) => {
                     return ToolResult::text(format!("MCP reconnect failed: {error:#}"), true);
                 }
@@ -739,6 +1010,12 @@ impl McpClientManager {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct McpServerCapabilities {
+    tools: bool,
+    resources: bool,
+}
+
 enum McpClient {
     Stdio(McpStdioClient),
     Http(McpHttpClient),
@@ -749,7 +1026,7 @@ impl McpClient {
         server_name: &str,
         config: &McpServerConfig,
         working_directory: &Path,
-    ) -> Result<Self> {
+    ) -> Result<(Self, McpServerCapabilities)> {
         let mut client = if config.url.is_some()
             || matches!(
                 config.transport_type.as_deref(),
@@ -765,9 +1042,17 @@ impl McpClient {
             .await
             .context("initialize MCP connection")?;
         let selected_version = validate_initialize_result(&result)?;
+        let capabilities = McpServerCapabilities {
+            tools: result
+                .pointer("/capabilities/tools")
+                .is_some_and(Value::is_object),
+            resources: result
+                .pointer("/capabilities/resources")
+                .is_some_and(Value::is_object),
+        };
         client.set_protocol_version(selected_version);
         client.notify("notifications/initialized").await?;
-        Ok(client)
+        Ok((client, capabilities))
     }
 
     fn set_protocol_version(&mut self, version: &str) {
@@ -1584,11 +1869,15 @@ impl McpHttpClient {
             let body = response_excerpt(&mut response, MAX_ERROR_BODY_BYTES).await;
             let detail = describe_http_error(status, &body);
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                bail!(
-                    "{detail}; OAuth authentication is not implemented, configure static HTTP headers if supported by the server"
-                );
+                return Err(McpHttpStatusError {
+                    status,
+                    detail: format!(
+                        "{detail}; OAuth authentication is not implemented, configure static HTTP headers if supported by the server"
+                    ),
+                }
+                .into());
             }
-            bail!("{detail}");
+            return Err(McpHttpStatusError { status, detail }.into());
         }
         let Some(expected_id) = expected_id else {
             // Notifications such as notifications/initialized have no JSON-RPC response.
@@ -1844,6 +2133,20 @@ struct McpSessionExpiredError {
     detail: String,
 }
 
+#[derive(Debug)]
+struct McpHttpStatusError {
+    status: reqwest::StatusCode,
+    detail: String,
+}
+
+impl fmt::Display for McpHttpStatusError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for McpHttpStatusError {}
+
 impl fmt::Display for McpSessionExpiredError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "MCP HTTP session expired: {}", self.detail)
@@ -1968,6 +2271,94 @@ fn unique_tool_name(server: &str, tool: &str, used: &mut HashSet<String>) -> Str
     }
 }
 
+fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "list_mcp_resources".to_owned(),
+            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to list every page from every visible resource server.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name; omit to list resources from all visible servers."},
+                    "cursor": {"type": "string", "description": "Pagination cursor returned by a previous server-specific listing."}
+                },
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "list_mcp_resource_templates".to_owned(),
+            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to list every page from every visible resource server.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name; omit to list templates from all visible servers."},
+                    "cursor": {"type": "string", "description": "Pagination cursor returned by a previous server-specific listing."}
+                },
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "read_mcp_resource".to_owned(),
+            description: "Read a resource by its URI from the MCP server that listed it. Text and image contents are returned to the model; unsupported binary content is handled by the caller.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name returned by list_mcp_resources."},
+                    "uri": {"type": "string", "description": "Resource URI returned by list_mcp_resources."}
+                },
+                "required": ["server", "uri"],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+    ]
+}
+
+fn annotate_resource_server(item: &mut Value, server_name: &str) -> Result<()> {
+    let object = item
+        .as_object_mut()
+        .context("MCP resource entry must be an object")?;
+    object.insert("server".to_owned(), Value::String(server_name.to_owned()));
+    Ok(())
+}
+
+fn omit_resource_icons(item: &mut Value) {
+    if let Some(object) = item.as_object_mut() {
+        object.remove("icons");
+    }
+}
+
+fn is_mcp_app_resource(item: &Value) -> bool {
+    let uri = item
+        .get("uri")
+        .or_else(|| item.get("uriTemplate"))
+        .and_then(Value::as_str);
+    if uri.is_some_and(|uri| uri.starts_with("ui://")) {
+        return true;
+    }
+    item.get("mimeType")
+        .and_then(Value::as_str)
+        .is_some_and(|mime_type| {
+            let mime_type = mime_type.to_ascii_lowercase();
+            mime_type.starts_with("text/html") && mime_type.contains("profile=mcp-app")
+        })
+}
+
+fn is_retryable_resource_http_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<McpHttpStatusError>()
+        .is_some_and(|error| {
+            error.status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || error.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || error.status.is_server_error()
+        })
+}
+
 fn sanitize_name(value: &str) -> String {
     let sanitized = value
         .chars()
@@ -1986,7 +2377,7 @@ fn sanitize_name(value: &str) -> String {
     }
 }
 
-async fn mcp_result_content(result: &Value) -> ToolResult {
+pub(crate) async fn mcp_result_content(result: &Value) -> ToolResult {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     let mut text_parts = Vec::new();
