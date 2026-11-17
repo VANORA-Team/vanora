@@ -119,7 +119,7 @@ impl RpcRequestStore {
             )
         })?;
 
-        let mut connection = Connection::open(&database_path)
+        let connection = Connection::open(&database_path)
             .with_context(|| format!("open RPC request database {}", database_path.display()))?;
         connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;

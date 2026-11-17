@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use crate::{
     CancellationToken, CompactionActivityGuard, ProviderRequestOptions,
     model::{
-        COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Completion, Message,
+        COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Message,
         PiAssistantContent, codex_server_compaction_checkpoint,
         codex_server_compaction_checkpoint_message,
     },
@@ -67,6 +67,7 @@ pub(super) struct CompactionDetails {
 /// the normal agent error event; no checkpoint is appended unless the summary
 /// is complete and contains no tool call. Cancellation leaves the transcript
 /// unchanged and follows the agent's usual cancellation path.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_if_needed(
     enabled: bool,
     provider: &ProviderClient,
@@ -100,6 +101,7 @@ pub(super) async fn compact_if_needed(
 
 /// Compact after a provider reports context overflow, without applying the
 /// normal automatic-compaction threshold.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_after_overflow(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -128,6 +130,7 @@ pub(super) async fn compact_after_overflow(
 }
 
 /// Compact the current projection regardless of the automatic token threshold.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -246,67 +249,64 @@ async fn compact_context(
     } else {
         Ok(None)
     };
-    match remote_result {
-        Ok(Some(remote)) => {
-            if cancellation.is_cancelled() {
-                return Ok(CompactionOutcome::Cancelled);
-            }
-            let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-            let cut = compaction_cut(&context, keep_recent_tokens);
-            let mut retained_messages = if cut == 0 || cut == context.len() {
-                0
-            } else {
-                retained_message_count_from(&context, cut)
-            };
-            let retained_source_start = if retained_messages > 0 {
-                projected_context
-                    .get(cut)
-                    .and_then(|(_, source_index)| *source_index)
-            } else {
-                None
-            };
-            if retained_source_start.is_none() {
-                // The opaque item covers the complete request. If a projected
-                // suffix has no append-only source location, keeping no tail is
-                // safer than reconstructing one across an earlier checkpoint.
-                retained_messages = 0;
-            }
-            let (provider_id, api, model_id) = identity;
-            let usage = remote.usage;
-            let checkpoint = CodexServerCompactionCheckpoint {
-                version: 1,
-                provider: provider_id.to_owned(),
-                api: api.to_owned(),
-                model: model_id.to_owned(),
-                compaction_item: remote.compaction_item,
-                retained_messages,
-                retained_source_start,
-                tokens_before,
-                response_id: Some(remote.response_id),
-                compacted_tokens: usage
-                    .as_ref()
-                    .map(|usage| usage.output_tokens)
-                    .filter(|tokens| *tokens > 0),
-                usage: usage.clone(),
-            };
-            append_message(
-                messages,
-                codex_server_compaction_checkpoint_message(&checkpoint)
-                    .context("encode Codex server compaction checkpoint")?,
-                persist,
-            )?;
-            let projected_after = project_context_excluding(messages, identity, excluded_messages);
-            let estimated_tokens_after =
-                estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
-            return Ok(CompactionOutcome::Compacted(CompactionDetails {
-                summary: None,
-                tokens_before,
-                estimated_tokens_after,
-                retained_messages,
-                usage,
-            }));
+    if let Ok(Some(remote)) = remote_result {
+        if cancellation.is_cancelled() {
+            return Ok(CompactionOutcome::Cancelled);
         }
-        Ok(None) | Err(_) => {}
+        let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
+        let cut = compaction_cut(&context, keep_recent_tokens);
+        let mut retained_messages = if cut == 0 || cut == context.len() {
+            0
+        } else {
+            retained_message_count_from(&context, cut)
+        };
+        let retained_source_start = if retained_messages > 0 {
+            projected_context
+                .get(cut)
+                .and_then(|(_, source_index)| *source_index)
+        } else {
+            None
+        };
+        if retained_source_start.is_none() {
+            // The opaque item covers the complete request. If a projected
+            // suffix has no append-only source location, keeping no tail is
+            // safer than reconstructing one across an earlier checkpoint.
+            retained_messages = 0;
+        }
+        let (provider_id, api, model_id) = identity;
+        let usage = remote.usage;
+        let checkpoint = CodexServerCompactionCheckpoint {
+            version: 1,
+            provider: provider_id.to_owned(),
+            api: api.to_owned(),
+            model: model_id.to_owned(),
+            compaction_item: remote.compaction_item,
+            retained_messages,
+            retained_source_start,
+            tokens_before,
+            response_id: Some(remote.response_id),
+            compacted_tokens: usage
+                .as_ref()
+                .map(|usage| usage.output_tokens)
+                .filter(|tokens| *tokens > 0),
+            usage: usage.clone(),
+        };
+        append_message(
+            messages,
+            codex_server_compaction_checkpoint_message(&checkpoint)
+                .context("encode Codex server compaction checkpoint")?,
+            persist,
+        )?;
+        let projected_after = project_context_excluding(messages, identity, excluded_messages);
+        let estimated_tokens_after =
+            estimate_context_tokens(messages, &projected_after, identity, excluded_messages);
+        return Ok(CompactionOutcome::Compacted(CompactionDetails {
+            summary: None,
+            tokens_before,
+            estimated_tokens_after,
+            retained_messages,
+            usage,
+        }));
     }
 
     // If the Codex server call failed, fall back to a Pi-style local summary
@@ -423,22 +423,22 @@ fn project_context_with_source_indices(
             }
         }
         Checkpoint::Codex(_) => {
-            if retained_messages > 0 {
-                if let Some(retained_start) = codex_source_start {
-                    let retained_end = index;
-                    let source_count =
-                        retained_message_count_from(&messages[retained_start..retained_end], 0);
-                    if source_count == retained_messages {
-                        context.extend(
-                            messages[retained_start..retained_end]
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, message)| !is_any_checkpoint_message(message))
-                                .map(|(offset, message)| {
-                                    (message.clone(), Some(retained_start + offset))
-                                }),
-                        );
-                    }
+            if retained_messages > 0
+                && let Some(retained_start) = codex_source_start
+            {
+                let retained_end = index;
+                let source_count =
+                    retained_message_count_from(&messages[retained_start..retained_end], 0);
+                if source_count == retained_messages {
+                    context.extend(
+                        messages[retained_start..retained_end]
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, message)| !is_any_checkpoint_message(message))
+                            .map(|(offset, message)| {
+                                (message.clone(), Some(retained_start + offset))
+                            }),
+                    );
                 }
             }
             context.push((messages[index].clone(), Some(index)));

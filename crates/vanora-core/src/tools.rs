@@ -472,6 +472,7 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     call: &ToolCall,
     root: &Path,
@@ -680,6 +681,7 @@ pub(crate) async fn execute(
 /// Execute an independent tool after the agent loop has completed its permission
 /// check. MCP calls synchronize per server; other tools in this subset do not
 /// borrow mutable agent-session state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_parallel_tool(
     call: &ToolCall,
     root: &Path,
@@ -1082,6 +1084,7 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_subagents(
     input: &Value,
     root: &Path,
@@ -1352,6 +1355,7 @@ fn format_background_snapshot(
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_subagent_work(
     invocation: SubagentInvocation,
     definitions: BTreeMap<String, SubagentDefinition>,
@@ -1681,6 +1685,7 @@ fn append_grant_component(key: &mut String, value: &str) {
     key.push_str(value);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_one_subagent(
     task: SubagentTask,
     definition: SubagentDefinition,
@@ -2621,7 +2626,6 @@ async fn grep_files(
                     }
                     continue;
                 }
-                stop_search = true;
                 break 'files;
             }
 
@@ -3313,7 +3317,6 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
                     start += 1;
                 }
                 let truncated_line = &line[start..];
-                output_bytes = truncated_line.len();
                 output_lines.push(truncated_line);
                 last_line_partial = true;
             }
@@ -4207,9 +4210,7 @@ impl NormalizedFileContent {
                 original_offsets.resize(normalized_end + 1, original_end);
             }
             original_offsets[normalized_start] = original_start;
-            for offset in normalized_start + 1..normalized_end {
-                original_offsets[offset] = original_start;
-            }
+            original_offsets[normalized_start + 1..normalized_end].fill(original_start);
             original_offsets[normalized_end] = original_end;
         }
 
@@ -5250,16 +5251,6 @@ fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
         .get(name)
         .and_then(Value::as_str)
         .with_context(|| format!("tool input requires string field {name:?}"))
-}
-
-fn integer_arg(input: &Value, name: &str) -> Result<Option<u64>> {
-    match input.get(name) {
-        None => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .map(Some)
-            .with_context(|| format!("tool input field {name:?} must be a positive integer")),
-    }
 }
 
 fn bash_timeout(input: &Value) -> Result<Option<Duration>> {

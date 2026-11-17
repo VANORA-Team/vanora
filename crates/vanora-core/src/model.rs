@@ -159,6 +159,7 @@ impl UserInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Message {
     User(String),
     UserWithImages {
@@ -367,6 +368,7 @@ pub(crate) fn codex_server_compaction_checkpoint(
 /// provider-specific replay data.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "role")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PiMessage {
     #[serde(rename = "system")]
     System(PiSystemMessage),
@@ -1140,7 +1142,7 @@ fn pending_stream_json_scalar(token: &str) -> Option<Value> {
     if let Some(value) = complete_stream_json_scalar(token) {
         return Some(value);
     }
-    let exponent = token.find(|character| matches!(character, 'e' | 'E'))?;
+    let exponent = token.find(['e', 'E'])?;
     let (mantissa, exponent) = token.split_at(exponent);
     if matches!(exponent.get(1..), Some("" | "+" | "-")) {
         return serde_json::from_str::<Value>(mantissa)
@@ -1295,6 +1297,7 @@ pub(crate) struct Completion {
 impl Completion {
     /// Build Pi's assistant replay record while retaining the legacy
     /// projections used by the agent loop and tools.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn to_pi_assistant_message(
         &self,
         provider: &str,

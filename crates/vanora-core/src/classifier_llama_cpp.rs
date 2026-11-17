@@ -279,7 +279,7 @@ async fn post(
         let retry_after = retry_after(&response.headers);
         let retry_override = response.headers.get("x-should-retry").map(String::as_str);
         let message = format_http_error(status, error.body.as_deref().unwrap_or_default());
-        let should_retry = match retry_override.as_deref() {
+        let should_retry = match retry_override {
             Some("true") => true,
             Some("false") => false,
             _ => is_retryable(status),
@@ -792,11 +792,13 @@ impl QuestionInstructions for ClassifierQuestion {
     }
 }
 
-static LABEL_TOKEN_CACHE: OnceLock<
-    Mutex<HashMap<(String, String, String), Arc<OnceCell<Option<f64>>>>>,
-> = OnceLock::new();
+type LabelTokenKey = (String, String, String);
+type CachedLabelToken = Arc<OnceCell<Option<f64>>>;
 
-fn label_token_cell(key: (String, String, String)) -> Arc<OnceCell<Option<f64>>> {
+static LABEL_TOKEN_CACHE: OnceLock<Mutex<HashMap<LabelTokenKey, CachedLabelToken>>> =
+    OnceLock::new();
+
+fn label_token_cell(key: LabelTokenKey) -> CachedLabelToken {
     LABEL_TOKEN_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

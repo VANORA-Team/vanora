@@ -514,11 +514,7 @@ where
 {
     tokio::spawn(async move {
         let mut buffer = [0_u8; 8192];
-        loop {
-            let read = match reader.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(_) => break,
-            };
+        while let Ok(read) = reader.read(&mut buffer).await {
             if read == 0 {
                 break;
             }

@@ -199,7 +199,7 @@ impl GoalState {
             .ok_or_else(|| anyhow::anyhow!("cannot clear: no current goal"))?;
         // Older snapshots can have a goal but no persisted nextId. Preserve
         // monotonicity before dropping the only record of its ID.
-        self.next_id = self.next_id.max(goal.id.checked_add(1).unwrap_or(u64::MAX));
+        self.next_id = self.next_id.max(goal.id.saturating_add(1));
         let goal = self.goal.take().expect("current goal was checked above");
         Ok(format!("Goal #{} cleared: {}", goal.id, goal.title))
     }

@@ -323,15 +323,6 @@ impl ToolWorkspace {
         self.file_system.local_path(&self.root)
     }
 
-    pub(crate) async fn scoped_to(&self, local_root: &Path) -> Result<Self> {
-        let root = self.file_system.scope_to(&self.root, local_root).await?;
-        Ok(Self {
-            file_system: Arc::clone(&self.file_system),
-            root,
-            path_locks: Arc::clone(&self.path_locks),
-        })
-    }
-
     /// Acquire the shared per-path lock used by built-in readers and writers.
     pub(crate) async fn lock_path(&self, path: &ToolPath) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
@@ -743,9 +734,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 if let Some(event) = receiver.recv().await {
                     return Some((event, (receiver, worker)));
                 }
-                let Some(worker) = worker else {
-                    return None;
-                };
+                let worker = worker?;
                 let event = worker
                     .await
                     .context("workspace search worker failed")

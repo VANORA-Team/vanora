@@ -22,9 +22,9 @@ use vanora_core::model_catalog::{
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
-    ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
-    ThinkingSelection, ToolExecutionMode, fetch_radius_gateway_config,
-    load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
+    RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection,
+    ToolExecutionMode, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
+    radius_gateway_models, radius_models_store_entry,
 };
 
 mod json_events;

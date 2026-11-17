@@ -57,7 +57,7 @@ use vanora_core::{
     },
 };
 use vanora_protocol::{
-    CompactResult, InteractionKind as RpcInteractionKind, InteractionRequestMessage,
+    CompactResult, InteractionKind as RpcInteractionKind,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcInputRecord,
@@ -1810,17 +1810,17 @@ fn parse_tui_agent_setting_command(
         return Some(Ok(AgentSettingCommand::Show(setting)));
     }
     if argument.chars().any(char::is_whitespace) {
-        return Some(Err(format!(
-            "Use /auto-compact [on|off] or /auto-retry [on|off]"
-        )));
+        return Some(Err(
+            "Use /auto-compact [on|off] or /auto-retry [on|off]".to_string()
+        ));
     }
     let enabled = match argument.to_ascii_lowercase().as_str() {
         "on" => true,
         "off" => false,
         _ => {
-            return Some(Err(format!(
-                "Use /auto-compact [on|off] or /auto-retry [on|off]"
-            )));
+            return Some(Err(
+                "Use /auto-compact [on|off] or /auto-retry [on|off]".to_string()
+            ));
         }
     };
     Some(Ok(AgentSettingCommand::Set(setting, enabled)))
@@ -3522,7 +3522,7 @@ impl App {
                     self.status = format!("Turn {turn} failed");
                     self.follow_output();
                 } else {
-                    let mut status = if tool_calls == 0 {
+                    let status = if tool_calls == 0 {
                         format!("Turn {turn} complete")
                     } else {
                         format!("Turn {turn} complete · {tool_calls} tool call(s)")
@@ -3776,10 +3776,9 @@ impl App {
         };
         if !streamed.is_empty()
             && let Some(content) = content
+            && let Some(suffix) = content.strip_prefix(&streamed)
         {
-            if let Some(suffix) = content.strip_prefix(&streamed) {
-                self.transcript.push_str(&sanitize_terminal_text(suffix));
-            }
+            self.transcript.push_str(&sanitize_terminal_text(suffix));
         }
         if !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
@@ -4871,17 +4870,17 @@ impl App {
         };
 
         self.prompt_history_index = next_index;
-        if let Some(index) = next_index {
-            if let Some(prompt) = self.prompt_history.get(index) {
-                self.prompt.clone_from(prompt);
-                self.prompt_pastes.clear();
-                self.prompt_paste_counter = 0;
-                self.cursor = if direction < 0 {
-                    0
-                } else {
-                    self.prompt.graphemes(true).count()
-                };
-            }
+        if let Some(index) = next_index
+            && let Some(prompt) = self.prompt_history.get(index)
+        {
+            self.prompt.clone_from(prompt);
+            self.prompt_pastes.clear();
+            self.prompt_paste_counter = 0;
+            self.cursor = if direction < 0 {
+                0
+            } else {
+                self.prompt.graphemes(true).count()
+            };
         }
         self.prompt_vertical_column = None;
     }
@@ -5375,10 +5374,10 @@ impl App {
             .next()
             .and_then(|line| line.chars().next_back())
             .is_some_and(is_ascii_word_character);
-        if pasted.starts_with('/') || pasted.starts_with('~') || pasted.starts_with('.') {
-            if previous_char_is_word {
-                pasted.insert(0, ' ');
-            }
+        if (pasted.starts_with('/') || pasted.starts_with('~') || pasted.starts_with('.'))
+            && previous_char_is_word
+        {
+            pasted.insert(0, ' ');
         }
 
         let line_count = pasted.split('\n').count();
@@ -6606,10 +6605,10 @@ async fn choose_remote_session(
         if create_new {
             bail!("session grants cannot create new sessions");
         }
-        if let Some(selected_session) = selected_session {
-            if selected_session != session_id {
-                bail!("this bearer token only grants access to session {session_id}");
-            }
+        if let Some(selected_session) = selected_session
+            && selected_session != session_id
+        {
+            bail!("this bearer token only grants access to session {session_id}");
         }
         return Ok(session_id.clone());
     }
@@ -7148,10 +7147,10 @@ fn reject_shutdown_event(event: UiEvent) {
 }
 
 fn deny_or_drop_interaction(request: UiInteractionRequest) {
-    if let UiInteractionRequest::Local(request) = request {
-        if matches!(request.kind(), InteractionKind::Permission { .. }) {
-            let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
-        }
+    if let UiInteractionRequest::Local(request) = request
+        && matches!(request.kind(), InteractionKind::Permission { .. })
+    {
+        let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
     }
     // Remote interactions are left unresolved when this tab detaches.
 }
@@ -7298,7 +7297,6 @@ async fn run_remote_session_worker(
                             },
                         ));
                     }
-                    reconnect_delay = INITIAL_RECONNECT_DELAY;
                     connection.into_parts()
                 }
                 Err(error) => {
@@ -9123,10 +9121,9 @@ fn handle_remote_record(
                         // can bind this run and complete the local prompt.
                         if pending_settlements.len() >= 64
                             && !pending_settlements.contains_key(run_id)
+                            && let Some(oldest_key) = pending_settlements.keys().next().cloned()
                         {
-                            if let Some(oldest_key) = pending_settlements.keys().next().cloned() {
-                                pending_settlements.remove(&oldest_key);
-                            }
+                            pending_settlements.remove(&oldest_key);
                         }
                         let error = event
                             .get("error")
@@ -9365,7 +9362,7 @@ async fn run_session_worker(
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::SessionInfo(request) => {
+                        SessionSettingRequest::SessionInfo(_request) => {
                             let result = session
                                 .session_read_handle()
                                 .map(|reader| reader.load())
@@ -9690,7 +9687,7 @@ async fn run_session_worker(
                     }
                     tracked_queue_inputs = preserved_queue_inputs.clone();
                 } else {
-                    uncertain_queue_inputs = tracked_queue_inputs.drain(..).collect();
+                    uncertain_queue_inputs = std::mem::take(&mut tracked_queue_inputs);
                 }
                 event_tx
                     .send((
@@ -9813,12 +9810,7 @@ fn retain_queue_inputs_for_snapshot(
         {
             return None;
         }
-        Some(
-            suffix
-                .into_iter()
-                .map(|request| (**request).clone())
-                .collect(),
-        )
+        Some(suffix.iter().map(|request| (**request).clone()).collect())
     }
 
     let mut retained = retain_mode(tracked, QueueInputMode::Steer, steering)?;
@@ -11388,8 +11380,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             .cursor_positions
                             .iter()
                             .enumerate()
-                            .filter(|(_, (row, _))| *row == layout.cursor_row)
-                            .last()
+                            .rfind(|(_, (row, _))| *row == layout.cursor_row)
                         {
                             app.cursor = app.snap_prompt_cursor_to_paste_marker(index, 1);
                         }
@@ -13953,16 +13944,16 @@ fn prompt_paste_marker_spans(
     let mut search_from = 0;
     while let Some(offset) = text.get(search_from..).and_then(|tail| tail.find(PREFIX)) {
         let start = search_from + offset;
-        if let Some((id, _, end)) = parse_prompt_paste_marker(text, start) {
-            if pastes.contains_key(&id) {
-                markers.push(PromptPasteMarker {
-                    id,
-                    byte_start: start,
-                    byte_end: end,
-                });
-                search_from = end;
-                continue;
-            }
+        if let Some((id, _, end)) = parse_prompt_paste_marker(text, start)
+            && pastes.contains_key(&id)
+        {
+            markers.push(PromptPasteMarker {
+                id,
+                byte_start: start,
+                byte_end: end,
+            });
+            search_from = end;
+            continue;
         }
         search_from = start + PREFIX.len();
     }
@@ -14107,17 +14098,17 @@ fn validate_provider_api(provider: &ProviderKind, api: Option<ProviderApi>) -> R
     if apis.is_empty() {
         bail!("provider {} does not expose a chat API", provider.id());
     }
-    if let Some(api) = api {
-        if !apis.contains(&api) {
-            bail!(
-                "provider {} does not use {api}; choose from {}",
-                provider.id(),
-                apis.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+    if let Some(api) = api
+        && !apis.contains(&api)
+    {
+        bail!(
+            "provider {} does not use {api}; choose from {}",
+            provider.id(),
+            apis.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }

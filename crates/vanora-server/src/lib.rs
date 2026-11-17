@@ -858,13 +858,13 @@ impl SessionManager {
         // could leave a persisted branch with no attached worker.
         let config = vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
             .await
-            .map_err(|error| ForkSessionError::Failed(error.into()))?;
+            .map_err(|error| ForkSessionError::Failed(error))?;
         let branch = self
             .store
             .create_branch(source_id, fork_at)
             .map_err(|error| ForkSessionError::Failed(error.into()))?;
         let agent = AgentSession::resume(config, self.store.clone(), branch.id)
-            .map_err(|error| ForkSessionError::Failed(error.into()))?;
+            .map_err(|error| ForkSessionError::Failed(error))?;
         let session = self
             .supervisor
             .register(agent)

@@ -990,6 +990,7 @@ fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_manifest(
     container: &Path,
     repo_root: &Path,

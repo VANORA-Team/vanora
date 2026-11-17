@@ -328,9 +328,9 @@ fn parse_scalar(value: &str) -> Result<String> {
     if value.is_empty() || value == "null" || value == "~" {
         return Ok(String::new());
     }
-    if value.starts_with('"') {
+    if let Some(value) = value.strip_prefix('"') {
         let mut content = String::new();
-        let mut chars = value[1..].chars();
+        let mut chars = value.chars();
         let mut closed = false;
         while let Some(ch) = chars.next() {
             match ch {

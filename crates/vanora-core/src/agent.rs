@@ -117,11 +117,11 @@ fn request_options_with_response_observer(
         let observer = observer.clone();
         let previous_hook = previous_hook.clone();
         Box::pin(async move {
-            if let Some(previous_hook) = previous_hook {
-                if let Err(error) = previous_hook(response, context).await {
-                    observer.mark_response_hook_failed();
-                    return Err(error);
-                }
+            if let Some(previous_hook) = previous_hook
+                && let Err(error) = previous_hook(response, context).await
+            {
+                observer.mark_response_hook_failed();
+                return Err(error);
             }
             Ok(())
         })
@@ -511,6 +511,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -546,6 +547,7 @@ pub(super) async fn compact_manually(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -617,6 +619,7 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt_with_queue<F>(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -915,7 +918,6 @@ where
                 _ = cancellation.cancelled() => None,
             }
         };
-        drop(sink_ref);
         if let Some(error) = sink_error
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1167,7 +1169,6 @@ where
                     attempt: retry_attempt,
                     final_error: error_message.clone(),
                 })?;
-                retry_attempt = 0;
             }
             sink(AgentEvent::TurnEnd {
                 turn,
@@ -1739,12 +1740,12 @@ fn current_model_tool_specs(
     let searchable_mcp = mcp
         .searchable_definitions()
         .into_iter()
-        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
         .collect::<Vec<_>>();
     let direct_mcp = mcp
         .direct_definitions()
         .into_iter()
-        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)));
+        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)));
     tool_specs.extend(direct_mcp);
 
     let tool_search_enabled = !searchable_mcp.is_empty()
@@ -1830,7 +1831,7 @@ fn load_deferred_tools(
     let candidates = mcp
         .searchable_definitions()
         .into_iter()
-        .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
         .filter(|tool| !active_tools.iter().any(|active| active.name == tool.name))
         .collect::<Vec<_>>();
     let matches = crate::codemode::search_tool_specs(query, limit, &candidates);
@@ -1865,6 +1866,7 @@ fn load_deferred_tools(
     Ok((text, names))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_cancelled<F>(
     messages: &mut Vec<Message>,
     text: String,
@@ -2281,6 +2283,7 @@ where
     Ok(cancelled)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_cancelled_tool_batch<F>(
     messages: &mut Vec<Message>,
     calls: &[ToolCall],
@@ -2359,6 +2362,7 @@ where
 /// Close the tool-call turn before recording the aborted follow-up request.
 /// Pi emits the assistant-with-tool-calls `turn_end`, then starts the next
 /// turn, where the already-aborted request produces an aborted assistant.
+#[allow(clippy::too_many_arguments)]
 fn finish_cancelled_after_tool_turn<F>(
     messages: &mut Vec<Message>,
     turn: usize,

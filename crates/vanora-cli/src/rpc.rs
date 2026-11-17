@@ -12,12 +12,11 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
-    BashExecutionResult, ImageContent, InteractionIdAllocator,
-    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
-    QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
-    parse_image_contents,
+    BashExecutionResult, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
+    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
+    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
+    SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -1315,12 +1314,6 @@ async fn handle_running_command(
             output,
             session_read_response(&command, session_reader, Some(&queue.snapshot()), false)
                 .expect("matched session read command"),
-        ),
-        unsupported => write_failure(
-            output,
-            unsupported.id().map(str::to_owned),
-            unsupported.command_name(),
-            "this command is not implemented by the current headless runtime",
         ),
     }
 }

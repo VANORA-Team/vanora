@@ -1945,16 +1945,18 @@ impl Drop for QueueRunGuard {
     }
 }
 
-fn decode_persisted_session(
-    snapshot: &vanora_session::SessionSnapshot,
-) -> Result<(
+type DecodedPersistedSession = (
     Vec<model::Message>,
     std::collections::HashSet<usize>,
     GoalState,
     TodoState,
     codemode::CodeModeStore,
     AgentSettings,
-)> {
+);
+
+fn decode_persisted_session(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<DecodedPersistedSession> {
     let mut messages = Vec::new();
     let mut message_entry_ids = Vec::new();
     let mut excluded_entry_ids = std::collections::HashSet::new();
@@ -2519,7 +2521,7 @@ fn resolve_session_export_path(
         Some(path) if path.trim().is_empty() => {
             anyhow::bail!("HTML export output path cannot be empty")
         }
-        Some(path) if path == "~" => {
+        Some("~") => {
             home_directory().context("cannot expand `~` because the home directory is unknown")?
         }
         Some(path) if path.starts_with("~/") => home_directory()
@@ -2602,7 +2604,7 @@ impl AgentSession {
             "model": model_id,
         }))));
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
-        let mut session = Self {
+        let session = Self {
             provider,
             tool_dir,
             system_prompt,

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
-    time::{Instant, sleep, sleep_until},
+    time::{sleep, sleep_until},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -304,7 +304,7 @@ pub(crate) async fn execute(
     definitions.extend(
         mcp.definitions()
             .iter()
-            .filter(|tool| allowed_tools.map_or(true, |allowed| allowed.contains(&tool.name)))
+            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
             .cloned(),
     );
     let manifest = definitions
@@ -715,6 +715,7 @@ pub(crate) async fn execute(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_script(
     code: String,
     manifest: Vec<ToolManifestEntry>,
@@ -1180,7 +1181,7 @@ fn rank_tools(
         .iter()
         .enumerate()
         .filter(|(_, tool)| {
-            namespace.map_or(true, |query| {
+            namespace.is_none_or(|query| {
                 query.is_empty()
                     || tool
                         .namespace

@@ -22,7 +22,7 @@ use reqwest::{Client as HttpClient, Response, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex,
     time::{Instant, timeout, timeout_at},
@@ -62,7 +62,7 @@ struct ProjectMcpConfig {
 
 #[derive(Clone, Debug)]
 enum ProjectMcpServerEntry {
-    Defined(McpServerConfig),
+    Defined(Box<McpServerConfig>),
     Override(ProjectMcpServerOverride),
 }
 
@@ -284,9 +284,10 @@ impl McpConfig {
             }
             match serde_json::from_value::<McpServerConfig>(value.clone()) {
                 Ok(server) => {
-                    project
-                        .servers
-                        .insert(name.clone(), ProjectMcpServerEntry::Defined(server));
+                    project.servers.insert(
+                        name.clone(),
+                        ProjectMcpServerEntry::Defined(Box::new(server)),
+                    );
                 }
                 Err(error) => project
                     .invalid_servers
@@ -637,7 +638,7 @@ impl McpClientManager {
         for (name, entry) in project.servers {
             match entry {
                 ProjectMcpServerEntry::Defined(server) => {
-                    self.config.servers.insert(name, server);
+                    self.config.servers.insert(name, *server);
                 }
                 ProjectMcpServerEntry::Override(overrides) => {
                     let Some(server) = self.config.servers.get_mut(&name) else {
@@ -1288,7 +1289,7 @@ impl McpStdioClient {
             .stdout
             .take()
             .context("MCP server stdout was not piped")?;
-        let mut client = Self {
+        let client = Self {
             _child: child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -2215,12 +2216,12 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
         if !server.args.is_empty() || !server.env.is_empty() || server.cwd.is_some() {
             bail!("args, env, and cwd are only valid for stdio MCP servers");
         }
-        if let Some(oauth) = &server.oauth {
-            if !oauth.is_null() {
-                bail!(
-                    "MCP OAuth client flow is not implemented; configure static HTTP headers if supported by the server"
-                );
-            }
+        if let Some(oauth) = &server.oauth
+            && !oauth.is_null()
+        {
+            bail!(
+                "MCP OAuth client flow is not implemented; configure static HTTP headers if supported by the server"
+            );
         }
         let url = server
             .url
@@ -2496,7 +2497,7 @@ pub(crate) async fn mcp_result_content(result: &Value) -> ToolResult {
     }
 
     // Pi falls back to structuredContent only when the server supplied no content blocks.
-    if content.map_or(true, |content| content.is_empty())
+    if content.is_none_or(|content| content.is_empty())
         && let Some(structured) = result.get("structuredContent")
     {
         text_parts.push(serde_json::to_string_pretty(structured).unwrap_or_default());

@@ -196,7 +196,7 @@ pub enum RemoteSessionUpdate {
     /// Fresh persisted state fetched with separate read-only RPCs. These reads
     /// are not an atomic transaction; use subsequent records to apply changes
     /// that race with the snapshot.
-    Snapshot(RemoteSessionSnapshot),
+    Snapshot(Box<RemoteSessionSnapshot>),
     SnapshotFailed {
         error: String,
     },
@@ -669,7 +669,12 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                                         return ActorExit::Closed;
                                     }
                                 }
-                                if !emit(updates, RemoteSessionUpdate::Snapshot(*value)).await {
+                                if !emit(
+                                    updates,
+                                    RemoteSessionUpdate::Snapshot(Box::new(*value)),
+                                )
+                                .await
+                                {
                                     return ActorExit::Closed;
                                 }
                             }

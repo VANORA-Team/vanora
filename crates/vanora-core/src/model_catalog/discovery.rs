@@ -333,8 +333,10 @@ impl RemoteModelCatalogClient {
                     error: None,
                 });
             }
-            let mut cache = RemoteModelCatalogCache::default();
-            cache.checked_at = Some(now);
+            let cache = RemoteModelCatalogCache {
+                checked_at: Some(now),
+                ..RemoteModelCatalogCache::default()
+            };
             return Ok(RemoteCatalogRefresh {
                 state: RemoteCatalogRefreshState::Failed,
                 cache: Some(cache),
