@@ -49,6 +49,12 @@ bearer tokens to a remote HTTP listener or disable certificate verification.
 Supplying `--tls-cert` and `--tls-key` also enables HTTPS on loopback; that
 listener then serves HTTPS only.
 
+On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
+`Ctrl+C` stops it. The server stops accepting new connections and gives active
+HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
+Session history remains on disk and can be reopened after restart; in-memory
+event cursors do not survive a restart, so clients must resynchronize state.
+
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
 the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
 4; older v2 and v3 clients and servers are rejected because they do not understand

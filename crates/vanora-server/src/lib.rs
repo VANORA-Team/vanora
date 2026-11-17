@@ -19,6 +19,7 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -74,6 +75,7 @@ const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -908,6 +910,7 @@ async fn serve_inner(
         grants: Arc::new(grants),
         grant_revocations,
     };
+    let shutdown_signal = shutdown_signal()?;
     let app = Router::new()
         .route("/v2/health", get(health))
         .route("/v2/durable/task-kinds", get(durable_task_kinds))
@@ -955,20 +958,31 @@ async fn serve_inner(
                     result = &mut server => {
                         result.context("serve Vanora HTTPS/WebSocket API")
                     }
-                    _ = tokio::signal::ctrl_c() => {
-                        shutdown_handle.graceful_shutdown(None);
+                    _ = shutdown_signal => {
+                        shutdown_handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE));
                         server.await.context("serve Vanora HTTPS/WebSocket API")
                     }
                 }
             })
         }
         None => Box::pin(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await
-                .context("serve Vanora HTTP/WebSocket API")
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server = axum::serve(listener, app).with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            });
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => {
+                    result.context("serve Vanora HTTP/WebSocket API")
+                }
+                _ = shutdown_signal => {
+                    let _ = shutdown_tx.send(());
+                    match tokio::time::timeout(SERVER_SHUTDOWN_GRACE, &mut server).await {
+                        Ok(result) => result.context("serve Vanora HTTP/WebSocket API"),
+                        Err(_) => bail!("Vanora HTTP/WebSocket server did not stop within {SERVER_SHUTDOWN_GRACE:?}"),
+                    }
+                }
+            }
         }),
     };
     tokio::pin!(server);
@@ -984,6 +998,25 @@ async fn serve_inner(
     durable_shutdown.send_replace(true);
     scheduler.await.context("run server Durable scheduler")?;
     server_result
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("register Vanora server SIGTERM handler")?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 /// Validate a token before binding the server, including tokens supplied by an
