@@ -2307,6 +2307,7 @@ struct App {
     last_prompt_edit_was_word: bool,
     prompt_kill_ring: VecDeque<String>,
     last_prompt_action: PromptAction,
+    prompt_yank_byte_range: Option<(usize, usize)>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
@@ -2716,6 +2717,7 @@ impl App {
             last_prompt_edit_was_word: false,
             prompt_kill_ring: VecDeque::new(),
             last_prompt_action: PromptAction::Other,
+            prompt_yank_byte_range: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -2900,6 +2902,11 @@ impl App {
         status
     }
 
+    fn reset_prompt_action(&mut self) {
+        self.last_prompt_action = PromptAction::Other;
+        self.prompt_yank_byte_range = None;
+    }
+
     fn set_prompt(&mut self, prompt: String) {
         self.prompt = normalize_prompt_newlines(prompt);
         self.cursor = self.prompt.graphemes(true).count();
@@ -2907,7 +2914,7 @@ impl App {
         self.prompt_undo.clear();
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         self.exit_prompt_history_browsing();
     }
 
@@ -2925,7 +2932,7 @@ impl App {
         Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         self.prompt_vertical_column = None;
     }
 
@@ -2935,7 +2942,7 @@ impl App {
         }
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = ch != '\n';
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         self.prompt_vertical_column = None;
     }
 
@@ -2949,7 +2956,7 @@ impl App {
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn redo_prompt(&mut self) {
@@ -2962,14 +2969,14 @@ impl App {
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn reset_prompt_undo_after_submit(&mut self) {
         self.prompt_undo.clear();
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         self.prompt_vertical_column = None;
     }
 
@@ -4351,7 +4358,7 @@ impl App {
     fn navigate_prompt_history(&mut self, direction: i8) {
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         self.prompt_redo.clear();
         if self.prompt_history.is_empty() {
             return;
@@ -4401,7 +4408,7 @@ impl App {
     }
 
     fn move_prompt_cursor_to_visual_row(&mut self, layout: &PromptLayout, direction: i8) {
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         let target_row = if direction < 0 {
             layout.cursor_row.saturating_sub(1)
         } else {
@@ -4419,7 +4426,7 @@ impl App {
             self.cursor = index;
             self.prompt_vertical_column = Some(target_column);
             self.last_prompt_edit_was_word = false;
-            self.last_prompt_action = PromptAction::Other;
+            self.reset_prompt_action();
         }
     }
 
@@ -4432,7 +4439,7 @@ impl App {
             .map_or(0, |index| index + 1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn move_prompt_cursor_to_line_end(&mut self) {
@@ -4444,7 +4451,7 @@ impl App {
             .map_or(graphemes.len(), |offset| cursor + offset);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn move_prompt_cursor_word_left(&mut self) {
@@ -4458,7 +4465,7 @@ impl App {
         };
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn move_prompt_cursor_word_right(&mut self) {
@@ -4472,7 +4479,7 @@ impl App {
         };
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
     }
 
     fn delete_prompt_word_before_cursor(&mut self) {
@@ -4583,9 +4590,11 @@ impl App {
             .grapheme_indices(true)
             .nth(self.cursor)
             .map_or(self.prompt.len(), |(byte, _)| byte);
+        let byte_end = byte + killed.len();
         self.prompt.insert_str(byte, &killed);
-        self.cursor = self.prompt[..byte + killed.len()].graphemes(true).count();
+        self.cursor = self.prompt[..byte_end].graphemes(true).count();
         self.last_prompt_action = PromptAction::Yank;
+        self.prompt_yank_byte_range = Some((byte, byte_end));
     }
 
     fn yank_pop_prompt_kill(&mut self) {
@@ -4595,18 +4604,9 @@ impl App {
         let Some(previous) = self.prompt_kill_ring.back().cloned() else {
             return;
         };
-        let cursor = self.cursor.min(self.prompt.graphemes(true).count());
-        let start = cursor.saturating_sub(previous.graphemes(true).count());
-        let byte_start = self
-            .prompt
-            .grapheme_indices(true)
-            .nth(start)
-            .map_or(self.prompt.len(), |(byte, _)| byte);
-        let byte_end = self
-            .prompt
-            .grapheme_indices(true)
-            .nth(cursor)
-            .map_or(self.prompt.len(), |(byte, _)| byte);
+        let Some((byte_start, byte_end)) = self.prompt_yank_byte_range else {
+            return;
+        };
         if self.prompt.get(byte_start..byte_end) != Some(previous.as_str()) {
             return;
         }
@@ -4620,10 +4620,10 @@ impl App {
             return;
         };
         self.prompt.insert_str(byte_start, &next);
-        self.cursor = self.prompt[..byte_start + next.len()]
-            .graphemes(true)
-            .count();
+        let byte_end = byte_start + next.len();
+        self.cursor = self.prompt[..byte_end].graphemes(true).count();
         self.last_prompt_action = PromptAction::Yank;
+        self.prompt_yank_byte_range = Some((byte_start, byte_end));
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -4641,7 +4641,7 @@ impl App {
 
     fn delete_before_cursor(&mut self) {
         self.exit_prompt_history_browsing();
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         if self.cursor == 0 {
             return;
         }
@@ -4660,7 +4660,7 @@ impl App {
 
     fn delete_at_cursor(&mut self) {
         self.exit_prompt_history_browsing();
-        self.last_prompt_action = PromptAction::Other;
+        self.reset_prompt_action();
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let Some(&(start, _)) = graphemes.get(self.cursor) else {
             return;
@@ -9228,14 +9228,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 app.cursor = app.cursor.saturating_sub(1);
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
-                app.last_prompt_action = PromptAction::Other;
+                app.reset_prompt_action();
                 Action::None
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
-                app.last_prompt_action = PromptAction::Other;
+                app.reset_prompt_action();
                 Action::None
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -9310,14 +9310,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 app.cursor = app.cursor.saturating_sub(1);
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
-                app.last_prompt_action = PromptAction::Other;
+                app.reset_prompt_action();
                 Action::None
             }
             KeyCode::Right => {
                 app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
-                app.last_prompt_action = PromptAction::Other;
+                app.reset_prompt_action();
                 Action::None
             }
             KeyCode::Home => {
@@ -9344,7 +9344,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             .unwrap_or(0);
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
-                        app.last_prompt_action = PromptAction::Other;
+                        app.reset_prompt_action();
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, -1);
@@ -9368,7 +9368,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                         }
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
-                        app.last_prompt_action = PromptAction::Other;
+                        app.reset_prompt_action();
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, 1);
