@@ -4860,6 +4860,8 @@ impl App {
                     }
                     self.status = if result.cancelled {
                         "Command aborted".to_owned()
+                    } else if let Some(code) = result.exit_code.filter(|code| *code != 0) {
+                        format!("Command failed (exit code {code})")
                     } else {
                         "Command finished".to_owned()
                     };
@@ -7266,19 +7268,24 @@ async fn main() -> Result<()> {
                             exclude_from_context,
                         } => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            tabs[active_tab].app.bash_running = true;
-                            tabs[active_tab].app.status = format!("Running `{command}`…");
-                            tabs[active_tab].app.clear_prompt_text();
-                            tabs[active_tab].app.cursor = 0;
-                            tabs[active_tab].app.reset_prompt_undo_after_submit();
                             if setting_tx
                                 .send(SessionSettingRequest::Bash {
-                                    command,
+                                    command: command.clone(),
                                     exclude_from_context,
                                 })
-                                .is_err()
+                                .is_ok()
                             {
-                                tabs[active_tab].app.bash_running = false;
+                                tabs[active_tab].app.bash_running = true;
+                                tabs[active_tab].app.status = format!("Running `{command}`…");
+                                let history = format!(
+                                    "{}{command}",
+                                    if exclude_from_context { "!!" } else { "!" }
+                                );
+                                tabs[active_tab].app.add_prompt_history(&history);
+                                tabs[active_tab].app.clear_prompt_text();
+                                tabs[active_tab].app.cursor = 0;
+                                tabs[active_tab].app.reset_prompt_undo_after_submit();
+                            } else {
                                 tabs[active_tab].app.status =
                                     "Session unavailable · command was not sent".to_owned();
                             }
