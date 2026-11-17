@@ -571,6 +571,16 @@ impl OpenAiProvider {
                         if let Some(partial) = partial_calls.get_mut(&index)
                             && !partial.is_custom
                         {
+                            // Pi forwards the not-yet-streamed tail as a delta so the
+                            // accumulated tool arguments stay contiguous.
+                            if let Some(tail) = arguments.strip_prefix(partial.arguments.as_str())
+                                && !tail.is_empty()
+                            {
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: index,
+                                    delta: tail.to_owned(),
+                                })?;
+                            }
                             partial.arguments = arguments.to_owned();
                         }
                     }
