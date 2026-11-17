@@ -47,6 +47,7 @@ const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
 const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
@@ -665,6 +666,60 @@ impl AnthropicProvider {
         );
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
+        // Later system messages only reach this point when the catalog model accepts them
+        // natively; every other model receives them folded into the leading prompt.
+        // Added and removed tools ride the same message as inline tool blocks
+        // (anthropic-messages.ts:1640-1665).
+        let supports_native_tool_changes = self.compat.as_ref().is_some_and(|compat| {
+            compat
+                .get("supportsMidConvoSystemMessages")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && compat
+                    .get("supportsMidConvoToolChanges")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        });
+        if let Some(updates) = options.mid_convo.as_ref() {
+            for update in updates {
+                let mut blocks = Vec::new();
+                let text = super::render_mid_convo_update(update);
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+                if supports_native_tool_changes {
+                    let redefined = update
+                        .tools_added
+                        .iter()
+                        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>();
+                    for removed in &update.tools_removed {
+                        // A new definition under the same name replaces the old one.
+                        if redefined.iter().any(|name| *name == removed.as_str()) {
+                            continue;
+                        }
+                        let name = if is_oauth_token {
+                            claude_code_tool_name(removed)
+                        } else {
+                            removed.clone()
+                        };
+                        blocks.push(json!({
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": name}
+                        }));
+                    }
+                    for definition in &update.tools_added {
+                        blocks.push(json!({
+                            "type": "tool_addition",
+                            "tool": {"type": "tool_definition", "definition": definition}
+                        }));
+                    }
+                }
+                if !blocks.is_empty() {
+                    request_messages.push(json!({"role": "system", "content": blocks}));
+                }
+            }
+        }
         let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
         let supports_eager_tool_input_streaming =
             anthropic_supports_eager_tool_input_streaming(self.compat.as_ref());
@@ -892,6 +947,9 @@ impl AnthropicProvider {
         if supports_mid_conversation_effort {
             beta_features.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA.to_owned());
             beta_features.push(THINKING_BINDING_CONTROLS_BETA.to_owned());
+        }
+        if supports_native_tool_changes && !tools.is_empty() {
+            beta_features.push(INLINE_TOOLS_BETA.to_owned());
         }
         if thread_session_id.is_some() {
             beta_features.push(MESSAGE_THREADS_BETA.to_owned());

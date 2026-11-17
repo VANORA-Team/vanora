@@ -729,15 +729,17 @@ impl ProviderClient {
         // Chat Completions renders these inline for models that accept mid-conversation
         // system messages; every other request folds them into the leading prompt, which is
         // what pi-ai's collapseSystemMessages does for the rest.
-        let keeps_mid_convo = matches!(self.api, ChatApi::OpenAiCompletions)
-            && crate::model_catalog::find_model(&self.provider_id, &self.model)
-                .and_then(|record| record.compat)
-                .and_then(|compat| {
-                    compat
-                        .get("supportsMidConvoSystemMessages")
-                        .and_then(serde_json::Value::as_bool)
-                })
-                .unwrap_or(false);
+        let keeps_mid_convo = matches!(
+            self.api,
+            ChatApi::OpenAiCompletions | ChatApi::AnthropicMessages
+        ) && crate::model_catalog::find_model(&self.provider_id, &self.model)
+            .and_then(|record| record.compat)
+            .and_then(|compat| {
+                compat
+                    .get("supportsMidConvoSystemMessages")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
         let folded_system;
         let system = if !keeps_mid_convo
             && effective_options
@@ -815,6 +817,7 @@ impl ProviderClient {
                 "temperature",
                 "max_tokens",
                 "tool_choice",
+                "mid_convo",
                 "reasoning",
                 "thinking_budgets",
                 "thinking_display",
