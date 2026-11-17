@@ -74,7 +74,8 @@ use vanora_protocol::{
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
     RpcWebSocketInput, SessionActiveRun, SessionEventEnvelope, SessionEventType, SessionListItem,
-    SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
+    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, SessionStatsTokens,
+    StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -138,6 +139,7 @@ struct SessionWorker {
 struct SessionEventHub {
     events: broadcast::Sender<PublishedSessionEvent>,
     journal: Arc<Mutex<EventJournal>>,
+    persistence: Option<SessionRuntimeStore>,
 }
 
 /// One session event with an optional replay cursor.
@@ -157,12 +159,13 @@ struct EventJournal {
     bytes: usize,
     events: VecDeque<JournaledEvent>,
     active_run: Option<ActiveRun>,
+    last_run: Option<SessionRunSummary>,
 }
 
 enum ActiveRunUpdate<'a> {
     Unchanged,
     Event(&'a AgentEvent),
-    Settled,
+    Settled(SessionRunSummary),
 }
 
 struct JournaledEvent {
@@ -257,11 +260,11 @@ struct SocketRpcRequest {
 #[derive(Clone, Default)]
 struct RpcRequestLedger {
     state: Arc<Mutex<RpcRequestLedgerState>>,
-    persistent: Option<PersistentSessionRequestLedger>,
+    persistent: Option<SessionRuntimeStore>,
 }
 
 #[derive(Clone)]
-struct PersistentSessionRequestLedger {
+struct SessionRuntimeStore {
     session_id: SessionId,
     store: Arc<RpcRequestStore>,
 }
@@ -293,13 +296,6 @@ enum RpcRequestClaim {
 }
 
 impl RpcRequestLedger {
-    fn persistent(session_id: SessionId, store: Arc<RpcRequestStore>) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(RpcRequestLedgerState::default())),
-            persistent: Some(PersistentSessionRequestLedger { session_id, store }),
-        }
-    }
-
     fn claim(
         &self,
         request_id: &str,
@@ -651,19 +647,41 @@ impl SessionSupervisor {
             .session_id()
             .context("server sessions must be persisted")?;
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
-        let event_tx = SessionEventHub::new();
+        let persistence = self
+            .rpc_request_store
+            .as_ref()
+            .map(|factory| {
+                Ok::<_, anyhow::Error>(SessionRuntimeStore {
+                    session_id,
+                    store: factory.open()?,
+                })
+            })
+            .transpose()?;
         let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
             PendingInteractionState::default(),
         ))));
-        let rpc_requests = match &self.rpc_request_store {
-            Some(factory) => RpcRequestLedger::persistent(session_id, factory.open()?),
-            None => RpcRequestLedger::default(),
+        let rpc_requests = RpcRequestLedger {
+            persistent: persistence.clone(),
+            ..RpcRequestLedger::default()
         };
         let queue = agent.queue_handle();
         let session_reader = agent
             .session_read_handle()
             .context("server sessions must be persisted")?;
         let operation_gate = self.operation_gate(session_id);
+        let runtime = tokio::runtime::Handle::try_current()
+            .context("session workers must be registered inside a Tokio runtime")?;
+        let mut sessions = write_lock(&self.sessions);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            bail!("server session supervisor is shutting down");
+        }
+        self.retire_finished_worker(&mut sessions, session_id);
+        if sessions.contains_key(&session_id) {
+            bail!("session {session_id} already has a server worker");
+        }
+        // Recover only after excluding an existing live worker. Reopening
+        // must never settle an active marker owned by another caller.
+        let event_tx = SessionEventHub::new(persistence)?;
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -673,27 +691,16 @@ impl SessionSupervisor {
             queue: queue.clone(),
             session_reader: session_reader.clone(),
         };
-
-        let mut sessions = write_lock(&self.sessions);
-        if self.shutting_down.load(Ordering::SeqCst) {
-            bail!("server session supervisor is shutting down");
-        }
-        self.retire_finished_worker(&mut sessions, session_id);
-        if sessions.contains_key(&session_id) {
-            bail!("session {session_id} already has a server worker");
-        }
         let bash_control = agent.bash_control_handle();
         let (shutdown, shutdown_receiver) = watch::channel(false);
-        let task = tokio::runtime::Handle::try_current()
-            .context("session workers must be registered inside a Tokio runtime")?
-            .spawn(run_worker(
-                agent,
-                command_rx,
-                event_tx,
-                pending.clone(),
-                shutdown_receiver,
-                Arc::clone(&operation_gate),
-            ));
+        let task = runtime.spawn(run_worker(
+            agent,
+            command_rx,
+            event_tx,
+            pending.clone(),
+            shutdown_receiver,
+            Arc::clone(&operation_gate),
+        ));
         sessions.insert(
             session_id,
             SessionWorker {
@@ -800,15 +807,23 @@ impl SessionSupervisor {
 }
 
 impl SessionEventHub {
-    fn new() -> Self {
+    fn new(persistence: Option<SessionRuntimeStore>) -> Result<Self> {
+        let last_run = match &persistence {
+            Some(persistence) => persistence
+                .store
+                .recover_session_run(persistence.session_id)?,
+            None => None,
+        };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        Self {
+        Ok(Self {
             events,
             journal: Arc::new(Mutex::new(EventJournal {
                 cursor: Uuid::new_v4().as_u128() as u64 & ((1_u64 << 52) - 1),
+                last_run,
                 ..EventJournal::default()
             })),
-        }
+            persistence,
+        })
     }
 
     fn publish(&self, record: RpcOutputRecord) -> Result<()> {
@@ -835,7 +850,10 @@ impl SessionEventHub {
                         run.observe(runtime_event, event, record_bytes.len());
                     }
                 }
-                ActiveRunUpdate::Settled => journal.active_run = None,
+                ActiveRunUpdate::Settled(run) => {
+                    journal.active_run = None;
+                    journal.last_run = Some(run);
+                }
             }
             if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 while journal.events.len() >= EVENT_JOURNAL_CAPACITY
@@ -874,15 +892,56 @@ impl SessionEventHub {
         Ok(())
     }
 
-    fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) {
+    fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) -> Result<()> {
+        if let Some(persistence) = &self.persistence {
+            persistence
+                .store
+                .begin_session_run(persistence.session_id, run_id)?;
+        }
         mutex_lock(&self.journal).active_run = Some(ActiveRun::new(run_id, prompt_id));
+        Ok(())
     }
 
-    fn snapshot_run(&self) -> (u64, Option<SessionActiveRun>) {
+    fn settle_run(
+        &self,
+        summary: SessionRunSummary,
+        prompt_id: Option<String>,
+        success: bool,
+        error: Option<String>,
+    ) -> Result<()> {
+        if let Some(persistence) = &self.persistence
+            && let Err(error) = persistence.store.complete_session_run(
+                persistence.session_id,
+                &summary.run_id,
+                summary.outcome,
+            )
+        {
+            // The live worker still knows its outcome. A later recovery
+            // sees the unfinished marker if this write did not commit.
+            eprintln!(
+                "vanora: save outcome of prompt run {}: {error:#}",
+                summary.run_id
+            );
+        }
+        self.publish_with_run_update(
+            RpcOutputRecord::Event(json!({
+                "type": "session_settled",
+                "promptId": prompt_id,
+                "runId": summary.run_id,
+                "outcome": summary.outcome,
+                "success": success,
+                "error": error,
+            })),
+            ActiveRunUpdate::Settled(summary),
+        )
+    }
+
+    fn snapshot_runs(&self) -> (u64, Option<SessionActiveRun>, Option<SessionRunSummary>) {
         let journal = mutex_lock(&self.journal);
         (
             journal.cursor,
             journal.active_run.as_ref().map(ActiveRun::snapshot),
+            journal.last_run.clone(),
         )
     }
 
@@ -4602,6 +4661,16 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
         model_snapshot,
     } = params;
     let _operation_guard = operation_gate.lock().await;
+    let run_id = Uuid::new_v4().to_string();
+    if let Err(error) = events.begin_run(&run_id, id.as_deref()) {
+        send_failure(
+            response,
+            id,
+            "prompt",
+            format!("record prompt run start: {error:#}"),
+        );
+        return None;
+    }
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     *write_lock(pending_router) = Arc::clone(&pending);
     let (interaction_client, interaction_receiver) =
@@ -4622,9 +4691,20 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let mut abort_responses = AbortResponses::new();
     let mut pending_compaction = None;
     let prompt_id = id.clone();
-    let run_id = Uuid::new_v4().to_string();
-    events.begin_run(&run_id, prompt_id.as_deref());
+    let mut outcome = SessionRunOutcome::Completed;
     let mut sink = |event: AgentEvent| -> Result<()> {
+        match &event {
+            AgentEvent::TurnEnd { stop_reason, .. } => {
+                // A failed turn can be followed by a successful retry.
+                outcome = match stop_reason.as_deref() {
+                    Some("error") => SessionRunOutcome::Failed,
+                    Some("aborted") => SessionRunOutcome::Aborted,
+                    _ => SessionRunOutcome::Completed,
+                };
+            }
+            AgentEvent::AgentSettled { aborted: true } => outcome = SessionRunOutcome::Aborted,
+            _ => {}
+        }
         if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
             send_response(
                 response.take().expect("response checked as present"),
@@ -4694,6 +4774,9 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
     drop(sink);
+    if !prompt_succeeded {
+        outcome = SessionRunOutcome::Failed;
+    }
     agent.clear_interaction_client();
     interaction_task.abort();
     close_pending_interactions(&pending, events);
@@ -4717,15 +4800,11 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     }
 
     queue.wait_for_idle().await;
-    let _ = events.publish_with_run_update(
-        RpcOutputRecord::Event(json!({
-            "type": "session_settled",
-            "promptId": settled_prompt_id,
-            "runId": run_id,
-            "success": prompt_succeeded,
-            "error": settled_error,
-        })),
-        ActiveRunUpdate::Settled,
+    let _ = events.settle_run(
+        SessionRunSummary { run_id, outcome },
+        settled_prompt_id,
+        prompt_succeeded,
+        settled_error,
     );
     for (id, response) in abort_responses {
         send_response(response, RpcResponse::success(id, "abort", None));
@@ -5012,7 +5091,7 @@ fn capture_session_snapshot(
         .context("session snapshot requires a persistent session")?
         .load_flat()?;
     let state = session_state_from_snapshot(&snapshot, Some(&queue.snapshot()));
-    let (cursor, active_run) = events.snapshot_run();
+    let (cursor, active_run, last_run) = events.snapshot_runs();
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
         cursor,
@@ -5022,6 +5101,7 @@ fn capture_session_snapshot(
             leaf_id: snapshot.active_leaf,
         },
         active_run,
+        last_run,
     })
 }
 
