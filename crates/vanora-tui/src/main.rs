@@ -307,9 +307,14 @@ enum UiEvent {
     AgentSettingsInfo {
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
+        refresh_sync_id: Option<u64>,
+    },
+    AgentSettingsRefreshFailed {
+        sync_id: u64,
     },
     AgentSettingFinished {
         command: String,
+        sync_id: u64,
         setting: AutoAgentSetting,
         enabled: Option<bool>,
         error: Option<String>,
@@ -532,19 +537,28 @@ impl AutoAgentSetting {
     }
 }
 
-#[derive(Clone, Copy)]
-enum AgentSettingsUpdate {
-    Setting {
-        setting: AutoAgentSetting,
-        enabled: bool,
-    },
+struct AgentSettingCompletion {
+    sync_id: u64,
+    setting: AutoAgentSetting,
+    enabled: Option<bool>,
+    error: Option<String>,
+    uncertain: bool,
 }
 
 #[derive(Clone)]
 struct AgentSettingRequest {
     command: String,
+    sync_id: u64,
     setting: AutoAgentSetting,
     enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SharedAgentSettingPending {
+    sync_id: u64,
+    setting: AutoAgentSetting,
+    owner_tab_id: usize,
+    uncertain: bool,
 }
 
 #[derive(Clone)]
@@ -558,6 +572,7 @@ enum SessionSettingRequest {
     Model(ModelSwitchRequest),
     Thinking(ThinkingLevelRequest),
     Agent(AgentSettingRequest),
+    RefreshAgentSettings { sync_id: u64 },
     Compact(ManualCompactionRequest),
     QueueInput(QueuedInputRequest),
 }
@@ -1328,6 +1343,7 @@ fn handle_tui_agent_setting_command(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     prompt: &str,
+    sync_id: u64,
 ) -> bool {
     let Some(parsed) = parse_tui_agent_setting_command(prompt) else {
         return false;
@@ -1371,6 +1387,14 @@ fn handle_tui_agent_setting_command(
             "Wait for the current session operation to finish before changing it".to_owned();
         return true;
     }
+    if let Some(pending) = app.shared_agent_setting_pending {
+        app.status = format!(
+            "Wait for {} to settle in Tab {} before changing shared settings",
+            pending.setting.label(),
+            pending.owner_tab_id
+        );
+        return true;
+    }
     if app.state != RunState::Editing || app.current_interaction().is_some() {
         app.status = "Session settings are available after the current turn and interaction settle"
             .to_owned();
@@ -1378,11 +1402,13 @@ fn handle_tui_agent_setting_command(
     }
     match setting_tx.send(SessionSettingRequest::Agent(AgentSettingRequest {
         command: raw_command,
+        sync_id,
         setting,
         enabled,
     })) {
         Ok(()) => {
             app.agent_setting_pending = Some(setting);
+            app.agent_setting_sync_id = Some(sync_id);
             app.status = format!(
                 "Setting {} to {}…",
                 setting.label(),
@@ -1644,6 +1670,9 @@ struct App {
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
     agent_setting_pending: Option<AutoAgentSetting>,
+    agent_setting_sync_id: Option<u64>,
+    agent_setting_sync_owner: Option<usize>,
+    shared_agent_setting_pending: Option<SharedAgentSettingPending>,
     agent_setting_uncertain: HashSet<AutoAgentSetting>,
     manual_compaction_pending: bool,
     manual_compaction_uncertain: bool,
@@ -1846,15 +1875,37 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         } => Some(*selection),
         _ => None,
     };
-    let agent_settings = match &event {
+    let agent_setting_completion = match &event {
         UiEvent::AgentSettingFinished {
+            sync_id,
             setting,
-            enabled: Some(enabled),
+            enabled,
+            error,
+            uncertain,
             ..
-        } => Some(AgentSettingsUpdate::Setting {
+        } => Some(AgentSettingCompletion {
+            sync_id: *sync_id,
             setting: *setting,
             enabled: *enabled,
+            error: error.clone(),
+            uncertain: *uncertain,
         }),
+        _ => None,
+    };
+    let agent_settings_info = match &event {
+        UiEvent::AgentSettingsInfo {
+            auto_compaction_enabled,
+            auto_retry_enabled,
+            refresh_sync_id,
+        } => Some((
+            *auto_compaction_enabled,
+            *auto_retry_enabled,
+            *refresh_sync_id,
+        )),
+        _ => None,
+    };
+    let failed_agent_settings_refresh = match &event {
+        UiEvent::AgentSettingsRefreshFailed { sync_id } => Some(*sync_id),
         _ => None,
     };
 
@@ -1879,17 +1930,96 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
             tab.app.update_thinking_selection(selection);
         }
     }
-    if let (Some(session_id), Some(update)) = (remote_session_id.as_deref(), agent_settings) {
+    if let (
+        Some(session_id),
+        Some((auto_compaction_enabled, auto_retry_enabled, refresh_sync_id)),
+    ) = (remote_session_id.as_deref(), agent_settings_info)
+    {
         for tab in tabs
             .iter_mut()
             .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
         {
-            match update {
-                AgentSettingsUpdate::Setting { setting, enabled } => {
-                    tab.app.update_agent_setting(setting, enabled)
-                }
+            tab.app.apply_agent_settings_info(
+                auto_compaction_enabled,
+                auto_retry_enabled,
+                refresh_sync_id,
+            );
+        }
+    }
+    if let (Some(session_id), Some(sync_id)) =
+        (remote_session_id.as_deref(), failed_agent_settings_refresh)
+    {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            tab.app.mark_agent_settings_refresh_failed(sync_id);
+        }
+    }
+    if let (Some(session_id), Some(completion)) = (
+        remote_session_id.as_deref(),
+        agent_setting_completion.as_ref(),
+    ) {
+        for tab in tabs
+            .iter_mut()
+            .filter(|tab| tab.id != tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+        {
+            let Some(mut pending) = tab.app.shared_agent_setting_pending else {
+                continue;
+            };
+            if pending.sync_id != completion.sync_id {
+                continue;
+            }
+            if completion.uncertain {
+                pending.uncertain = true;
+                tab.app.shared_agent_setting_pending = Some(pending);
+                tab.app.status = format!(
+                    "{} result uncertain · waiting for remote state refresh",
+                    completion.setting.label()
+                );
+                let _ = tab
+                    .setting_tx
+                    .send(SessionSettingRequest::RefreshAgentSettings {
+                        sync_id: completion.sync_id,
+                    });
+                continue;
+            }
+            tab.app.shared_agent_setting_pending = None;
+            if let Some(enabled) = completion.enabled {
+                tab.app.update_agent_setting(completion.setting, enabled);
+                tab.app.status = format!(
+                    "{} set to {} in shared remote session",
+                    completion.setting.label(),
+                    if enabled { "on" } else { "off" }
+                );
+            } else {
+                tab.app.agent_setting_uncertain.remove(&completion.setting);
+                tab.app.status = format!(
+                    "{} change failed in shared remote session: {}",
+                    completion.setting.label(),
+                    sanitize_terminal_text(
+                        completion
+                            .error
+                            .as_deref()
+                            .unwrap_or("unknown session setting error")
+                    )
+                );
             }
         }
+    }
+    if let (Some(session_id), Some(completion)) = (
+        remote_session_id.as_deref(),
+        agent_setting_completion.as_ref(),
+    ) && completion.uncertain
+        && let Some(tab) = tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && tab.remote_session_id.as_deref() == Some(session_id))
+    {
+        let _ = tab
+            .setting_tx
+            .send(SessionSettingRequest::RefreshAgentSettings {
+                sync_id: completion.sync_id,
+            });
     }
 }
 
@@ -1918,6 +2048,9 @@ impl App {
             auto_compaction_enabled: true,
             auto_retry_enabled: true,
             agent_setting_pending: None,
+            agent_setting_sync_id: None,
+            agent_setting_sync_owner: None,
+            shared_agent_setting_pending: None,
             agent_setting_uncertain: HashSet::new(),
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
@@ -2001,7 +2134,66 @@ impl App {
     fn update_agent_settings(&mut self, auto_compaction_enabled: bool, auto_retry_enabled: bool) {
         self.auto_compaction_enabled = auto_compaction_enabled;
         self.auto_retry_enabled = auto_retry_enabled;
-        self.agent_setting_uncertain.clear();
+    }
+
+    fn apply_agent_settings_info(
+        &mut self,
+        auto_compaction_enabled: bool,
+        auto_retry_enabled: bool,
+        refresh_sync_id: Option<u64>,
+    ) {
+        if let Some(sync_id) = refresh_sync_id {
+            let matches_pending_sync = self.agent_setting_pending.is_some_and(|setting| {
+                self.agent_setting_sync_id == Some(sync_id)
+                    && self.agent_setting_uncertain.contains(&setting)
+            }) || self
+                .shared_agent_setting_pending
+                .is_some_and(|pending| pending.uncertain && pending.sync_id == sync_id);
+            if !matches_pending_sync {
+                return;
+            }
+        }
+        let reconciles_pending_setting = refresh_sync_id.is_some_and(|sync_id| {
+            self.agent_setting_pending.is_some_and(|setting| {
+                self.agent_setting_sync_id == Some(sync_id)
+                    && self.agent_setting_uncertain.contains(&setting)
+            })
+        });
+        let reconciles_shared_setting = refresh_sync_id.is_some_and(|sync_id| {
+            self.shared_agent_setting_pending
+                .is_some_and(|pending| pending.uncertain && pending.sync_id == sync_id)
+        });
+        self.update_agent_settings(auto_compaction_enabled, auto_retry_enabled);
+        if reconciles_pending_setting {
+            if let Some(setting) = self.agent_setting_pending {
+                self.agent_setting_uncertain.remove(&setting);
+            }
+            self.agent_setting_pending = None;
+            self.agent_setting_sync_id = None;
+            self.agent_setting_sync_owner = None;
+        }
+        if reconciles_shared_setting {
+            self.shared_agent_setting_pending = None;
+        }
+        if reconciles_pending_setting || reconciles_shared_setting {
+            self.status = format!(
+                "Remote settings refreshed · automatic compaction {} · automatic retry {}",
+                if auto_compaction_enabled { "on" } else { "off" },
+                if auto_retry_enabled { "on" } else { "off" }
+            );
+        }
+    }
+
+    fn mark_agent_settings_refresh_failed(&mut self, sync_id: u64) {
+        let matches_pending_sync = self.agent_setting_pending.is_some_and(|setting| {
+            self.agent_setting_sync_id == Some(sync_id)
+                && self.agent_setting_uncertain.contains(&setting)
+        }) || self
+            .shared_agent_setting_pending
+            .is_some_and(|pending| pending.uncertain && pending.sync_id == sync_id);
+        if matches_pending_sync {
+            self.status = "Remote settings refresh failed · reconnect to reconcile".to_owned();
+        }
     }
 
     fn update_agent_setting(&mut self, setting: AutoAgentSetting, enabled: bool) {
@@ -2017,6 +2209,18 @@ impl App {
             || self.thinking_switch_pending
             || self.agent_setting_pending.is_some()
             || self.manual_compaction_pending
+    }
+
+    fn pending_remote_agent_setting(&self) -> Option<SharedAgentSettingPending> {
+        self.shared_agent_setting_pending.or_else(|| {
+            let setting = self.agent_setting_pending?;
+            Some(SharedAgentSettingPending {
+                sync_id: self.agent_setting_sync_id?,
+                setting,
+                owner_tab_id: self.agent_setting_sync_owner?,
+                uncertain: self.agent_setting_uncertain.contains(&setting),
+            })
+        })
     }
 
     fn with_uncertain_session_status(&self, mut status: String) -> String {
@@ -2653,61 +2857,68 @@ impl App {
             UiEvent::AgentSettingsInfo {
                 auto_compaction_enabled,
                 auto_retry_enabled,
+                refresh_sync_id,
             } => {
-                let was_uncertain = !self.agent_setting_uncertain.is_empty();
-                self.update_agent_settings(auto_compaction_enabled, auto_retry_enabled);
-                if was_uncertain {
-                    self.status = format!(
-                        "Connection restored · automatic compaction {} · automatic retry {}",
-                        if auto_compaction_enabled { "on" } else { "off" },
-                        if auto_retry_enabled { "on" } else { "off" }
-                    );
-                }
+                self.apply_agent_settings_info(
+                    auto_compaction_enabled,
+                    auto_retry_enabled,
+                    refresh_sync_id,
+                );
+            }
+            UiEvent::AgentSettingsRefreshFailed { sync_id } => {
+                self.mark_agent_settings_refresh_failed(sync_id);
             }
             UiEvent::AgentSettingFinished {
                 command,
+                sync_id,
                 setting,
                 enabled,
                 error,
                 uncertain,
             } => {
-                if self.agent_setting_pending == Some(setting) {
-                    self.agent_setting_pending = None;
-                }
-                if let Some(enabled) = enabled {
-                    self.update_agent_setting(setting, enabled);
-                    self.status = format!(
-                        "{} set to {}",
-                        setting.label(),
-                        if enabled { "on" } else { "off" }
-                    );
-                    if self.remote_access.is_some() {
-                        self.status
-                            .push_str(" · shared with other tabs on this remote session");
-                    }
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
-                        self.cursor = 0;
-                        self.exit_prompt_history_browsing();
-                        self.reset_prompt_undo_after_submit();
-                    }
-                } else {
+                if self.agent_setting_sync_id == Some(sync_id) {
                     if uncertain {
+                        self.agent_setting_pending = Some(setting);
                         self.agent_setting_uncertain.insert(setting);
                     } else {
-                        self.agent_setting_uncertain.remove(&setting);
-                    }
-                    self.status = format!(
-                        "{}: {}",
-                        if uncertain {
-                            "Setting result is uncertain"
+                        self.agent_setting_pending = None;
+                        self.agent_setting_sync_id = None;
+                        self.agent_setting_sync_owner = None;
+                        if let Some(enabled) = enabled {
+                            self.update_agent_setting(setting, enabled);
                         } else {
-                            "Setting failed"
-                        },
-                        sanitize_terminal_text(
-                            error.as_deref().unwrap_or("unknown session setting error")
-                        )
-                    );
+                            self.agent_setting_uncertain.remove(&setting);
+                        }
+                    }
+                    if let Some(enabled) = enabled {
+                        self.status = format!(
+                            "{} set to {}",
+                            setting.label(),
+                            if enabled { "on" } else { "off" }
+                        );
+                        if self.remote_access.is_some() {
+                            self.status
+                                .push_str(" · shared with other tabs on this remote session");
+                        }
+                        if self.prompt.trim() == command {
+                            self.prompt.clear();
+                            self.cursor = 0;
+                            self.exit_prompt_history_browsing();
+                            self.reset_prompt_undo_after_submit();
+                        }
+                    } else {
+                        self.status = format!(
+                            "{}: {}",
+                            if uncertain {
+                                "Setting result is uncertain"
+                            } else {
+                                "Setting failed"
+                            },
+                            sanitize_terminal_text(
+                                error.as_deref().unwrap_or("unknown session setting error")
+                            )
+                        );
+                    }
                 }
             }
             UiEvent::ManualCompactionFinished {
@@ -4036,6 +4247,7 @@ async fn main() -> Result<()> {
     tabs[0].app.set_prompt(prompt);
     let mut active_tab = 0usize;
     let mut next_tab_id = 2usize;
+    let mut next_agent_setting_sync_id = 1_u64;
     let mut ticker = time::interval(Duration::from_millis(50));
     let mut deferred_events = VecDeque::new();
     let mut deferred_terminal_events = VecDeque::new();
@@ -4047,8 +4259,29 @@ async fn main() -> Result<()> {
         while let Ok((tab_id, event)) = event_rx.try_recv() {
             dispatch_worker_event(&mut tabs, tab_id, event);
         }
+        let mut unresolved_agent_settings = Vec::new();
         for tab in &mut tabs {
             if tab.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                if tab.app.agent_setting_sync_owner == Some(tab.id)
+                    && let (Some(setting), Some(sync_id)) =
+                        (tab.app.agent_setting_pending, tab.app.agent_setting_sync_id)
+                    && !tab.app.agent_setting_uncertain.contains(&setting)
+                {
+                    unresolved_agent_settings.push((
+                        tab.id,
+                        UiEvent::AgentSettingFinished {
+                            command: String::new(),
+                            sync_id,
+                            setting,
+                            enabled: None,
+                            error: Some(format!(
+                                "session worker ended while changing {}; reconnect to refresh the session state",
+                                setting.label()
+                            )),
+                            uncertain: true,
+                        },
+                    ));
+                }
                 let task = tab.worker.take().expect("worker checked above");
                 match task.await {
                     Ok(Ok(())) => {
@@ -4088,6 +4321,9 @@ async fn main() -> Result<()> {
                 }
                 tab.app.follow_output();
             }
+        }
+        for (tab_id, event) in unresolved_agent_settings {
+            dispatch_worker_event(&mut tabs, tab_id, event);
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
@@ -4130,7 +4366,42 @@ async fn main() -> Result<()> {
                                 &mut tabs[active_tab].app,
                                 &setting_tx,
                                 &prompt,
+                                next_agent_setting_sync_id,
                             ) {
+                                let sync_id = next_agent_setting_sync_id;
+                                next_agent_setting_sync_id =
+                                    next_agent_setting_sync_id.wrapping_add(1).max(1);
+                                if tabs[active_tab].app.agent_setting_sync_id == Some(sync_id)
+                                    && let Some(setting) =
+                                        tabs[active_tab].app.agent_setting_pending
+                                {
+                                    let source_tab_id = tabs[active_tab].id;
+                                    tabs[active_tab].app.agent_setting_sync_owner =
+                                        Some(source_tab_id);
+                                    let remote_session_id =
+                                        tabs[active_tab].remote_session_id.clone();
+                                    if let Some(session_id) = remote_session_id.as_deref() {
+                                        for tab in &mut tabs {
+                                            if tab.id != source_tab_id
+                                                && tab.remote_session_id.as_deref()
+                                                    == Some(session_id)
+                                            {
+                                                tab.app.shared_agent_setting_pending =
+                                                    Some(SharedAgentSettingPending {
+                                                        sync_id,
+                                                        setting,
+                                                        owner_tab_id: source_tab_id,
+                                                        uncertain: false,
+                                                    });
+                                                tab.app.status = format!(
+                                                    "Waiting for {} update in Tab {}",
+                                                    setting.label(),
+                                                    source_tab_id
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 tabs[active_tab].app.follow_output();
                             } else if handle_tui_manual_compaction_command(
                                 &mut tabs[active_tab].app,
@@ -4248,7 +4519,28 @@ async fn main() -> Result<()> {
                             }
                         }
                         Action::NewTab => {
-                            let tab = mode.create_tab(next_tab_id, event_tx.clone()).await?;
+                            let mut tab = mode.create_tab(next_tab_id, event_tx.clone()).await?;
+                            if let Some(session_id) = tab.remote_session_id.as_deref()
+                                && let Some(pending) = tabs
+                                    .iter()
+                                    .filter(|source| {
+                                        source.remote_session_id.as_deref() == Some(session_id)
+                                    })
+                                    .find_map(|source| source.app.pending_remote_agent_setting())
+                            {
+                                tab.app.shared_agent_setting_pending = Some(pending);
+                                tab.app.status = format!(
+                                    "Waiting for {} update in shared remote session",
+                                    pending.setting.label()
+                                );
+                                if pending.uncertain {
+                                    let _ = tab.setting_tx.send(
+                                        SessionSettingRequest::RefreshAgentSettings {
+                                            sync_id: pending.sync_id,
+                                        },
+                                    );
+                                }
+                            }
                             tabs.push(tab);
                             active_tab = tabs.len() - 1;
                             next_tab_id += 1;
@@ -4282,7 +4574,43 @@ async fn main() -> Result<()> {
                                 }
                             } else {
                                 let tab = tabs.remove(active_tab);
+                                let remote_session_id = tab.remote_session_id.clone();
+                                let pending_setting = tab
+                                    .app
+                                    .pending_remote_agent_setting()
+                                    .filter(|pending| pending.owner_tab_id == tab.id);
                                 shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
+                                if let (Some(session_id), Some(pending)) =
+                                    (remote_session_id.as_deref(), pending_setting)
+                                {
+                                    for sibling in tabs.iter_mut().filter(|sibling| {
+                                        sibling.remote_session_id.as_deref() == Some(session_id)
+                                    }) {
+                                        let refresh_setting = sibling
+                                            .app
+                                            .shared_agent_setting_pending
+                                            .as_mut()
+                                            .and_then(|shared| {
+                                                if shared.sync_id == pending.sync_id {
+                                                    shared.uncertain = true;
+                                                    Some(shared.setting)
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        if let Some(setting) = refresh_setting {
+                                            sibling.app.status = format!(
+                                                "{} result uncertain · waiting for remote state refresh",
+                                                setting.label()
+                                            );
+                                            let _ = sibling.setting_tx.send(
+                                                SessionSettingRequest::RefreshAgentSettings {
+                                                    sync_id: pending.sync_id,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 active_tab = active_tab.min(tabs.len() - 1);
                             }
                         }
@@ -5005,6 +5333,7 @@ async fn run_remote_session_worker(
     let mut pending_settlements = HashMap::<String, PendingRemoteSettlement>::new();
     let mut event_cursors = HashMap::<String, u64>::new();
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
+    let mut pending_agent_settings_refreshes = HashSet::<u64>::new();
     let mut setting_channel_open = true;
     let mut queue_channel_open = true;
     let mut reconnecting = false;
@@ -5154,6 +5483,7 @@ async fn run_remote_session_worker(
             &mut pending_settlements,
             &mut event_cursors,
             &mut pending_settings,
+            &mut pending_agent_settings_refreshes,
             &mut queue_rx,
             &mut queue_channel_open,
             &mut setting_channel_open,
@@ -5168,6 +5498,9 @@ async fn run_remote_session_worker(
                 abort_pending |= pending_abort_id.is_some();
                 for (_, request) in pending_settings.drain() {
                     match request {
+                        SessionSettingRequest::RefreshAgentSettings { sync_id } => {
+                            pending_agent_settings_refreshes.insert(sync_id);
+                        }
                         SessionSettingRequest::Model(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
                                 command: request.command,
@@ -5193,6 +5526,7 @@ async fn run_remote_session_worker(
                         SessionSettingRequest::Agent(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::AgentSettingFinished {
                                 command: request.command,
+                                sync_id: request.sync_id,
                                 setting: request.setting,
                                 enabled: None,
                                 error: Some(format!(
@@ -5298,6 +5632,32 @@ async fn request_remote_session_stats(
     Ok(())
 }
 
+async fn request_agent_settings_refresh(
+    tab_id: usize,
+    writer: &mut RemoteSessionWriter,
+    next_command_id: &mut u64,
+    sync_id: u64,
+    pending_refreshes: &mut HashSet<u64>,
+    refresh_state_ids: &mut HashMap<String, u64>,
+) -> Result<()> {
+    pending_refreshes.insert(sync_id);
+    if refresh_state_ids
+        .values()
+        .any(|pending_sync_id| *pending_sync_id == sync_id)
+    {
+        return Ok(());
+    }
+    let id = format!("t{tab_id}-settings-refresh-{}", *next_command_id);
+    *next_command_id += 1;
+    refresh_state_ids.insert(id.clone(), sync_id);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some(id),
+        }))
+        .await?;
+    Ok(())
+}
+
 async fn run_remote_session_connection(
     tab_id: usize,
     mut writer: RemoteSessionWriter,
@@ -5318,6 +5678,7 @@ async fn run_remote_session_connection(
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
     event_cursors: &mut HashMap<String, u64>,
     pending_settings: &mut HashMap<String, SessionSettingRequest>,
+    pending_agent_settings_refreshes: &mut HashSet<u64>,
     queue_rx: &mut mpsc::UnboundedReceiver<QueuedInputRequest>,
     queue_channel_open: &mut bool,
     setting_channel_open: &mut bool,
@@ -5334,6 +5695,7 @@ async fn run_remote_session_connection(
     let mut resync_state_id: Option<String> = None;
     let mut resync_in_progress = false;
     let mut latest_stats_id: Option<String> = None;
+    let mut refresh_state_ids = HashMap::<String, u64>::new();
     if *abort_pending {
         if pending_abort_id.is_none() {
             *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
@@ -5361,6 +5723,21 @@ async fn run_remote_session_connection(
             id: Some(initial_state_id),
         }))
         .await?;
+    for sync_id in pending_agent_settings_refreshes
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        request_agent_settings_refresh(
+            tab_id,
+            &mut writer,
+            next_command_id,
+            sync_id,
+            pending_agent_settings_refreshes,
+            &mut refresh_state_ids,
+        )
+        .await?;
+    }
     request_remote_session_stats(tab_id, &mut writer, next_command_id, &mut latest_stats_id)
         .await?;
     let mut history_loaded = false;
@@ -5425,6 +5802,17 @@ async fn run_remote_session_connection(
                     let id = format!("t{tab_id}-set-{}", *next_command_id);
                     *next_command_id += 1;
                     match setting {
+                        SessionSettingRequest::RefreshAgentSettings { sync_id } => {
+                            request_agent_settings_refresh(
+                                tab_id,
+                                &mut writer,
+                                next_command_id,
+                                sync_id,
+                                pending_agent_settings_refreshes,
+                                &mut refresh_state_ids,
+                            )
+                            .await?;
+                        }
                         SessionSettingRequest::Model(request) => {
                             pending_settings.insert(id.clone(), SessionSettingRequest::Model(request.clone()));
                             writer
@@ -5721,6 +6109,25 @@ async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
+                        let refresh_sync_id = response
+                            .id
+                            .as_deref()
+                            .and_then(|id| refresh_state_ids.get(id).copied());
+                        if !response.success
+                            && let Some(id) = response.id.as_deref()
+                        {
+                            refresh_state_ids.remove(id);
+                            if let Some(sync_id) = refresh_sync_id {
+                                event_tx
+                                    .send((
+                                        tab_id,
+                                        UiEvent::AgentSettingsRefreshFailed { sync_id },
+                                    ))
+                                    .map_err(|_| {
+                                        anyhow::anyhow!("TUI event receiver closed")
+                                    })?;
+                            }
+                        }
                         let is_resync_state = resync_state_id
                             .as_deref()
                             .is_some_and(|id| response.id.as_deref() == Some(id));
@@ -5766,9 +6173,20 @@ async fn run_remote_session_connection(
                                     UiEvent::AgentSettingsInfo {
                                         auto_compaction_enabled,
                                         auto_retry_enabled,
+                                        refresh_sync_id: if response.success {
+                                            refresh_sync_id
+                                        } else {
+                                            None
+                                        },
                                     },
                                 ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if let (Some(sync_id), Some(id)) =
+                                (refresh_sync_id, response.id.as_deref())
+                            {
+                                pending_agent_settings_refreshes.remove(&sync_id);
+                                refresh_state_ids.remove(id);
+                            }
                             let goal = serde_json::from_value(
                                 data.get("goal")
                                     .cloned()
@@ -5896,6 +6314,7 @@ async fn run_remote_session_connection(
                             event_tx
                                 .send((tab_id, UiEvent::AgentSettingFinished {
                                     command: request.command,
+                                    sync_id: request.sync_id,
                                     setting: request.setting,
                                     enabled,
                                     error,
@@ -6731,11 +7150,25 @@ async fn run_session_worker(
                             event_tx
                                 .send((tab_id, UiEvent::AgentSettingFinished {
                                     command: request.command,
+                                    sync_id: request.sync_id,
                                     setting: request.setting,
                                     enabled,
                                     error,
                                     uncertain: false,
                                 }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::RefreshAgentSettings { sync_id } => {
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::AgentSettingsInfo {
+                                        auto_compaction_enabled: session
+                                            .auto_compaction_enabled(),
+                                        auto_retry_enabled: session.auto_retry_enabled(),
+                                        refresh_sync_id: Some(sync_id),
+                                    },
+                                ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::Compact(request) => {
