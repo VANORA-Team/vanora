@@ -1384,6 +1384,35 @@ fn clear_submitted_command(app: &mut App, command: &str) {
     }
 }
 
+fn parse_tui_todos_command(prompt: &str) -> Option<std::result::Result<(), String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/todos")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    if argument.trim().is_empty() {
+        Some(Ok(()))
+    } else {
+        Some(Err("Use /todos to view the current TODO list".to_owned()))
+    }
+}
+
+fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
+    let Some(parsed) = parse_tui_todos_command(prompt) else {
+        return false;
+    };
+    match parsed {
+        Ok(()) => {
+            app.show_todos = true;
+            app.todos_scroll_from_bottom = 0;
+            app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
+        }
+        Err(message) => app.status = message,
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
     let Some(parsed) = parse_tui_theme_command(prompt) else {
         return false;
@@ -2150,6 +2179,39 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
     }
 }
 
+fn collapsed_todo_list_preview(output: &str) -> Option<(Vec<&str>, usize)> {
+    const MAX_VISIBLE_ITEMS: usize = 5;
+
+    let mut output_lines = output.lines();
+    let heading = output_lines.next()?;
+    if heading == "No TODO items." {
+        return Some((vec![heading], 0));
+    }
+    if !heading.starts_with("TODOs (") || !heading.ends_with(" completed):") {
+        return None;
+    }
+
+    let mut preview = vec![heading];
+    let mut visible_items = 0;
+    let mut omitted_items = 0;
+    let mut include_details = false;
+    for line in output_lines {
+        if line.starts_with("- [") {
+            if visible_items < MAX_VISIBLE_ITEMS {
+                visible_items += 1;
+                preview.push(line);
+                include_details = true;
+            } else {
+                omitted_items += 1;
+                include_details = false;
+            }
+        } else if include_details {
+            preview.push(line);
+        }
+    }
+    Some((preview, omitted_items))
+}
+
 fn trim_tool_output_tail(output: &mut String) -> bool {
     let mut removed_output = false;
     if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
@@ -2235,7 +2297,7 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         let output_preview = detail.output.as_deref().unwrap_or_default();
         let output_lines = output_preview.lines().collect::<Vec<_>>();
         let remaining_lines = output_lines.len().saturating_sub(3);
-        let preview_lines = if detail.name == "bash" {
+        let generic_preview_lines = if detail.name == "bash" {
             output_lines
                 .iter()
                 .skip(remaining_lines)
@@ -2243,6 +2305,28 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                 .collect::<Vec<_>>()
         } else {
             output_lines.iter().take(3).copied().collect::<Vec<_>>()
+        };
+        let is_todo_list = detail.name == "todo"
+            && detail.input.get("action").and_then(Value::as_str) == Some("list");
+        let (preview_lines, more_notice) = if is_todo_list {
+            if let Some((preview, omitted_items)) = collapsed_todo_list_preview(output_preview) {
+                let more_notice =
+                    (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)"));
+                (preview, more_notice)
+            } else {
+                let more_notice =
+                    (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+                (generic_preview_lines, more_notice)
+            }
+        } else {
+            let more_notice = (remaining_lines > 0).then(|| {
+                if detail.name == "bash" {
+                    format!("… {remaining_lines} earlier lines")
+                } else {
+                    format!("+{remaining_lines} more lines")
+                }
+            });
+            (generic_preview_lines, more_notice)
         };
         let title = format!(
             "{}{}",
@@ -2277,13 +2361,8 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
-            if remaining_lines > 0 {
-                let earlier = if detail.name == "bash" {
-                    format!("… {remaining_lines} earlier lines")
-                } else {
-                    format!("+{remaining_lines} more lines")
-                };
-                collapsed.push_str(&format!("\n{}", theme::foreground("muted", &earlier)));
+            if let Some(more_notice) = more_notice {
+                collapsed.push_str(&format!("\n{}", theme::foreground("muted", &more_notice)));
             }
         }
         if detail.output_truncated {
@@ -2532,6 +2611,8 @@ struct App {
     goal_state: GoalState,
     todo_state: TodoState,
     show_progress_details: bool,
+    show_todos: bool,
+    todos_scroll_from_bottom: usize,
     expanded_tool_details: HashSet<u64>,
     tool_detail_focus: Option<usize>,
     reveal_focused_tool_detail: bool,
@@ -2957,7 +3038,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · /name · /model · /thinking · /theme · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -2969,6 +3050,8 @@ impl App {
             goal_state: GoalState::default(),
             todo_state: TodoState::default(),
             show_progress_details: false,
+            show_todos: false,
+            todos_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
             tool_detail_focus: None,
             reveal_focused_tool_detail: false,
@@ -4346,7 +4429,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model · /thinking · /theme · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -6155,7 +6238,9 @@ async fn main() -> Result<()> {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
-                            if handle_tui_session_info_command(
+                            if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_session_info_command(
                                 &mut tabs[active_tab].app,
                                 tab_id,
                                 session_reader,
@@ -10500,6 +10585,7 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
         ("session", "Show session details and usage", "", false),
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
+        ("todos", "Show the session TODO list", "", false),
         (
             "thinking",
             "Show or set the thinking level",
@@ -10917,6 +11003,35 @@ fn apply_prompt_autocomplete(
 }
 
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
+    if app.show_todos {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_todos = false;
+            app.todos_scroll_from_bottom = 0;
+            app.status = "Closed TODO list".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.todos_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.todos_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+
     if let Some(mut picker) = app.theme_picker.take() {
         let changed = match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -11152,6 +11267,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 if parse_tui_session_name_command(&prompt).is_some()
                     || parse_tui_model_command(&prompt).is_some()
                     || parse_tui_theme_command(&prompt).is_some()
+                    || parse_tui_todos_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
                     || parse_tui_manual_compaction_command(&prompt).is_some()
@@ -11889,6 +12005,43 @@ fn render_progress_panel(app: &App) -> Vec<String> {
     lines
 }
 
+fn render_todos_panel(app: &App) -> String {
+    let items = app.todo_state.items();
+    let completed = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let mut lines = vec![
+        "TODO list".to_owned(),
+        format!("{completed}/{} completed", items.len()),
+    ];
+    if items.is_empty() {
+        lines.push("No TODO items yet.".to_owned());
+    } else {
+        for item in items {
+            let marker = match item.status {
+                TodoStatus::Pending => ' ',
+                TodoStatus::InProgress => '~',
+                TodoStatus::Completed => 'x',
+                TodoStatus::Blocked => '!',
+            };
+            lines.push(format!(
+                "[{marker}] #{} {}",
+                item.id,
+                sanitize_single_line(&item.title)
+            ));
+            if let Some(details) = item
+                .details
+                .as_deref()
+                .filter(|details| !details.is_empty())
+            {
+                lines.push(format!("    {}", sanitize_single_line(details)));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 fn render_access_panel(panel: &AccessPanel) -> String {
     let mut text = format!(
         "── Server access and sharing ──\nSession: {}\n\n",
@@ -11996,6 +12149,7 @@ fn draw(
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
         && app.theme_picker.is_none()
+        && !app.show_todos
         && !app.is_view_only()
         && !app.has_pending_session_operation();
     let input_label_width = display_width("> ");
@@ -12005,6 +12159,7 @@ fn draw(
     let interaction_layout = (app.state == RunState::AwaitingInteraction
         && app.access_panel.is_none()
         && app.theme_picker.is_none()
+        && !app.show_todos
         && !app.is_view_only()
         && app
             .current_interaction()
@@ -12066,7 +12221,7 @@ fn draw(
         Print("─".repeat(safe_width))
     )?;
 
-    if app.show_progress_details {
+    if app.show_progress_details && !app.show_todos {
         let panel_lines = render_progress_panel(app);
         let available_rows = status_row.saturating_sub(transcript_start + 2);
         let visible_lines = panel_lines.len().min(available_rows);
@@ -12092,7 +12247,7 @@ fn draw(
     }
     let output_rows = status_row.saturating_sub(transcript_start).max(1);
 
-    let (mut display_text, focused_detail_offset, tool_detail_offsets) =
+    let (mut display_text, mut focused_detail_offset, mut tool_detail_offsets) =
         if let Some(panel) = &app.access_panel {
             (render_access_panel(panel), None, Vec::new())
         } else {
@@ -12206,8 +12361,19 @@ fn draw(
             display_text.push('\n');
         }
     }
+    if app.show_todos {
+        display_text = render_todos_panel(app);
+        focused_detail_offset = None;
+        tool_detail_offsets.clear();
+    }
     let lines = wrap_text(&display_text, safe_width);
-    let mut end = lines.len().saturating_sub(app.scroll_from_bottom);
+    let scroll_from_bottom = if app.show_todos {
+        app.todos_scroll_from_bottom
+            .min(lines.len().saturating_sub(output_rows))
+    } else {
+        app.scroll_from_bottom
+    };
+    let mut end = lines.len().saturating_sub(scroll_from_bottom);
     let mut start = end.saturating_sub(output_rows);
     if app.reveal_focused_tool_detail
         && let Some(focused_offset) = focused_detail_offset
