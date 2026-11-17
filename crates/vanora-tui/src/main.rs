@@ -2237,6 +2237,22 @@ fn render_tool_result_details(details: &Value) -> Vec<String> {
             theme::foreground("toolDiffRemoved", &format!("−{removed}")),
             theme::foreground("muted", " lines]")
         ));
+        if let Some(diff) = edit_diff
+            .get("diff")
+            .or_else(|| details.get("diff"))
+            .and_then(Value::as_str)
+        {
+            for line in diff.lines() {
+                let sanitized = sanitize_terminal_text(line);
+                let color = match line.as_bytes().first() {
+                    Some(b'+') => "toolDiffAdded",
+                    Some(b'-') => "toolDiffRemoved",
+                    Some(b' ') => "toolDiffContext",
+                    _ => "muted",
+                };
+                lines.push(theme::foreground(color, &sanitized));
+            }
+        }
     }
 
     if lines.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
