@@ -57,9 +57,10 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle, EntryId,
     ImageContent, InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
     InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
-    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RunConfig, SessionError,
-    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
-    SessionStore, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    ModelConfig, ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
+    SessionReadSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
+    configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -931,6 +932,44 @@ impl SessionManager {
         })
     }
 
+    /// Return the models this server can select using its current provider
+    /// credentials and model configuration.
+    async fn available_models(&self) -> Result<Vec<ServerModelInfo>> {
+        let model_config = ModelConfig::load_default()?;
+        let mut providers =
+            configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+
+        // A server may have received a provider key or endpoint explicitly on
+        // its command line. Global discovery intentionally does not treat the
+        // generic VANORA_API_KEY as belonging to every provider, so include
+        // the server's selected provider with its explicit runtime overrides.
+        if self.config.api_key_override.is_some()
+            || self.config.base_url_override.is_some()
+            || std::env::var_os("VANORA_API_KEY").is_some()
+        {
+            providers.extend(
+                configured_chat_models_with_config(
+                    Some(self.config.provider.clone()),
+                    None,
+                    self.config.api_key_override.clone(),
+                    self.config.base_url_override.as_deref(),
+                    Some(&model_config),
+                )
+                .await?,
+            );
+        }
+
+        let mut seen = HashSet::new();
+        Ok(providers
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .filter(|model| {
+                seen.insert((model.provider.clone(), model.id.clone(), model.api.clone()))
+            })
+            .map(ServerModelInfo::from)
+            .collect())
+    }
+
     async fn attach_session(
         &self,
         session_id: SessionId,
@@ -972,6 +1011,40 @@ impl SessionManager {
                 .supervisor
                 .get(session_id)
                 .ok_or(SessionAccessError::Failed(error)),
+        }
+    }
+}
+
+/// The public, credential-free subset of a Pi-compatible model record.
+///
+/// Server clients need these fields to display and select models. Endpoint
+/// configuration, headers, compatibility hooks, and provider credentials stay
+/// on the server.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerModelInfo {
+    provider: String,
+    id: String,
+    name: String,
+    api: String,
+    reasoning: bool,
+    input: Vec<String>,
+    context_window: u64,
+    #[serde(rename = "maxTokens")]
+    max_tokens: u64,
+}
+
+impl From<ModelRecord> for ServerModelInfo {
+    fn from(model: ModelRecord) -> Self {
+        Self {
+            provider: model.provider,
+            id: model.id,
+            name: model.name,
+            api: model.api,
+            reasoning: model.capabilities.reasoning,
+            input: model.capabilities.input_modalities,
+            context_window: model.context_window,
+            max_tokens: model.max_output_tokens,
         }
     }
 }
@@ -1388,6 +1461,7 @@ async fn serve_inner(
     let shutdown_signal = shutdown_signal()?;
     let app = Router::new()
         .route("/v2/health", get(health))
+        .route("/v2/models", get(list_models))
         .route("/v2/durable/task-kinds", get(durable_task_kinds))
         .route(
             "/v2/durable/tasks",
@@ -1535,6 +1609,34 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "protocolVersion": PROTOCOL_VERSION,
     }))
+}
+
+async fn list_models(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let principal = authenticate(&headers, &state)?;
+    if matches!(
+        principal,
+        AuthenticatedPrincipal::Grant {
+            grant: SessionGrant {
+                permission: SessionGrantPermission::View,
+                ..
+            },
+            ..
+        }
+    ) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let models = state
+        .sessions
+        .available_models()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "models": models,
+    })))
 }
 
 async fn durable_task_kinds(
