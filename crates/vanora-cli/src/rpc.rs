@@ -16,16 +16,16 @@ use vanora_core::{
     InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
     QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
-    parse_image_contents,
+    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, ThinkingLevel,
+    ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcResponse, RpcThinkingLevel, SessionStatsTokens, StreamingBehavior,
-    parse_input_record, serialize_jsonl_record,
+    InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
+    SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -1738,8 +1738,13 @@ fn session_read_response(
             id.clone(),
             "get_tree",
             session_read_value(reader, |snapshot| {
+                let tree = snapshot.nested_tree(
+                    SessionTreeOrder::Timestamp,
+                    MAX_RPC_TREE_JSON_DEPTH,
+                    pi_session_entry,
+                )?;
                 Ok(json!({
-                    "tree": snapshot.tree.iter().map(pi_session_tree_node).collect::<Vec<_>>(),
+                    "tree": tree,
                     "leafId": snapshot.active_leaf,
                 }))
             }),
@@ -1803,7 +1808,7 @@ fn session_read_value(
     build: impl FnOnce(SessionReadSnapshot) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
     let reader = reader.ok_or_else(|| anyhow::anyhow!("session history is unavailable"))?;
-    build(reader.load()?)
+    build(reader.load_flat()?)
 }
 
 /// Translate the Vanora entries that have a lossless Pi session-entry shape.
@@ -1962,30 +1967,6 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
     Some(format!(
         "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
     ))
-}
-
-fn pi_session_tree_node(node: &serde_json::Value) -> serde_json::Value {
-    let entry = node
-        .get("entry")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let mut children = node
-        .get("children")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // Pi keeps siblings ordered by their entry timestamps, oldest first.
-    children.sort_by_key(|child| {
-        child
-            .get("entry")
-            .and_then(|entry| entry.get("created_at_ms"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or_default()
-    });
-    json!({
-        "entry": pi_session_entry(&entry),
-        "children": children.iter().map(pi_session_tree_node).collect::<Vec<_>>(),
-    })
 }
 
 #[cfg(test)]

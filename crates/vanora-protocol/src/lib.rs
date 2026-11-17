@@ -35,6 +35,10 @@ use std::io;
 /// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.
 pub const PROTOCOL_VERSION: u32 = 4;
 
+/// Nesting budget inside the `get_tree` array. Serde JSON accepts at most
+/// 127 nested containers and the RPC response and its `data` use two of them.
+pub const MAX_RPC_TREE_JSON_DEPTH: usize = 125;
+
 /// Maximum encoded Vanora JSON record accepted in one WebSocket message.
 /// Keep the server and TUI client message and frame limits aligned.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;

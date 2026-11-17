@@ -63,8 +63,8 @@ use vanora_core::{
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
     ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RunConfig,
     SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, SessionSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
-    configured_chat_models_with_config, parse_image_contents,
+    SessionReadSnapshot, SessionSnapshot, SessionStore, SessionTreeOrder, ThinkingLevel,
+    ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -73,10 +73,10 @@ use vanora_protocol::{
     InteractionKind as ProtocolInteractionKind, InteractionReplyStatus, InteractionRequestMessage,
     InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
-    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    RpcWebSocketInput, SessionActiveRun, SessionArchiveResponse, SessionEventEnvelope,
-    SessionEventType, SessionListItem, SessionRunOutcome, SessionRunSummary,
+    MAX_RPC_TREE_JSON_DEPTH, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveRun, SessionArchiveResponse,
+    SessionEventEnvelope, SessionEventType, SessionListItem, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
@@ -5453,7 +5453,11 @@ fn session_read_response(
             "get_tree",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(GetTreeResult {
-                    tree: snapshot.tree,
+                    tree: snapshot.nested_tree(
+                        SessionTreeOrder::Append,
+                        MAX_RPC_TREE_JSON_DEPTH,
+                        serde_json::Value::clone,
+                    )?,
                     leaf_id: snapshot.active_leaf,
                 })?)
             }),
@@ -5506,7 +5510,7 @@ fn session_read_value(
 ) -> Result<serde_json::Value> {
     let reader =
         reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
-    build(reader.load()?)
+    build(reader.load_flat()?)
 }
 
 #[cfg(test)]

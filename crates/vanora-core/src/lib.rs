@@ -2360,6 +2360,13 @@ pub struct SessionReadSnapshot {
     pub last_assistant_text: Option<String>,
 }
 
+/// Ordering of siblings in the nested history projection. Roots retain append order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionTreeOrder {
+    Append,
+    Timestamp,
+}
+
 /// Statistics that can be verified from message entries across the
 /// session tree. Local and Codex compaction usage is counted from persisted
 /// checkpoint records when the provider reports it. `session_file` and
@@ -2520,6 +2527,17 @@ fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
 }
 
 impl SessionReadSnapshot {
+    /// Project flat entries into a nested tree for callers that need it.
+    /// The depth budget includes the outer tree array and all encoded values.
+    pub fn nested_tree(
+        &self,
+        order: SessionTreeOrder,
+        max_json_depth: usize,
+        encode_entry: impl FnMut(&Value) -> Value,
+    ) -> Result<Vec<Value>> {
+        build_session_tree(&self.entries, order, max_json_depth, encode_entry)
+    }
+
     /// Return every session entry after `since`, in append order. The cursor
     /// must identify an entry in this session; omitting it returns all entries.
     pub fn entries_since(&self, since: Option<&str>) -> Result<Vec<Value>> {
@@ -2573,7 +2591,7 @@ impl SessionReadHandle {
     /// Load a consistent snapshot, including the nested entry tree.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
         let mut snapshot = self.load_flat()?;
-        snapshot.tree = build_session_tree(&snapshot.entries);
+        snapshot.tree = snapshot.nested_tree(SessionTreeOrder::Append, usize::MAX, Value::clone)?;
         Ok(snapshot)
     }
 
@@ -2767,41 +2785,86 @@ fn home_directory() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn build_session_tree(entries: &[Value]) -> Vec<Value> {
+fn build_session_tree(
+    entries: &[Value],
+    order: SessionTreeOrder,
+    max_json_depth: usize,
+    mut encode_entry: impl FnMut(&Value) -> Value,
+) -> Result<Vec<Value>> {
     let mut entry_indices = HashMap::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         if let Some(id) = entry.get("id").and_then(Value::as_str) {
             entry_indices.insert(id, index);
         }
     }
-    let mut children = vec![Vec::new(); entries.len()];
-    let mut roots = Vec::new();
+    let mut parents = Vec::with_capacity(entries.len());
+    let mut depths = Vec::with_capacity(entries.len());
+    let mut encoded = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let parent_id = entry.get("parent_id").and_then(Value::as_str);
         let entry_id = entry.get("id").and_then(Value::as_str);
-        match parent_id
+        let parent = parent_id
             .filter(|parent| Some(*parent) != entry_id)
             .and_then(|parent| entry_indices.get(parent).copied())
-            .filter(|parent| *parent < index)
+            .filter(|parent| *parent < index);
+        // Each node contributes an object and a children array. A root node
+        // already sits inside the outer tree array.
+        let depth = parent.map_or(2, |parent| depths[parent] + 2);
+        let entry = encode_entry(entry);
+        if max_json_depth != usize::MAX
+            && (depth >= max_json_depth || !json_fits_depth(&entry, max_json_depth - depth))
         {
-            Some(parent) => children[parent].push(index),
-            None => roots.push(index),
+            anyhow::bail!(
+                "session tree exceeds the nested JSON depth limit. Use get_entries for flat history."
+            );
+        }
+        parents.push(parent);
+        depths.push(depth);
+        encoded.push(entry);
+    }
+
+    // Move each already-built subtree into its parent in one pass. Recursive
+    // construction would reserialize the child at every ancestor.
+    let mut children = vec![Vec::<(usize, Value)>::new(); entries.len()];
+    let mut roots = Vec::new();
+    for (index, entry) in encoded.into_iter().enumerate().rev() {
+        let mut branch = std::mem::take(&mut children[index]);
+        branch.reverse();
+        if order == SessionTreeOrder::Timestamp {
+            branch.sort_by_key(|(index, _)| {
+                entries[*index]["created_at_ms"]
+                    .as_u64()
+                    .unwrap_or_default()
+            });
+        }
+        let node = Value::Object(serde_json::Map::from_iter([
+            ("entry".to_owned(), entry),
+            (
+                "children".to_owned(),
+                Value::Array(branch.into_iter().map(|(_, node)| node).collect()),
+            ),
+        ]));
+        match parents[index] {
+            Some(parent) => children[parent].push((index, node)),
+            None => roots.push(node),
         }
     }
-    roots
-        .into_iter()
-        .map(|root| build_session_tree_node(root, entries, &children))
-        .collect()
+    roots.reverse();
+    Ok(roots)
 }
 
-fn build_session_tree_node(index: usize, entries: &[Value], children: &[Vec<usize>]) -> Value {
-    serde_json::json!({
-        "entry": entries[index],
-        "children": children[index]
-            .iter()
-            .map(|child| build_session_tree_node(*child, entries, children))
-            .collect::<Vec<_>>(),
-    })
+fn json_fits_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(values) => remaining
+            .checked_sub(1)
+            .is_some_and(|remaining| values.iter().all(|value| json_fits_depth(value, remaining))),
+        Value::Object(object) => remaining.checked_sub(1).is_some_and(|remaining| {
+            object
+                .values()
+                .all(|value| json_fits_depth(value, remaining))
+        }),
+        _ => true,
+    }
 }
 
 impl AgentSession {
@@ -4315,6 +4378,40 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     AgentSession::new(config)?.prompt(prompt, sink).await
+}
+
+#[cfg(test)]
+mod session_tree_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_tree_preserves_order_and_checks_the_encoded_depth() {
+        let entries = [
+            json!({"id": "root", "parent_id": null}),
+            json!({"id": "later", "parent_id": "root", "created_at_ms": 5}),
+            json!({"id": "earlier", "parent_id": "root", "created_at_ms": 2}),
+            json!({"id": "another-root", "parent_id": null}),
+        ];
+        let encode_id = |entry: &Value| entry["id"].clone();
+        let timestamp =
+            build_session_tree(&entries, SessionTreeOrder::Timestamp, 5, encode_id).unwrap();
+        assert_eq!(timestamp[0]["children"][0]["entry"], "earlier");
+        assert_eq!(timestamp[0]["children"][1]["entry"], "later");
+        assert_eq!(timestamp[1]["entry"], "another-root");
+
+        let appended =
+            build_session_tree(&entries, SessionTreeOrder::Append, 5, encode_id).unwrap();
+        assert_eq!(appended[0]["children"][0]["entry"], "later");
+
+        let too_deep = build_session_tree(
+            &entries,
+            SessionTreeOrder::Append,
+            5,
+            |entry| json!({"nested": {"id": entry["id"]}}),
+        );
+        assert!(too_deep.unwrap_err().to_string().contains("get_entries"));
+    }
 }
 
 #[cfg(test)]
