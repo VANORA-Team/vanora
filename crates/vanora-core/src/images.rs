@@ -1008,7 +1008,7 @@ fn is_retryable_status(status: reqwest::StatusCode, headers: &HeaderMap) -> bool
             status == reqwest::StatusCode::REQUEST_TIMEOUT
                 || status == reqwest::StatusCode::CONFLICT
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error()
+                || status.as_u16() >= 500
         }
     }
 }

@@ -566,7 +566,7 @@ fn is_retryable(status: StatusCode, override_value: Option<&str>) -> bool {
             status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::CONFLICT
                 || status == StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error()
+                || status.as_u16() >= 500
         }
     }
 }
