@@ -46,11 +46,12 @@ use vanora_client::{
     serialized_record_size,
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, EntryId,
-    GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi,
-    ProviderKind, ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionReadHandle,
-    SessionStore, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
-    ToolExecutionMode, ToolFileSystem, ToolPath,
+    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
+    BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
+    ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
+    RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore, ThinkingLevel,
+    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -429,6 +430,11 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    BashFinished {
+        command: String,
+        result: Option<BashExecutionResult>,
+        error: Option<String>,
+    },
     AgentSettingsInfo {
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
@@ -776,12 +782,18 @@ struct SessionInfoRequest {
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
     CycleModel,
+    Bash {
+        command: String,
+        exclude_from_context: bool,
+    },
     Name(SessionNameRequest),
     SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),
     CycleThinkingLevel,
     Agent(AgentSettingRequest),
-    RefreshAgentSettings { sync_id: u64 },
+    RefreshAgentSettings {
+        sync_id: u64,
+    },
     Compact(ManualCompactionRequest),
     QueueInput(QueuedInputRequest),
 }
@@ -1499,6 +1511,21 @@ fn clear_submitted_command(app: &mut App, command: &str) {
     }
 }
 
+fn parse_bash_prompt(prompt: &str) -> Option<std::result::Result<(String, bool), String>> {
+    let (command, exclude_from_context) = if let Some(command) = prompt.strip_prefix("!!") {
+        (command, true)
+    } else if let Some(command) = prompt.strip_prefix('!') {
+        (command, false)
+    } else {
+        return None;
+    };
+    let command = command.trim();
+    if command.is_empty() {
+        return Some(Err("Type a command after ! or !!".to_owned()));
+    }
+    Some(Ok((command.to_owned(), exclude_from_context)))
+}
+
 fn parse_tui_todos_command(prompt: &str) -> Option<std::result::Result<(), String>> {
     let trimmed = prompt.trim();
     let argument = trimmed.strip_prefix("/todos")?;
@@ -1680,30 +1707,16 @@ fn handle_tui_fork_command(
     true
 }
 
-fn handle_tui_tree_command(
-    app: &mut App,
-    store: Option<&SessionStore>,
-    session_id: Option<SessionId>,
-    prompt: &str,
-) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/tree") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
+fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Option<SessionId>) {
     let (Some(store), Some(session_id)) = (store, session_id) else {
         app.status = "Session tree is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
+        return;
     };
     let snapshot = match store.load(session_id) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             app.status = format!("Could not load session: {error:#}");
-            clear_submitted_command(app, prompt);
-            return true;
+            return;
         }
     };
     let mut items = Vec::new();
@@ -1737,8 +1750,7 @@ fn handle_tui_tree_command(
     }
     if items.is_empty() {
         app.status = "No session branches to show".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
+        return;
     }
     app.branch_picker = Some(BranchPicker {
         session_id,
@@ -1747,6 +1759,22 @@ fn handle_tui_tree_command(
         selected: 0,
     });
     app.status = "Session tree · ↑/↓ select · Enter open · Esc cancel".to_owned();
+}
+
+fn handle_tui_tree_command(
+    app: &mut App,
+    store: Option<&SessionStore>,
+    session_id: Option<SessionId>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/tree") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    open_branch_tree(app, store, session_id);
     clear_submitted_command(app, prompt);
     true
 }
@@ -3086,6 +3114,7 @@ struct App {
     prompt_yank_byte_range: Option<(usize, usize)>,
     prompt_jump: Option<PromptJumpDirection>,
     last_ctrl_c: Option<Instant>,
+    last_escape: Option<Instant>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<PromptHistoryDraft>,
@@ -3133,6 +3162,7 @@ struct App {
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
+    bash_running: bool,
 }
 
 struct AccessPanel {
@@ -3153,6 +3183,7 @@ struct Tab {
     git_branch: Option<String>,
     session_reader: Option<SessionReadHandle>,
     session_id: Option<SessionId>,
+    bash_control: BashControlHandle,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
@@ -3191,6 +3222,7 @@ impl Tab {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let git_branch = read_git_branch(&settings.tool_dir);
         let session_reader = session.session_read_handle();
+        let bash_control = session.bash_control_handle();
         let session_id_value = session.session_id();
         let session_id = session_id_value.map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
@@ -3242,6 +3274,7 @@ impl Tab {
             git_branch,
             session_reader,
             session_id: session_id_value,
+            bash_control,
             remote_session_id: None,
             prompt_tx,
             queue_tx,
@@ -3301,6 +3334,7 @@ impl Tab {
             git_branch: None,
             session_reader: None,
             session_id: None,
+            bash_control: BashControlHandle::default(),
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
@@ -3552,6 +3586,7 @@ impl App {
             prompt_yank_byte_range: None,
             prompt_jump: None,
             last_ctrl_c: None,
+            last_escape: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -3600,6 +3635,7 @@ impl App {
             pending_resume_session: None,
             branch_picker: None,
             pending_branch: None,
+            bash_running: false,
         }
     }
 
@@ -4732,6 +4768,58 @@ impl App {
                 } else {
                     self.status = "Current model does not support thinking".to_owned();
                 }
+            }
+            UiEvent::BashFinished {
+                command,
+                result,
+                error,
+            } => {
+                self.bash_running = false;
+                if let Some(result) = result {
+                    self.finish_assistant_markdown();
+                    self.transcript.push_str(&format!(
+                        "\n{}\n",
+                        theme::foreground("dim", &format!("$ {command}"))
+                    ));
+                    let output = if result.output.is_empty() {
+                        "(no output)"
+                    } else {
+                        &result.output
+                    };
+                    self.transcript.push_str(&sanitize_terminal_text(output));
+                    if !self.transcript.ends_with('\n') {
+                        self.transcript.push('\n');
+                    }
+                    if let Some(code) = result.exit_code.filter(|code| *code != 0) {
+                        self.transcript.push_str(&format!(
+                            "{}\n",
+                            theme::foreground("error", &format!("[exit code {code}]"))
+                        ));
+                    }
+                    if result.cancelled {
+                        self.transcript.push_str(&format!(
+                            "{}\n",
+                            theme::foreground("warning", "[command aborted]")
+                        ));
+                    }
+                    if let Some(path) = result.full_output_path.as_deref() {
+                        self.transcript.push_str(&format!(
+                            "{}\n",
+                            theme::foreground("dim", &format!("[full output: {path}]"))
+                        ));
+                    }
+                    self.status = if result.cancelled {
+                        "Command aborted".to_owned()
+                    } else {
+                        "Command finished".to_owned()
+                    };
+                } else {
+                    self.status = format!(
+                        "Command failed: {}",
+                        sanitize_terminal_text(error.as_deref().unwrap_or("unknown error"))
+                    );
+                }
+                self.follow_output();
             }
             UiEvent::AgentSettingsInfo {
                 auto_compaction_enabled,
@@ -7105,10 +7193,35 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
+                        Action::SubmitBash {
+                            command,
+                            exclude_from_context,
+                        } => {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            tabs[active_tab].app.bash_running = true;
+                            tabs[active_tab].app.status = format!("Running `{command}`…");
+                            tabs[active_tab].app.clear_prompt_text();
+                            tabs[active_tab].app.cursor = 0;
+                            tabs[active_tab].app.reset_prompt_undo_after_submit();
+                            if setting_tx
+                                .send(SessionSettingRequest::Bash {
+                                    command,
+                                    exclude_from_context,
+                                })
+                                .is_err()
+                            {
+                                tabs[active_tab].app.bash_running = false;
+                                tabs[active_tab].app.status =
+                                    "Session unavailable · command was not sent".to_owned();
+                            }
+                        }
                         Action::Cancel => {
                             if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · cancellation is disabled".to_owned();
+                            } else if tabs[active_tab].app.bash_running {
+                                tabs[active_tab].bash_control.abort_bash();
+                                tabs[active_tab].app.status = "Interrupting command…".to_owned();
                             } else if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
@@ -7177,6 +7290,17 @@ async fn main() -> Result<()> {
                                         format!("Could not resume session: {error:#}");
                                 }
                             }
+                        }
+                        Action::OpenTree => {
+                            let session_id = tabs[active_tab].session_id;
+                            open_branch_tree(
+                                &mut tabs[active_tab].app,
+                                match &mode {
+                                    SessionMode::Local(local) => Some(&local.settings.store),
+                                    SessionMode::Remote(_) => None,
+                                },
+                                session_id,
+                            );
                         }
                         Action::CloseTab => {
                             if tabs.len() == 1 {
@@ -8360,6 +8484,16 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::Bash { command, .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::BashFinished {
+                                command,
+                                result: None,
+                                error: Some(
+                                    "connection was lost while running the command; reconnect and run it again"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
                         SessionSettingRequest::Compact(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::ManualCompactionFinished {
                                 command: request.command,
@@ -8855,6 +8989,13 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     RpcCommand::CycleThinkingLevel { id: Some(id) },
                                 ))
                                 .await?;
+                        }
+                        SessionSettingRequest::Bash { command, .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::BashFinished {
+                                command,
+                                result: None,
+                                error: Some("Bash mode is available for local tabs".to_owned()),
+                            }));
                         }
                         SessionSettingRequest::Compact(request) => {
                             pending_settings.insert(
@@ -10553,6 +10694,36 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::Bash {
+                            command,
+                            exclude_from_context,
+                        } => {
+                            let mut on_output = |_chunk: &str| Ok(());
+                            let mut sink = |event: AgentEvent| {
+                                event_tx
+                                    .send((tab_id, UiEvent::Agent(event)))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+                            };
+                            let result = session
+                                .execute_bash_rpc(
+                                    &command,
+                                    exclude_from_context,
+                                    &mut on_output,
+                                    &mut sink,
+                                )
+                                .await;
+                            let (result, error) = match result {
+                                Ok(result) => (Some(result), None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::BashFinished {
+                                    command,
+                                    result,
+                                    error,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::Agent(request) => {
                             let result = match request.setting {
                                 AutoAgentSetting::Compaction => {
@@ -11078,10 +11249,15 @@ fn reset_session(
 enum Action {
     None,
     Submit(String),
+    SubmitBash {
+        command: String,
+        exclude_from_context: bool,
+    },
     Cancel,
     Respond(InteractionResponse),
     NewTab,
     ResumeTab(SessionId),
+    OpenTree,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -12430,6 +12606,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             // Session operations such as manual compaction advertise Ctrl+C
             // as an interrupt alongside Esc, so keep that path.
             RunState::Running if app.has_pending_session_operation() => Action::Cancel,
+            _ if app.bash_running => Action::Cancel,
             RunState::Cancelling => Action::None,
             _ => {
                 let now = Instant::now();
@@ -12493,6 +12670,28 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     Action::None
                 } else {
                     let prompt = app.expanded_prompt().trim().to_owned();
+                    if app.state == RunState::Editing
+                        && let Some(bash) = parse_bash_prompt(&prompt)
+                    {
+                        if app.remote_access.is_some() {
+                            app.status = "Bash mode is available for local tabs".to_owned();
+                            return Action::None;
+                        }
+                        if app.bash_running {
+                            app.status = "Wait for the running command to finish".to_owned();
+                            return Action::None;
+                        }
+                        return match bash {
+                            Ok((command, exclude_from_context)) => Action::SubmitBash {
+                                command,
+                                exclude_from_context,
+                            },
+                            Err(message) => {
+                                app.status = message;
+                                Action::None
+                            }
+                        };
+                    }
                     if prompt == "/quit" {
                         Action::Quit
                     } else if prompt == "/new" {
@@ -12692,8 +12891,21 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 }
                 Action::None
             }
-            KeyCode::Esc if app.state == RunState::Running => Action::Cancel,
-            KeyCode::Esc => Action::None,
+            KeyCode::Esc if app.state == RunState::Running || app.bash_running => Action::Cancel,
+            KeyCode::Esc => {
+                if app.prompt.is_empty() && app.pending_images.is_empty() {
+                    let now = Instant::now();
+                    if app
+                        .last_escape
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+                    {
+                        app.last_escape = None;
+                        return Action::OpenTree;
+                    }
+                    app.last_escape = Some(now);
+                }
+                Action::None
+            }
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
