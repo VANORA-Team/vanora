@@ -3789,6 +3789,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "vanora-client",
  "vanora-core",
  "vanora-durable",
  "vanora-protocol",

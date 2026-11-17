@@ -40,7 +40,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use axum_server::tls_rustls::RustlsConfig;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use grants::{
     CreatedSessionGrant, InvalidGrantExpiry, SessionGrant, SessionGrantId, SessionGrantPermission,
     SessionGrantStore,
@@ -169,7 +169,24 @@ struct EventJournalSnapshot {
 
 struct WorkerRequest {
     record: RpcInputRecord,
-    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    response: oneshot::Sender<WorkerReply>,
+}
+
+type WorkerReply = Result<Option<RpcOutputRecord>, String>;
+
+fn enqueue_worker_request(
+    permit: mpsc::Permit<'_, WorkerRequest>,
+    record: RpcInputRecord,
+) -> oneshot::Receiver<WorkerReply> {
+    let (response, reply) = oneshot::channel();
+    permit.send(WorkerRequest { record, response });
+    reply
+}
+
+async fn receive_worker_reply(reply: oneshot::Receiver<WorkerReply>) -> WorkerReply {
+    reply
+        .await
+        .unwrap_or_else(|_| Err("session worker dropped a request response".to_owned()))
 }
 
 #[derive(Default)]
@@ -445,27 +462,30 @@ fn rpc_request_fingerprint(record: &RpcInputRecord) -> Result<[u8; 32], String> 
     Ok(Sha256::digest(payload).into())
 }
 
-fn replay_rpc_request_outcome(
-    outcome: CachedRpcOutcome,
-    response_id: Option<String>,
-) -> Result<Option<RpcOutputRecord>, String> {
-    match outcome {
-        CachedRpcOutcome::Response(Some(RpcOutputRecord::Response(mut response))) => {
-            response.id = response_id;
-            Ok(Some(RpcOutputRecord::Response(response)))
-        }
-        CachedRpcOutcome::Response(response) => Ok(response),
-        CachedRpcOutcome::Failure(error) => Err(error),
-    }
+enum PendingSocketReply {
+    Worker(oneshot::Receiver<WorkerReply>),
+    Replay(watch::Receiver<Option<CachedRpcOutcome>>),
 }
 
-async fn request_with_idempotency(
+async fn enqueue_socket_request(
     session: &SessionHandle,
-    request_id: String,
+    request_id: Option<String>,
     record: RpcInputRecord,
-) -> Result<Option<RpcOutputRecord>, String> {
+) -> Result<PendingSocketReply, String> {
+    // Reserve capacity before recording the claim. Then enqueue without an
+    // await so losing the connection cannot strand a claim between the
+    // durable write and the worker queue.
+    let permit = session
+        .commands
+        .reserve()
+        .await
+        .map_err(|_| "session worker is no longer available".to_owned())?;
+    let Some(request_id) = request_id else {
+        return Ok(PendingSocketReply::Worker(enqueue_worker_request(
+            permit, record,
+        )));
+    };
     let fingerprint = rpc_request_fingerprint(&record)?;
-    let (response_id, command) = rpc_correlation(&record);
     match session.rpc_requests.claim(&request_id, fingerprint)? {
         RpcRequestClaim::Conflict => Err(format!(
             "requestId {request_id:?} was already used for a different RPC payload"
@@ -473,34 +493,46 @@ async fn request_with_idempotency(
         RpcRequestClaim::Full => Err(format!(
             "the session retains {RPC_REQUEST_LEDGER_CAPACITY} idempotent RPC requests; retry after a retained request expires"
         )),
-        RpcRequestClaim::Existing(completion) => {
-            replay_rpc_request_outcome(wait_for_rpc_request(completion).await, response_id)
-        }
+        RpcRequestClaim::Existing(completion) => Ok(PendingSocketReply::Replay(completion)),
         RpcRequestClaim::New => {
-            let (response_sender, response_receiver) = oneshot::channel();
-            let session = session.clone();
+            let worker_reply = enqueue_worker_request(permit, record);
+            let (response, reply) = oneshot::channel();
             let ledger = session.rpc_requests.clone();
-            let completion_id = request_id.clone();
+            // Finish the claim even if the socket drops its reply receiver.
             tokio::spawn(async move {
-                let result = session
-                    .request(record)
-                    .await
-                    .map_err(|error| format!("{error:#}"));
-                let result = ledger.complete(&completion_id, result);
-                let _ = response_sender.send(result);
+                let result = receive_worker_reply(worker_reply).await;
+                let result = ledger.complete(&request_id, result);
+                let _ = response.send(result);
             });
-            let result = response_receiver.await.map_err(|_| {
-                format!("idempotent RPC request {request_id:?} did not return a response")
-            })?;
-            match result {
-                Ok(Some(RpcOutputRecord::Response(mut response))) => {
-                    response.id = response_id;
-                    response.command = command;
-                    Ok(Some(RpcOutputRecord::Response(response)))
-                }
-                other => other,
+            Ok(PendingSocketReply::Worker(reply))
+        }
+    }
+}
+
+async fn resolve_socket_reply(
+    reply: Result<PendingSocketReply, String>,
+    id: Option<String>,
+    command: String,
+) -> Option<RpcOutputRecord> {
+    let result = match reply {
+        Ok(PendingSocketReply::Worker(reply)) => receive_worker_reply(reply).await,
+        Ok(PendingSocketReply::Replay(completion)) => {
+            match wait_for_rpc_request(completion).await {
+                CachedRpcOutcome::Response(response) => Ok(response),
+                CachedRpcOutcome::Failure(error) => Err(error),
             }
         }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(Some(RpcOutputRecord::Response(mut response))) => {
+            response.id = id;
+            Some(RpcOutputRecord::Response(response))
+        }
+        Ok(response) => response,
+        Err(error) => Some(RpcOutputRecord::Response(RpcResponse::failure(
+            id, command, error,
+        ))),
     }
 }
 
@@ -1511,17 +1543,13 @@ impl SessionHandle {
     /// through the event subscription. Interaction responses do not produce a
     /// command response record.
     pub async fn request(&self, record: RpcInputRecord) -> Result<Option<RpcOutputRecord>> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.commands
-            .send(WorkerRequest {
-                record,
-                response: response_tx,
-            })
+        let permit = self
+            .commands
+            .reserve()
             .await
             .context("session worker is no longer available")?;
-        response_rx
+        receive_worker_reply(enqueue_worker_request(permit, record))
             .await
-            .context("session worker dropped a request response")?
             .map_err(anyhow::Error::msg)
     }
 }
@@ -3009,18 +3037,29 @@ async fn dispatch_requests(
     sessions: SessionManager,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
 ) {
-    while let Some(input) = requests.recv().await {
+    let mut replies = FuturesUnordered::new();
+    loop {
+        let input = tokio::select! {
+            biased;
+            Some(reply) = replies.next() => {
+                if !send_socket_reply(&outbound, reply).await {
+                    return;
+                }
+                continue;
+            }
+            input = requests.recv(), if replies.len() < SOCKET_INBOUND_CAPACITY => input,
+        };
+        let Some(input) = input else {
+            return;
+        };
         let SocketRpcRequest { record, request_id } = input;
-        if request_id.is_some()
-            && matches!(
-                &record,
-                RpcInputRecord::Command(
-                    RpcCommand::NewSession { .. }
-                        | RpcCommand::Fork { .. }
-                        | RpcCommand::Clone { .. }
-                )
+        let switches_session = matches!(
+            &record,
+            RpcInputRecord::Command(
+                RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
             )
-        {
+        );
+        if switches_session && request_id.is_some() {
             let (id, command) = rpc_correlation(&record);
             let response = RpcOutputRecord::Response(RpcResponse::failure(
                 id,
@@ -3031,6 +3070,15 @@ async fn dispatch_requests(
                 break;
             }
             continue;
+        }
+        if switches_session {
+            // These commands change what subsequent frames refer to. Send
+            // replies from the old session before rebinding the connection.
+            while let Some(reply) = replies.next().await {
+                if !send_socket_reply(&outbound, reply).await {
+                    return;
+                }
+            }
         }
         if let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record {
             let id = id.clone();
@@ -3187,27 +3235,21 @@ async fn dispatch_requests(
             }
             continue;
         }
-        let request_result = match request_id {
-            Some(request_id) => request_with_idempotency(&session, request_id, record).await,
-            None => session
-                .request(record)
-                .await
-                .map_err(|error| format!("{error:#}")),
-        };
-        match request_result {
-            Ok(Some(response)) => {
-                if outbound.send(SocketOutput::Record(response)).await.is_err() {
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let response = RpcOutputRecord::Response(RpcResponse::failure(id, command, error));
-                if outbound.send(SocketOutput::Record(response)).await.is_err() {
-                    break;
-                }
-            }
-        }
+        // Enqueue in socket order so an immediate abort cannot overtake the
+        // work it cancels. Await replies independently so a long request
+        // cannot prevent the worker from receiving that abort or a read.
+        let reply = enqueue_socket_request(&session, request_id, record).await;
+        replies.push(resolve_socket_reply(reply, id, command));
+    }
+}
+
+async fn send_socket_reply(
+    outbound: &mpsc::Sender<SocketOutput>,
+    reply: Option<RpcOutputRecord>,
+) -> bool {
+    match reply {
+        Some(reply) => outbound.send(SocketOutput::Record(reply)).await.is_ok(),
+        None => true,
     }
 }
 

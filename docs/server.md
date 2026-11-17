@@ -351,18 +351,19 @@ unchanged, and copied entries receive new IDs. Connect to the returned
 session's WebSocket route to continue on the new branch.
 
 The WebSocket `fork` command forks before the selected user `entryId`, while
-`clone` copies the current active branch through its leaf. Both return a new
-`sessionId` in the RPC response. They leave the current connection attached to
-its original session; connect to the returned session separately to continue
-there.
+`clone` copies the current active branch through its leaf. Both rebind the
+WebSocket to the new session and return its `sessionId` in the RPC response.
+Use the HTTP fork endpoint to create a fork while keeping the original
+WebSocket attached to its session.
 
 ## WebSocket protocol
 
 Each WebSocket text frame carries one JSON RPC input record and each server
-text frame carries one RPC output record. Messages are limited to 1 MiB.
-Binary frames receive a parse failure response. RPC requests and events use
-independent paths and may interleave, so clients should begin reading before
-sending a prompt and correlate command responses by their optional `id`.
+text frame carries one RPC output record. Messages are limited to 32 MiB.
+Binary frames receive a parse failure response. The server enqueues commands
+in the order they arrive on a connection. Responses can arrive out of order
+and interleave with events. Clients should read continuously and give each
+outstanding command a distinct `id` to correlate its response.
 A successful `prompt` response reports that the prompt was accepted; it does
 not indicate that the run has completed.
 
@@ -485,8 +486,11 @@ result and context, streams observed chunks to the client, and writes the full
 output to a securely created file in the OS temporary directory when needed.
 A read-only history or state command can run while Bash is active. Other
 session mutations must wait until Bash settles. Direct RPC Bash has no default
-timeout; use `abort_bash` to stop it. `abort_bash` is a no-op when no direct
-Bash command is running.
+timeout. Clients can use `abort_bash` on the same WebSocket while the original
+`bash` response is pending. Its acknowledgment can arrive before the cancelled
+Bash result. `abort_bash` is a no-op when no direct Bash command is running.
+Session switches (`new_session`, `fork`, and `clone`) wait for earlier replies
+on that connection, so send cancellation commands before requesting a switch.
 
 `set_session_name` accepts a `name` string, trims surrounding whitespace, and
 rejects an empty result. It updates the persisted session metadata and is
