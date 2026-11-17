@@ -29,7 +29,7 @@ use Pi's event names and message shapes:
 - `agent_start`, `turn_start`, and `agent_end`
 - `message_start`, `message_update`, and `message_end` for actual user,
   assistant, and tool-result messages
-- `tool_execution_start` and `tool_execution_end`
+- `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`
 - `turn_end` with the final assistant `message` and its `toolResults`
 
 An assistant `message_start` is emitted when its provider request begins. The
@@ -87,8 +87,14 @@ remain serialized JSON text in the Vanora event; Pi events use
 
 ## Deliberate gaps
 
-- The current tool executor has no partial-result callback, so it does not
-  emit `tool_execution_update`.
+- The core emits bounded output deltas rather than Pi's direct `onUpdate`
+  snapshots. For Bash/Process output, the JSON mapper reconstructs a current
+  snapshot from observed `ToolCallOutput` deltas
+  and emits `tool_execution_update`, while retaining the original
+  `tool_call_output` delta event. Snapshots keep at most 50 KiB and 2,000 lines;
+  dropped bytes/lines are indicated by `partialResult.details.truncated`. This
+  cannot recover bytes the core omitted before emitting a delta and does not
+  include a complete-output path.
 - Only OpenAI Responses and Codex Responses provide typed thinking and tool
   argument deltas. Other providers do not emit Pi `thinking_*` or `toolcall_*`
   message updates; completed tool calls still produce the real

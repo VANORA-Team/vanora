@@ -6,6 +6,64 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use vanora_core::{AgentEvent, AssistantStreamEvent};
 
+const TOOL_UPDATE_MAX_BYTES: usize = 50 * 1024;
+const TOOL_UPDATE_MAX_LINES: usize = 2_000;
+
+struct StreamingToolUpdate {
+    name: String,
+    args: Value,
+    output: String,
+    truncated: bool,
+}
+
+impl StreamingToolUpdate {
+    fn new(name: String, args: Value) -> Self {
+        Self {
+            name,
+            args,
+            output: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn append(&mut self, delta: &str, delta_truncated: bool) {
+        if delta_truncated {
+            // The core deliberately drops older bytes when one output interval
+            // exceeds its per-event bound, so only this new suffix is known.
+            self.output.clear();
+            self.truncated = true;
+        }
+        self.output.push_str(delta);
+
+        if self.output.len() > TOOL_UPDATE_MAX_BYTES {
+            let mut start = self.output.len() - TOOL_UPDATE_MAX_BYTES;
+            while !self.output.is_char_boundary(start) {
+                start += 1;
+            }
+            if let Some(newline) = self.output[start..].find('\n') {
+                start += newline + 1;
+            }
+            self.output.drain(..start);
+            self.truncated = true;
+        }
+
+        let newline_count = self.output.bytes().filter(|byte| *byte == b'\n').count();
+        let line_count = newline_count + usize::from(!self.output.ends_with('\n'));
+        if line_count > TOOL_UPDATE_MAX_LINES {
+            let skipped = line_count - TOOL_UPDATE_MAX_LINES;
+            let mut new_start = 0;
+            for _ in 0..skipped {
+                let Some(relative_newline) = self.output[new_start..].find('\n') else {
+                    break;
+                };
+                new_start += relative_newline + 1;
+            }
+            self.output.drain(..new_start);
+            self.truncated = true;
+        }
+    }
+}
+
 /// Stateful Pi JSON event mapping shared by one-shot JSON and RPC output.
 #[derive(Default)]
 pub(crate) struct PiJsonEventMapper {
@@ -14,6 +72,7 @@ pub(crate) struct PiJsonEventMapper {
     fallback_text_started: bool,
     fallback_text: String,
     content_indices: BTreeMap<usize, usize>,
+    streaming_tools: BTreeMap<String, StreamingToolUpdate>,
 }
 
 impl PiJsonEventMapper {
@@ -24,6 +83,7 @@ impl PiJsonEventMapper {
             AgentEvent::AgentStart => {
                 self.messages.clear();
                 self.content_indices.clear();
+                self.streaming_tools.clear();
                 self.typed_stream_started = false;
                 self.fallback_text_started = false;
                 self.fallback_text.clear();
@@ -90,6 +150,10 @@ impl PiJsonEventMapper {
                 input,
                 arguments_error,
             } => {
+                self.streaming_tools.insert(
+                    id.clone(),
+                    StreamingToolUpdate::new(name.clone(), input.clone()),
+                );
                 records.push(json!({
                     "type": "tool_execution_start",
                     "toolCallId": id,
@@ -108,6 +172,24 @@ impl PiJsonEventMapper {
                 delta,
                 truncated,
             } => {
+                if let Some(active) = self.streaming_tools.get_mut(&id) {
+                    active.append(&delta, truncated);
+                    let details = if active.truncated {
+                        json!({"truncated": true})
+                    } else {
+                        json!({})
+                    };
+                    records.push(json!({
+                        "type": "tool_execution_update",
+                        "toolCallId": id,
+                        "toolName": active.name,
+                        "args": active.args,
+                        "partialResult": {
+                            "content": [{"type": "text", "text": active.output}],
+                            "details": details,
+                        },
+                    }));
+                }
                 records.push(json!({
                     "type": "tool_call_output",
                     "id": id,
@@ -123,6 +205,7 @@ impl PiJsonEventMapper {
                 duration_ms,
                 details,
             } => {
+                self.streaming_tools.remove(&id);
                 let mut pi_event = json!({
                     "type": "tool_execution_end",
                     "toolCallId": id,
@@ -318,6 +401,7 @@ impl PiJsonEventMapper {
     }
 
     fn agent_end_record(&mut self, will_retry: bool) -> Value {
+        self.streaming_tools.clear();
         json!({
             "type": "agent_end",
             "messages": std::mem::take(&mut self.messages),
