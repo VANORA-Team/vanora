@@ -50,7 +50,6 @@ const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
 const MAX_LS_SCAN_ENTRIES: usize = 100_000;
-const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
 const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
@@ -196,8 +195,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: "Run a shell command with the working directory as its current directory. Output is limited to the last 2000 lines or 50KB; when truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
+            description: "Run a shell command with the working directory as its current directory. Optionally set a timeout in seconds; no timeout is used by default. Output is limited to the last 2000 lines or 50KB; when truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; defaults to no timeout."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -3528,6 +3527,7 @@ async fn run_shell(
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
     let command_text = string_arg(input, "command")?;
+    let timeout = bash_timeout(input)?;
     let working_directory = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -3549,7 +3549,7 @@ async fn run_shell(
                 ToolCommandRequest {
                     command: command_text.to_owned(),
                     working_directory,
-                    timeout: BASH_TIMEOUT,
+                    timeout,
                 },
                 &mut on_output as &mut ToolCommandOutputCallback<'_>,
             ) => Some(result),
@@ -3766,7 +3766,7 @@ where
                 ToolCommandRequest {
                     command: command.to_owned(),
                     working_directory,
-                    timeout: BASH_TIMEOUT,
+                    timeout: None,
                 },
                 &mut stream_output as &mut ToolCommandOutputCallback<'_>,
             ) => Some(result),
@@ -4198,6 +4198,24 @@ fn integer_arg(input: &Value, name: &str) -> Result<Option<u64>> {
             .map(Some)
             .with_context(|| format!("tool input field {name:?} must be a positive integer")),
     }
+}
+
+fn bash_timeout(input: &Value) -> Result<Option<Duration>> {
+    let Some(seconds) = number_arg(input, "timeout")? else {
+        return Ok(None);
+    };
+    if seconds <= 0.0 {
+        bail!("Invalid timeout: must be a finite number of seconds");
+    }
+    const MAX_TIMEOUT_MS: f64 = i32::MAX as f64;
+    let timeout_ms = seconds * 1_000.0;
+    if timeout_ms > MAX_TIMEOUT_MS {
+        bail!(
+            "Invalid timeout: maximum is {} seconds",
+            MAX_TIMEOUT_MS / 1_000.0
+        );
+    }
+    Ok(Some(Duration::from_secs_f64(seconds)))
 }
 
 fn validate_grep_fields(input: &Value) -> Result<()> {

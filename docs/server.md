@@ -262,8 +262,9 @@ it from the next model request. Vanora keeps a bounded output tail in the
 result and context, streams observed chunks to the client, and writes the full
 output to a securely created file in the OS temporary directory when needed.
 A read-only history or state command can run while Bash is active. Other
-session mutations must wait until Bash settles. `abort_bash` is a no-op when
-no direct Bash command is running.
+session mutations must wait until Bash settles. Direct RPC Bash has no default
+timeout; use `abort_bash` to stop it. `abort_bash` is a no-op when no direct
+Bash command is running.
 
 `set_session_name` accepts a `name` string, trims surrounding whitespace, and
 rejects an empty result. It updates the persisted session metadata and is

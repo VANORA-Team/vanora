@@ -41,8 +41,8 @@ pub struct ToolCommandRequest {
     pub command: String,
     /// Working directory in the selected executor's path namespace.
     pub working_directory: ToolPath,
-    /// Maximum time allowed for the one-shot command.
-    pub timeout: Duration,
+    /// Optional maximum time allowed for the one-shot command.
+    pub timeout: Option<Duration>,
 }
 
 /// Captured process output and its exit code.
@@ -592,17 +592,21 @@ async fn execute_local_command_stream<'a>(
         .kill_on_drop(true);
     let mut child = command.spawn().context("start shell command")?;
     let mut termination_guard = ChildTerminationGuard::new(child.id());
-    let output = timeout(
-        request.timeout,
-        collect_child_output(&mut child, capture, on_output),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "shell command exceeded the {} second timeout",
-            request.timeout.as_secs()
+    let output = if let Some(command_timeout) = request.timeout {
+        timeout(
+            command_timeout,
+            collect_child_output(&mut child, capture, on_output),
         )
-    })??;
+        .await
+        .with_context(|| {
+            format!(
+                "shell command exceeded the {} second timeout",
+                command_timeout.as_secs_f64()
+            )
+        })??
+    } else {
+        collect_child_output(&mut child, capture, on_output).await?
+    };
     // Match Pi's bash lifecycle: after the shell exits, a 100 ms quiet window
     // ends collection even if a deliberately backgrounded child still holds a
     // pipe. Successful completion leaves that child running; timeout or
