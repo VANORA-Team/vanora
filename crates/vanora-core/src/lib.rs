@@ -2810,6 +2810,27 @@ impl AgentSession {
         if self.queue.snapshot().running {
             anyhow::bail!("cannot set thinking level while the session is running");
         }
+
+        let selection = match selection {
+            ThinkingSelection::Level(level) => {
+                let supported = self
+                    .current_model_record()?
+                    .map(|model| supported_thinking_levels(&model))
+                    .unwrap_or_else(|| vec!["off"]);
+                let level = clamp_thinking_level(thinking_level_name(level), &supported);
+                match level {
+                    "off" => ThinkingSelection::Off,
+                    "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+                    "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+                    "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+                    "high" => ThinkingSelection::Level(ThinkingLevel::High),
+                    "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+                    "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+                    _ => unreachable!("Pi thinking level helper returned a known level"),
+                }
+            }
+            ThinkingSelection::Unspecified | ThinkingSelection::Off => selection,
+        };
         if self.thinking_selection == selection {
             return Ok(());
         }
