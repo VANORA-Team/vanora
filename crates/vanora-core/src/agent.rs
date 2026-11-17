@@ -1208,6 +1208,7 @@ where
                 && usage
                     .as_ref()
                     .is_some_and(|usage| reported_context_usage_exceeds_window(provider, usage));
+            let mut compacted_after_reported_overflow = false;
             if reported_context_overflow
                 && auto_compaction_enabled
                 && !overflow_recovery_attempted
@@ -1230,7 +1231,9 @@ where
                 )
                 .await?;
                 match outcome {
-                    compaction::CompactionOutcome::Compacted(_) => {}
+                    compaction::CompactionOutcome::Compacted(_) => {
+                        compacted_after_reported_overflow = true;
+                    }
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
                         return Ok(true);
@@ -1238,6 +1241,33 @@ where
                     compaction::CompactionOutcome::Unchanged => sink(AgentEvent::Warning {
                         message: "The context usage exceeded the model window, but there was no conversation context to compact.".to_owned(),
                     })?,
+                }
+            }
+            // Pi checks the automatic-compaction threshold after a completed
+            // agent run as well as before the next provider request. This
+            // persists a checkpoint immediately when the final response
+            // crosses the threshold and no queued prompt starts another run.
+            if !compacted_after_reported_overflow {
+                match compaction::compact_if_needed(
+                    auto_compaction_enabled,
+                    provider,
+                    messages,
+                    system_prompt,
+                    &tool_specs,
+                    cancellation,
+                    request_options,
+                    compaction_active,
+                    retry_excluded_messages,
+                    persist,
+                )
+                .await?
+                {
+                    compaction::CompactionOutcome::Unchanged
+                    | compaction::CompactionOutcome::Compacted(_) => {}
+                    compaction::CompactionOutcome::Cancelled => {
+                        sink(AgentEvent::AgentCancelled)?;
+                        return Ok(true);
+                    }
                 }
             }
             if let Some(queue) = queue {
