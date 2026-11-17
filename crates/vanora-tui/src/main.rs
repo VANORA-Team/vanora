@@ -4455,7 +4455,8 @@ impl App {
                 if self.pending_interactions.is_empty() {
                     self.state = RunState::Editing;
                     self.status =
-                        "Connection restored · session is idle; review the last prompt".to_owned();
+                        "Connection restored · previous turn outcome is unknown; inspect history before retrying"
+                            .to_owned();
                 } else {
                     self.update_interaction_status();
                 }
