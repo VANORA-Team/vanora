@@ -486,6 +486,7 @@ async fn request_with_idempotency(
 pub struct SessionSupervisor {
     sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
     operation_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
+    finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
 }
@@ -512,6 +513,27 @@ impl SessionSupervisor {
                 .entry(session_id)
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
+    }
+
+    fn retire_finished_worker(
+        &self,
+        sessions: &mut HashMap<SessionId, SessionWorker>,
+        session_id: SessionId,
+    ) {
+        // A shutdown notification is not enough to retire a worker: it may
+        // still be persisting the cancellation boundary. Only reap after the
+        // JoinHandle confirms that the task has actually terminated.
+        let finished = sessions
+            .get(&session_id)
+            .is_some_and(|worker| worker.task.is_finished());
+        if !finished {
+            return;
+        }
+        if let Some(worker) = sessions.remove(&session_id) {
+            // Keep the completed task handle so shutdown can still observe a
+            // worker panic after the session has been reopened.
+            mutex_lock(&self.finished_tasks).push(worker.task);
+        }
     }
 
     /// Register a persisted session and start its dedicated worker task.
@@ -547,6 +569,7 @@ impl SessionSupervisor {
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("server session supervisor is shutting down");
         }
+        self.retire_finished_worker(&mut sessions, session_id);
         if sessions.contains_key(&session_id) {
             bail!("session {session_id} already has a server worker");
         }
@@ -581,7 +604,8 @@ impl SessionSupervisor {
 
     /// Attach to a session already managed by this server process.
     pub fn get(&self, session_id: SessionId) -> Option<SessionHandle> {
-        let sessions = read_lock(&self.sessions);
+        let mut sessions = write_lock(&self.sessions);
+        self.retire_finished_worker(&mut sessions, session_id);
         sessions.get(&session_id).map(|worker| SessionHandle {
             session_id,
             commands: worker.commands.clone(),
@@ -595,7 +619,15 @@ impl SessionSupervisor {
 
     /// Return IDs of sessions that currently have an in-process worker.
     pub fn session_ids(&self) -> Vec<SessionId> {
-        read_lock(&self.sessions).keys().copied().collect()
+        let mut sessions = write_lock(&self.sessions);
+        let finished = sessions
+            .iter()
+            .filter_map(|(session_id, worker)| worker.task.is_finished().then_some(*session_id))
+            .collect::<Vec<_>>();
+        for session_id in finished {
+            self.retire_finished_worker(&mut sessions, session_id);
+        }
+        sessions.keys().copied().collect()
     }
 
     /// Cancel session work and wait for each worker to persist its cancellation
@@ -617,13 +649,14 @@ impl SessionSupervisor {
             worker.shutdown.send_replace(true);
         }
 
-        let tasks = workers
+        let mut tasks = workers
             .into_iter()
             .map(|worker| {
                 drop(worker.commands);
                 worker.task
             })
             .collect::<Vec<_>>();
+        tasks.extend(std::mem::take(&mut *mutex_lock(&self.finished_tasks)));
         let deadline = tokio::time::Instant::now() + SESSION_WORKER_SHUTDOWN_GRACE;
         let mut timed_out = false;
         let mut join_error = None;
