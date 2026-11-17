@@ -748,7 +748,7 @@ export class TaskScheduler {
 		}
 	}
 
-	/** Restore identities and histories, then resume work that was active when the process stopped. */
+	/** Restore identities and histories without replaying work that was active when the process stopped. */
 	async restore(): Promise<void> {
 		const entries = this.root.sessionManager.getEntries();
 		this.migrateLegacyTaskGroups(entries);
@@ -771,8 +771,8 @@ export class TaskScheduler {
 				this.options.configureAgent?.(this.host.session(task.agentId), structuredClone(task));
 				this.bindAgent(task.agentId, task.id);
 			}
-			if (this.repaired.has(task.id) || ["running", "queued", "interrupted"].includes(task.status)) {
-				this.save({ ...task, status: "queued", error: undefined });
+			if (this.repaired.has(task.id) || task.status === "running" || task.status === "queued") {
+				this.save({ ...task, status: "interrupted", error: "Work interrupted; continue explicitly to resume." });
 				// save() persisted the normalized snapshot too, so the migration is already durable.
 				this.pendingRestoreMigrationIds.delete(task.id);
 			}
@@ -807,7 +807,6 @@ export class TaskScheduler {
 		// restore() may append entries, so the migration can be made durable immediately. The flag-based
 		// flush in pump()/notify() remains a safety net for callers that never run restore().
 		this.flushRestoreMigration();
-		this.pump();
 	}
 
 	/**
