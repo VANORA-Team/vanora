@@ -1346,7 +1346,19 @@ fn tool_detail_marker(detail_id: u64) -> String {
 
 fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image_marker: &str) {
     transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
-    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+    transcript.begin_markdown();
+    let mut content = String::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            content.push('\n');
+        }
+        content.push(' ');
+        content.push_str(line);
+    }
+    content.push_str(image_marker);
+    transcript.push_str(&content);
+    transcript.push_str("\n\n");
+    transcript.end_markdown();
     transcript.end_theme_style();
 }
 
@@ -5249,18 +5261,15 @@ impl App {
                 self.reveal_focused_tool_detail = false;
                 if let Some(prompt) = self.pending_remote_prompt.as_ref() {
                     let prompt_text = sanitize_terminal_text(&prompt.text);
-                    let prompt_line = if prompt.image_count == 0 {
-                        format!("> {prompt_text}\n\n")
+                    let image_marker = if prompt.image_count == 0 {
+                        String::new()
                     } else {
-                        format!(
-                            "> {prompt_text} [{} image(s) attached]\n\n",
-                            prompt.image_count
-                        )
+                        format!(" [{} image(s) attached]", prompt.image_count)
                     };
                     let persisted_prompt_line = if prompt.image_count == 0 {
-                        prompt_line.clone()
+                        format!(" {prompt_text}\n\n")
                     } else {
-                        format!("> {prompt_text} [image]\n\n")
+                        format!(" {prompt_text} [image]\n\n")
                     };
                     if !self.transcript.contains(&persisted_prompt_line) {
                         if self.remote_turn_uncertain {
@@ -5268,7 +5277,11 @@ impl App {
                                 "[prompt delivery was uncertain; it was not found in persisted history]\n",
                             );
                         }
-                        self.transcript.push_str(&prompt_line);
+                        append_user_transcript_message(
+                            &mut self.transcript,
+                            &prompt_text,
+                            &image_marker,
+                        );
                     }
                 }
                 if matches!(
@@ -13652,6 +13665,24 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
 
 type DrawnRows = (Vec<(u64, u16)>, Vec<(usize, u16, u16)>);
 
+fn scroll_border(direction: char, hidden: usize, width: usize) -> String {
+    let label = format!(" {direction} {hidden} more ");
+    let label_width = display_width(&label);
+    if label_width + 2 <= width {
+        let left = (width - label_width) / 2;
+        format!(
+            "{}{}{}",
+            "─".repeat(left),
+            label,
+            "─".repeat(width - left - label_width)
+        )
+    } else {
+        let label = format!("─── {direction} {hidden} more ");
+        let remaining = width.saturating_sub(display_width(&label));
+        format!("{label}{}", "─".repeat(remaining))
+    }
+}
+
 fn draw(
     app: &App,
     tabs: &[Tab],
@@ -13715,6 +13746,17 @@ fn draw(
     let input_rows = requested_input_rows
         .min(max_input_rows)
         .min(max_editor_content);
+    let (_prompt_scroll, hidden_above, hidden_below) =
+        prompt_layout.as_ref().map_or((0, 0, 0), |layout| {
+            let scroll = layout
+                .cursor_row
+                .saturating_sub(input_rows.saturating_sub(1));
+            (
+                scroll,
+                scroll,
+                layout.lines.len().saturating_sub(scroll + input_rows),
+            )
+        });
     let requested_autocomplete_rows = if editing_prompt {
         app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
             let visible_items = menu.items.len().min(5);
@@ -13729,6 +13771,7 @@ fn draw(
     let editor_top_row = editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1);
     let editor_content_start = editor_top_row.saturating_add(1);
     let status_row = editor_top_row.saturating_sub(1);
+    let chat_bottom_row = status_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let version = env!("CARGO_PKG_VERSION");
     let header = format!(
@@ -13784,7 +13827,7 @@ fn draw(
             transcript_start += 1;
         }
     }
-    let output_rows = status_row.saturating_sub(transcript_start).max(1);
+    let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
 
     let (mut display_text, mut focused_detail_offset, mut tool_detail_offsets) =
         if let Some(panel) = &app.access_panel {
@@ -14037,6 +14080,14 @@ fn draw(
             Print(clip_width(line, safe_width))
         )?;
     }
+    if chat_bottom_row > transcript_start {
+        queue!(
+            stdout,
+            MoveTo(0, chat_bottom_row.min(usize::from(u16::MAX)) as u16),
+            Clear(ClearType::CurrentLine),
+            Print(theme::foreground("border", &"─".repeat(safe_width)))
+        )?;
+    }
 
     let pending_other_tabs = tabs
         .iter()
@@ -14164,6 +14215,13 @@ fn draw(
             theme::foreground("muted", &format!(" {working_status} ")),
             border(&"─".repeat(fill))
         )
+    } else if hidden_above > 0 {
+        border(&scroll_border('↑', hidden_above, safe_width))
+    } else {
+        border(&"─".repeat(safe_width))
+    };
+    let bottom_border = if hidden_below > 0 {
+        border(&scroll_border('↓', hidden_below, safe_width))
     } else {
         border(&"─".repeat(safe_width))
     };
@@ -14174,7 +14232,7 @@ fn draw(
         Print(clip_width(&top_border, safe_width)),
         MoveTo(0, editor_bottom_row.min(usize::from(u16::MAX)) as u16),
         Clear(ClearType::CurrentLine),
-        Print(clip_width(&border(&"─".repeat(safe_width)), safe_width))
+        Print(clip_width(&bottom_border, safe_width))
     )?;
 
     let input_row = editor_content_start.min(usize::from(u16::MAX)) as u16;
@@ -14241,11 +14299,7 @@ fn draw(
                         let Some(line) = layout.lines.get(line_index) else {
                             break;
                         };
-                        let label = if visible_row == 0 && scroll > 0 {
-                            "↑ "
-                        } else {
-                            ""
-                        };
+                        let label = "";
                         let line = sanitize_single_line(line);
                         let line_width = display_width(&line);
                         let (line, cursor_width) = if line_index == layout.cursor_row {
@@ -14270,11 +14324,7 @@ fn draw(
                         )?;
                     }
                     let cursor_row = layout.cursor_row.saturating_sub(scroll);
-                    let cursor_label = if cursor_row == 0 && scroll > 0 {
-                        display_width("↑ ")
-                    } else {
-                        0
-                    };
+                    let cursor_label: usize = 0;
                     queue!(
                         stdout,
                         MoveTo(
