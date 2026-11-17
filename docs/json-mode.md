@@ -82,6 +82,12 @@ attachments are being prepared. The abort response follows settlement of that
 prompt. Pending steering and follow-up input stay queued until processed or
 removed with `clear_queue`.
 
+Queued attachment records are checked for format and size before acceptance.
+The session normalizes their images for the active model when it selects the
+queued message. A decode failure or normalized size limit omits the affected
+image and adds a hint to the delivered user text. State reads, `abort`, and
+`clear_queue` can run while those images are being prepared.
+
 During attachment preparation, `get_state` reports `isBusy: true` and
 `isStreaming: false`. `isStreaming` covers the prompt lifecycle from
 preparation completion through settlement. Manual compaction reports

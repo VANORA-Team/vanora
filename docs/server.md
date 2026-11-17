@@ -503,6 +503,13 @@ gets a new `runId` when it starts. RPC request IDs correlate requests and
 responses on their connection. Use `runId` for attribution across clients.
 The `agent_end` event marks the end of one agent pass.
 
+An accepted queued request keeps its image bytes in the session queue. The
+worker prepares those images for the model when it selects the message for
+delivery. A failed decode or normalized size limit omits the affected image
+and adds a hint to the user message. Read commands and cancellation remain
+available while images are being prepared. `abort` preserves pending input,
+and `clear_queue` removes it even while preparation is underway.
+
 Read `session_settled.outcome` for the result of the run. It is `completed`
 after normal completion, `aborted` after cancellation, or `failed` on a final
 turn or runtime error. A successful retry can recover an earlier failed turn.
