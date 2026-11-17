@@ -2134,7 +2134,7 @@ pub(crate) fn append_mid_convo_items(
                     input.push(json!({
                         "type": "additional_tools",
                         "role": "developer",
-                        "tools": responses_tool_declarations(&update.tools_added)
+                        "tools": responses_tool_declarations(&update.tools_added, false)
                     }));
                 }
                 ResponsesToolSupport::Additions => {
@@ -2155,7 +2155,7 @@ pub(crate) fn append_mid_convo_items(
                         "call_id": call_id,
                         "execution": "client",
                         "status": "completed",
-                        "tools": responses_tool_declarations(&update.tools_added)
+                        "tools": responses_tool_declarations(&update.tools_added, true)
                     }));
                 }
                 ResponsesToolSupport::None => {}
@@ -2182,16 +2182,22 @@ pub(crate) fn append_mid_convo_items(
 }
 
 /// Convert neutral Pi tool declarations into the Responses tool shape.
-fn responses_tool_declarations(declarations: &[Value]) -> Vec<Value> {
+fn responses_tool_declarations(declarations: &[Value], defer_loading: bool) -> Vec<Value> {
     declarations
         .iter()
         .map(|declaration| {
-            json!({
+            let mut tool = json!({
                 "type": "function",
                 "name": declaration.get("name").cloned().unwrap_or(Value::Null),
                 "description": declaration.get("description").cloned().unwrap_or(Value::Null),
                 "parameters": declaration.get("parameters").cloned().unwrap_or(Value::Null)
-            })
+            });
+            // Pi marks only the search results as deferred, so the model must load
+            // them through tool search before calling them (openai-responses-shared.ts:456-469).
+            if defer_loading {
+                tool["defer_loading"] = json!(true);
+            }
+            tool
         })
         .collect()
 }
