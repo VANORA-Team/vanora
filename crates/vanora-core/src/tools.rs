@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use unicode_normalization::UnicodeNormalization;
 
@@ -155,7 +156,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "read".to_owned(),
             description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -1494,47 +1495,25 @@ async fn read_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
-    let offset = integer_arg(input, "offset")?.unwrap_or(1).max(1);
-    let start_line = offset - 1;
-    let limit = integer_arg(input, "limit")?;
-    let end_line = limit.map_or(u64::MAX, |limit| start_line.saturating_add(limit));
+    let offset = number_arg(input, "offset")?;
+    let limit = number_arg(input, "limit")?;
+    let start_line_raw = pi_read_start_line(offset);
+    let start_line = pi_slice_start_index(start_line_raw);
 
     let file = workspace
         .file_system
         .open_read(&path)
         .await
         .with_context(|| format!("open {} for reading", path.as_str()))?;
+    let file_size_at_open = file.size_at_open;
     let mut remaining = file.size_at_open;
     let mut reader = BufReader::with_capacity(64 * 1024, file.reader);
-    let mut sniff_buffer = vec![0; crate::tool_image::IMAGE_TYPE_SNIFF_BYTES];
-    let mut sniffed_bytes = 0;
-    while sniffed_bytes < sniff_buffer.len() {
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        let read_capacity = remaining
-            .map(|remaining| remaining.min((sniff_buffer.len() - sniffed_bytes) as u64) as usize)
-            .unwrap_or(sniff_buffer.len() - sniffed_bytes);
-        if read_capacity == 0 {
-            break;
-        }
-        let bytes_read = reader
-            .read(&mut sniff_buffer[sniffed_bytes..sniffed_bytes + read_capacity])
-            .await
-            .with_context(|| format!("read {} image header", path.as_str()))?;
-        if bytes_read == 0 {
-            break;
-        }
-        sniffed_bytes += bytes_read;
-        if let Some(remaining) = &mut remaining {
-            *remaining -= bytes_read as u64;
-        }
-    }
-    let sniffed_bytes = &sniff_buffer[..sniffed_bytes];
-    if let Some(mime_type) = crate::tool_image::detect_supported_image_mime_type(sniffed_bytes) {
+    let sniffed_bytes =
+        read_file_prefix(&mut reader, &mut remaining, path.as_str(), cancellation).await?;
+    if let Some(mime_type) = crate::tool_image::detect_supported_image_mime_type(&sniffed_bytes) {
         return read_image_file(
             reader,
-            sniffed_bytes,
+            &sniffed_bytes,
             remaining,
             mime_type,
             model_image_resize,
@@ -1543,40 +1522,88 @@ async fn read_file(
         .await;
     }
 
-    let mut buffer = vec![0; 64 * 1024];
-    let mut selection = ReadSelection::new(start_line, end_line);
-    selection.push_bytes(sniffed_bytes);
-    loop {
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        let read_capacity = remaining
-            .map(|remaining| remaining.min(buffer.len() as u64) as usize)
-            .unwrap_or(buffer.len());
-        if read_capacity == 0 {
-            break;
-        }
-        let bytes_read = reader
-            .read(&mut buffer[..read_capacity])
-            .await
-            .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
-        if bytes_read == 0 {
-            break;
-        }
-        if let Some(remaining) = &mut remaining {
-            *remaining -= bytes_read as u64;
-        }
-        selection.push_bytes(&buffer[..bytes_read]);
-    }
-    selection.finish_eof();
+    let (selection, total_file_lines) = if let Some(limit) = limit.filter(|limit| *limit < 0.0) {
+        // Pi uses whole-file Array.slice semantics for negative limits. Count once, then reopen
+        // and retain only the selected bounded prefix so large files stay streaming and cancellable.
+        let mut count_selection = ReadSelection::new(0, u64::MAX);
+        let first_digest = read_text_selection(
+            &mut reader,
+            &mut remaining,
+            &sniffed_bytes,
+            &mut count_selection,
+            path.as_str(),
+            cancellation,
+            true,
+        )
+        .await?
+        .expect("digest requested for negative-limit read");
+        let total_file_lines = count_selection.total_file_lines();
+        ensure_read_offset_in_bounds(offset, start_line_raw, total_file_lines)?;
 
-    let total_file_lines = selection.total_file_lines();
-    if start_line >= total_file_lines {
-        bail!("Offset {offset} is beyond end of file ({total_file_lines} lines total)");
-    }
+        let end_line = pi_slice_end_index(
+            (start_line_raw + limit).min(total_file_lines as f64),
+            total_file_lines,
+        );
+        let reopened = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            file = workspace.file_system.open_read(&path) => file,
+        }
+        .with_context(|| format!("reopen {} for bounded negative-limit read", path.as_str()))?;
+        if reopened.size_at_open != file_size_at_open {
+            bail!("File changed while applying a negative read limit; retry the read.");
+        }
+        let mut reopened_remaining = reopened.size_at_open;
+        let mut reopened_reader = BufReader::with_capacity(64 * 1024, reopened.reader);
+        let reopened_prefix = read_file_prefix(
+            &mut reopened_reader,
+            &mut reopened_remaining,
+            path.as_str(),
+            cancellation,
+        )
+        .await?;
+        if crate::tool_image::detect_supported_image_mime_type(&reopened_prefix).is_some() {
+            bail!("File changed while applying a negative read limit; retry the read.");
+        }
+
+        let mut selection = ReadSelection::new(start_line, end_line);
+        let second_digest = read_text_selection(
+            &mut reopened_reader,
+            &mut reopened_remaining,
+            &reopened_prefix,
+            &mut selection,
+            path.as_str(),
+            cancellation,
+            true,
+        )
+        .await?
+        .expect("digest requested for negative-limit read");
+        if second_digest != first_digest || selection.total_file_lines() != total_file_lines {
+            bail!("File changed while applying a negative read limit; retry the read.");
+        }
+        (selection, total_file_lines)
+    } else {
+        let end_line = limit.map_or(u64::MAX, |limit| {
+            pi_nonnegative_slice_end_index(start_line_raw + limit)
+        });
+        let mut selection = ReadSelection::new(start_line, end_line);
+        read_text_selection(
+            &mut reader,
+            &mut remaining,
+            &sniffed_bytes,
+            &mut selection,
+            path.as_str(),
+            cancellation,
+            false,
+        )
+        .await?;
+        let total_file_lines = selection.total_file_lines();
+        ensure_read_offset_in_bounds(offset, start_line_raw, total_file_lines)?;
+        (selection, total_file_lines)
+    };
 
     let truncation = selection.truncate();
-    let start_line_display = offset;
+    let start_line_display = start_line_raw + 1.0;
 
     if truncation.first_line_exceeds_limit {
         return Ok(ReadFileOutput {
@@ -1597,8 +1624,8 @@ async fn read_file(
     }
 
     if truncation.truncated {
-        let end_line_display = start_line_display + truncation.output_lines - 1;
-        let next_offset = end_line_display + 1;
+        let end_line_display = start_line_display + truncation.output_lines as f64 - 1.0;
+        let next_offset = end_line_display + 1.0;
         let notice = if truncation.by_lines {
             format!(
                 "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines}. Use offset={next_offset} to continue.]"
@@ -1628,10 +1655,12 @@ async fn read_file(
     }
 
     if let Some(limit) = limit {
-        let user_end_line = start_line.saturating_add(limit).min(total_file_lines);
-        if user_end_line < total_file_lines {
-            let remaining = total_file_lines - user_end_line;
-            let next_offset = user_end_line + 1;
+        let user_limited_lines =
+            (start_line_raw + limit).min(total_file_lines as f64) - start_line_raw;
+        let user_end_line = start_line_raw + user_limited_lines;
+        if user_end_line < total_file_lines as f64 {
+            let remaining = total_file_lines as f64 - user_end_line;
+            let next_offset = user_end_line + 1.0;
             return Ok(ReadFileOutput::text(format!(
                 "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
                 truncation.content
@@ -1640,6 +1669,121 @@ async fn read_file(
     }
 
     Ok(ReadFileOutput::text(truncation.content))
+}
+
+fn pi_read_start_line(offset: Option<f64>) -> f64 {
+    match offset {
+        Some(offset) if offset != 0.0 => (offset - 1.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn pi_slice_start_index(start_line: f64) -> u64 {
+    start_line.trunc().max(0.0) as u64
+}
+
+fn pi_nonnegative_slice_end_index(end_line: f64) -> u64 {
+    end_line.trunc().max(0.0) as u64
+}
+
+fn pi_slice_end_index(end_line: f64, total_file_lines: u64) -> u64 {
+    let end_line = end_line.trunc();
+    let total_file_lines = total_file_lines as f64;
+    if end_line < 0.0 {
+        (total_file_lines + end_line).max(0.0) as u64
+    } else {
+        end_line.min(total_file_lines).max(0.0) as u64
+    }
+}
+
+fn ensure_read_offset_in_bounds(
+    offset: Option<f64>,
+    start_line: f64,
+    total_file_lines: u64,
+) -> Result<()> {
+    if start_line >= total_file_lines as f64 {
+        let offset = offset.map_or_else(|| "undefined".to_owned(), |offset| offset.to_string());
+        bail!("Offset {offset} is beyond end of file ({total_file_lines} lines total)");
+    }
+    Ok(())
+}
+
+async fn read_file_prefix(
+    reader: &mut BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    remaining: &mut Option<u64>,
+    path: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let mut prefix = vec![0; crate::tool_image::IMAGE_TYPE_SNIFF_BYTES];
+    let mut read = 0;
+    while read < prefix.len() {
+        let capacity = remaining
+            .as_ref()
+            .map(|remaining| (*remaining).min((prefix.len() - read) as u64) as usize)
+            .unwrap_or(prefix.len() - read);
+        if capacity == 0 {
+            break;
+        }
+        let bytes_read = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            result = reader.read(&mut prefix[read..read + capacity]) => result,
+        }
+        .with_context(|| format!("read {path} image header"))?;
+        if bytes_read == 0 {
+            break;
+        }
+        read += bytes_read;
+        if let Some(remaining) = remaining.as_mut() {
+            *remaining = (*remaining).saturating_sub(bytes_read as u64);
+        }
+    }
+    prefix.truncate(read);
+    Ok(prefix)
+}
+
+async fn read_text_selection(
+    reader: &mut BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    remaining: &mut Option<u64>,
+    prefix: &[u8],
+    selection: &mut ReadSelection,
+    path: &str,
+    cancellation: &CancellationToken,
+    verify_digest: bool,
+) -> Result<Option<[u8; 32]>> {
+    selection.push_bytes(prefix);
+    let mut digest = verify_digest.then(Sha256::new);
+    if let Some(digest) = &mut digest {
+        digest.update(prefix);
+    }
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let capacity = remaining
+            .as_ref()
+            .map(|remaining| (*remaining).min(buffer.len() as u64) as usize)
+            .unwrap_or(buffer.len());
+        if capacity == 0 {
+            break;
+        }
+        let bytes_read = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            result = reader.read(&mut buffer[..capacity]) => result,
+        }
+        .with_context(|| format!("read {path} as UTF-8 text"))?;
+        if bytes_read == 0 {
+            break;
+        }
+        if let Some(remaining) = remaining.as_mut() {
+            *remaining = (*remaining).saturating_sub(bytes_read as u64);
+        }
+        if let Some(digest) = &mut digest {
+            digest.update(&buffer[..bytes_read]);
+        }
+        selection.push_bytes(&buffer[..bytes_read]);
+    }
+    selection.finish_eof();
+    Ok(digest.map(|digest| digest.finalize().into()))
 }
 
 async fn read_image_file(
