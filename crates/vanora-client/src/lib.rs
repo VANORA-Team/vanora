@@ -131,13 +131,24 @@ impl RemoteServerClient {
         session_id: &str,
         permission: RemoteGrantPermission,
     ) -> Result<RemoteCreatedGrant> {
+        self.create_session_grant_with_expiry_ms(session_id, permission, None)
+            .await
+    }
+
+    /// Create a one-time session grant that expires after the requested number
+    /// of milliseconds. `None` creates a grant with no expiry.
+    pub async fn create_session_grant_with_expiry_ms(
+        &self,
+        session_id: &str,
+        permission: RemoteGrantPermission,
+        expires_in_ms: Option<u64>,
+    ) -> Result<RemoteCreatedGrant> {
         let url = self.endpoint(&["v2", "sessions", session_id, "grants"])?;
         let response: CreatedSessionGrantResponse = self
-            .get_json(
-                self.http
-                    .post(url)
-                    .json(&CreateSessionGrantRequest { permission }),
-            )
+            .get_json(self.http.post(url).json(&CreateSessionGrantRequest {
+                permission,
+                expires_in_ms,
+            }))
             .await
             .context("create Vanora session grant")?;
         check_protocol_version(response.protocol_version)?;
@@ -154,6 +165,7 @@ impl RemoteServerClient {
                 permission: response.permission,
                 created_at_ms: response.created_at_ms,
                 revoked_at_ms: response.revoked_at_ms,
+                expires_at_ms: response.expires_at_ms,
             },
             bearer_token: response.bearer_token,
         })
@@ -185,6 +197,38 @@ impl RemoteServerClient {
             bail!("Vanora server returned an empty session ID");
         }
         Ok(response.session_id)
+    }
+
+    /// Fork a session through an optional persisted entry. With no entry, the
+    /// server copies the active branch through its leaf.
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        entry_id: Option<&str>,
+        position: Option<RemoteForkPosition>,
+    ) -> Result<RemoteForkedSession> {
+        let url = self.endpoint(&["v2", "sessions", session_id, "fork"])?;
+        let response: ForkedSessionResponse = self
+            .get_json(
+                self.http
+                    .post(url)
+                    .json(&ForkSessionRequest { entry_id, position }),
+            )
+            .await
+            .context("fork Vanora server session")?;
+        check_protocol_version(response.protocol_version)?;
+        if response.source_session_id != session_id
+            || response.session_id.is_empty()
+            || response.session_id == session_id
+        {
+            bail!("Vanora server returned a fork with unexpected session IDs");
+        }
+        Ok(RemoteForkedSession {
+            source_session_id: response.source_session_id,
+            session_id: response.session_id,
+            selected_text: response.selected_text,
+            selected_images: response.selected_images,
+        })
     }
 
     /// Open the versioned WebSocket for one existing session.
@@ -366,11 +410,31 @@ pub struct RemoteSessionGrant {
     pub permission: RemoteGrantPermission,
     pub created_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
 }
 
 pub struct RemoteCreatedGrant {
     pub grant: RemoteSessionGrant,
     pub bearer_token: String,
+}
+
+/// Position of the copied branch relative to a selected session entry.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteForkPosition {
+    At,
+    Before,
+}
+
+/// Result of creating a branch from another persisted session.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteForkedSession {
+    pub source_session_id: String,
+    pub session_id: String,
+    pub selected_text: Option<String>,
+    #[serde(default)]
+    pub selected_images: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -398,6 +462,8 @@ struct SessionGrantListResponse {
 #[serde(rename_all = "camelCase")]
 struct CreateSessionGrantRequest {
     permission: RemoteGrantPermission,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -409,7 +475,28 @@ struct CreatedSessionGrantResponse {
     permission: RemoteGrantPermission,
     created_at_ms: u64,
     revoked_at_ms: Option<u64>,
+    expires_at_ms: Option<u64>,
     bearer_token: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkSessionRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<RemoteForkPosition>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkedSessionResponse {
+    protocol_version: u32,
+    source_session_id: String,
+    session_id: String,
+    selected_text: Option<String>,
+    #[serde(default)]
+    selected_images: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
