@@ -1509,17 +1509,27 @@ fn anthropic_messages(
                 if !anthropic_js_trim(text).is_empty() {
                     content.push(json!({"type": "text", "text": text}));
                 }
-                if content.is_empty() && !images.is_empty() {
-                    content.push(json!({"type": "text", "text": "(see attached image)"}));
-                }
-                for image in images {
+                if supports_images {
+                    if content.is_empty() && !images.is_empty() {
+                        content.push(json!({"type": "text", "text": "(see attached image)"}));
+                    }
+                    for image in images {
+                        content.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.mime_type,
+                                "data": image.data
+                            }
+                        }));
+                    }
+                } else if !images.is_empty() {
+                    // Pi's `downgradeUnsupportedImages` collapses a run of user images
+                    // into one text placeholder for models that do not accept images
+                    // (transform-messages.ts:62-88, applied at :101).
                     content.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": image.mime_type,
-                            "data": image.data
-                        }
+                        "type": "text",
+                        "text": "(image omitted: model does not support images)"
                     }));
                 }
                 if !content.is_empty() {
