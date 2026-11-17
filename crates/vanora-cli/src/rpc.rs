@@ -468,6 +468,28 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     }
 }
 
+fn write_thinking_level_changed(output: &Output, selection: ThinkingSelection) -> Result<()> {
+    let Some(level) = rpc_thinking_level(selection) else {
+        return Ok(());
+    };
+    let level = match level {
+        RpcThinkingLevel::Off => "off",
+        RpcThinkingLevel::Minimal => "minimal",
+        RpcThinkingLevel::Low => "low",
+        RpcThinkingLevel::Medium => "medium",
+        RpcThinkingLevel::High => "high",
+        RpcThinkingLevel::Xhigh => "xhigh",
+        RpcThinkingLevel::Max => "max",
+    };
+    write_record(
+        output,
+        &RpcOutputRecord::Event(json!({
+            "type": "thinking_level_changed",
+            "level": level,
+        })),
+    )
+}
+
 fn respond_new_session(
     agent: &mut AgentSession,
     output: &Output,
@@ -962,42 +984,76 @@ async fn handle_idle_command(
             write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
         }
         RpcCommand::SetThinkingLevel { id, level } => {
+            let previous = agent.thinking_selection();
             match agent.set_thinking_selection(core_thinking_selection(level)) {
                 Ok(()) => {
+                    let current = agent.thinking_selection();
+                    if previous != current {
+                        write_thinking_level_changed(output, current)?;
+                    }
                     write_response(output, RpcResponse::success(id, "set_thinking_level", None))
                 }
                 Err(error) => write_failure(output, id, "set_thinking_level", format!("{error:#}")),
             }
         }
-        RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
-            Ok(Some(level)) => write_response(
-                output,
-                RpcResponse::success(id, "cycle_thinking_level", Some(json!({ "level": level }))),
-            ),
-            Ok(None) => write_response(
-                output,
-                RpcResponse::success(id, "cycle_thinking_level", None),
-            ),
-            Err(error) => write_failure(output, id, "cycle_thinking_level", format!("{error:#}")),
-        },
+        RpcCommand::CycleThinkingLevel { id } => {
+            let previous = agent.thinking_selection();
+            match agent.cycle_thinking_level() {
+                Ok(Some(level)) => {
+                    let current = agent.thinking_selection();
+                    if previous != current {
+                        write_thinking_level_changed(output, current)?;
+                    }
+                    write_response(
+                        output,
+                        RpcResponse::success(
+                            id,
+                            "cycle_thinking_level",
+                            Some(json!({ "level": level })),
+                        ),
+                    )
+                }
+                Ok(None) => write_response(
+                    output,
+                    RpcResponse::success(id, "cycle_thinking_level", None),
+                ),
+                Err(error) => {
+                    write_failure(output, id, "cycle_thinking_level", format!("{error:#}"))
+                }
+            }
+        }
         RpcCommand::SetModel {
             id,
             provider,
             model_id,
-        } => match agent.set_model(&provider, &model_id).await {
-            Ok(model) => {
-                model_snapshot.refresh(agent).await;
-                write_response(output, RpcResponse::success(id, "set_model", Some(model)))
+        } => {
+            let previous_thinking_selection = agent.thinking_selection();
+            match agent.set_model(&provider, &model_id).await {
+                Ok(model) => {
+                    model_snapshot.refresh(agent).await;
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection {
+                        write_thinking_level_changed(output, current_thinking_selection)?;
+                    }
+                    write_response(output, RpcResponse::success(id, "set_model", Some(model)))
+                }
+                Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
             }
-            Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
-        },
-        RpcCommand::CycleModel { id } => match agent.cycle_model().await {
-            Ok(result) => {
-                model_snapshot.refresh(agent).await;
-                write_response(output, RpcResponse::success(id, "cycle_model", result))
+        }
+        RpcCommand::CycleModel { id } => {
+            let previous_thinking_selection = agent.thinking_selection();
+            match agent.cycle_model().await {
+                Ok(result) => {
+                    model_snapshot.refresh(agent).await;
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection {
+                        write_thinking_level_changed(output, current_thinking_selection)?;
+                    }
+                    write_response(output, RpcResponse::success(id, "cycle_model", result))
+                }
+                Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
             }
-            Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
-        },
+        }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
             output,
