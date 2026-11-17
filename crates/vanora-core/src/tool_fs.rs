@@ -137,13 +137,28 @@ pub trait ToolFileSystem: Send + Sync {
         input: &'a str,
     ) -> ToolFileSystemFuture<'a, ToolPath>;
 
-    /// Resolve a write destination, creating missing parent directories when
-    /// that matches the selected tool policy.
+    /// Resolve a write destination without changing the filesystem. The result
+    /// must use a stable canonical key even when parent directories are absent.
     fn resolve_for_write<'a>(
         &'a self,
         root: &'a ToolPath,
         input: &'a str,
     ) -> ToolFileSystemFuture<'a, ToolPath>;
+
+    /// Prepare a resolved destination for writing. The caller holds the
+    /// destination's per-path mutation lock for this operation. Backends that
+    /// create parent directories or need a final containment check should do
+    /// so here rather than during path resolution.
+    fn prepare_write<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = (root, path);
+            Ok(())
+        })
+    }
 
     /// Open a file as a bounded stream.
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile>;
@@ -393,15 +408,11 @@ impl ToolFileSystem for LocalToolFileSystem {
                 bail!("path escapes the working directory: {input}");
             }
 
-            fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("create parent directory {}", parent.display()))?;
-            let canonical_parent = fs::canonicalize(parent)
-                .await
-                .with_context(|| format!("resolve parent directory {}", parent.display()))?;
-            if !canonical_parent.starts_with(&root) {
-                bail!("path escapes the working directory: {input}");
-            }
+            let missing_parent = parent
+                .strip_prefix(existing_ancestor)
+                .context("resolve missing parent directory components")?;
+            let canonical_parent =
+                normalize_absolute_path(&canonical_ancestor.join(missing_parent));
             let file_name = candidate
                 .file_name()
                 .context("file path has no file name")?;
@@ -423,6 +434,117 @@ impl ToolFileSystem for LocalToolFileSystem {
                 }
                 Err(error) => Err(error).with_context(|| format!("inspect {}", target.display())),
             }
+        })
+    }
+
+    fn prepare_write<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let root = local_path(root);
+            let path = local_path(path);
+            let parent = path.parent().context("file path has no parent directory")?;
+            if !path.starts_with(&root) {
+                bail!("path escapes the working directory: {}", path.display());
+            }
+
+            let mut existing_ancestor = parent;
+            while let Err(error) = fs::symlink_metadata(existing_ancestor).await {
+                if error.kind() != ErrorKind::NotFound {
+                    return Err(error).with_context(|| {
+                        format!("inspect parent directory {}", existing_ancestor.display())
+                    });
+                }
+                existing_ancestor = existing_ancestor
+                    .parent()
+                    .context("file path has no existing parent directory")?;
+            }
+
+            let canonical_ancestor =
+                fs::canonicalize(existing_ancestor).await.with_context(|| {
+                    format!("resolve parent directory {}", existing_ancestor.display())
+                })?;
+            if canonical_ancestor.as_path() != existing_ancestor {
+                bail!("path changed while preparing write: {}", path.display());
+            }
+            if !canonical_ancestor.starts_with(&root) {
+                bail!("path escapes the working directory: {}", path.display());
+            }
+            let ancestor_metadata = fs::metadata(&canonical_ancestor)
+                .await
+                .with_context(|| format!("inspect {}", canonical_ancestor.display()))?;
+            if !ancestor_metadata.is_dir() {
+                bail!(
+                    "parent path is not a directory: {}",
+                    canonical_ancestor.display()
+                );
+            }
+
+            let missing_parent = parent
+                .strip_prefix(existing_ancestor)
+                .context("resolve missing parent directory components")?;
+            let mut current = canonical_ancestor;
+            for component in missing_parent.components() {
+                current.push(component.as_os_str());
+                match fs::symlink_metadata(&current).await {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        match fs::create_dir(&current).await {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("create parent directory {}", current.display())
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("inspect {}", current.display()));
+                    }
+                }
+
+                let canonical_component = fs::canonicalize(&current)
+                    .await
+                    .with_context(|| format!("resolve parent directory {}", current.display()))?;
+                if canonical_component != current || !canonical_component.starts_with(&root) {
+                    bail!(
+                        "path changed or escapes the working directory: {}",
+                        path.display()
+                    );
+                }
+                let metadata = fs::metadata(&canonical_component)
+                    .await
+                    .with_context(|| format!("inspect {}", canonical_component.display()))?;
+                if !metadata.is_dir() {
+                    bail!(
+                        "parent path is not a directory: {}",
+                        canonical_component.display()
+                    );
+                }
+            }
+
+            match fs::symlink_metadata(&path).await {
+                Ok(_) => {
+                    let canonical_target = fs::canonicalize(&path)
+                        .await
+                        .with_context(|| format!("resolve {}", path.display()))?;
+                    if canonical_target != path || !canonical_target.starts_with(&root) {
+                        bail!(
+                            "path changed or escapes the working directory: {}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspect {}", path.display()));
+                }
+            }
+            Ok(())
         })
     }
 

@@ -3139,7 +3139,15 @@ async fn write_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
-    write_file_with_guard(workspace, &path, content.as_bytes().to_vec(), write_guard).await?;
+    write_file_with_guard(
+        workspace,
+        &path,
+        content.as_bytes().to_vec(),
+        write_guard,
+        cancellation,
+        true,
+    )
+    .await?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
@@ -3151,15 +3159,32 @@ async fn write_file_with_guard(
     path: &crate::tool_fs::ToolPath,
     contents: Vec<u8>,
     write_guard: tokio::sync::OwnedMutexGuard<()>,
+    cancellation: &CancellationToken,
+    create_parent_directories: bool,
 ) -> Result<()> {
     let file_system = Arc::clone(&workspace.file_system);
+    let root = workspace.root.clone();
     let path = path.clone();
+    let cancellation = cancellation.clone();
     tokio::spawn(async move {
         let _write_guard = write_guard;
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        if create_parent_directories {
+            file_system.prepare_write(&root, &path).await?;
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+        }
         file_system
             .write(&path, contents)
             .await
-            .with_context(|| format!("write {}", path.as_str()))
+            .with_context(|| format!("write {}", path.as_str()))?;
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
+        }
+        Ok(())
     })
     .await
     .context("file write worker failed")??;
@@ -3299,7 +3324,15 @@ async fn edit_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
-    write_file_with_guard(workspace, &path, updated_content.into_bytes(), write_guard).await?;
+    write_file_with_guard(
+        workspace,
+        &path,
+        updated_content.into_bytes(),
+        write_guard,
+        cancellation,
+        false,
+    )
+    .await?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
