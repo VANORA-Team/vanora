@@ -2989,15 +2989,26 @@ async fn run_shell(
 ) -> Result<String> {
     let command_text = string_arg(input, "command")?;
     let working_directory = executor.working_directory(root).await?;
-    let (combined_bytes, exit_code) = executor
-        .execute_combined(ToolCommandRequest {
-            command: command_text.to_owned(),
-            working_directory,
-            timeout: BASH_TIMEOUT,
-        })
-        .await?;
-    let combined = String::from_utf8_lossy(&combined_bytes);
-    let (mut combined, truncation) = truncate_bash_tail(&combined);
+    let mut output = BashOutputAccumulator::default();
+    let mut decoder = LossyUtf8Stream::default();
+    let exit_code = {
+        let mut on_output = |bytes: &[u8]| -> Result<()> {
+            output.push(&decoder.push(bytes));
+            Ok(())
+        };
+        executor
+            .execute_combined_stream(
+                ToolCommandRequest {
+                    command: command_text.to_owned(),
+                    working_directory,
+                    timeout: BASH_TIMEOUT,
+                },
+                &mut on_output as &mut ToolCommandOutputCallback<'_>,
+            )
+            .await?
+    };
+    output.push(&decoder.finish());
+    let (mut combined, truncation) = output.finish();
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
@@ -3064,12 +3075,12 @@ where
         Some(Ok(exit_code)) => (exit_code, false),
         Some(Err(error)) => return Err(error),
     };
-    let (output, truncated) = output.finish();
+    let (output, truncation) = output.finish();
     Ok(BashExecutionResult {
         output,
         exit_code,
         cancelled,
-        truncated,
+        truncated: truncation.truncated,
         // All output chunks are delivered over the RPC stream, so Vanora does
         // not create a temporary full-output file.
         full_output_path: None,
@@ -3082,28 +3093,44 @@ struct BashOutputAccumulator {
     total_bytes: u64,
     newlines: u64,
     ends_with_newline: bool,
+    tail_starts_mid_line: bool,
+    current_line_bytes: u64,
+    last_completed_line_bytes: u64,
 }
 
 impl BashOutputAccumulator {
     fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.total_bytes = self.total_bytes.saturating_add(text.len() as u64);
         self.newlines = self
             .newlines
             .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64);
-        if !text.is_empty() {
-            self.ends_with_newline = text.ends_with('\n');
+        if let Some(last_newline) = text.rfind('\n') {
+            let previous_newline = text[..last_newline].rfind('\n');
+            let bytes_before_last_newline = previous_newline.map_or_else(
+                || self.current_line_bytes.saturating_add(last_newline as u64),
+                |previous| (last_newline - previous - 1) as u64,
+            );
+            self.last_completed_line_bytes = bytes_before_last_newline;
+            self.current_line_bytes = (text.len() - last_newline - 1) as u64;
+        } else {
+            self.current_line_bytes = self.current_line_bytes.saturating_add(text.len() as u64);
         }
+        self.ends_with_newline = text.ends_with('\n');
         self.tail.push_str(text);
         if self.tail.len() > MAX_BASH_OUTPUT_BYTES {
             let mut remove = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
             while !self.tail.is_char_boundary(remove) {
                 remove += 1;
             }
+            self.tail_starts_mid_line = !self.tail[..remove].ends_with('\n');
             self.tail.drain(..remove);
         }
     }
 
-    fn finish(self) -> (String, bool) {
+    fn finish(self) -> (String, BashTruncation) {
         let total_lines = if self.total_bytes == 0 {
             0
         } else if self.ends_with_newline {
@@ -3111,13 +3138,62 @@ impl BashOutputAccumulator {
         } else {
             self.newlines.saturating_add(1)
         };
-        let (tail, tail_truncated) = truncate_bash_tail(&self.tail);
-        (
-            tail,
-            self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
-                || total_lines > MAX_BASH_OUTPUT_LINES as u64
-                || tail_truncated.truncated,
-        )
+        let was_truncated = self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
+            || total_lines > MAX_BASH_OUTPUT_LINES as u64;
+        let mut tail = self.tail;
+        let mut last_line_partial = false;
+        if self.tail_starts_mid_line {
+            let newline_count = tail.bytes().filter(|byte| *byte == b'\n').count();
+            if newline_count == 0 || (newline_count == 1 && tail.ends_with('\n')) {
+                // The buffer contains only the suffix of an oversized final line.
+                if tail.ends_with('\n') {
+                    tail.pop();
+                }
+                last_line_partial = true;
+            } else if let Some(first_newline) = tail.find('\n') {
+                // The initial fragment is from a line whose beginning fell out
+                // of the rolling buffer. Keep only complete lines after it.
+                tail.drain(..=first_newline);
+            }
+        }
+
+        let (mut output, mut truncation) = truncate_bash_tail(&tail);
+        if was_truncated && !last_line_partial && output.ends_with('\n') {
+            output.pop();
+        }
+        let output_lines = bash_line_count(&output);
+        let output_bytes = output.len();
+        let truncated = was_truncated || truncation.truncated || last_line_partial;
+        let truncated_by_lines = if last_line_partial {
+            false
+        } else if truncation.truncated {
+            truncation.truncated_by_lines
+        } else {
+            total_lines > output_lines as u64 && output_lines >= MAX_BASH_OUTPUT_LINES
+        };
+        let last_line_bytes = if self.ends_with_newline {
+            self.last_completed_line_bytes
+        } else {
+            self.current_line_bytes
+        };
+        truncation.truncated = truncated;
+        truncation.truncated_by_lines = truncated_by_lines;
+        truncation.total_lines = total_lines.min(usize::MAX as u64) as usize;
+        truncation.output_lines = output_lines;
+        truncation.output_bytes = output_bytes;
+        truncation.last_line_partial = last_line_partial;
+        truncation.last_line_bytes = last_line_bytes.min(usize::MAX as u64) as usize;
+        (output, truncation)
+    }
+}
+
+fn bash_line_count(output: &str) -> usize {
+    if output.is_empty() {
+        0
+    } else if output.ends_with('\n') {
+        output.bytes().filter(|byte| *byte == b'\n').count()
+    } else {
+        output.bytes().filter(|byte| *byte == b'\n').count() + 1
     }
 }
 
