@@ -1,9 +1,10 @@
-//! Persistent RPC request claims and session run outcomes.
+//! Persistent RPC request claims, session run outcomes, and archives.
 //!
 //! SQLite holds request fingerprints and lifecycle metadata. The in-memory
 //! ledger handles replaying responses within the same server process.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use vanora_core::SessionId;
 use vanora_protocol::{SessionRunOutcome, SessionRunSummary};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
 pub(super) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
@@ -47,10 +48,17 @@ CREATE TABLE IF NOT EXISTS session_runs (
 );
 "#;
 
+const SESSION_ARCHIVE_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_archives (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    archived_at_ms INTEGER NOT NULL CHECK (archived_at_ms >= 0)
+);
+"#;
+
 /// One process-owned SQLite database shared by every session worker.
 ///
-/// Its exclusive lock gives one server control of these request claims and
-/// run markers for the shared session directory.
+/// Its exclusive lock gives one server control of the runtime metadata for
+/// the shared session directory.
 pub(super) struct RpcRequestStore {
     connection: Mutex<Connection>,
     _process_lock: File,
@@ -137,11 +145,12 @@ impl RpcRequestStore {
         let schema_version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match schema_version {
-            0 | 1 | SCHEMA_VERSION => {
+            0 | 1 | 2 | SCHEMA_VERSION => {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute_batch(SCHEMA_SQL)?;
                 transaction.execute_batch(SESSION_RUN_SCHEMA_SQL)?;
+                transaction.execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)?;
                 if schema_version != SCHEMA_VERSION {
                     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 }
@@ -340,6 +349,60 @@ impl RpcRequestStore {
         Ok(summary)
     }
 
+    /// Archive a session and return its original archive time on retries.
+    pub(super) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
+        let session_id = session_id.to_string();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)
+             ON CONFLICT (session_id) DO NOTHING",
+            params![session_id, now_ms()?],
+        )?;
+        let archived_at = transaction.query_row(
+            "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        transaction.commit()?;
+        Ok(archived_at)
+    }
+
+    /// Restore a session to the active catalog.
+    pub(super) fn restore_session(&self, session_id: SessionId) -> Result<()> {
+        self.connection()?.execute(
+            "DELETE FROM session_archives WHERE session_id = ?1",
+            params![session_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the archive marker for one session.
+    pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
+                params![session_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Load the archived sessions and their timestamps for catalog filtering.
+    pub(super) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
+        let connection = self.connection()?;
+        let mut statement =
+            connection.prepare("SELECT session_id, archived_at_ms FROM session_archives")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+        rows.map(|row| {
+            let (id, archived_at) = row?;
+            let session_id = id.parse().context("parse archived session ID")?;
+            Ok((session_id, archived_at))
+        })
+        .collect()
+    }
+
     fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|error| {
             anyhow::anyhow!(
@@ -416,6 +479,110 @@ mod tests {
         ));
         assert_eq!(store.recover_session_run(session_id).unwrap(), None);
         store.begin_session_run(session_id, "new-run").unwrap();
+    }
+
+    #[test]
+    fn upgrades_version_two_and_preserves_request_claims_and_run_outcomes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requests.sqlite");
+        let session_id = SessionId::new();
+        let request_id = "existing-request";
+        let fingerprint = [57; 32];
+        let run_id = "finished-run";
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA_SQL).unwrap();
+            connection.execute_batch(SESSION_RUN_SCHEMA_SQL).unwrap();
+            connection.pragma_update(None, "user_version", 2).unwrap();
+            let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
+            connection
+                .execute(
+                    "INSERT INTO rpc_requests (session_id, request_key, fingerprint, state, updated_at_ms)
+                     VALUES (?1, ?2, ?3, 'completed', ?4)",
+                    params![
+                        session_id.to_string(),
+                        request_key.as_slice(),
+                        fingerprint.as_slice(),
+                        now_ms().unwrap(),
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_runs (session_id, last_run_id, last_outcome)
+                     VALUES (?1, ?2, 'aborted')",
+                    params![session_id.to_string(), run_id],
+                )
+                .unwrap();
+        }
+
+        let store = RpcRequestStore::open(&path).unwrap();
+        let version: i64 = store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(store.archived_sessions().unwrap().is_empty());
+        store.archive_session(session_id).unwrap();
+        store.restore_session(session_id).unwrap();
+        assert!(matches!(
+            store.claim(session_id, request_id, fingerprint).unwrap(),
+            PersistentClaim::Existing {
+                fingerprint: stored,
+                state: ExistingRequestState::CompletedWithoutCachedResponse
+            } if stored == fingerprint
+        ));
+        assert_eq!(
+            store.recover_session_run(session_id).unwrap(),
+            Some(SessionRunSummary {
+                run_id: run_id.to_owned(),
+                outcome: SessionRunOutcome::Aborted,
+            })
+        );
+    }
+
+    #[test]
+    fn persists_archive_markers_and_preserves_the_first_archive_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requests.sqlite");
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let first_archived_at = 42;
+        let second_archived_at = {
+            let store = RpcRequestStore::open(&path).unwrap();
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)",
+                    params![first.to_string(), first_archived_at],
+                )
+                .unwrap();
+            assert_eq!(store.archive_session(first).unwrap(), first_archived_at);
+            assert_eq!(store.archived_at(second).unwrap(), None);
+            let archived_at = store.archive_session(second).unwrap();
+            assert!(archived_at > 0);
+            archived_at
+        };
+
+        {
+            let store = RpcRequestStore::open(&path).unwrap();
+            assert_eq!(store.archived_at(first).unwrap(), Some(first_archived_at));
+            assert_eq!(
+                store.archived_sessions().unwrap(),
+                HashMap::from([(first, first_archived_at), (second, second_archived_at)])
+            );
+            store.restore_session(first).unwrap();
+            store.restore_session(first).unwrap();
+            assert_eq!(store.archived_at(first).unwrap(), None);
+        }
+
+        let store = RpcRequestStore::open(&path).unwrap();
+        assert_eq!(
+            store.archived_sessions().unwrap(),
+            HashMap::from([(second, second_archived_at)])
+        );
     }
 
     #[test]
