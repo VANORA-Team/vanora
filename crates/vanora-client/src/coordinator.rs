@@ -6,13 +6,13 @@
 //! if the App stops draining updates, the socket reader backpressures instead
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
-//! response and fetches session state, entries, and active output at one cursor.
-//! It delivers the snapshot before replaying events after that cursor. The
-//! server persists bounded request-ID fingerprints and outcomes, while its
-//! response replay cache remains worker-memory scoped. Callers can reuse a
-//! stable `requestId` for an explicit retry, but must inspect history after an
-//! unknown outcome before issuing a new operation ID. Persisted cursors should
-//! only be reused alongside matching local session state.
+//! response and fetches a snapshot of session state, entries, active output,
+//! and the last recorded run outcome at one cursor. It delivers the snapshot
+//! before replaying later events. The server persists bounded request-ID
+//! fingerprints and outcomes. Its response replay cache lives in the worker.
+//! Callers can reuse a stable `requestId` for an explicit retry. After an unknown
+//! outcome, inspect history before issuing a new operation ID. Reuse a persisted
+//! cursor alongside the matching local session state.
 
 use std::{
     collections::HashMap,
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
     GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, RpcResponse, RpcSessionState,
-    SessionActiveRun, SessionSnapshotResponse, serialized_json_size,
+    SessionActiveRun, SessionRunSummary, SessionSnapshotResponse, serialized_json_size,
 };
 
 use crate::{
@@ -207,8 +207,8 @@ pub enum RemoteSessionUpdate {
     /// order matches the WebSocket receive order.
     Record(RpcOutputRecord),
     /// Fresh session state and activity, delivered before events that follow
-    /// its cursor. For older v4 servers the fallback view uses separate reads
-    /// and leaves `cursor` and `active_run` unset.
+    /// its cursor. The fallback for older servers reads state, messages, and
+    /// the entry tree over WebSocket.
     Snapshot(Box<RemoteSessionSnapshot>),
     SnapshotFailed {
         error: String,
@@ -279,6 +279,8 @@ pub struct RemoteSessionSnapshot {
     pub tree: GetTreeResult,
     /// Replace displayed prompt activity with this state before applying later events.
     pub active_run: Option<SessionActiveRun>,
+    /// Most recent terminal prompt run recorded at the snapshot cursor.
+    pub last_run: Option<SessionRunSummary>,
 }
 
 enum ActorCommand {
@@ -442,6 +444,7 @@ fn project_snapshot(
         messages: GetMessagesResult { messages },
         tree: GetTreeResult { tree, leaf_id },
         active_run: response.active_run,
+        last_run: response.last_run,
     })
 }
 
@@ -1068,6 +1071,7 @@ fn legacy_snapshot_response(
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
         active_run: None,
+        last_run: None,
     }))
 }
 
