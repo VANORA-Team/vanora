@@ -477,6 +477,23 @@ pub trait ProviderTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>;
 }
 
+/// One mid-conversation instruction or tool-loadout update.
+///
+/// The fields mirror pi-ai's later `SystemMessage` entries: `text` and
+/// `sections` carry instruction changes, `tools_added` and `tools_removed` carry a
+/// tool-loadout change at the same point in the conversation.
+#[derive(Clone, Debug, Default)]
+pub struct MidConvoUpdate {
+    /// Instruction text introduced at this point.
+    pub text: String,
+    /// Named prompt sections: `Some` replaces or adds, `None` removes.
+    pub sections: BTreeMap<String, Option<String>>,
+    /// Complete tool definitions that become available at this point.
+    pub tools_added: Vec<Value>,
+    /// Names of tools that stop being available at this point.
+    pub tools_removed: Vec<String>,
+}
+
 /// Shared request and stream options for native provider adapters.
 ///
 /// Field names follow pi-ai's StreamOptions intent. This options object is not
@@ -521,6 +538,9 @@ pub struct ProviderRequestOptions {
     pub transport: Option<PreferredTransport>,
     /// Provider-neutral tool selection.
     pub tool_choice: Option<ToolChoice>,
+    /// Mid-conversation instruction or tool-loadout updates, in transcript order.
+    /// Adapters that cannot express them inline fold them into the leading prompt.
+    pub mid_convo: Option<Vec<MidConvoUpdate>>,
     /// Provider-neutral reasoning effort.
     pub reasoning: Option<ThinkingLevel>,
     /// Mistral-native prompt mode. Overrides the mode inferred from `reasoning`.
@@ -627,6 +647,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("sampling_params", &self.sampling_params)
             .field("transport", &self.transport)
             .field("tool_choice", &self.tool_choice)
+            .field("mid_convo", &self.mid_convo)
             .field("reasoning", &self.reasoning)
             .field("mistral_prompt_mode", &self.mistral_prompt_mode)
             .field("mistral_reasoning_effort", &self.mistral_reasoning_effort)
@@ -754,6 +775,13 @@ impl ProviderRequestOptions {
         }
         if self.tool_choice.is_some() {
             names.push("tool_choice");
+        }
+        if self
+            .mid_convo
+            .as_ref()
+            .is_some_and(|updates| !updates.is_empty())
+        {
+            names.push("mid_convo");
         }
         if self.reasoning.is_some() {
             names.push("reasoning");

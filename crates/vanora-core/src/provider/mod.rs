@@ -69,13 +69,13 @@ pub use radius_config::{
 pub use request::{
     AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
     ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
-    GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
-    OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
-    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
-    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
-    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
-    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
-    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    GoogleThinkingOptions, MidConvoUpdate, MistralPromptMode, MistralReasoningEffort,
+    OnPayloadHook, OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook,
+    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
+    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
+    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
+    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {
@@ -715,6 +715,16 @@ impl ProviderClient {
                 effective_options.max_tokens = Some(u32::try_from(max_tokens).unwrap_or(u32::MAX));
             }
         }
+        // Adapters that cannot carry mid-conversation system messages receive the
+        // updates folded into the leading prompt, so no instruction is dropped.
+        let folded_system;
+        let system = match effective_options.mid_convo.take() {
+            Some(updates) if !updates.is_empty() => {
+                folded_system = fold_mid_convo(system, &updates);
+                folded_system.as_str()
+            }
+            _ => system,
+        };
         let options = &effective_options;
         let supported_options: &[&str] = match &self.adapter {
             ProviderAdapter::OpenAiResponses(_) => &[
@@ -1267,6 +1277,39 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
         | ChatApi::GoogleVertex
         | ChatApi::BedrockConverseStream => None,
     }
+}
+
+/// Render one mid-conversation update the way pi-ai frames later system messages
+/// (`renderSystemMessageUpdate` in `utils/text.ts`).
+fn render_mid_convo_update(update: &request::MidConvoUpdate) -> String {
+    let mut parts = Vec::new();
+    if !update.text.is_empty() {
+        parts.push(update.text.clone());
+    }
+    for (name, value) in &update.sections {
+        parts.push(match value {
+            None => format!("Removed system prompt section \"{name}\"."),
+            Some(value) => format!("Updated system prompt section \"{name}\":\n\n{value}"),
+        });
+    }
+    parts.join("\n\n")
+}
+
+/// Fold mid-conversation updates into the leading prompt for APIs that cannot
+/// express them inline, matching pi-ai's `collapseSystemMessages`.
+fn fold_mid_convo(system: &str, updates: &[request::MidConvoUpdate]) -> String {
+    let mut folded = system.to_owned();
+    for update in updates {
+        let text = render_mid_convo_update(update);
+        if text.is_empty() {
+            continue;
+        }
+        if !folded.is_empty() {
+            folded.push_str("\n\n");
+        }
+        folded.push_str(&text);
+    }
+    folded
 }
 
 /// Materialize Cloudflare account/gateway placeholders from the resolved provider env.
