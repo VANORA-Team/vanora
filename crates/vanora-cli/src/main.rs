@@ -578,10 +578,10 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         .await?;
         let (selected_provider, selected_model) =
             vanora_core::select_configured_chat_model(&candidates).with_context(|| {
-                if requested_provider.is_some() {
+                if let Some(requested_provider) = &requested_provider {
                     format!(
                         "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                        requested_provider.expect("checked above").id()
+                        requested_provider.id()
                     )
                 } else {
                     "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()

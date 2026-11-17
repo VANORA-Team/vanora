@@ -468,28 +468,6 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     }
 }
 
-fn write_thinking_level_changed(output: &Output, selection: ThinkingSelection) -> Result<()> {
-    let Some(level) = rpc_thinking_level(selection) else {
-        return Ok(());
-    };
-    let level = match level {
-        RpcThinkingLevel::Off => "off",
-        RpcThinkingLevel::Minimal => "minimal",
-        RpcThinkingLevel::Low => "low",
-        RpcThinkingLevel::Medium => "medium",
-        RpcThinkingLevel::High => "high",
-        RpcThinkingLevel::Xhigh => "xhigh",
-        RpcThinkingLevel::Max => "max",
-    };
-    write_record(
-        output,
-        &RpcOutputRecord::Event(json!({
-            "type": "thinking_level_changed",
-            "level": level,
-        })),
-    )
-}
-
 fn respond_new_session(
     agent: &mut AgentSession,
     output: &Output,
@@ -541,20 +519,20 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     custom_instructions,
                 } = command
                 {
-                    if run_compact(
+                    if run_compact(CliRunCompactParams {
                         agent,
-                        &queue,
+                        queue: &queue,
                         id,
                         custom_instructions,
-                        &output,
-                        &model_snapshot,
-                        session_reader.as_ref(),
-                        &session_name,
-                        &bash_control,
-                        bash_executor.clone(),
-                        input_sender.clone(),
-                        &mut input_receiver,
-                    )
+                        output: &output,
+                        model_snapshot: &model_snapshot,
+                        session_reader: session_reader.as_ref(),
+                        session_name: &session_name,
+                        bash_control: &bash_control,
+                        bash_executor: bash_executor.clone(),
+                        input_sender: input_sender.clone(),
+                        input: &mut input_receiver,
+                    })
                     .await?
                     {
                         break;
@@ -600,24 +578,24 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         Arc::clone(&output),
                         Arc::clone(&pending),
                     );
-                    let prompt_result = run_prompt(
+                    let prompt_result = run_prompt(CliRunPromptParams {
                         agent,
-                        queue.clone(),
-                        &queue_updates,
-                        message,
+                        queue: queue.clone(),
+                        queue_updates: &queue_updates,
+                        prompt: message,
                         images,
                         id,
-                        Arc::clone(&output),
-                        Arc::clone(&pending),
-                        session_reader.clone(),
-                        retry_control.clone(),
-                        session_name.clone(),
-                        bash_control.clone(),
-                        bash_executor.clone(),
-                        input_sender.clone(),
-                        &mut input_receiver,
-                        &model_snapshot,
-                    )
+                        output: Arc::clone(&output),
+                        pending: Arc::clone(&pending),
+                        session_reader: session_reader.clone(),
+                        retry_control: retry_control.clone(),
+                        session_name: session_name.clone(),
+                        bash_control: bash_control.clone(),
+                        bash_executor: bash_executor.clone(),
+                        input_sender: input_sender.clone(),
+                        input: &mut input_receiver,
+                        model_snapshot: &model_snapshot,
+                    })
                     .await;
                     close_pending_interactions(&pending, &output)?;
                     agent.clear_interaction_client();
@@ -753,20 +731,36 @@ fn flush_rpc_bash_results(agent: &mut AgentSession, output: &Output) -> Result<(
     Ok(())
 }
 
-async fn run_compact(
-    agent: &mut AgentSession,
-    queue: &AgentQueueHandle,
+struct CliRunCompactParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: &'a AgentQueueHandle,
     id: Option<String>,
     custom_instructions: Option<String>,
-    output: &Output,
-    model_snapshot: &RpcModelSnapshot,
-    session_reader: Option<&SessionReadHandle>,
-    session_name: &SessionNameHandle,
-    bash_control: &BashControlHandle,
+    output: &'a Output,
+    model_snapshot: &'a RpcModelSnapshot,
+    session_reader: Option<&'a SessionReadHandle>,
+    session_name: &'a SessionNameHandle,
+    bash_control: &'a BashControlHandle,
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
-    input: &mut mpsc::UnboundedReceiver<InputRecord>,
-) -> Result<bool> {
+    input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+}
+
+async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
+    let CliRunCompactParams {
+        agent,
+        queue,
+        id,
+        custom_instructions,
+        output,
+        model_snapshot,
+        session_reader,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        input,
+    } = params;
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
     let mut abort_ids = Vec::new();
@@ -984,76 +978,42 @@ async fn handle_idle_command(
             write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
         }
         RpcCommand::SetThinkingLevel { id, level } => {
-            let previous = agent.thinking_selection();
             match agent.set_thinking_selection(core_thinking_selection(level)) {
                 Ok(()) => {
-                    let current = agent.thinking_selection();
-                    if previous != current {
-                        write_thinking_level_changed(output, current)?;
-                    }
                     write_response(output, RpcResponse::success(id, "set_thinking_level", None))
                 }
                 Err(error) => write_failure(output, id, "set_thinking_level", format!("{error:#}")),
             }
         }
-        RpcCommand::CycleThinkingLevel { id } => {
-            let previous = agent.thinking_selection();
-            match agent.cycle_thinking_level() {
-                Ok(Some(level)) => {
-                    let current = agent.thinking_selection();
-                    if previous != current {
-                        write_thinking_level_changed(output, current)?;
-                    }
-                    write_response(
-                        output,
-                        RpcResponse::success(
-                            id,
-                            "cycle_thinking_level",
-                            Some(json!({ "level": level })),
-                        ),
-                    )
-                }
-                Ok(None) => write_response(
-                    output,
-                    RpcResponse::success(id, "cycle_thinking_level", None),
-                ),
-                Err(error) => {
-                    write_failure(output, id, "cycle_thinking_level", format!("{error:#}"))
-                }
-            }
-        }
+        RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
+            Ok(Some(level)) => write_response(
+                output,
+                RpcResponse::success(id, "cycle_thinking_level", Some(json!({ "level": level }))),
+            ),
+            Ok(None) => write_response(
+                output,
+                RpcResponse::success(id, "cycle_thinking_level", None),
+            ),
+            Err(error) => write_failure(output, id, "cycle_thinking_level", format!("{error:#}")),
+        },
         RpcCommand::SetModel {
             id,
             provider,
             model_id,
-        } => {
-            let previous_thinking_selection = agent.thinking_selection();
-            match agent.set_model(&provider, &model_id).await {
-                Ok(model) => {
-                    model_snapshot.refresh(agent).await;
-                    let current_thinking_selection = agent.thinking_selection();
-                    if previous_thinking_selection != current_thinking_selection {
-                        write_thinking_level_changed(output, current_thinking_selection)?;
-                    }
-                    write_response(output, RpcResponse::success(id, "set_model", Some(model)))
-                }
-                Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
+        } => match agent.set_model(&provider, &model_id).await {
+            Ok(model) => {
+                model_snapshot.refresh(agent).await;
+                write_response(output, RpcResponse::success(id, "set_model", Some(model)))
             }
-        }
-        RpcCommand::CycleModel { id } => {
-            let previous_thinking_selection = agent.thinking_selection();
-            match agent.cycle_model().await {
-                Ok(result) => {
-                    model_snapshot.refresh(agent).await;
-                    let current_thinking_selection = agent.thinking_selection();
-                    if previous_thinking_selection != current_thinking_selection {
-                        write_thinking_level_changed(output, current_thinking_selection)?;
-                    }
-                    write_response(output, RpcResponse::success(id, "cycle_model", result))
-                }
-                Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
+            Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
+        },
+        RpcCommand::CycleModel { id } => match agent.cycle_model().await {
+            Ok(result) => {
+                model_snapshot.refresh(agent).await;
+                write_response(output, RpcResponse::success(id, "cycle_model", result))
             }
-        }
+            Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
+        },
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
             output,
@@ -1164,10 +1124,10 @@ async fn handle_idle_command(
     }
 }
 
-async fn run_prompt(
-    agent: &mut AgentSession,
+struct CliRunPromptParams<'a> {
+    agent: &'a mut AgentSession,
     queue: AgentQueueHandle,
-    queue_updates: &QueueUpdateEmitter,
+    queue_updates: &'a QueueUpdateEmitter,
     prompt: String,
     images: Vec<RawImageContent>,
     id: Option<String>,
@@ -1179,9 +1139,29 @@ async fn run_prompt(
     bash_control: BashControlHandle,
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
-    input: &mut mpsc::UnboundedReceiver<InputRecord>,
-    model_snapshot: &RpcModelSnapshot,
-) -> Result<(bool, Option<PendingNewSession>)> {
+    input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<PendingNewSession>)> {
+    let CliRunPromptParams {
+        agent,
+        queue,
+        queue_updates,
+        prompt,
+        images,
+        id,
+        output,
+        pending,
+        session_reader,
+        retry_control,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        input,
+        model_snapshot,
+    } = params;
     let (result, accepted, eof, new_session) = {
         let mut accepted = false;
         let mut eof = false;
@@ -1225,21 +1205,21 @@ async fn run_prompt(
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                                 let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
-                                handle_running_command(
+                                handle_running_command(CliHandleRunningCommandParams {
                                     command,
-                                    &queue,
+                                    queue: &queue,
                                     queue_updates,
-                                    &output,
-                                    &pending,
-                                    session_reader.as_ref(),
-                                    &retry_control,
-                                    &session_name,
-                                    &bash_control,
-                                    &bash_executor,
-                                    &input_sender,
-                                    &mut new_session,
+                                    output: &output,
+                                    pending: &pending,
+                                    session_reader: session_reader.as_ref(),
+                                    retry_control: &retry_control,
+                                    session_name: &session_name,
+                                    bash_control: &bash_control,
+                                    bash_executor: &bash_executor,
+                                    input_sender: &input_sender,
+                                    pending_new_session: &mut new_session,
                                     model_snapshot,
-                                ).await?;
+                                }).await?;
                                 if is_new_session {
                                     queue.abort();
                                     close_pending_interactions(&pending, &output)?;
@@ -1286,21 +1266,38 @@ async fn run_prompt(
     Ok((eof, new_session))
 }
 
-async fn handle_running_command(
+struct CliHandleRunningCommandParams<'a> {
     command: RpcCommand,
-    queue: &AgentQueueHandle,
-    queue_updates: &QueueUpdateEmitter,
-    output: &Output,
-    pending: &PendingInteractions,
-    session_reader: Option<&SessionReadHandle>,
-    retry_control: &RetryControlHandle,
-    session_name: &SessionNameHandle,
-    bash_control: &BashControlHandle,
-    bash_executor: &RpcBashExecutionHandle,
-    input_sender: &mpsc::UnboundedSender<InputRecord>,
-    pending_new_session: &mut Option<PendingNewSession>,
-    model_snapshot: &RpcModelSnapshot,
-) -> Result<()> {
+    queue: &'a AgentQueueHandle,
+    queue_updates: &'a QueueUpdateEmitter,
+    output: &'a Output,
+    pending: &'a PendingInteractions,
+    session_reader: Option<&'a SessionReadHandle>,
+    retry_control: &'a RetryControlHandle,
+    session_name: &'a SessionNameHandle,
+    bash_control: &'a BashControlHandle,
+    bash_executor: &'a RpcBashExecutionHandle,
+    input_sender: &'a mpsc::UnboundedSender<InputRecord>,
+    pending_new_session: &'a mut Option<PendingNewSession>,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Result<()> {
+    let CliHandleRunningCommandParams {
+        command,
+        queue,
+        queue_updates,
+        output,
+        pending,
+        session_reader,
+        retry_control,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        pending_new_session,
+        model_snapshot,
+    } = params;
     match command {
         RpcCommand::Prompt {
             id,
