@@ -1422,6 +1422,75 @@ fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
+    if prompt.trim() != "/hotkeys" {
+        return false;
+    }
+    app.finish_assistant_markdown();
+    app.transcript.push('\n');
+    app.transcript.begin_markdown();
+    app.transcript.push_str("### Keyboard shortcuts\n");
+    app.transcript
+        .push_str("- `Enter` send · `Shift+Enter` newline\n");
+    app.transcript
+        .push_str("- `Ctrl+C` clear · `Ctrl+C` twice exit · `Ctrl+D` exit\n");
+    app.transcript
+        .push_str("- `Esc` interrupt · `Shift+Tab` thinking · `Ctrl+P` model\n");
+    app.transcript
+        .push_str("- `Ctrl+N` new tab · `Ctrl+Tab` switch · `Ctrl+Shift+W` close\n");
+    app.transcript
+        .push_str("- `Ctrl+T` tool details · `F4` browse tools · `Ctrl+O` goal/TODO\n");
+    app.transcript
+        .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
+    app.transcript
+        .push_str("- `/model` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n");
+    app.transcript.push_str(
+        "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
+    );
+    app.transcript.end_markdown();
+    app.transcript.push('\n');
+    app.status = "Keyboard shortcuts".to_owned();
+    app.follow_output();
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_export_command(
+    app: &mut App,
+    session_reader: Option<&SessionReadHandle>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/export") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let output_path = argument.trim();
+    let Some(reader) = session_reader else {
+        app.status = "Session export is unavailable for this tab".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    match reader.export_html((!output_path.is_empty()).then_some(output_path)) {
+        Ok(path) => {
+            app.status = format!("Exported session to {}", path.display());
+            app.transcript
+                .push_str(&format!("\n[session exported: {}]\n", path.display()));
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not export session: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+    app.follow_output();
+    clear_submitted_command(app, prompt);
+    true
+}
+
 fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
     let Some(parsed) = parse_tui_theme_command(prompt) else {
         return false;
@@ -6404,7 +6473,7 @@ async fn main() -> Result<()> {
         }
 
         let (width, height) = terminal::size().context("read terminal size")?;
-        let tool_detail_rows = draw(
+        let (tool_detail_rows, tab_hits) = draw(
             &tabs[active_tab].app,
             &tabs,
             active_tab,
@@ -6418,9 +6487,7 @@ async fn main() -> Result<()> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    let input_width = usize::from(width.max(1))
-                        .saturating_sub(display_width("> "))
-                        .max(1);
+                    let input_width = usize::from(width.max(1));
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                     let autocomplete_action =
@@ -6475,6 +6542,12 @@ async fn main() -> Result<()> {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_export_command(
+                                    &mut tabs[active_tab].app,
+                                    session_reader.as_ref(),
+                                    &prompt,
+                                )
                                 || handle_tui_session_info_command(
                                     &mut tabs[active_tab].app,
                                     tab_id,
@@ -6848,7 +6921,13 @@ async fn main() -> Result<()> {
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some((detail_id, _)) =
+                        if mouse.row == 1
+                            && let Some((index, _, _)) = tab_hits.iter().find(|(_, start, end)| {
+                                mouse.column >= *start && mouse.column <= *end
+                            })
+                        {
+                            active_tab = *index;
+                        } else if let Some((detail_id, _)) =
                             tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
                         {
                             tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
@@ -7162,9 +7241,13 @@ fn tab_title(prompt: &str, id: usize) -> String {
     }
 }
 
-fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
+fn render_tab_strip(
+    tabs: &[Tab],
+    active_tab: usize,
+    width: usize,
+) -> (String, Vec<(usize, u16, u16)>) {
     if tabs.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let width = width.max(1);
     let selected = active_tab.min(tabs.len() - 1);
@@ -7228,8 +7311,25 @@ fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
         }
     }
     let rendered = compose_tab_window(&labels, first, last);
+    let mut hits = Vec::new();
+    let mut column: usize = if first > 0 { 1 } else { 0 };
+    for (offset, index) in (first..=last).enumerate() {
+        if offset > 0 {
+            column = column.saturating_add(1);
+        }
+        let label_width = display_width(&labels[index]);
+        hits.push((
+            index,
+            column.min(usize::from(u16::MAX)) as u16,
+            column
+                .saturating_add(label_width)
+                .saturating_sub(1)
+                .min(usize::from(u16::MAX)) as u16,
+        ));
+        column = column.saturating_add(label_width);
+    }
     let selected_label = &labels[selected];
-    if let Some(start) = rendered.find(selected_label) {
+    let rendered = if let Some(start) = rendered.find(selected_label) {
         let end = start.saturating_add(selected_label.len());
         format!(
             "{}{}{}",
@@ -7239,7 +7339,8 @@ fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
         )
     } else {
         rendered
-    }
+    };
+    (rendered, hits)
 }
 
 fn compose_tab_window(labels: &[String], first: usize, last: usize) -> String {
@@ -11092,12 +11193,19 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
             false,
         ),
         (
+            "export",
+            "Export the session as standalone HTML",
+            "[path]",
+            false,
+        ),
+        (
             "follow-up",
             "Queue a follow-up message while the agent is running",
             "<message>",
             true,
         ),
         ("followup", "Alias for /follow-up", "<message>", true),
+        ("hotkeys", "Show keyboard shortcuts", "", false),
         (
             "image",
             "Attach an image or clear pending attachments",
@@ -11111,6 +11219,8 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
             false,
         ),
         ("name", "Show or change the session name", "[name]", false),
+        ("new", "Start a new session tab", "", false),
+        ("quit", "Quit Vanora", "", false),
         ("session", "Show session details and usage", "", false),
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
@@ -11882,7 +11992,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     Action::None
                 } else {
                     let prompt = app.expanded_prompt().trim().to_owned();
-                    if app.state == RunState::Running {
+                    if prompt == "/quit" {
+                        Action::Quit
+                    } else if prompt == "/new" {
+                        Action::NewTab
+                    } else if app.state == RunState::Running {
                         Action::Submit(prompt)
                     } else if prompt.is_empty() && app.pending_images.is_empty() {
                         app.status = "Enter a prompt before sending".to_owned();
@@ -12684,10 +12798,10 @@ fn draw(
     width: u16,
     height: u16,
     terminal_io: &TerminalIo,
-) -> Result<Vec<(u64, u16)>> {
+) -> Result<(Vec<(u64, u16)>, Vec<(usize, u16, u16)>)> {
     let terminal_state = terminal_io.lock();
     if terminal_state.restored {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut stdout = io::stdout();
     let safe_width = usize::from(width.max(1));
@@ -12769,7 +12883,7 @@ fn draw(
         MoveTo(0, 0),
         Print(clip_width(&header, safe_width))
     )?;
-    let tab_strip = render_tab_strip(tabs, active_tab, safe_width);
+    let (tab_strip, tab_hits) = render_tab_strip(tabs, active_tab, safe_width);
     queue!(
         stdout,
         MoveTo(0, 1),
@@ -13429,7 +13543,7 @@ fn draw(
         }
     }
     stdout.flush().context("draw TUI")?;
-    Ok(tool_detail_rows)
+    Ok((tool_detail_rows, tab_hits))
 }
 
 #[derive(Clone, Copy)]
