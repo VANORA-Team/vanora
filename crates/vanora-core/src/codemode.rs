@@ -326,6 +326,7 @@ pub(crate) async fn execute(
         .map(|tool| tool.name.to_owned())
         .collect::<HashSet<_>>();
 
+    let started_at = StdInstant::now();
     let runtime_slots = RUNTIME_SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_ACTIVE_RUNTIMES)));
     let stop_at = tokio::time::Instant::now() + parsed.timeout;
     let permit = tokio::select! {
@@ -343,7 +344,7 @@ pub(crate) async fn execute(
     let pending_calls = Arc::new(AtomicUsize::new(0));
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let deadline = stop_at;
-    let runtime_deadline = StdInstant::now() + parsed.timeout;
+    let runtime_deadline = started_at + parsed.timeout;
     let runtime_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
     let runtime_stopped_for_worker = Arc::clone(&runtime_stopped);
@@ -597,52 +598,56 @@ pub(crate) async fn execute(
             *codemode_store = updated_store;
         }
     }
-    let mut output = String::new();
-    output.push_str(if succeeded {
-        "Script completed\n"
-    } else {
-        "Script failed\n"
-    });
+    let elapsed_seconds = started_at.elapsed().as_secs_f64();
+    let mut output = format!(
+        "{}\nWall time {:.1} seconds\nOutput:\n",
+        if succeeded {
+            "Script completed"
+        } else {
+            "Script failed"
+        },
+        elapsed_seconds,
+    );
 
-    let items = response.get("output").and_then(Value::as_array);
+    let mut text_items = response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     let console_output = response
         .get("consoleOutput")
         .and_then(Value::as_array)
-        .filter(|items| !items.is_empty());
-    let has_return_value = response.get("value").is_some();
-    if items.is_some_and(|items| !items.is_empty()) || has_return_value || console_output.is_some()
-    {
-        output.push_str("Output:\n");
-    }
-    if let Some(items) = items {
-        for item in items {
-            if let Some(text) = item.as_str() {
-                output.push_str(text);
-                output.push('\n');
-            }
-        }
-    }
-    if has_return_value {
-        let value = &response["value"];
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if let Some(value) = response.get("value") {
         let rendered = match value {
             Value::String(text) => text.clone(),
             other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
         };
-        output.push_str("Return value:\n");
-        output.push_str(&rendered);
-        output.push('\n');
-        if let Err(error) = output_events.push(&format!("Return value:\n{rendered}\n"), emit_event)
-        {
+        text_items.push(rendered.clone());
+        if let Err(error) = output_events.push(&format!("{rendered}\n"), emit_event) {
             return error_result(format!("could not emit CodeMode output: {error:#}"));
         }
     }
-    if let Some(lines) = console_output {
+
+    let text_item_count = text_items.len();
+    for (index, text) in text_items.into_iter().enumerate() {
+        if text_item_count > 1 {
+            output.push_str(&format!("==> text {}/{text_item_count} <==\n", index + 1));
+        }
+        output.push_str(&text);
+        output.push('\n');
+    }
+    if !console_output.is_empty() {
         output.push_str("<console_output>\n");
-        for line in lines {
-            if let Some(line) = line.as_str() {
-                output.push_str(line);
-                output.push('\n');
-            }
+        for line in console_output {
+            output.push_str(line);
+            output.push('\n');
         }
         output.push_str("</console_output>\n");
     }
