@@ -322,6 +322,33 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
             let snapshot = session.snapshot().await.expect("snapshot after clear queue");
             assert_eq!(snapshot.state.is_busy, Some(false));
             assert_eq!(snapshot.state.pending_message_count, Some(0));
+
+            // A JPEG signature is enough to pass format sniffing. Decoding
+            // this incomplete image fails after the run reserves the queue.
+            let invalid = RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("invalid-image".to_owned()),
+                message: "This prompt has an incomplete image.".to_owned(),
+                images: vec![json!({
+                    "type": "image", "mimeType": "image/jpeg", "data": "/9j/4A=="
+                })],
+                streaming_behavior: None,
+            });
+            let Some(RpcOutputRecord::Response(invalid)) = timeout(WAIT, session.request(invalid))
+                .await
+                .expect("failed preflight settles")
+                .expect("failed prompt response")
+            else {
+                panic!("expected a failed command response");
+            };
+            assert!(!invalid.success);
+            assert_eq!(invalid.id.as_deref(), Some("invalid-image"));
+            let failed = session.snapshot().await.expect("snapshot after failed preflight");
+            assert_eq!(failed.state.is_busy, Some(false));
+            assert!(failed.active_run.is_none());
+            assert_eq!(failed.entries, snapshot.entries);
+            let run = failed.last_run.expect("failed preflight outcome");
+            assert_eq!(run.outcome, SessionRunOutcome::Failed);
+            assert_eq!(invalid.data.expect("failed preflight run ID")["runId"], run.run_id);
             assert_eq!(replies.lock().expect("model replies").len(), 1);
 
             sessions.shutdown_workers().await.expect("stop session worker");
