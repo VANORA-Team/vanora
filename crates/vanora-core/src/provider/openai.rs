@@ -153,20 +153,20 @@ impl OpenAiProvider {
             &replay_messages,
             &grammar_tool_input_properties,
         );
+        let instruction_role = if self.supports_reasoning
+            && self
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.get("supportsDeveloperRole"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            "developer"
+        } else {
+            "system"
+        };
         let mut input = Vec::with_capacity(replay_messages.len() + 1);
         if !system.is_empty() {
-            let instruction_role = if self.supports_reasoning
-                && self
-                    .compat
-                    .as_ref()
-                    .and_then(|compat| compat.get("supportsDeveloperRole"))
-                    .and_then(Value::as_bool)
-                    != Some(false)
-            {
-                "developer"
-            } else {
-                "system"
-            };
             input.push(json!({"role": instruction_role, "content": system}));
         }
         let mut message_index = 0;
@@ -308,6 +308,81 @@ impl OpenAiProvider {
                 Ok(definition)
             })
             .collect::<Result<Vec<_>>>()?;
+        // Later system messages reach the API at their transcript position, and tool
+        // additions ride `additional_tools` or a tool-search pair depending on model
+        // support (openai-responses-shared.ts:167-174, 236-296).
+        if let Some(updates) = options.mid_convo.as_ref() {
+            let tool_support = responses_tool_support(self.compat.as_ref());
+            let mut declared_additional_tools = false;
+            let mut unavailable: Vec<String> = Vec::new();
+            for update in updates {
+                let added_names = update
+                    .tools_added
+                    .iter()
+                    .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>();
+                for name in &added_names {
+                    unavailable.retain(|existing| existing != name);
+                }
+                if !update.tools_added.is_empty() {
+                    match tool_support {
+                        ResponsesToolSupport::Changes => {
+                            if declared_additional_tools {
+                                input.push(json!({
+                                    "role": instruction_role,
+                                    "content": render_incremental_tools_notice(&unavailable)
+                                }));
+                            }
+                            declared_additional_tools = true;
+                            input.push(json!({
+                                "type": "additional_tools",
+                                "role": "developer",
+                                "tools": update.tools_added
+                            }));
+                        }
+                        ResponsesToolSupport::Additions => {
+                            let query = added_names.join(" ");
+                            let call_id = format!(
+                                "pi_tool_load_{}",
+                                responses_short_hash(&format!("{}:{query}", self.model))
+                            );
+                            input.push(json!({
+                                "type": "tool_search_call",
+                                "call_id": call_id,
+                                "execution": "client",
+                                "status": "completed",
+                                "arguments": {"query": query, "limit": added_names.len()}
+                            }));
+                            input.push(json!({
+                                "type": "tool_search_output",
+                                "call_id": call_id,
+                                "execution": "client",
+                                "status": "completed",
+                                "tools": update.tools_added
+                            }));
+                        }
+                        ResponsesToolSupport::None => {}
+                    }
+                }
+                let mut text = super::render_mid_convo_update(update);
+                let removed = update
+                    .tools_removed
+                    .iter()
+                    .filter(|name| !added_names.iter().any(|added| added == &name.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !removed.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&render_tool_removal_notice(&removed));
+                    unavailable.extend(removed);
+                }
+                if !text.is_empty() {
+                    input.push(json!({"role": instruction_role, "content": text}));
+                }
+            }
+        }
         let mut request_body = json!({
             "model": self.model,
             "input": input,
@@ -2102,6 +2177,50 @@ fn split_response_replay_tool_call_id<'a>(
     } else {
         split_responses_tool_call_id(provider, id)
     }
+}
+
+/// How the target model accepts mid-conversation tool additions,
+/// mirroring `getResponsesToolSupport` (openai-responses-shared.ts:167-174).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsesToolSupport {
+    None,
+    Additions,
+    Changes,
+}
+
+fn responses_tool_support(compat: Option<&Value>) -> ResponsesToolSupport {
+    let flag = |name: &str| {
+        compat
+            .and_then(|compat| compat.get(name))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    if flag("supportsMidConvoSystemMessages") && flag("supportsAdditionalTools") {
+        return ResponsesToolSupport::Changes;
+    }
+    if flag("supportsToolSearch") {
+        return ResponsesToolSupport::Additions;
+    }
+    ResponsesToolSupport::None
+}
+
+/// Guidance that precedes every `additional_tools` item after the first.
+fn render_incremental_tools_notice(unavailable: &[String]) -> String {
+    const NOTICE: &str = "This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable. A tool declared again here is available again, and its latest definition replaces the earlier one.";
+    if unavailable.is_empty() {
+        NOTICE.to_owned()
+    } else {
+        format!("{NOTICE}\nStill unavailable: {}.", unavailable.join(", "))
+    }
+}
+
+fn render_tool_removal_notice(names: &[String]) -> String {
+    let mut notice = String::from("The following tools are no longer available. Do not call them:");
+    for name in names {
+        notice.push_str("\n- ");
+        notice.push_str(name);
+    }
+    notice
 }
 
 fn responses_short_hash(input: &str) -> String {

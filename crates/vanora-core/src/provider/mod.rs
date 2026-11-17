@@ -731,7 +731,7 @@ impl ProviderClient {
         // what pi-ai's collapseSystemMessages does for the rest.
         let keeps_mid_convo = matches!(
             self.api,
-            ChatApi::OpenAiCompletions | ChatApi::AnthropicMessages
+            ChatApi::OpenAiCompletions | ChatApi::AnthropicMessages | ChatApi::OpenAiResponses
         ) && crate::model_catalog::find_model(&self.provider_id, &self.model)
             .and_then(|record| record.compat)
             .and_then(|compat| {
@@ -772,6 +772,7 @@ impl ProviderClient {
                 "max_tokens",
                 "sampling_params",
                 "tool_choice",
+                "mid_convo",
                 "reasoning",
                 "service_tier",
                 "reasoning_summary",
