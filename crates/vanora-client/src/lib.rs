@@ -24,7 +24,7 @@ use tokio_tungstenite::{
 use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionListItem, SessionSnapshotResponse, serialized_json_size,
+    SessionArchiveResponse, SessionListItem, SessionSnapshotResponse, serialized_json_size,
 };
 
 mod coordinator;
@@ -99,11 +99,12 @@ impl fmt::Display for RemoteServerHttpError {
 
 impl Error for RemoteServerHttpError {}
 
-/// Recognized error codes returned by the Vanora session WebSocket endpoint.
+/// Recognized HTTP error codes returned by Vanora's session APIs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RemoteServerHttpErrorCode {
     SessionNotFound,
+    SessionArchived,
     SessionRestoreFailed,
 }
 
@@ -111,6 +112,7 @@ impl RemoteServerHttpErrorCode {
     fn from_wire(status: StatusCode, code: &str) -> Option<Self> {
         match (status, code) {
             (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
+            (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
                 Some(Self::SessionRestoreFailed)
             }
@@ -122,6 +124,7 @@ impl RemoteServerHttpErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionNotFound => "session_not_found",
+            Self::SessionArchived => "session_archived",
             Self::SessionRestoreFailed => "session_restore_failed",
         }
     }
@@ -298,9 +301,9 @@ impl RemoteServerClient {
         Ok(response.models)
     }
 
-    /// List session IDs available to this authenticated principal.
+    /// List active session IDs available to this authenticated principal.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
-        let response = self.session_list_response().await?;
+        let response = self.session_list_response(false).await?;
         if response
             .sessions
             .iter()
@@ -311,22 +314,24 @@ impl RemoteServerClient {
         Ok(response.sessions)
     }
 
-    /// List session IDs alongside display names, creation times, and branch
-    /// metadata for an authenticated principal.
+    /// List active session IDs with their names, creation times, and branch metadata.
     pub async fn list_session_summaries(&self) -> Result<Vec<SessionListItem>> {
-        let response = self.session_list_response().await?;
-        let summaries = response
-            .session_summaries
-            .context("Vanora server does not provide session summaries")?;
-        if summaries.len() != response.sessions.len()
-            || summaries
-                .iter()
-                .zip(&response.sessions)
-                .any(|(summary, session_id)| summary.session_id != *session_id)
-        {
-            bail!("Vanora server returned inconsistent session summaries");
-        }
-        Ok(summaries)
+        self.session_summaries(false).await
+    }
+
+    /// List archived session metadata using the server's owner bearer token.
+    pub async fn list_archived_sessions(&self) -> Result<Vec<SessionListItem>> {
+        self.session_summaries(true).await
+    }
+
+    /// Archive a session using the server's owner bearer token.
+    pub async fn archive_session(&self, session_id: &str) -> Result<SessionArchiveResponse> {
+        self.set_session_archived(session_id, true).await
+    }
+
+    /// Restore an archived session using the server's owner bearer token.
+    pub async fn restore_session(&self, session_id: &str) -> Result<SessionArchiveResponse> {
+        self.set_session_archived(session_id, false).await
     }
 
     /// Return whether this bearer token is the server owner or a session grant.
@@ -600,8 +605,52 @@ impl RemoteServerClient {
             .context("decode Vanora server response")
     }
 
-    async fn session_list_response(&self) -> Result<SessionListResponse> {
-        let url = self.endpoint(&["v2", "sessions"])?;
+    async fn set_session_archived(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<SessionArchiveResponse> {
+        if session_id.is_empty() {
+            bail!("Vanora session ID must not be empty");
+        }
+        let url = self.endpoint(&["v2", "sessions", session_id, "archive"])?;
+        let (request, context) = if archived {
+            (self.http.put(url), "archive Vanora server session")
+        } else {
+            (self.http.delete(url), "restore Vanora server session")
+        };
+        let response: SessionArchiveResponse = self.get_json(request).await.context(context)?;
+        check_protocol_version(response.protocol_version)?;
+        if response.session_id != session_id || response.archived_at_ms.is_some() != archived {
+            bail!("Vanora server returned an unexpected session archive state");
+        }
+        Ok(response)
+    }
+
+    async fn session_summaries(&self, archived: bool) -> Result<Vec<SessionListItem>> {
+        let response = self.session_list_response(archived).await?;
+        let summaries = response
+            .session_summaries
+            .context("Vanora server does not provide session summaries")?;
+        if summaries.len() != response.sessions.len()
+            || summaries
+                .iter()
+                .zip(&response.sessions)
+                .any(|(summary, session_id)| {
+                    summary.session_id != *session_id
+                        || summary.archived_at_ms.is_some() != archived
+                })
+        {
+            bail!("Vanora server returned inconsistent session summaries");
+        }
+        Ok(summaries)
+    }
+
+    async fn session_list_response(&self, archived: bool) -> Result<SessionListResponse> {
+        let mut url = self.endpoint(&["v2", "sessions"])?;
+        if archived {
+            url.query_pairs_mut().append_pair("archived", "true");
+        }
         let response: SessionListResponse = self
             .get_json(self.http.get(url))
             .await

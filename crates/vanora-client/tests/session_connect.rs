@@ -85,6 +85,26 @@ async fn serve_rejections(replies: Vec<String>) -> (RemoteServerClient, JoinHand
     (client, task)
 }
 
+async fn serve_session_api(
+    replies: Vec<(&'static str, Value)>,
+) -> (RemoteServerClient, JoinHandle<()>) {
+    let (listener, client) = listener_and_client().await;
+    let task = tokio::spawn(async move {
+        for (expected, body) in replies {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with(expected), "{request}");
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &body.to_string(),
+            )
+            .await;
+        }
+    });
+    (client, task)
+}
+
 fn http_reply(status: &str, headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
@@ -193,6 +213,142 @@ async fn retries_relay_404_and_restore_503_until_session_not_found() {
     );
     assert!(next_status(&mut coordinator).await.is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn session_archive_methods_preserve_the_default_list_and_use_the_archive_routes() {
+    let mut item = json!({"sessionId": SESSION_ID, "createdAtMs": 1, "entryCount": 3});
+    let active = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessions": [SESSION_ID],
+        "sessionSummaries": [item]
+    });
+    item["archivedAtMs"] = json!(10);
+    let archived = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessions": [SESSION_ID],
+        "sessionSummaries": [item]
+    });
+    let mut archived_state = json!({"protocolVersion": PROTOCOL_VERSION, "sessionId": SESSION_ID});
+    let restored_state = archived_state.clone();
+    archived_state["archivedAtMs"] = json!(10);
+    let (client, server) = serve_session_api(vec![
+        ("GET /v2/sessions ", active.clone()),
+        ("GET /v2/sessions ", active),
+        ("PUT /v2/sessions/session-id/archive ", archived_state),
+        ("GET /v2/sessions?archived=true ", archived),
+        ("DELETE /v2/sessions/session-id/archive ", restored_state),
+    ])
+    .await;
+
+    assert_eq!(client.list_sessions().await.unwrap(), [SESSION_ID]);
+    let active = client.list_session_summaries().await.unwrap();
+    assert_eq!(active[0].session_id, SESSION_ID);
+    assert_eq!(active[0].archived_at_ms, None);
+    let result = client.archive_session(SESSION_ID).await.unwrap();
+    assert_eq!(result.session_id, SESSION_ID);
+    assert_eq!(result.archived_at_ms, Some(10));
+    let archived = client.list_archived_sessions().await.unwrap();
+    assert_eq!(archived[0].session_id, SESSION_ID);
+    assert_eq!(archived[0].archived_at_ms, Some(10));
+    assert_eq!(
+        client
+            .restore_session(SESSION_ID)
+            .await
+            .unwrap()
+            .archived_at_ms,
+        None
+    );
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn session_archive_methods_reject_unexpected_session_ids_and_states() {
+    let unknown_session = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessionId": "different-session",
+        "archivedAtMs": 10
+    });
+    let mut archived = json!({"protocolVersion": PROTOCOL_VERSION, "sessionId": SESSION_ID});
+    let unarchived = archived.clone();
+    archived["archivedAtMs"] = json!(10);
+    let item = json!({"sessionId": SESSION_ID, "createdAtMs": 1, "entryCount": 3});
+    let unarchived_list = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sessions": [SESSION_ID],
+        "sessionSummaries": [item]
+    });
+    let (client, server) = serve_session_api(vec![
+        ("PUT /v2/sessions/session-id/archive ", unknown_session),
+        ("PUT /v2/sessions/session-id/archive ", unarchived),
+        ("DELETE /v2/sessions/session-id/archive ", archived),
+        ("GET /v2/sessions?archived=true ", unarchived_list),
+    ])
+    .await;
+
+    for error in [
+        client.archive_session(SESSION_ID).await.unwrap_err(),
+        client.archive_session(SESSION_ID).await.unwrap_err(),
+        client.restore_session(SESSION_ID).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "Vanora server returned an unexpected session archive state"
+        );
+    }
+    let error = client.list_archived_sessions().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Vanora server returned inconsistent session summaries"
+    );
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn archived_session_stops_the_coordinator_during_snapshot_and_websocket_requests() {
+    for (cursor, expected) in [
+        (None, "GET /v2/sessions/session-id/snapshot "),
+        (Some(9), "GET /v2/sessions/session-id/ws?after=9 "),
+    ] {
+        let (listener, client) = listener_and_client().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with(expected), "{request}");
+            respond(
+                &mut stream,
+                "409 Conflict",
+                "x-vanora-error-code: session_archived\r\n",
+                "",
+            )
+            .await;
+        });
+        let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, cursor).unwrap();
+        assert!(matches!(
+            next_status(&mut coordinator).await,
+            Some(RemoteSessionConnectionStatus::Connecting { attempt: 1 })
+        ));
+        let Some(RemoteSessionConnectionStatus::Rejected { error }) =
+            next_status(&mut coordinator).await
+        else {
+            panic!("expected terminal rejection for an archived session");
+        };
+        assert_eq!(error.status(), 409);
+        assert_eq!(
+            error.code(),
+            Some(RemoteServerHttpErrorCode::SessionArchived)
+        );
+        assert!(next_status(&mut coordinator).await.is_none());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 async fn send_snapshot(

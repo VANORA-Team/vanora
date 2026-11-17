@@ -1164,7 +1164,13 @@ fn next_retry_delay(current: Duration) -> Duration {
 
 fn is_terminal_rejection(error: &RemoteServerHttpError) -> bool {
     matches!(error.status(), 401 | 403)
-        || error.code() == Some(RemoteServerHttpErrorCode::SessionNotFound)
+        || matches!(
+            error.code(),
+            Some(
+                RemoteServerHttpErrorCode::SessionNotFound
+                    | RemoteServerHttpErrorCode::SessionArchived
+            )
+        )
 }
 
 async fn emit_disconnected(
