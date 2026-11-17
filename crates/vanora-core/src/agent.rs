@@ -1218,7 +1218,7 @@ where
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
                 let mut tool_execution_started_at = None;
-                let is_bash = call.name == "bash";
+                let settles_before_cancel = matches!(call.name.as_str(), "bash" | "write" | "edit");
                 let result = {
                     let tool_execution = tools::execute(
                         call,
@@ -1244,10 +1244,10 @@ where
                         &mut tool_execution_started_at,
                     );
                     tokio::pin!(tool_execution);
-                    if is_bash {
-                        // The Bash tool owns its cancellation boundary so it can return
-                        // the bounded output collected before Abort. Other tools keep
-                        // the agent-loop cancellation race, including permission waits.
+                    if settles_before_cancel {
+                        // Bash returns output collected before Abort. File mutations
+                        // wait for an in-flight write to settle so their per-path lock
+                        // remains held, then report the cancellation at the safe boundary.
                         Some(tool_execution.await)
                     } else {
                         tokio::select! {
@@ -1836,7 +1836,8 @@ where
                         .send(event)
                         .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
                 };
-                let (result, interrupted) = if call.name == "bash" {
+                let settles_before_cancel = matches!(call.name.as_str(), "bash" | "write" | "edit");
+                let (result, interrupted) = if settles_before_cancel {
                     (
                         tools::execute_parallel_tool(
                             &call,

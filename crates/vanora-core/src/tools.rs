@@ -544,9 +544,9 @@ pub(crate) async fn execute(
     let result = match call.name.as_str() {
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
-        "write" => write_file(&call.input, workspace).await,
+        "write" => write_file(&call.input, workspace, cancellation).await,
         "edit" => {
-            return match edit_file(&call.input, workspace).await {
+            return match edit_file(&call.input, workspace, cancellation).await {
                 Ok(output) => finalize_tool_result(ToolResult {
                     content: output.content,
                     is_error: false,
@@ -693,11 +693,11 @@ pub(crate) async fn execute_parallel_tool(
             Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
-        "write" => match write_file(&call.input, workspace).await {
+        "write" => match write_file(&call.input, workspace, cancellation).await {
             Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
-        "edit" => match edit_file(&call.input, workspace).await {
+        "edit" => match edit_file(&call.input, workspace, cancellation).await {
             Ok(output) => finalize_tool_result(ToolResult {
                 content: output.content,
                 is_error: false,
@@ -3116,20 +3116,53 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
     (output, truncation)
 }
 
-async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
+async fn write_file(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<String> {
     let path_arg = string_arg(input, "path")?;
     let content = string_arg(input, "content")?;
     let path = workspace
         .file_system
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
-    let _write_guard = workspace.lock_path(&path).await;
-    workspace
-        .file_system
-        .write(&path, content.as_bytes().to_vec())
-        .await
-        .with_context(|| format!("write {}", path.as_str()))?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    let write_guard = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        guard = workspace.lock_path(&path) => guard,
+    };
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    write_file_with_guard(workspace, &path, content.as_bytes().to_vec(), write_guard).await?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     Ok(format!("Successfully wrote to {path_arg}"))
+}
+
+async fn write_file_with_guard(
+    workspace: &ToolWorkspace,
+    path: &crate::tool_fs::ToolPath,
+    contents: Vec<u8>,
+    write_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<()> {
+    let file_system = Arc::clone(&workspace.file_system);
+    let path = path.clone();
+    tokio::spawn(async move {
+        let _write_guard = write_guard;
+        file_system
+            .write(&path, contents)
+            .await
+            .with_context(|| format!("write {}", path.as_str()))
+    })
+    .await
+    .context("file write worker failed")??;
+    Ok(())
 }
 
 struct EditFileOutput {
@@ -3137,19 +3170,33 @@ struct EditFileOutput {
     details: Value,
 }
 
-async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<EditFileOutput> {
+async fn edit_file(
+    input: &Value,
+    workspace: &ToolWorkspace,
+    cancellation: &CancellationToken,
+) -> Result<EditFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace
         .file_system
         .resolve_existing(&workspace.root, path_arg)
         .await?;
-    let _write_guard = workspace.lock_path(&path).await;
+    let write_guard = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        guard = workspace.lock_path(&path) => guard,
+    };
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     let edits = parse_edit_replacements(input)?;
     let raw_content = workspace
         .file_system
         .read_text(&path)
         .await
         .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     let (bom, edit_content) = raw_content
         .strip_prefix('\u{feff}')
         .map_or(("", raw_content.as_str()), |content| ("\u{feff}", content));
@@ -3255,18 +3302,17 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<EditFileO
             )
         },
     );
-    workspace
-        .file_system
-        .write(
-            &path,
-            format!(
-                "{bom}{}",
-                apply_edit_replacements_to_original(edit_content, &normalized, &base_replacements)
-            )
-            .into_bytes(),
-        )
-        .await
-        .with_context(|| format!("write {}", path.as_str()))?;
+    let updated_content = format!(
+        "{bom}{}",
+        apply_edit_replacements_to_original(edit_content, &normalized, &base_replacements)
+    );
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    write_file_with_guard(workspace, &path, updated_content.into_bytes(), write_guard).await?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     Ok(EditFileOutput {
         content: format!(
             "Successfully replaced {} block(s) in {path_arg}.",
