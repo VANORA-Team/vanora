@@ -3426,7 +3426,8 @@ struct EditDiffWindow {
     new_lines: Range<usize>,
 }
 
-const EDIT_DIFF_CONTEXT_LINES: usize = 4;
+const EDIT_DIFF_OUTPUT_CONTEXT_LINES: usize = 4;
+const EDIT_DIFF_WINDOW_MARGIN_LINES: usize = 32;
 const MAX_EDIT_DIFF_LCS_CELLS: usize = 1_000_000;
 const MAX_EDIT_DIFF_MYERS_TRACE_CELLS: usize = 2_000_000;
 
@@ -3445,83 +3446,99 @@ fn generate_edit_diff(
     let mut added_lines = 0;
     let mut removed_lines = 0;
     let mut first_changed_line = None;
+    let skip_marker = format!(" {:>line_width$} ...", "", line_width = line_width);
 
     for (window_index, window) in windows.iter().enumerate() {
         let operations =
             edit_diff_operations(old_content, new_content, &old_spans, &new_spans, window);
         if window_index > 0 {
-            display_lines.push(format!(" {:>line_width$} ...", "", line_width = line_width));
+            push_edit_diff_skip_marker(&mut display_lines, &skip_marker);
         }
 
-        let old_count = operations
-            .iter()
-            .filter(|operation| !matches!(operation.kind, EditDiffOpKind::Added))
-            .count();
-        let new_count = operations
-            .iter()
-            .filter(|operation| !matches!(operation.kind, EditDiffOpKind::Removed))
-            .count();
-        let old_start = if old_count == 0 {
-            window.old_lines.start
-        } else {
-            window.old_lines.start + 1
-        };
-        let new_start = if new_count == 0 {
-            window.new_lines.start
-        } else {
-            window.new_lines.start + 1
-        };
-        patch_lines.push(format!(
-            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
-        ));
+        let hunks = edit_diff_hunk_ranges(&operations, EDIT_DIFF_OUTPUT_CONTEXT_LINES);
+        let mut previous_hunk_end = 0;
+        for hunk in hunks {
+            if hunk.start > previous_hunk_end {
+                push_edit_diff_skip_marker(&mut display_lines, &skip_marker);
+            }
+            let hunk_operations = &operations[hunk.clone()];
+            let first_operation = hunk_operations
+                .first()
+                .expect("edit diff hunk contains a change");
+            let old_count = hunk_operations
+                .iter()
+                .filter(|operation| !matches!(operation.kind, EditDiffOpKind::Added))
+                .count();
+            let new_count = hunk_operations
+                .iter()
+                .filter(|operation| !matches!(operation.kind, EditDiffOpKind::Removed))
+                .count();
+            let old_start = if old_count == 0 {
+                first_operation.old_line
+            } else {
+                first_operation.old_line + 1
+            };
+            let new_start = if new_count == 0 {
+                first_operation.new_line
+            } else {
+                first_operation.new_line + 1
+            };
+            patch_lines.push(format!(
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+            ));
 
-        for operation in operations {
-            match operation.kind {
-                EditDiffOpKind::Context => {
-                    let old_line = &old_spans[operation.old_line];
-                    let line_number = operation.old_line + 1;
-                    let body = &old_content[old_line.text.clone()];
-                    display_lines.push(format!(
-                        " {:>line_width$} {body}",
-                        line_number,
-                        line_width = line_width
-                    ));
-                    patch_lines.push(format!(" {body}"));
-                    if !old_line.terminated {
-                        patch_lines.push("\\ No newline at end of file".to_owned());
+            for operation in hunk_operations {
+                match operation.kind {
+                    EditDiffOpKind::Context => {
+                        let old_line = &old_spans[operation.old_line];
+                        let line_number = operation.old_line + 1;
+                        let body = &old_content[old_line.text.clone()];
+                        display_lines.push(format!(
+                            " {:>line_width$} {body}",
+                            line_number,
+                            line_width = line_width
+                        ));
+                        patch_lines.push(format!(" {body}"));
+                        if !old_line.terminated {
+                            patch_lines.push("\\ No newline at end of file".to_owned());
+                        }
                     }
-                }
-                EditDiffOpKind::Removed => {
-                    let old_line = &old_spans[operation.old_line];
-                    let line_number = operation.old_line + 1;
-                    let body = &old_content[old_line.text.clone()];
-                    first_changed_line.get_or_insert(operation.new_line + 1);
-                    removed_lines += 1;
-                    display_lines.push(format!(
-                        "-{line_number:>line_width$} {body}",
-                        line_width = line_width
-                    ));
-                    patch_lines.push(format!("-{body}"));
-                    if !old_line.terminated {
-                        patch_lines.push("\\ No newline at end of file".to_owned());
+                    EditDiffOpKind::Removed => {
+                        let old_line = &old_spans[operation.old_line];
+                        let line_number = operation.old_line + 1;
+                        let body = &old_content[old_line.text.clone()];
+                        first_changed_line.get_or_insert(operation.new_line + 1);
+                        removed_lines += 1;
+                        display_lines.push(format!(
+                            "-{line_number:>line_width$} {body}",
+                            line_width = line_width
+                        ));
+                        patch_lines.push(format!("-{body}"));
+                        if !old_line.terminated {
+                            patch_lines.push("\\ No newline at end of file".to_owned());
+                        }
                     }
-                }
-                EditDiffOpKind::Added => {
-                    let new_line = &new_spans[operation.new_line];
-                    let line_number = operation.new_line + 1;
-                    let body = &new_content[new_line.text.clone()];
-                    first_changed_line.get_or_insert(line_number);
-                    added_lines += 1;
-                    display_lines.push(format!(
-                        "+{line_number:>line_width$} {body}",
-                        line_width = line_width
-                    ));
-                    patch_lines.push(format!("+{body}"));
-                    if !new_line.terminated {
-                        patch_lines.push("\\ No newline at end of file".to_owned());
+                    EditDiffOpKind::Added => {
+                        let new_line = &new_spans[operation.new_line];
+                        let line_number = operation.new_line + 1;
+                        let body = &new_content[new_line.text.clone()];
+                        first_changed_line.get_or_insert(line_number);
+                        added_lines += 1;
+                        display_lines.push(format!(
+                            "+{line_number:>line_width$} {body}",
+                            line_width = line_width
+                        ));
+                        patch_lines.push(format!("+{body}"));
+                        if !new_line.terminated {
+                            patch_lines.push("\\ No newline at end of file".to_owned());
+                        }
                     }
                 }
             }
+            previous_hunk_end = hunk.end;
+        }
+        if previous_hunk_end < operations.len() {
+            push_edit_diff_skip_marker(&mut display_lines, &skip_marker);
         }
     }
 
@@ -3532,6 +3549,46 @@ fn generate_edit_diff(
         removed_lines,
         first_changed_line,
     }
+}
+
+fn push_edit_diff_skip_marker(lines: &mut Vec<String>, marker: &str) {
+    if lines.last().is_none_or(|line| line != marker) {
+        lines.push(marker.to_owned());
+    }
+}
+
+fn edit_diff_hunk_ranges(operations: &[EditDiffOp], context_lines: usize) -> Vec<Range<usize>> {
+    let mut changes = operations
+        .iter()
+        .enumerate()
+        .filter(|(_, operation)| !matches!(operation.kind, EditDiffOpKind::Context))
+        .map(|(index, _)| index);
+    let Some(mut first_change) = changes.next() else {
+        return Vec::new();
+    };
+    let mut last_change = first_change;
+    let mut hunks = Vec::new();
+    // Merge changes when their context ranges overlap or touch.
+    let context_gap_limit = context_lines.saturating_mul(2);
+
+    for change in changes {
+        let unchanged_lines = change.saturating_sub(last_change + 1);
+        if unchanged_lines <= context_gap_limit {
+            last_change = change;
+            continue;
+        }
+        hunks.push(
+            first_change.saturating_sub(context_lines)
+                ..(last_change + 1 + context_lines).min(operations.len()),
+        );
+        first_change = change;
+        last_change = change;
+    }
+    hunks.push(
+        first_change.saturating_sub(context_lines)
+            ..(last_change + 1 + context_lines).min(operations.len()),
+    );
+    hunks
 }
 
 fn edit_diff_line_spans(content: &str) -> Vec<DiffLineSpan> {
@@ -3582,14 +3639,13 @@ fn edit_diff_windows(
         let new_start_line = edit_diff_line_at(new_spans, new_start_offset);
         let new_end_line = edit_diff_line_at(new_spans, new_end_offset);
         let window = EditDiffWindow {
-            old_lines: old_start_line.saturating_sub(EDIT_DIFF_CONTEXT_LINES)
-                ..(old_end_line + 1 + EDIT_DIFF_CONTEXT_LINES).min(old_spans.len()),
-            new_lines: new_start_line.saturating_sub(EDIT_DIFF_CONTEXT_LINES)
-                ..(new_end_line + 1 + EDIT_DIFF_CONTEXT_LINES).min(new_spans.len()),
+            old_lines: old_start_line.saturating_sub(EDIT_DIFF_WINDOW_MARGIN_LINES)
+                ..(old_end_line + 1 + EDIT_DIFF_WINDOW_MARGIN_LINES).min(old_spans.len()),
+            new_lines: new_start_line.saturating_sub(EDIT_DIFF_WINDOW_MARGIN_LINES)
+                ..(new_end_line + 1 + EDIT_DIFF_WINDOW_MARGIN_LINES).min(new_spans.len()),
         };
         if let Some(previous) = windows.last_mut()
-            && (window.old_lines.start <= previous.old_lines.end
-                || window.new_lines.start <= previous.new_lines.end)
+            && window.old_lines.start <= previous.old_lines.end
         {
             previous.old_lines.end = previous.old_lines.end.max(window.old_lines.end);
             previous.new_lines.end = previous.new_lines.end.max(window.new_lines.end);
@@ -3683,7 +3739,7 @@ fn edit_diff_operations(
         } else {
             operations.push(EditDiffOp {
                 kind: EditDiffOpKind::Added,
-                old_line: window.old_lines.start + old_index.min(old_count.saturating_sub(1)),
+                old_line: window.old_lines.start + old_index,
                 new_line: window.new_lines.start + new_index,
             });
             new_index += 1;
