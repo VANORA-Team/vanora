@@ -1985,7 +1985,7 @@ pub(crate) fn current_model_tool_specs(
         .into_iter()
         .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
         .collect::<Vec<_>>();
-    crate::codemode::apply_model_tool_descriptions(&mut tool_specs, &codemode_listed);
+    crate::codemode::apply_model_tool_descriptions(&mut tool_specs, &codemode_listed, mcp);
     Ok(tool_specs)
 }
 

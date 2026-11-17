@@ -159,6 +159,9 @@ pub enum McpToolExposure {
 pub struct McpServerConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Human-readable server description, shown by `describeNamespace()`.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Tool exposure. Pi defaults to CodeMode so large server schemas are not
     /// sent to the model on every request.
     #[serde(default)]
@@ -368,6 +371,7 @@ impl McpConfig {
 }
 
 /// Owns the connected server processes for one agent session.
+#[derive(Clone)]
 pub(crate) struct McpClientManager {
     config: McpConfig,
     working_directory: PathBuf,
@@ -377,6 +381,8 @@ pub(crate) struct McpClientManager {
     exposures: HashMap<String, McpToolExposure>,
     routes: HashMap<String, (usize, String)>,
     resource_servers: Vec<usize>,
+    namespace_descriptions: HashMap<String, String>,
+    namespace_instructions: HashMap<String, String>,
     diagnostics: Vec<String>,
     connected: bool,
 }
@@ -392,6 +398,8 @@ impl McpClientManager {
             exposures: HashMap::new(),
             routes: HashMap::new(),
             resource_servers: Vec::new(),
+            namespace_descriptions: HashMap::new(),
+            namespace_instructions: HashMap::new(),
             diagnostics: Vec::new(),
             connected: false,
         }
@@ -421,6 +429,8 @@ impl McpClientManager {
         let mut exposures = HashMap::new();
         let mut routes = HashMap::new();
         let mut resource_servers = Vec::new();
+        let mut namespace_descriptions = HashMap::new();
+        let mut namespace_instructions = HashMap::new();
         let mut used_names = HashSet::new();
 
         for (server_name, error) in &self.config.invalid_servers {
@@ -438,7 +448,7 @@ impl McpClientManager {
                     .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                 continue;
             }
-            let (mut client, capabilities) =
+            let (mut client, capabilities, instructions) =
                 match McpClient::connect(server_name, config, &self.working_directory)
                     .await
                     .with_context(|| format!("connect MCP server {server_name:?}"))
@@ -450,6 +460,22 @@ impl McpClientManager {
                         continue;
                     }
                 };
+            let namespace = sanitize_name(server_name);
+            if let Some(description) = config
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+            {
+                namespace_descriptions.insert(namespace.clone(), description.to_owned());
+            }
+            if let Some(instructions) = instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|instructions| !instructions.is_empty())
+            {
+                namespace_instructions.insert(namespace, instructions.to_owned());
+            }
             let tools = if capabilities.tools {
                 match client
                     .list_tools()
@@ -544,6 +570,8 @@ impl McpClientManager {
         self.exposures = exposures;
         self.routes = routes;
         self.resource_servers = resource_servers;
+        self.namespace_descriptions = namespace_descriptions;
+        self.namespace_instructions = namespace_instructions;
         let resource_exposure = self
             .resource_servers
             .iter()
@@ -926,7 +954,7 @@ impl McpClientManager {
         if client.is_poisoned() {
             let (server_name, config) = self.client_configs[client_index].clone();
             let reconnect = McpClient::connect(&server_name, &config, &self.working_directory);
-            let (reconnected, capabilities) = tokio::select! {
+            let (reconnected, capabilities, _) = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("MCP resource request aborted"),
                 result = reconnect => result.with_context(|| {
@@ -951,6 +979,20 @@ impl McpClientManager {
             }
         }
         unreachable!("resource retry loop always returns or retries once")
+    }
+
+    /// Human-readable description of one MCP server namespace.
+    pub(crate) fn namespace_description(&self, namespace: &str) -> Option<&str> {
+        self.namespace_descriptions
+            .get(namespace)
+            .map(String::as_str)
+    }
+
+    /// Instructions sent by one MCP server during initialization.
+    pub(crate) fn namespace_instructions(&self, namespace: &str) -> Option<&str> {
+        self.namespace_instructions
+            .get(namespace)
+            .map(String::as_str)
     }
 
     /// MCP tools that only scripts reach, listed by the CodeMode description.
@@ -1031,7 +1073,7 @@ impl McpClientManager {
                 }),
             };
             match reconnect {
-                Ok((reconnected, _)) => *client = reconnected,
+                Ok((reconnected, _, _)) => *client = reconnected,
                 Err(error) => {
                     return ToolResult::text(format!("MCP reconnect failed: {error:#}"), true);
                 }
@@ -1078,7 +1120,7 @@ impl McpClient {
         server_name: &str,
         config: &McpServerConfig,
         working_directory: &Path,
-    ) -> Result<(Self, McpServerCapabilities)> {
+    ) -> Result<(Self, McpServerCapabilities, Option<String>)> {
         let mut client = if config.url.is_some()
             || matches!(
                 config.transport_type.as_deref(),
@@ -1094,6 +1136,10 @@ impl McpClient {
             .await
             .context("initialize MCP connection")?;
         let selected_version = validate_initialize_result(&result)?;
+        let instructions = result
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let capabilities = McpServerCapabilities {
             tools: result
                 .pointer("/capabilities/tools")
@@ -1104,7 +1150,7 @@ impl McpClient {
         };
         client.set_protocol_version(selected_version);
         client.notify("notifications/initialized").await?;
-        Ok((client, capabilities))
+        Ok((client, capabilities, instructions))
     }
 
     fn set_protocol_version(&mut self, version: &str) {

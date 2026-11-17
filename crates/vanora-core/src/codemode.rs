@@ -16,6 +16,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function};
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,7 @@ use tokio::{
     time::{Instant as TokioInstant, sleep, sleep_until},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     AgentEvent, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -274,10 +277,22 @@ struct ToolManifestEntry {
     input_schema: Value,
     #[serde(skip_serializing)]
     namespace: Option<String>,
+    #[serde(skip_serializing)]
+    namespace_description: Option<String>,
+    #[serde(skip_serializing)]
+    namespace_instructions: Option<String>,
 }
 
 impl ToolManifestEntry {
     fn from_spec(tool: &ToolSpec) -> Self {
+        Self::from_spec_with_namespace(tool, None, None)
+    }
+
+    fn from_spec_with_namespace(
+        tool: &ToolSpec,
+        namespace_description: Option<String>,
+        namespace_instructions: Option<String>,
+    ) -> Self {
         let output_schema = tool_output_schema(&tool.name);
         let sample = render_tool_sample(
             &tool.name,
@@ -292,6 +307,8 @@ impl ToolManifestEntry {
             sample,
             input_schema: tool.input_schema.clone(),
             namespace: mcp_namespace(&tool.name).map(str::to_owned),
+            namespace_description,
+            namespace_instructions,
         }
     }
 }
@@ -302,6 +319,9 @@ struct ToolSearchEntry {
     sample: String,
     search_text: String,
     namespace: Option<String>,
+    namespace_description: Option<String>,
+    namespace_instructions: Option<String>,
+    namespace_text: String,
 }
 
 impl From<&ToolManifestEntry> for ToolSearchEntry {
@@ -314,6 +334,12 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
             &mut parts,
             &mut seen_refs,
         );
+        let namespace_text = [
+            tool.namespace.clone().unwrap_or_default(),
+            tool.namespace_description.clone().unwrap_or_default(),
+            tool.namespace_instructions.clone().unwrap_or_default(),
+        ]
+        .join(" ");
         Self {
             name: tool.name.clone(),
             js_name: tool.js_name.clone(),
@@ -324,6 +350,9 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
                 .collect::<Vec<_>>()
                 .join(" "),
             namespace: tool.namespace.clone(),
+            namespace_description: tool.namespace_description.clone(),
+            namespace_instructions: tool.namespace_instructions.clone(),
+            namespace_text,
         }
     }
 }
@@ -363,6 +392,9 @@ struct NestedToolCall {
     reply: oneshot::Sender<BridgeReply>,
 }
 
+type NestedCallFuture<'a> =
+    BoxFuture<'a, (usize, oneshot::Sender<BridgeReply>, ToolResult, StdInstant)>;
+
 #[derive(Serialize)]
 struct BridgeReply {
     ok: bool,
@@ -385,6 +417,8 @@ struct CodeModeNestedCall {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost: Option<f64>,
+    #[serde(skip)]
+    started_at: StdInstant,
 }
 
 struct PendingCallGuard(Arc<AtomicUsize>);
@@ -468,7 +502,16 @@ pub(crate) async fn execute(
         // `tool_search` changes the model's declared tool loadout; it is not a
         // script-callable operation, matching Pi's model-only tool.
         .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"))
-        .map(|tool| ToolManifestEntry::from_spec(&tool))
+        .map(|tool| {
+            let namespace = mcp_namespace(&tool.name);
+            let description = namespace
+                .and_then(|namespace| mcp.namespace_description(namespace))
+                .map(str::to_owned);
+            let instructions = namespace
+                .and_then(|namespace| mcp.namespace_instructions(namespace))
+                .map(str::to_owned);
+            ToolManifestEntry::from_spec_with_namespace(&tool, description, instructions)
+        })
         .collect::<Vec<_>>();
     let available = manifest
         .iter()
@@ -556,6 +599,10 @@ pub(crate) async fn execute(
     let mut output_receiver_open = true;
     let mut streamed_output = String::new();
     let mut calls: Vec<CodeModeNestedCall> = Vec::new();
+    let mcp_snapshot = Arc::new(mcp.clone());
+    let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
+    let mut nested_event_receiver_open = true;
+    let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
 
     let response = loop {
         tokio::select! {
@@ -582,6 +629,30 @@ pub(crate) async fn execute(
                     ))),
                 };
             }
+            event = nested_event_receiver.recv(), if nested_event_receiver_open => {
+                match event {
+                    Some(event) => {
+                        if let Err(error) = emit_event(event) {
+                            stop_runtime(&runtime_stopped, &mut stop_sender);
+                            break Err(ScriptFailure::Sandbox(format!(
+                                "could not emit CodeMode output: {error:#}"
+                            )));
+                        }
+                    }
+                    None => nested_event_receiver_open = false,
+                }
+            }
+            completed = running.next(), if !running.is_empty() => {
+                if let Some((record_index, reply_sender, result, nested_started_at)) = completed {
+                    let reply = finish_nested_result(
+                        &mut calls[record_index],
+                        result,
+                        nested_started_at,
+                        cancellation.is_cancelled(),
+                    );
+                    let _ = reply_sender.send(reply);
+                }
+            }
             nested = receiver.recv() => {
                 let Some(nested) = nested else {
                     break Err(ScriptFailure::Sandbox(
@@ -601,6 +672,7 @@ pub(crate) async fn execute(
                 }
 
                 let record_index = calls.len();
+                let nested_started_at = StdInstant::now();
                 calls.push(CodeModeNestedCall {
                     id: nested.id.clone(),
                     name: nested.name.clone(),
@@ -609,14 +681,91 @@ pub(crate) async fn execute(
                     duration_ms: None,
                     error: None,
                     cost: None,
+                    started_at: nested_started_at,
                 });
-                let nested_started_at = StdInstant::now();
                 let nested_call = ToolCall {
                     id: nested.id,
                     name: nested.name,
                     input: nested.input,
                     arguments_error: None,
                 };
+
+                if tools::is_stateless_tool(&nested_call.name) {
+                    let authorized = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            calls[record_index].status = "cancelled".to_owned();
+                            calls[record_index].duration_ms = Some(
+                                nested_started_at
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX)) as u64,
+                            );
+                            stop_runtime(&runtime_stopped, &mut stop_sender);
+                            break Err(ScriptFailure::Aborted);
+                        }
+                        _ = until_deadline(deadline) => {
+                            calls[record_index].status = "cancelled".to_owned();
+                            calls[record_index].duration_ms = Some(
+                                nested_started_at
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX)) as u64,
+                            );
+                            stop_runtime(&runtime_stopped, &mut stop_sender);
+                            break Err(ScriptFailure::Timeout);
+                        }
+                        result = tools::authorize(
+                            &nested_call,
+                            permission_mode,
+                            interaction,
+                            session_allowed_tools,
+                            cancellation,
+                        ) => result,
+                    };
+                    let authorized = match authorized {
+                        Ok(authorized) => authorized,
+                        Err(error) => {
+                            let result = ToolResult::text(
+                                format!("tool permission error: {error:#}"),
+                                true,
+                            );
+                            let reply = finish_nested_result(
+                                &mut calls[record_index],
+                                result,
+                                nested_started_at,
+                                cancellation.is_cancelled(),
+                            );
+                            let _ = nested.reply.send(reply);
+                            continue;
+                        }
+                    };
+                    let event_sender = nested_event_sender.clone();
+                    let mcp_snapshot = Arc::clone(&mcp_snapshot);
+                    let reply_sender = nested.reply;
+                    running.push(Box::pin(async move {
+                        let mut nested_emit_event = |event| {
+                            event_sender.send(event).map_err(|_| {
+                                anyhow::anyhow!("CodeMode event receiver closed")
+                            })
+                        };
+                        let result = tools::execute_parallel_tool(
+                            authorized,
+                            root,
+                            workspace,
+                            command_executor,
+                            interaction,
+                            mcp_snapshot.as_ref(),
+                            cancellation,
+                            model_image_resize,
+                            &mut nested_emit_event,
+                        )
+                        .await;
+                        (record_index, reply_sender, result, nested_started_at)
+                    }));
+                    continue;
+                }
+
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
                 let mut nested_execution_started_at = None;
@@ -721,74 +870,12 @@ pub(crate) async fn execute(
                     result.is_error = true;
                 }
 
-                calls[record_index].duration_ms = Some(
-                    nested_started_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
+                let reply = finish_nested_result(
+                    &mut calls[record_index],
+                    result,
+                    nested_started_at,
+                    cancellation.is_cancelled(),
                 );
-                calls[record_index].status = if result.is_error {
-                    if cancellation.is_cancelled() {
-                        "cancelled".to_owned()
-                    } else {
-                        "error".to_owned()
-                    }
-                } else {
-                    "ok".to_owned()
-                };
-                if result.is_error {
-                    let error = if result.content.is_empty() {
-                        format!("Tool {:?} failed", nested_call.name)
-                    } else {
-                        result.content.clone()
-                    };
-                    calls[record_index].error = Some(truncate_chars(&error, 500));
-                }
-
-                let image = result.content_blocks.iter().find_map(|block| match block {
-                    PiInputContent::Image(image) => Some(image.clone()),
-                    PiInputContent::Text(_) => None,
-                });
-                let reply = if let Some(value) = result.codemode_value {
-                    BridgeReply {
-                        ok: true,
-                        value: Some(value),
-                        error: None,
-                    }
-                } else if let Some(resource_result) = result
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.get("mcpResourceResult"))
-                {
-                    BridgeReply {
-                        ok: true,
-                        value: Some(resource_result.clone()),
-                        error: None,
-                    }
-                } else if result.is_error {
-                    BridgeReply {
-                        ok: false,
-                        value: None,
-                        error: Some(result.content),
-                    }
-                } else if let Some(image) = image {
-                    BridgeReply {
-                        ok: true,
-                        value: Some(serde_json::json!({
-                            "type": "image",
-                            "data": image.data,
-                            "mimeType": image.mime_type,
-                            "note": result.content,
-                        })),
-                        error: None,
-                    }
-                } else {
-                    BridgeReply {
-                        ok: true,
-                        value: Some(Value::String(result.content)),
-                        error: None,
-                    }
-                };
                 let _ = nested.reply.send(reply);
             }
             _ = cancellation.cancelled() => {
@@ -820,6 +907,12 @@ pub(crate) async fn execute(
     for call in &mut calls {
         if call.status == "running" {
             call.status = "cancelled".to_owned();
+            call.duration_ms = Some(
+                call.started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
         }
     }
 
@@ -950,6 +1043,77 @@ pub(crate) async fn execute(
         &calls,
         parsed.max_output_tokens,
     )
+}
+
+fn finish_nested_result(
+    record: &mut CodeModeNestedCall,
+    result: ToolResult,
+    started_at: StdInstant,
+    cancelled: bool,
+) -> BridgeReply {
+    record.duration_ms = Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+    record.status = if result.is_error {
+        if cancelled {
+            "cancelled".to_owned()
+        } else {
+            "error".to_owned()
+        }
+    } else {
+        "ok".to_owned()
+    };
+    if result.is_error {
+        let error = if result.content.is_empty() {
+            format!("Tool {:?} failed", record.name)
+        } else {
+            result.content.clone()
+        };
+        record.error = Some(truncate_chars(&error, 500));
+    }
+
+    let image = result.content_blocks.iter().find_map(|block| match block {
+        PiInputContent::Image(image) => Some(image.clone()),
+        PiInputContent::Text(_) => None,
+    });
+    if let Some(value) = result.codemode_value {
+        BridgeReply {
+            ok: true,
+            value: Some(value),
+            error: None,
+        }
+    } else if let Some(resource_result) = result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("mcpResourceResult"))
+    {
+        BridgeReply {
+            ok: true,
+            value: Some(resource_result.clone()),
+            error: None,
+        }
+    } else if result.is_error {
+        BridgeReply {
+            ok: false,
+            value: None,
+            error: Some(result.content),
+        }
+    } else if let Some(image) = image {
+        BridgeReply {
+            ok: true,
+            value: Some(serde_json::json!({
+                "type": "image",
+                "data": image.data,
+                "mimeType": image.mime_type,
+                "note": result.content,
+            })),
+            error: None,
+        }
+    } else {
+        BridgeReply {
+            ok: true,
+            value: Some(Value::String(result.content)),
+            error: None,
+        }
+    }
 }
 
 fn worker_admission_result(started_at: StdInstant, error: String) -> ToolResult {
@@ -1508,7 +1672,7 @@ fn describe_codemode_globals() -> String {
     .join("\n")
 }
 
-pub(crate) fn create_description(listed: &[ToolSpec]) -> String {
+pub(crate) fn create_description(listed: &[ToolSpec], mcp: Option<&McpClientManager>) -> String {
     let mut sections = vec![
         CODEMODE_DESCRIPTION_INTRO.to_owned(),
         describe_codemode_globals(),
@@ -1517,9 +1681,13 @@ pub(crate) fn create_description(listed: &[ToolSpec]) -> String {
         return sections.join("\n\n");
     }
 
-    let mut groups: BTreeMap<Option<String>, Vec<CatalogEntry>> = BTreeMap::new();
+    let mut groups: BTreeMap<Option<String>, CatalogGroup> = BTreeMap::new();
     for tool in listed {
         let namespace = mcp_namespace(&tool.name).map(str::to_owned);
+        let description = namespace
+            .as_deref()
+            .and_then(|namespace| mcp.and_then(|mcp| mcp.namespace_description(namespace)))
+            .map(str::to_owned);
         let output_schema = tool_output_schema(&tool.name);
         let section = render_tool_section(
             &tool.name,
@@ -1528,16 +1696,23 @@ pub(crate) fn create_description(listed: &[ToolSpec]) -> String {
             &output_schema,
         );
         let cost = section.chars().count().div_ceil(CHARS_PER_TOKEN);
-        groups.entry(namespace).or_default().push(CatalogEntry {
+        let group = groups
+            .entry(namespace.clone())
+            .or_insert_with(|| CatalogGroup {
+                namespace,
+                description: None,
+                entries: Vec::new(),
+            });
+        if group.description.is_none() {
+            group.description = description;
+        }
+        group.entries.push(CatalogEntry {
             name: tool.name.clone(),
             section,
             cost,
         });
     }
-    let groups = groups
-        .into_iter()
-        .map(|(namespace, entries)| CatalogGroup { namespace, entries })
-        .collect::<Vec<_>>();
+    let groups = groups.into_values().collect::<Vec<_>>();
     let shown = select_catalog(&groups, DEFAULT_INLINE_BUDGET);
     let mut tool_sections = vec!["Nested tools:".to_owned()];
     for group in &groups {
@@ -1554,7 +1729,12 @@ pub(crate) fn create_description(listed: &[ToolSpec]) -> String {
             } else {
                 " (some tools not listed)"
             };
-            tool_sections.push(format!("## {namespace}{listing}"));
+            let description = group
+                .description
+                .as_deref()
+                .map(|description| format!("\n{description}"))
+                .unwrap_or_default();
+            tool_sections.push(format!("## {namespace}{listing}{description}"));
         }
         for entry in visible {
             tool_sections.push(entry.section.clone());
@@ -1573,6 +1753,7 @@ struct CatalogEntry {
 
 struct CatalogGroup {
     namespace: Option<String>,
+    description: Option<String>,
     entries: Vec<CatalogEntry>,
 }
 
@@ -1613,11 +1794,15 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
 /// Add the model-facing CodeMode description and the `Codemode:` call hints to
 /// declared tools. `listed` is the set of tools the CodeMode description lists:
 /// tools with `codemode` exposure, which are not declared directly.
-pub(crate) fn apply_model_tool_descriptions(tool_specs: &mut [ToolSpec], listed: &[ToolSpec]) {
+pub(crate) fn apply_model_tool_descriptions(
+    tool_specs: &mut [ToolSpec],
+    listed: &[ToolSpec],
+    mcp: &McpClientManager,
+) {
     if !tool_specs.iter().any(|tool| tool.name == "codemode") {
         return;
     }
-    let description = create_description(listed);
+    let description = create_description(listed, Some(mcp));
     for tool in tool_specs.iter_mut() {
         if tool.name == "codemode" {
             tool.description = description.clone();
@@ -1720,15 +1905,36 @@ fn discover(
             let Some(namespace) = namespace else {
                 return Ok(None);
             };
+            let first = tools
+                .iter()
+                .find(|tool| tool.namespace.as_deref() == Some(namespace));
             let names = tools
                 .iter()
                 .filter(|tool| tool.namespace.as_deref() == Some(namespace))
                 .map(|tool| tool.js_name.as_str())
                 .collect::<Vec<_>>();
-            Ok(Some(serde_json::json!({
-                "name": namespace,
-                "tools": names,
-            })))
+            let mut value = serde_json::Map::new();
+            value.insert("name".to_owned(), Value::String(namespace.to_owned()));
+            if let Some(description) = first
+                .and_then(|tool| tool.namespace_description.as_deref())
+                .filter(|description| !description.is_empty())
+            {
+                value.insert(
+                    "description".to_owned(),
+                    Value::String(description.to_owned()),
+                );
+            }
+            if let Some(instructions) = first
+                .and_then(|tool| tool.namespace_instructions.as_deref())
+                .filter(|instructions| !instructions.is_empty())
+            {
+                value.insert(
+                    "instructions".to_owned(),
+                    Value::String(instructions.to_owned()),
+                );
+            }
+            value.insert("tools".to_owned(), serde_json::json!(names));
+            Ok(Some(Value::Object(value)))
         }
         _ => Err(format!("unknown tool discovery operation {operation:?}")),
     }
@@ -1776,11 +1982,9 @@ fn rank_tools(
                     .collect(),
                 text_length: text_counts.values().copied().sum(),
                 text_counts,
-                namespace_terms: tokenize_search_text(
-                    tool.namespace.as_deref().unwrap_or_default(),
-                )
-                .into_iter()
-                .collect(),
+                namespace_terms: tokenize_search_text(&tool.namespace_text)
+                    .into_iter()
+                    .collect(),
             }
         })
         .collect::<Vec<_>>();
@@ -1960,11 +2164,22 @@ fn tokenize_search_text(text: &str) -> Vec<String> {
             return;
         }
         let lowered = std::mem::take(word).to_lowercase();
-        for term in lowered.split_whitespace() {
-            if STOP_WORDS.contains(&term) {
+        let terms = if lowered.is_ascii() {
+            lowered
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            lowered
+                .unicode_words()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        for term in terms {
+            if STOP_WORDS.contains(&term.as_str()) {
                 continue;
             }
-            words.push(stem_search_term(term));
+            words.push(stem_search_term(&term));
         }
     };
     for (index, character) in characters.iter().copied().enumerate() {

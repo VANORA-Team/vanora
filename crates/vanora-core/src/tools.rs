@@ -435,7 +435,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode".to_owned(),
-            description: crate::codemode::create_description(&[]),
+            description: crate::codemode::create_description(&[], None),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -617,13 +617,24 @@ pub(crate) async fn execute(
     }
 }
 
+/// Whether a tool can run through [`execute_parallel_tool`] without borrowing
+/// mutable agent-session state.
+pub(crate) fn is_stateless_tool(name: &str) -> bool {
+    is_mcp_resource_tool(name)
+        || name.starts_with("mcp__")
+        || matches!(
+            name,
+            "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
+        )
+}
+
 /// Execute an independent tool after the agent loop has completed its permission
 /// check. The [`AuthorizedCall`] token makes the permission boundary explicit:
 /// this entry point cannot dispatch a call that never passed [`authorize`].
 /// Tools that borrow mutable agent-session state are rejected here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_parallel_tool(
-    authorized: AuthorizedCall<'_>,
+    authorized: AuthorizedCall,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -789,25 +800,25 @@ async fn dispatch_stateless(
 ///
 /// Only [`authorize`] constructs this token, so both dispatch entry points
 /// require it before any tool can run.
-pub(crate) struct AuthorizedCall<'a> {
-    call: &'a ToolCall,
+pub(crate) struct AuthorizedCall {
+    call: ToolCall,
 }
 
-impl<'a> AuthorizedCall<'a> {
-    pub(crate) fn call(&self) -> &'a ToolCall {
-        self.call
+impl AuthorizedCall {
+    pub(crate) fn call(&self) -> &ToolCall {
+        &self.call
     }
 }
 
-pub(crate) async fn authorize<'a>(
-    call: &'a ToolCall,
+pub(crate) async fn authorize(
+    call: &ToolCall,
     mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
-) -> Result<AuthorizedCall<'a>> {
+) -> Result<AuthorizedCall> {
     if !is_side_effecting(call) || mode == PermissionMode::Allow {
-        return Ok(AuthorizedCall { call });
+        return Ok(AuthorizedCall { call: call.clone() });
     }
 
     if mode == PermissionMode::ReadOnly {
@@ -818,7 +829,7 @@ pub(crate) async fn authorize<'a>(
     }
 
     if session_allowed_tools.contains(&call.name) {
-        return Ok(AuthorizedCall { call });
+        return Ok(AuthorizedCall { call: call.clone() });
     }
 
     let interaction = interaction.ok_or_else(|| {
@@ -843,11 +854,11 @@ pub(crate) async fn authorize<'a>(
 
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => {
-            Ok(AuthorizedCall { call })
+            Ok(AuthorizedCall { call: call.clone() })
         }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(call.name.clone());
-            Ok(AuthorizedCall { call })
+            Ok(AuthorizedCall { call: call.clone() })
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
             bail!("user denied permission to run tool {:?}", call.name)
