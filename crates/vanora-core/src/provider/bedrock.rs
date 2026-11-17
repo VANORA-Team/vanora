@@ -979,7 +979,7 @@ fn bedrock_messages(
                 );
                 index += 1;
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 let text_block_count = if is_ecmascript_blank(text) { 0 } else { 1 };
                 let mut content = Vec::with_capacity(images.len() + text_block_count);
                 if !is_ecmascript_blank(text) {

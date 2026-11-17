@@ -3110,7 +3110,7 @@ fn codex_input_message(
             "role": "user",
             "content": [{"type": "input_text", "text": content}]
         })),
-        Message::UserWithImages { text, images } => {
+        Message::UserWithImages { text, images, .. } => {
             let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
             if !text.is_empty() {
                 content.push(json!({"type": "input_text", "text": text}));

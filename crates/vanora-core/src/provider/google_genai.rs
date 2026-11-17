@@ -1914,7 +1914,7 @@ fn google_contents(
                     "parts": [{"text": content}],
                 }));
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 append_missing_tool_results(
                     &mut contents,
                     &pending_tool_calls,

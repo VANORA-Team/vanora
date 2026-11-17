@@ -163,7 +163,7 @@ impl OpenAiProvider {
                         "content": [{"type": "input_text", "text": content}]
                     }));
                 }
-                Message::UserWithImages { text, images } => {
+                Message::UserWithImages { text, images, .. } => {
                     let mut content = Vec::new();
                     if !text.is_empty() {
                         content.push(json!({"type": "input_text", "text": text}));
@@ -1489,7 +1489,9 @@ fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
                 }
                 result.push(message.clone());
             }
-            Message::UserWithImages { text, images } if text.is_empty() && images.is_empty() => {
+            Message::UserWithImages { text, images, .. }
+                if text.is_empty() && images.is_empty() =>
+            {
                 // Pi's Responses converter drops a user block list with no content.
                 close_pending_tool_calls(
                     &mut result,

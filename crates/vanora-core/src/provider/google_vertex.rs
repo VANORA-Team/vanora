@@ -1303,7 +1303,7 @@ fn google_contents(
                 tool_results.clear();
                 contents.push(json!({"role": "user", "parts": [{"text": content}]}));
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 append_missing_vertex_tool_results(
                     &mut contents,
                     &pending_tool_calls,

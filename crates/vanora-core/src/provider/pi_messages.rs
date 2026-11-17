@@ -996,7 +996,7 @@ fn pi_context(
                     "timestamp": timestamp
                 }));
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,

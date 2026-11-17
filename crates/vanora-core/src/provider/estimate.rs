@@ -68,7 +68,7 @@ fn message_chars(message: &Message) -> u64 {
         Message::User(content) | Message::UserAt { text: content, .. } => {
             ecmascript_string_length(content)
         }
-        Message::UserWithImages { text, images } => ecmascript_string_length(text)
+        Message::UserWithImages { text, images, .. } => ecmascript_string_length(text)
             .saturating_add((images.len() as u64).saturating_mul(ESTIMATED_IMAGE_CHARS)),
         // Pi counts the assistant's ordered content blocks. Transcripts without a
         // replay record only carry the legacy text and tool-call projection, so

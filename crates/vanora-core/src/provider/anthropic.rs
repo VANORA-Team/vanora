@@ -1701,7 +1701,7 @@ fn anthropic_messages(
                 }
                 index += 1;
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

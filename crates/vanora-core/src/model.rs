@@ -163,6 +163,7 @@ impl UserInput {
             Message::UserWithImages {
                 text: self.text,
                 images: self.images,
+                timestamp: unix_timestamp_ms(),
             }
         }
     }
@@ -184,6 +185,10 @@ pub(crate) enum Message {
     UserWithImages {
         text: String,
         images: Vec<ImageContent>,
+        /// Creation time, matching the timestamp Pi records on every message.
+        /// Defaults to zero for transcripts written before it existed.
+        #[serde(default)]
+        timestamp: u64,
     },
     Assistant {
         text: String,
@@ -225,7 +230,7 @@ impl Message {
                 content: PiUserContent::Text(text.clone()),
                 timestamp: *recorded,
             }),
-            Self::UserWithImages { text, images } => {
+            Self::UserWithImages { text, images, .. } => {
                 let text_block_count = if text.is_empty() { 0 } else { 1 };
                 let mut content = Vec::with_capacity(images.len() + text_block_count);
                 if !text.is_empty() {

@@ -632,7 +632,7 @@ fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
 fn estimate_message_tokens(message: &Message) -> u64 {
     let chars = match message {
         Message::User(text) | Message::UserAt { text, .. } => text.chars().count() as u64,
-        Message::UserWithImages { text, images } => (text.chars().count() as u64)
+        Message::UserWithImages { text, images, .. } => (text.chars().count() as u64)
             .saturating_add((images.len() as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE)),
         Message::Assistant {
             text, tool_calls, ..
@@ -668,7 +668,7 @@ fn serialize_transcript(messages: &[Message]) -> String {
                 transcript.push_str(text);
                 transcript.push('\n');
             }
-            Message::UserWithImages { text, images } => {
+            Message::UserWithImages { text, images, .. } => {
                 transcript.push_str("User: ");
                 transcript.push_str(text);
                 if !images.is_empty() {

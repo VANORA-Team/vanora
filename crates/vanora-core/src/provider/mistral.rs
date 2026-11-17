@@ -98,7 +98,7 @@ impl MistralProvider {
                 Message::User(content) | Message::UserAt { text: content, .. } => {
                     chat_messages.push(json!({"role": "user", "content": content}));
                 }
-                Message::UserWithImages { text, images } => {
+                Message::UserWithImages { text, images, .. } => {
                     if !supports_images {
                         let mut content = Vec::with_capacity(
                             usize::from(!text.is_empty()) + usize::from(!images.is_empty()),

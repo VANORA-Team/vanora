@@ -161,7 +161,7 @@ impl OpenAiCompletionsProvider {
                     transcript.push(json!({"role": "user", "content": content}));
                     last_was_tool_result = false;
                 }
-                Message::UserWithImages { text, images } => {
+                Message::UserWithImages { text, images, .. } => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
                         transcript.push(json!({
                             "role": "assistant",
