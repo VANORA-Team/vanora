@@ -1243,3 +1243,6 @@ async fn generate_summary(
         usage: completion.usage,
     })
 }
+
+#[cfg(test)]
+mod tests;
