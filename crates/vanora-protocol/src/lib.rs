@@ -63,6 +63,14 @@ pub const COMMAND_SET_FOLLOW_UP_MODE: &str = "set_follow_up_mode";
 pub const COMMAND_SET_THINKING_LEVEL: &str = "set_thinking_level";
 /// Select the provider model for subsequent requests.
 pub const COMMAND_SET_MODEL: &str = "set_model";
+/// Cycle to the next authenticated chat model.
+pub const COMMAND_CYCLE_MODEL: &str = "cycle_model";
+/// Read the authenticated chat models available to the session.
+pub const COMMAND_GET_AVAILABLE_MODELS: &str = "get_available_models";
+/// Cycle to the next reasoning level supported by the selected model.
+pub const COMMAND_CYCLE_THINKING_LEVEL: &str = "cycle_thinking_level";
+/// Read the reasoning levels supported by the selected model.
+pub const COMMAND_GET_AVAILABLE_THINKING_LEVELS: &str = "get_available_thinking_levels";
 /// Enable or disable automatic context compaction.
 pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 /// Enable or disable automatic retries after transient provider failures.
@@ -167,6 +175,22 @@ pub enum RpcCommand {
         provider: String,
         #[serde(rename = "modelId")]
         model_id: String,
+    },
+    CycleModel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetAvailableModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    CycleThinkingLevel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    GetAvailableThinkingLevels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     SetAutoCompaction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +323,10 @@ impl RpcCommand {
             | Self::SetFollowUpMode { id, .. }
             | Self::SetThinkingLevel { id, .. }
             | Self::SetModel { id, .. }
+            | Self::CycleModel { id }
+            | Self::GetAvailableModels { id }
+            | Self::CycleThinkingLevel { id }
+            | Self::GetAvailableThinkingLevels { id }
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
             | Self::AbortRetry { id }
@@ -333,6 +361,10 @@ impl RpcCommand {
             Self::SetFollowUpMode { .. } => COMMAND_SET_FOLLOW_UP_MODE,
             Self::SetThinkingLevel { .. } => COMMAND_SET_THINKING_LEVEL,
             Self::SetModel { .. } => COMMAND_SET_MODEL,
+            Self::CycleModel { .. } => COMMAND_CYCLE_MODEL,
+            Self::GetAvailableModels { .. } => COMMAND_GET_AVAILABLE_MODELS,
+            Self::CycleThinkingLevel { .. } => COMMAND_CYCLE_THINKING_LEVEL,
+            Self::GetAvailableThinkingLevels { .. } => COMMAND_GET_AVAILABLE_THINKING_LEVELS,
             Self::SetAutoCompaction { .. } => COMMAND_SET_AUTO_COMPACTION,
             Self::SetAutoRetry { .. } => COMMAND_SET_AUTO_RETRY,
             Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,

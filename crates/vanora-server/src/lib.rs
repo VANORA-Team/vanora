@@ -168,6 +168,29 @@ struct WorkerRequest {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
 }
 
+#[derive(Default)]
+struct RpcModelSnapshot {
+    models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
+    thinking_levels: Option<std::result::Result<Vec<String>, String>>,
+}
+
+impl RpcModelSnapshot {
+    async fn refresh(&mut self, agent: &AgentSession) {
+        self.models = Some(
+            agent
+                .available_models()
+                .await
+                .map(|models| models.into_iter().map(public_model_info).collect())
+                .map_err(|error| format!("{error:#}")),
+        );
+        self.thinking_levels = Some(
+            agent
+                .available_thinking_levels()
+                .map_err(|error| format!("{error:#}")),
+        );
+    }
+}
+
 struct SocketRpcRequest {
     record: RpcInputRecord,
     request_id: Option<String>,
@@ -2329,7 +2352,9 @@ fn authorize_rpc_input(
             | RpcCommand::GetTree { .. }
             | RpcCommand::GetLastAssistantText { .. }
             | RpcCommand::GetSessionStats { .. }
-            | RpcCommand::GetCommands { .. } => RpcAccess::Allowed,
+            | RpcCommand::GetCommands { .. }
+            | RpcCommand::GetAvailableModels { .. }
+            | RpcCommand::GetAvailableThinkingLevels { .. } => RpcAccess::Allowed,
             RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. }
@@ -2339,6 +2364,8 @@ fn authorize_rpc_input(
             | RpcCommand::SetFollowUpMode { .. }
             | RpcCommand::SetThinkingLevel { .. }
             | RpcCommand::SetModel { .. }
+            | RpcCommand::CycleModel { .. }
+            | RpcCommand::CycleThinkingLevel { .. }
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
             | RpcCommand::AbortRetry { .. }
@@ -3208,6 +3235,44 @@ fn public_model_info(model: serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(public)
 }
 
+fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
+    match command {
+        RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
+            Some(Ok(models)) => RpcResponse::success(
+                id.clone(),
+                "get_available_models",
+                Some(json!({ "models": models })),
+            ),
+            Some(Err(error)) => {
+                RpcResponse::failure(id.clone(), "get_available_models", error.clone())
+            }
+            None => RpcResponse::failure(
+                id.clone(),
+                "get_available_models",
+                "model availability has not been initialized",
+            ),
+        }),
+        RpcCommand::GetAvailableThinkingLevels { id } => {
+            Some(match snapshot.thinking_levels.as_ref() {
+                Some(Ok(levels)) => RpcResponse::success(
+                    id.clone(),
+                    "get_available_thinking_levels",
+                    Some(json!({ "levels": levels })),
+                ),
+                Some(Err(error)) => {
+                    RpcResponse::failure(id.clone(), "get_available_thinking_levels", error.clone())
+                }
+                None => RpcResponse::failure(
+                    id.clone(),
+                    "get_available_thinking_levels",
+                    "thinking levels have not been initialized",
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn model_identity_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
     ["provider", "id", "api"]
         .into_iter()
@@ -3343,6 +3408,8 @@ async fn run_worker(
     mut shutdown: watch::Receiver<bool>,
     operation_gate: Arc<AsyncMutex<()>>,
 ) {
+    let mut model_snapshot = RpcModelSnapshot::default();
+    model_snapshot.refresh(&agent).await;
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
@@ -3398,6 +3465,7 @@ async fn run_worker(
                     &session_name,
                     &mut shutdown,
                     &operation_gate,
+                    &model_snapshot,
                 )
                 .await;
             }
@@ -3430,6 +3498,7 @@ async fn run_worker(
                     &session_name,
                     &mut shutdown,
                     &operation_gate,
+                    &model_snapshot,
                 )
                 .await;
             }
@@ -3451,6 +3520,7 @@ async fn run_worker(
                         &session_name,
                         &mut shutdown,
                         &operation_gate,
+                        &model_snapshot,
                     )
                     .await;
                 } else {
@@ -3461,6 +3531,7 @@ async fn run_worker(
                         &queue,
                         session_reader.as_ref(),
                         &events,
+                        &mut model_snapshot,
                     )
                     .await;
                     let _ = request.response.send(response);
@@ -3488,6 +3559,7 @@ async fn run_bash(
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
     operation_gate: &Arc<AsyncMutex<()>>,
+    model_snapshot: &RpcModelSnapshot,
 ) {
     let _operation_guard = operation_gate.lock().await;
     let command_id = id.clone();
@@ -3570,9 +3642,12 @@ async fn run_bash(
                             | RpcCommand::GetLastAssistantText { .. }
                             | RpcCommand::GetSessionStats { .. }
                             | RpcCommand::GetCommands { .. }
+                            | RpcCommand::GetAvailableModels { .. }
+                            | RpcCommand::GetAvailableThinkingLevels { .. }
                         )) => send_response(
                             request.response,
-                            session_read_response(&command, session_reader, Some(&queue.snapshot()))
+                            model_read_response(&command, model_snapshot)
+                                .or_else(|| session_read_response(&command, session_reader, Some(&queue.snapshot())))
                                 .expect("matched session read command"),
                         ),
                         RpcInputRecord::Command(command) => send_failure(
@@ -3614,6 +3689,7 @@ async fn run_compact(
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
     operation_gate: &Arc<AsyncMutex<()>>,
+    model_snapshot: &RpcModelSnapshot,
 ) {
     let _operation_guard = operation_gate.lock().await;
     let compact_future = agent.compact(custom_instructions.as_deref());
@@ -3693,9 +3769,12 @@ async fn run_compact(
                         | RpcCommand::GetLastAssistantText { .. }
                         | RpcCommand::GetSessionStats { .. }
                         | RpcCommand::GetCommands { .. }
+                        | RpcCommand::GetAvailableModels { .. }
+                        | RpcCommand::GetAvailableThinkingLevels { .. }
                     )) => send_response(
                         request.response,
-                        session_read_response(&command, session_reader, Some(&queue.snapshot()))
+                        model_read_response(&command, model_snapshot)
+                            .or_else(|| session_read_response(&command, session_reader, Some(&queue.snapshot())))
                             .expect("matched session read command"),
                     ),
                     RpcInputRecord::Command(command) => send_failure(
@@ -3835,6 +3914,7 @@ async fn handle_idle_command(
     queue: &AgentQueueHandle,
     session_reader: Option<&SessionReadHandle>,
     events: &SessionEventHub,
+    model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<Option<RpcOutputRecord>, String> {
     match command {
         RpcCommand::Steer {
@@ -3911,6 +3991,19 @@ async fn handle_idle_command(
                 ))),
             }
         }
+        RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
+            Ok(Some(level)) => Ok(Some(success(
+                id,
+                "cycle_thinking_level",
+                Some(json!({ "level": level })),
+            ))),
+            Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
+            Err(error) => Ok(Some(failure(
+                id,
+                "cycle_thinking_level",
+                format!("{error:#}"),
+            ))),
+        },
         RpcCommand::SetModel {
             id,
             provider,
@@ -3919,6 +4012,7 @@ async fn handle_idle_command(
             let previous = agent.model_info().ok().map(public_model_info);
             match agent.set_model(&provider, &model_id).await {
                 Ok(model) => {
+                    model_snapshot.refresh(agent).await;
                     let model = public_model_info(model);
                     if previous
                         .as_ref()
@@ -3934,6 +4028,35 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "set_model", format!("{error:#}")))),
             }
         }
+        RpcCommand::CycleModel { id } => {
+            let previous = agent.model_info().ok().map(public_model_info);
+            match agent.cycle_model().await {
+                Ok(mut result) => {
+                    model_snapshot.refresh(agent).await;
+                    if let Some(result) = result.as_mut()
+                        && let Some(model) = result.get("model").cloned()
+                    {
+                        let model = public_model_info(model);
+                        result["model"] = model.clone();
+                        if previous
+                            .as_ref()
+                            .is_some_and(|previous| model_identity_changed(previous, &model))
+                        {
+                            let _ = events.publish(RpcOutputRecord::Event(json!({
+                                "type": "session_model_changed",
+                                "model": model,
+                            })));
+                        }
+                    }
+                    Ok(Some(success(id, "cycle_model", result)))
+                }
+                Err(error) => Ok(Some(failure(id, "cycle_model", format!("{error:#}")))),
+            }
+        }
+        command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetAvailableThinkingLevels { .. }) => Ok(Some(RpcOutputRecord::Response(
+            model_read_response(&command, model_snapshot).expect("matched model read command"),
+        ))),
         RpcCommand::SetAutoCompaction { id, enabled } => {
             match agent.set_auto_compaction_enabled(enabled) {
                 Ok(()) => Ok(Some(success(id, "set_auto_compaction", None))),
@@ -4054,6 +4177,7 @@ async fn run_prompt(
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
     operation_gate: &Arc<AsyncMutex<()>>,
+    model_snapshot: &RpcModelSnapshot,
 ) {
     let _operation_guard = operation_gate.lock().await;
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
@@ -4129,6 +4253,7 @@ async fn run_prompt(
                                 retry_control,
                                 session_name,
                                 &mut abort_responses,
+                                model_snapshot,
                             )
                             .await;
                         }
@@ -4190,6 +4315,7 @@ async fn handle_running_command(
         Option<String>,
         oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     )>,
+    model_snapshot: &RpcModelSnapshot,
 ) {
     match command {
         RpcCommand::Prompt {
@@ -4328,11 +4454,28 @@ async fn handle_running_command(
             "set_thinking_level",
             "cannot set thinking level while the session is running; retry after it settles",
         ),
+        RpcCommand::CycleThinkingLevel { id } => send_failure(
+            response,
+            id,
+            "cycle_thinking_level",
+            "cannot cycle thinking level while the session is running; retry after it settles",
+        ),
         RpcCommand::SetModel { id, .. } => send_failure(
             response,
             id,
             "set_model",
             "cannot set model while the session is running; retry after it settles",
+        ),
+        RpcCommand::CycleModel { id } => send_failure(
+            response,
+            id,
+            "cycle_model",
+            "cannot cycle model while the session is running; retry after it settles",
+        ),
+        command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
+            response,
+            model_read_response(&command, model_snapshot).expect("matched model read command"),
         ),
         RpcCommand::SetAutoCompaction { id, .. } => send_failure(
             response,
