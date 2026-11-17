@@ -1693,7 +1693,7 @@ fn completions_tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
-        ToolChoice::Required => json!("required"),
+        ToolChoice::Any | ToolChoice::Required => json!("required"),
         ToolChoice::Function { name } => json!({
             "type": "function",
             "function": {"name": name}

@@ -738,6 +738,7 @@ fn mistral_tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
+        ToolChoice::Any => json!("any"),
         ToolChoice::Required => json!("required"),
         ToolChoice::Function { name } => json!({
             "type": "function",

@@ -2438,7 +2438,7 @@ fn anthropic_tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!({"type": "auto"}),
         ToolChoice::None => json!({"type": "none"}),
-        ToolChoice::Required => json!({"type": "any"}),
+        ToolChoice::Any | ToolChoice::Required => json!({"type": "any"}),
         ToolChoice::Function { name } => json!({"type": "tool", "name": name}),
     }
 }

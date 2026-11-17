@@ -1519,7 +1519,7 @@ fn google_function_calling_mode(
         Some(ToolChoice::Auto) if uses_strict_sampling => Ok(Some("VALIDATED")),
         Some(ToolChoice::Auto) => Ok(Some("AUTO")),
         Some(ToolChoice::None) => Ok(Some("NONE")),
-        Some(ToolChoice::Required) => Ok(Some("ANY")),
+        Some(ToolChoice::Any | ToolChoice::Required) => Ok(Some("ANY")),
         Some(ToolChoice::Function { .. }) => {
             bail!("Google Generative AI does not support named function tool choice")
         }

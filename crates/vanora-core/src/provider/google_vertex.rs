@@ -864,7 +864,7 @@ fn google_tool_choice(
         Some(ToolChoice::Auto) if uses_strict_sampling => Ok(Some("VALIDATED")),
         Some(ToolChoice::Auto) => Ok(Some("AUTO")),
         Some(ToolChoice::None) => Ok(Some("NONE")),
-        Some(ToolChoice::Required) => Ok(Some("ANY")),
+        Some(ToolChoice::Any | ToolChoice::Required) => Ok(Some("ANY")),
         Some(ToolChoice::Function { .. }) => {
             bail!("Google Vertex does not support selecting a named function with tool_choice")
         }

@@ -144,7 +144,7 @@ impl PiMessagesProvider {
             let value = match tool_choice {
                 super::ToolChoice::Auto => json!("auto"),
                 super::ToolChoice::None => json!("none"),
-                super::ToolChoice::Required => json!("required"),
+                super::ToolChoice::Any | super::ToolChoice::Required => json!("required"),
                 super::ToolChoice::Function { name } => {
                     json!({"type": "function", "function": {"name": name}})
                 }

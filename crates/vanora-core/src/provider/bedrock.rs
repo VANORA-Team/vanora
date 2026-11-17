@@ -1485,7 +1485,9 @@ fn build_tool_config(
         let bedrock_choice = match choice {
             ToolChoice::Auto => BedrockToolChoice::Auto(AutoToolChoice::builder().build()),
             ToolChoice::None => unreachable!("none tool choice returned before building tools"),
-            ToolChoice::Required => BedrockToolChoice::Any(AnyToolChoice::builder().build()),
+            ToolChoice::Any | ToolChoice::Required => {
+                BedrockToolChoice::Any(AnyToolChoice::builder().build())
+            }
             ToolChoice::Function { name } => BedrockToolChoice::Tool(
                 SpecificToolChoice::builder()
                     .name(name)

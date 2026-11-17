@@ -2025,7 +2025,7 @@ fn apply_codex_generation_options(
         request_body["tool_choice"] = match tool_choice {
             ToolChoice::Auto => json!("auto"),
             ToolChoice::None => json!("none"),
-            ToolChoice::Required => json!("required"),
+            ToolChoice::Any | ToolChoice::Required => json!("required"),
             ToolChoice::Function { name } => {
                 bail!("OpenAI Codex does not support named function tool choice ({name})")
             }

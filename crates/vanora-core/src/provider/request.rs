@@ -123,6 +123,9 @@ pub enum ToolChoice {
     None,
     /// Require the provider to call some tool.
     Required,
+    /// Require any tool, the spelling Mistral uses for the same constraint.
+    /// Adapters without a distinct spelling treat it like `Required`.
+    Any,
     /// Require the provider to call this named function.
     Function { name: String },
 }
@@ -136,6 +139,7 @@ impl Serialize for ToolChoice {
             Self::Auto => serializer.serialize_str("auto"),
             Self::None => serializer.serialize_str("none"),
             Self::Required => serializer.serialize_str("required"),
+            Self::Any => serializer.serialize_str("any"),
             Self::Function { name } => {
                 use serde::ser::SerializeStruct;
                 let mut choice = serializer.serialize_struct("ToolChoice", 2)?;
@@ -158,6 +162,7 @@ impl<'de> Deserialize<'de> for ToolChoice {
                 "auto" => Ok(Self::Auto),
                 "none" => Ok(Self::None),
                 "required" => Ok(Self::Required),
+                "any" => Ok(Self::Any),
                 _ => Err(D::Error::custom(format!("unknown tool choice {value:?}"))),
             },
             Value::Object(object)
