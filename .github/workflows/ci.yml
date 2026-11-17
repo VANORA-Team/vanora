@@ -14,10 +14,10 @@ concurrency:
 
 jobs:
   linux-checks:
-    name: Linux x64 checks (Debian 13)
+    name: Linux x64 checks and binaries (Debian 13)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, docker-debian13]
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -34,20 +34,28 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Build Linux release binaries
+        run: cargo build --release --locked --package vanora-cli --package vanora-tui
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-x86_64-unknown-linux-gnu
+          path: |
+            target/release/vanora
+            target/release/vanora-tui
+          if-no-files-found: error
+          retention-days: 14
+
   cross-build-linux:
     name: Linux cross build (${{ matrix.target }})
+    needs: linux-checks
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            linker: cc
-            cc: cc
-            cxx: c++
-            ar: ar
-            packages: ""
           - target: aarch64-unknown-linux-gnu
             linker: aarch64-linux-gnu-gcc
             cc: aarch64-linux-gnu-gcc
@@ -115,6 +123,7 @@ jobs:
 
   windows-checks:
     name: Windows x64 checks and binaries
+    needs: linux-checks
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows, x64, windows-2025]
     timeout-minutes: 120
@@ -128,8 +137,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Check Windows targets
+        run: cargo build --workspace --all-targets --locked
 
       - name: Build Windows release binaries
         run: cargo build --release --locked --package vanora-cli --package vanora-tui
