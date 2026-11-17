@@ -29,7 +29,9 @@ use tokio::{
 
 use crate::{
     CancellationToken, ConstrainedSampling, InteractionClient, InteractionKind,
-    InteractionResponse, PermissionDecision, PermissionMode, model::ToolSpec, tools::ToolResult,
+    InteractionResponse, PermissionDecision, PermissionMode,
+    model::{PiImageContent, PiInputContent, ToolSpec},
+    tools::ToolResult,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -720,16 +722,7 @@ impl McpClientManager {
             return ToolResult::text(cancelled.to_string(), true);
         }
         match result {
-            Ok(result) => {
-                let content = mcp_result_content(&result);
-                ToolResult::text(
-                    content,
-                    result
-                        .get("isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
-            }
+            Ok(result) => mcp_result_content(&result).await,
             Err(error) => ToolResult::text(format!("MCP tool call failed: {error:#}"), true),
         }
     }
@@ -1982,37 +1975,174 @@ fn sanitize_name(value: &str) -> String {
     }
 }
 
-fn mcp_result_content(result: &Value) -> String {
-    let mut parts = result
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|block| match block.get("type").and_then(Value::as_str) {
-            Some("text") => block
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            Some("image") => format!(
-                "[MCP image result: {}]",
+async fn mcp_result_content(result: &Value) -> ToolResult {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut text_parts = Vec::new();
+    let mut image_values = Vec::new();
+    let content = result.get("content").and_then(Value::as_array);
+    for block in content.into_iter().flatten() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => push_mcp_text(
+                &mut text_parts,
                 block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
+            Some("image") => image_values.push(block.clone()),
+            Some("audio") => {
+                let mime_type = block
                     .get("mimeType")
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown MIME type")
-            ),
-            _ => serde_json::to_string(block).unwrap_or_else(|_| "[MCP content]".to_owned()),
-        })
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if parts.is_empty()
+                    .unwrap_or("unknown MIME type");
+                push_mcp_text(&mut text_parts, &format!("[audio {mime_type} omitted]"));
+            }
+            Some("resource_link") => {
+                let name = block
+                    .get("title")
+                    .or_else(|| block.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("resource");
+                let uri = block.get("uri").and_then(Value::as_str).unwrap_or_default();
+                let description = block
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|description| format!(": {description}"))
+                    .unwrap_or_default();
+                push_mcp_text(
+                    &mut text_parts,
+                    &format!("[Resource {uri} \"{name}\"{description}]"),
+                );
+            }
+            Some("resource") => {
+                let Some(resource) = block.get("resource") else {
+                    push_mcp_text(&mut text_parts, "[invalid MCP resource content]");
+                    continue;
+                };
+                if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                    push_mcp_text(&mut text_parts, text);
+                    continue;
+                }
+
+                let uri = resource
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown URI");
+                let mime_type = resource.get("mimeType").and_then(Value::as_str);
+                let blob = resource.get("blob").and_then(Value::as_str);
+                if mime_type.is_some_and(|mime_type| mime_type.starts_with("image/"))
+                    && let (Some(mime_type), Some(blob)) = (mime_type, blob)
+                {
+                    image_values.push(serde_json::json!({
+                        "type": "image",
+                        "mimeType": mime_type,
+                        "data": blob,
+                    }));
+                } else if mime_type.is_some_and(mcp_is_text_mime_type)
+                    && let Some(blob) = blob
+                {
+                    match STANDARD.decode(blob) {
+                        Ok(bytes) => {
+                            push_mcp_text(&mut text_parts, &String::from_utf8_lossy(&bytes))
+                        }
+                        Err(_) => push_mcp_text(
+                            &mut text_parts,
+                            &format!("[binary resource {uri} has invalid base64 data]"),
+                        ),
+                    }
+                } else {
+                    let kind = mime_type.unwrap_or("unknown type");
+                    push_mcp_text(
+                        &mut text_parts,
+                        &format!("[binary resource {uri} ({kind}) omitted]"),
+                    );
+                }
+            }
+            Some(kind) => {
+                push_mcp_text(
+                    &mut text_parts,
+                    &format!("[unsupported MCP content {kind}]"),
+                );
+            }
+            None => push_mcp_text(&mut text_parts, "[unsupported MCP content]"),
+        }
+    }
+
+    // Pi falls back to structuredContent only when the server supplied no content blocks.
+    if content.map_or(true, |content| content.is_empty())
         && let Some(structured) = result.get("structuredContent")
     {
-        parts.push(serde_json::to_string_pretty(structured).unwrap_or_default());
+        text_parts.push(serde_json::to_string_pretty(structured).unwrap_or_default());
     }
-    if parts.is_empty() {
-        "MCP tool returned no content".to_owned()
+
+    let mut is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let content_blocks = if image_values.is_empty() {
+        Vec::new()
     } else {
-        parts.join("\n")
+        match crate::parse_image_contents(&image_values) {
+            Ok(raw_images) => match crate::normalize_raw_images_for_model(raw_images, None).await {
+                Ok(images) => images
+                    .into_iter()
+                    .map(|image| {
+                        PiInputContent::Image(PiImageContent {
+                            data: image.data,
+                            mime_type: image.mime_type,
+                        })
+                    })
+                    .collect(),
+                Err(error) => {
+                    is_error = true;
+                    push_mcp_text(
+                        &mut text_parts,
+                        &format!("[MCP image result omitted: {error:#}]"),
+                    );
+                    Vec::new()
+                }
+            },
+            Err(error) => {
+                is_error = true;
+                push_mcp_text(
+                    &mut text_parts,
+                    &format!("[MCP image result omitted: {error:#}]"),
+                );
+                Vec::new()
+            }
+        }
+    };
+
+    if text_parts.is_empty() && content_blocks.is_empty() {
+        text_parts.push("MCP tool returned no content".to_owned());
     }
+    let details = result
+        .get("structuredContent")
+        .map(|structured| serde_json::json!({"structuredContent": structured}));
+    ToolResult {
+        content: text_parts.join("\n"),
+        is_error,
+        content_blocks,
+        details,
+    }
+}
+
+fn push_mcp_text(parts: &mut Vec<String>, text: &str) {
+    if !text.is_empty() {
+        parts.push(text.to_owned());
+    }
+}
+
+fn mcp_is_text_mime_type(mime_type: &str) -> bool {
+    let mime_type = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime_type.starts_with("text/")
+        || mime_type == "application/json"
+        || mime_type.ends_with("+json")
+        || mime_type.ends_with("+xml")
 }
