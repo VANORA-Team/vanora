@@ -6,7 +6,7 @@
 //! if the App stops draining updates, the socket reader backpressures instead
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
-//! response and fetches persisted session state and entries at one cursor.
+//! response and fetches session state, entries, and active output at one cursor.
 //! It delivers the snapshot before replaying events after that cursor. The
 //! server persists bounded request-ID fingerprints and outcomes, while its
 //! response replay cache remains worker-memory scoped. Callers can reuse a
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
     GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, RpcResponse, RpcSessionState,
-    SessionSnapshotResponse, serialized_json_size,
+    SessionActiveRun, SessionSnapshotResponse, serialized_json_size,
 };
 
 use crate::{
@@ -206,9 +206,9 @@ pub enum RemoteSessionUpdate {
     /// A server RPC response, ask/permission record, or runtime event. Record
     /// order matches the WebSocket receive order.
     Record(RpcOutputRecord),
-    /// Fresh persisted state, delivered before events that follow its cursor.
-    /// Older v4 servers provide a fallback view with separate reads and no
-    /// snapshot cursor.
+    /// Fresh session state and activity, delivered before events that follow
+    /// its cursor. For older v4 servers the fallback view uses separate reads
+    /// and leaves `cursor` and `active_run` unset.
     Snapshot(Box<RemoteSessionSnapshot>),
     SnapshotFailed {
         error: String,
@@ -269,7 +269,7 @@ pub enum RemoteSessionContinuity {
     Recovered,
 }
 
-/// Recovered server-side session state and active-branch contents.
+/// Recovered server-side state, active-branch contents, and prompt activity.
 #[derive(Clone, Debug)]
 pub struct RemoteSessionSnapshot {
     pub session_id: String,
@@ -277,6 +277,8 @@ pub struct RemoteSessionSnapshot {
     pub state: RpcSessionState,
     pub messages: GetMessagesResult,
     pub tree: GetTreeResult,
+    /// Replace displayed prompt activity with this state before applying later events.
+    pub active_run: Option<SessionActiveRun>,
 }
 
 enum ActorCommand {
@@ -439,6 +441,7 @@ fn project_snapshot(
         state: response.state,
         messages: GetMessagesResult { messages },
         tree: GetTreeResult { tree, leaf_id },
+        active_run: response.active_run,
     })
 }
 
@@ -1064,6 +1067,7 @@ fn legacy_snapshot_response(
         state: progress.state.expect("complete snapshot has state"),
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
+        active_run: None,
     }))
 }
 

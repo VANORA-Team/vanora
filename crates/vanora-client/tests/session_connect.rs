@@ -192,10 +192,10 @@ async fn retries_relay_404_and_restore_503_until_session_not_found() {
     server.await.unwrap();
 }
 
-async fn send_snapshot(listener: &TcpListener, cursor: u64, name: &str) {
+async fn send_snapshot(listener: &TcpListener, cursor: u64, name: &str, active_run: Option<Value>) {
     let (mut stream, request) = accept_session_request(listener).await;
     assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
-    let body = json!({
+    let mut body = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "cursor": cursor,
         "state": {"sessionId": SESSION_ID, "sessionName": name, "messageCount": 2},
@@ -206,6 +206,9 @@ async fn send_snapshot(listener: &TcpListener, cursor: u64, name: &str) {
         ],
         "leafId": "chosen"
     });
+    if let Some(active_run) = active_run {
+        body["activeRun"] = active_run;
+    }
     respond(
         &mut stream,
         "200 OK",
@@ -302,11 +305,32 @@ async fn expect_ready(
 #[tokio::test]
 async fn snapshot_precedes_replayed_events_and_ready() {
     let (listener, client) = listener_and_client().await;
+    let activity = json!({
+        "runId": "active-run",
+        "promptId": "prompt",
+        "turn": 2,
+        "events": [
+            {"type": "text_delta", "runId": "active-run", "text": "partial "},
+            {"type": "text_delta", "runId": "active-run", "text": "draft "}
+        ],
+        "truncated": true
+    });
+    let server_activity = activity.clone();
     let server = tokio::spawn(async move {
-        send_snapshot(&listener, 41, "snapshot-name").await;
+        send_snapshot(&listener, 41, "snapshot-name", Some(server_activity)).await;
         let mut socket = accept_websocket(&listener, Some(41)).await;
         socket_event(&mut socket, 40, "stale").await;
-        socket_event(&mut socket, 42, "following_event").await;
+        socket_json(
+            &mut socket,
+            json!({
+                "type": "session_event",
+                "sessionId": SESSION_ID,
+                "cursor": 42,
+                "replayed": true,
+                "event": {"type": "text_delta", "runId": "active-run", "text": "answer"},
+            }),
+        )
+        .await;
         socket_event(&mut socket, 42, "server_event_stream_ready").await;
         assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
     });
@@ -330,7 +354,21 @@ async fn snapshot_precedes_replayed_events_and_ready() {
         "chosen"
     );
     assert_eq!(snapshot.tree.tree[0]["children"][1]["entry"]["id"], "other");
-    expect_event(&mut coordinator, 42, "following_event").await;
+    assert_eq!(
+        serde_json::to_value(&snapshot.active_run).unwrap(),
+        activity
+    );
+    let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =
+        require_update(&mut coordinator).await
+    else {
+        panic!("expected the replay after the active run snapshot");
+    };
+    assert_eq!(event.cursor, 42);
+    assert!(event.replayed);
+    assert_eq!(
+        event.event,
+        json!({"type": "text_delta", "runId": "active-run", "text": "answer"})
+    );
     expect_ready(&mut coordinator, 42, RemoteSessionContinuity::Initial).await;
     assert!(
         coordinator
@@ -363,7 +401,7 @@ async fn resync_and_cursor_gap_refresh_snapshot_without_retrying_commands() {
             socket_event(&mut old, 100, cause).await;
             drop(old);
 
-            send_snapshot(&listener, 115, "recovered").await;
+            send_snapshot(&listener, 115, "recovered", None).await;
             let mut new = accept_websocket(&listener, Some(115)).await;
             socket_event(&mut new, 116, "following_recovery").await;
             socket_event(&mut new, 116, "server_event_stream_ready").await;
@@ -397,9 +435,12 @@ async fn resync_and_cursor_gap_refresh_snapshot_without_retrying_commands() {
             matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::RequestOutcomeUnknown { request_id: Some(ref request_id), ref command_id, .. } if request_id == "stable-key" && command_id == "rename")
         );
         expect_open(&mut coordinator, Some(115)).await;
-        assert!(
-            matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::Snapshot(snapshot) if snapshot.cursor == Some(115) && snapshot.state.session_name.as_deref() == Some("recovered"))
-        );
+        let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+            panic!("expected a fresh snapshot after the gap");
+        };
+        assert_eq!(snapshot.cursor, Some(115));
+        assert_eq!(snapshot.state.session_name.as_deref(), Some("recovered"));
+        assert!(snapshot.active_run.is_none());
         expect_event(&mut coordinator, 116, "following_recovery").await;
         expect_ready(&mut coordinator, 116, RemoteSessionContinuity::Recovered).await;
         coordinator.close().await.unwrap();
@@ -444,9 +485,11 @@ async fn legacy_snapshot_waits_for_all_three_read_responses() {
     let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
     expect_open(&mut coordinator, None).await;
     expect_event(&mut coordinator, 9, "server_event_stream_ready").await;
-    assert!(
-        matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::Snapshot(snapshot) if snapshot.cursor.is_none())
-    );
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected the legacy snapshot");
+    };
+    assert!(snapshot.cursor.is_none());
+    assert!(snapshot.active_run.is_none());
     assert!(matches!(
         next_status(&mut coordinator).await,
         Some(RemoteSessionConnectionStatus::Ready {
