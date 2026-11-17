@@ -2626,9 +2626,17 @@ fn responses_headers(
         };
         insert_responses_header(&mut headers, "X-Initiator", initiator)?;
         insert_responses_header(&mut headers, "Openai-Intent", "conversation-edits")?;
-        if messages.iter().any(|message| {
-            matches!(message, Message::UserWithImages { images, .. } if !images.is_empty())
-        }) {
+        let has_images = messages.iter().any(|message| match message {
+            Message::UserWithImages { images, .. } => !images.is_empty(),
+            Message::ToolResult { replay, .. } => replay.as_ref().is_some_and(|result| {
+                result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, PiInputContent::Image(_)))
+            }),
+            Message::User(_) | Message::Assistant { .. } => false,
+        });
+        if has_images {
             insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;
         }
     }
