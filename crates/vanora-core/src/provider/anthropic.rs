@@ -543,6 +543,31 @@ async fn send_anthropic_body(
 }
 
 impl AnthropicProvider {
+    /// Rates Pi uses when the response came from an allowed fallback model.
+    ///
+    /// `anthropic-messages.ts:954-976` swaps the cost model for the matching
+    /// `compat.allowedFallbackModels` entry so a fallback reply is priced by the
+    /// model that actually answered.
+    pub(crate) fn fallback_cost(
+        &self,
+        response_model: &str,
+    ) -> Option<crate::model_catalog::ModelCost> {
+        if response_model == self.model {
+            return None;
+        }
+        self.compat
+            .as_ref()?
+            .get("allowedFallbackModels")?
+            .as_array()?
+            .iter()
+            .find(|fallback| {
+                fallback.get("provider").and_then(Value::as_str) == Some(self.provider.as_str())
+                    && fallback.get("model").and_then(Value::as_str) == Some(response_model)
+            })
+            .and_then(|fallback| fallback.get("cost"))
+            .and_then(|cost| serde_json::from_value(cost.clone()).ok())
+    }
+
     pub(crate) async fn complete<F>(
         &self,
         messages: &[Message],

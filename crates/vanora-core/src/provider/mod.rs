@@ -1091,7 +1091,15 @@ impl ProviderClient {
                 return Err(error);
             }
         };
-        if let (Some(cost), Some(usage)) = (&self.model_cost, completion.usage.as_mut()) {
+        let fallback_cost = match &self.adapter {
+            ProviderAdapter::Anthropic(provider) => completion
+                .response_model
+                .as_deref()
+                .and_then(|response_model| provider.fallback_cost(response_model)),
+            _ => None,
+        };
+        let cost_model = fallback_cost.as_ref().or(self.model_cost.as_ref());
+        if let (Some(cost), Some(usage)) = (cost_model, completion.usage.as_mut()) {
             let reported_total = usage
                 .cost
                 .as_ref()
