@@ -273,7 +273,7 @@ impl AzureOpenAiResponsesProvider {
         let defaults = azure_request_headers(&base_url, api_key, options.identity.as_ref())?;
         let body =
             serde_json::to_vec(&request_body).context("encode Azure OpenAI Responses request")?;
-        let response =
+        let mut response =
             send_azure_responses_request(&self.client, &endpoint, &defaults, &body, options)
                 .await?;
         let metadata = response.metadata();

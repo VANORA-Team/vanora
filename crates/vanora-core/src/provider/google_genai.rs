@@ -505,6 +505,7 @@ fn google_genai_stream_error_completion(
         raw_stop_reason,
         error_message: Some(error.to_string()),
         end_turn: None,
+        ..Completion::default()
     }
 }
 
@@ -820,7 +821,7 @@ pub(super) async fn send_google_request(
                 .keys()
                 .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
         });
-        if matches!(self.provider.as_str(), "opencode" | "opencode-go")
+        if matches!(provider_label, "opencode" | "opencode-go")
             && !has_opencode_session_override
             && let Some(session_id) = options
                 .session_id
@@ -1693,10 +1694,10 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
 }
 
 /// Mirror Pi's clampThinkingLevel behavior, including model-specific mappings.
-fn clamp_google_thinking_level(
-    requested: &str,
+fn clamp_google_thinking_level<'a>(
+    requested: &'a str,
     level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
-) -> &'static str {
+) -> &'a str {
     let requested_index = GOOGLE_THINKING_LEVELS
         .iter()
         .position(|level| *level == requested)
@@ -1884,10 +1885,12 @@ fn stream_endpoint(base_url: &str, model: &str) -> Result<Url> {
     if !replaced_alt {
         updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
     }
-    let mut query = url.query_pairs_mut();
-    query.clear();
-    for (name, value) in updated_pairs {
-        query.append_pair(&name, &value);
+    {
+        let mut query = url.query_pairs_mut();
+        query.clear();
+        for (name, value) in updated_pairs {
+            query.append_pair(&name, &value);
+        }
     }
     Ok(url)
 }

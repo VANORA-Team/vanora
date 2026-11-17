@@ -31,11 +31,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{
-        Message as WebSocketMessage,
-        client::IntoClientRequest,
-        http::{HeaderName, HeaderValue},
-    },
+    tungstenite::{Message as WebSocketMessage, client::IntoClientRequest},
 };
 
 use crate::tool_sampling::{
@@ -453,6 +449,7 @@ impl OpenAiCodexResponsesProvider {
                 options,
                 &call_context,
                 on_event_text,
+                &mut |_| Ok(()),
             )
             .await?;
         let completion = stream.completion;
@@ -871,7 +868,9 @@ impl OpenAiCodexResponsesProvider {
                     // Pi treats malformed WebSocket JSON as a protocol error and does
                     // not try SSE, even when it was the first received frame.
                     saw_event = true;
-                    finish_stream_error!(error.context("parse OpenAI Codex WebSocket event"));
+                    finish_stream_error!(
+                        anyhow::Error::from(error).context("parse OpenAI Codex WebSocket event")
+                    );
                 }
             };
             if let Some(hook) = options.on_provider_stream_event.as_ref()
@@ -1063,7 +1062,7 @@ impl OpenAiCodexResponsesProvider {
             {
                 bail!("OpenAI Codex request was aborted");
             }
-            let response = match send_codex_request(
+            let mut response = match send_codex_request(
                 &client,
                 options.http_transport.as_ref(),
                 endpoint,
@@ -1517,7 +1516,10 @@ where
             tokio::time::timeout(Duration::from_millis(timeout_ms), future)
                 .await
                 .map_err(|_| {
-                    anyhow::anyhow!(timeout_message.unwrap_or("OpenAI Codex request timed out"))
+                    anyhow::anyhow!(
+                        "{}",
+                        timeout_message.unwrap_or("OpenAI Codex request timed out")
+                    )
                 })?
         } else {
             future.await

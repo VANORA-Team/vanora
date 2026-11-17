@@ -1200,7 +1200,7 @@ fn responses_retry_delay(
 ) -> ResponsesRetryDelay {
     let requested_ms = response
         .header("retry-after-ms")
-        .and_then(parse_responses_float_prefix)
+        .and_then(|value| parse_responses_float_prefix(&value))
         .filter(|value| value.is_finite())
         .or_else(|| {
             response.header("retry-after").and_then(|value| {
@@ -2322,7 +2322,7 @@ pub(super) fn resolve_json_schema_tool_sampling(
             }
 
             match make_strict_json_schema(&tool.input_schema) {
-                Ok(parameters) => Ok((parameters, Some(true))),
+                Ok(parameters) => Ok((parameters, Some(Value::Bool(true)))),
                 Err(_error) if *strict == StrictSampling::Prefer => {
                     Ok((tool.input_schema.clone(), None))
                 }

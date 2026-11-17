@@ -431,9 +431,16 @@ pub struct ProviderHttpRequest {
 }
 
 /// Error emitted while an injected transport sends or streams a response.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("provider transport error: {0}")]
+#[derive(Clone, Debug)]
 pub struct ProviderTransportError(pub String);
+
+impl fmt::Display for ProviderTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "provider transport error: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProviderTransportError {}
 
 /// Sender half for producing a streamed HTTP response body.
 pub type ProviderBodySender = mpsc::Sender<std::result::Result<Vec<u8>, ProviderTransportError>>;

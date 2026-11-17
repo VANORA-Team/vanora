@@ -509,7 +509,10 @@ async fn send_anthropic_body(
                 Ok(response) => Ok(AnthropicResponse::Reqwest(response)),
                 Err(error) => {
                     let retryable = !error.is_builder();
-                    Err((error.context("send Anthropic request"), retryable))
+                    Err((
+                        anyhow::Error::new(error).context("send Anthropic request"),
+                        retryable,
+                    ))
                 }
             }
         };
@@ -939,6 +942,7 @@ impl AnthropicProvider {
                 &self.base_url,
                 options.identity.as_ref(),
             )? {
+                let Some(name) = name else { continue };
                 request_headers.insert(name, value);
             }
             if !is_copilot {

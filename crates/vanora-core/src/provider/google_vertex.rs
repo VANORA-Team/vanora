@@ -682,10 +682,12 @@ impl GoogleVertexProvider {
         if !replaced_alt {
             updated_pairs.push(("alt".to_owned(), "sse".to_owned()));
         }
-        let mut query = url.query_pairs_mut();
-        query.clear();
-        for (name, value) in updated_pairs {
-            query.append_pair(&name, &value);
+        {
+            let mut query = url.query_pairs_mut();
+            query.clear();
+            for (name, value) in updated_pairs {
+                query.append_pair(&name, &value);
+            }
         }
         Ok(url)
     }
@@ -774,6 +776,7 @@ fn google_vertex_stream_error_completion(
         raw_stop_reason,
         error_message: Some(error.to_string()),
         end_turn: None,
+        ..Completion::default()
     }
 }
 
@@ -912,7 +915,7 @@ fn google_thinking_config(
         })));
     }
 
-    let budget = google_thinking_budget(model_id, wire_level, options);
+    let budget = google_thinking_budget(model_id, &wire_level, options);
     Ok(Some(json!({
         "includeThoughts": true,
         "thinkingBudget": budget,

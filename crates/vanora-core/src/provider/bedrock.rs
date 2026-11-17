@@ -25,7 +25,7 @@ use aws_sdk_bedrockruntime::{
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::{
     auth::AuthSchemeId,
-    interceptors::{Intercept, context::BeforeDeserializationInterceptorContextRef},
+    interceptors::Intercept,
     orchestrator::{HttpRequest, HttpResponse},
     runtime_components::RuntimeComponents,
 };
@@ -317,13 +317,14 @@ impl BedrockProvider {
                 .interceptor(BedrockResponseCapture(Arc::clone(&response_headers)));
             if let Some((model_id, body)) = payload_override {
                 customized = customized.map_request(move |mut request: HttpRequest| {
-                    rewrite_bedrock_model_path(&mut request, &model_id)?;
+                    rewrite_bedrock_model_path(&mut request, &model_id)
+                        .map_err(|error| BedrockRequestMapError(format!("{error:#}")))?;
                     *request.body_mut() = SdkBody::from(body.clone());
                     request
                         .headers_mut()
-                        .try_insert("content-length", body.len().to_string().as_str())
-                        .map_err(anyhow::Error::from)?;
-                    Ok::<_, anyhow::Error>(request)
+                        .try_insert("content-length", body.len().to_string())
+                        .map_err(|error| BedrockRequestMapError(format!("{error:#}")))?;
+                    Ok::<_, BedrockRequestMapError>(request)
                 });
             }
             let custom_headers =
@@ -336,10 +337,10 @@ impl BedrockProvider {
                         }
                         request
                             .headers_mut()
-                            .try_insert(name.as_str(), value.as_str())
-                            .map_err(anyhow::Error::from)?;
+                            .try_insert(name.clone(), value.clone())
+                            .map_err(|error| BedrockRequestMapError(format!("{error:#}")))?;
                     }
-                    Ok::<_, anyhow::Error>(request)
+                    Ok::<_, BedrockRequestMapError>(request)
                 });
             }
             let send = customized.send();
@@ -468,11 +469,7 @@ impl BedrockProvider {
                             })?;
                         }
                         // Pi's Bedrock adapter ignores non-tool content-block starts.
-                        Some(
-                            ContentBlockStart::Image(_)
-                            | ContentBlockStart::ToolResult(_)
-                            | ContentBlockStart::Unknown,
-                        ) => {}
+                        Some(ContentBlockStart::Image(_) | ContentBlockStart::ToolResult(_)) => {}
                         Some(_) => {}
                         None => {}
                     }
@@ -549,8 +546,8 @@ impl BedrockProvider {
                                     content_index,
                                 })?;
                             }
-                            let reasoning_text = reasoning.as_text().ok().map(str::to_owned);
-                            let signature = reasoning.as_signature().ok().map(str::to_owned);
+                            let reasoning_text = reasoning.as_text().ok().cloned();
+                            let signature = reasoning.as_signature().ok().cloned();
                             let redacted_content = reasoning
                                 .as_redacted_content()
                                 .ok()
@@ -593,7 +590,7 @@ impl BedrockProvider {
                                 }
                             }
                         }
-                        Some(ContentBlockDelta::Image(_) | ContentBlockDelta::Unknown) => {}
+                        Some(ContentBlockDelta::Image(_)) => {}
                         // Pi's optional delta checks treat an empty delta event
                         // as a no-op, so keep consuming the stream.
                         None => {}
@@ -628,16 +625,18 @@ impl BedrockProvider {
                         } else {
                             reported_total_tokens
                         };
-                        let cache_write_1h_tokens =
-                            raw_usage.get_cache_details().as_ref().map(|details| {
-                                details
-                                    .iter()
-                                    .filter(|detail| detail.ttl() == &CacheTtl::OneHour)
-                                    .map(|detail| {
-                                        u64::try_from(detail.input_tokens()).unwrap_or_default()
-                                    })
-                                    .sum()
-                            });
+                        // `cache_details()` collapses an absent breakdown into an
+                        // empty slice, so keep `None` for the unreported case.
+                        let cache_details = raw_usage.cache_details();
+                        let cache_write_1h_tokens = (!cache_details.is_empty()).then(|| {
+                            cache_details
+                                .iter()
+                                .filter(|detail| detail.ttl() == &CacheTtl::OneHour)
+                                .map(|detail| {
+                                    u64::try_from(detail.input_tokens()).unwrap_or_default()
+                                })
+                                .sum::<u64>()
+                        });
                         // Bedrock's inputTokens excludes cached tokens. Preserve it
                         // directly, as Pi does, and keep cache counts in their own
                         // shared fields.
@@ -1559,6 +1558,21 @@ fn is_reserved_header(name: &str) -> bool {
     name.starts_with("x-amz-") || matches!(name.as_str(), "authorization" | "host")
 }
 
+/// Failure while rewriting the outgoing Converse request.
+///
+/// The AWS SDK requires a concrete `std::error::Error` here; `anyhow::Error`
+/// deliberately does not implement that trait.
+#[derive(Debug)]
+struct BedrockRequestMapError(String);
+
+impl std::fmt::Display for BedrockRequestMapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BedrockRequestMapError {}
+
 #[derive(Debug)]
 struct BedrockResponseCapture(Arc<Mutex<Option<ProviderResponse>>>);
 
@@ -1575,9 +1589,15 @@ fn bedrock_response_request_id(response: &ProviderResponse) -> Option<String> {
 }
 
 fn bedrock_stream_error_metadata(
-    error: &aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError,
+    error: &aws_smithy_runtime_api::client::result::SdkError<
+        aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError,
+        aws_smithy_types::event_stream::RawMessage,
+    >,
 ) -> (Option<String>, Option<String>) {
-    let metadata = error.meta();
+    let Some(service_error) = error.as_service_error() else {
+        return (None, None);
+    };
+    let metadata = service_error.meta();
     let code = metadata
         .code()
         .filter(|code| code.ends_with("Exception"))
@@ -1640,21 +1660,22 @@ impl Intercept for BedrockResponseCapture {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(raw_response) = context.response() {
-            let metadata = ProviderResponse {
-                status: raw_response.status().as_u16(),
-                status_text: raw_response.status().canonical_reason().map(str::to_owned),
-                headers: raw_response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                    .collect(),
-            };
-            *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metadata);
-        }
+        let raw_response = context.response();
+        let metadata = ProviderResponse {
+            status: raw_response.status().as_u16(),
+            status_text: reqwest::StatusCode::from_u16(raw_response.status().as_u16())
+                .ok()
+                .and_then(|status| status.canonical_reason().map(str::to_owned)),
+            headers: raw_response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+        };
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metadata);
         Ok(())
     }
 }
@@ -1984,7 +2005,7 @@ fn bedrock_stream_event_value(event: &ConverseStreamOutput) -> Value {
                     }
                     json!({"toolResult": value})
                 }
-                ContentBlockStart::Unknown => json!({}),
+                _ => json!({}),
             });
             json!({
                 "contentBlockStart": {
@@ -2023,7 +2044,7 @@ fn bedrock_stream_event_value(event: &ConverseStreamOutput) -> Value {
                     "toolResult": results.iter().map(|delta| match delta {
                         aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Text(text) => json!({"text": text}),
                         aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Json(value) => json!({"json": document_to_value(value)}),
-                        aws_sdk_bedrockruntime::types::ToolResultBlockDelta::Unknown => json!({}),
+                        _ => json!({}),
                     }).collect::<Vec<_>>()
                 }),
                 _ => json!({}),
@@ -2093,7 +2114,6 @@ fn bedrock_stream_event_value(event: &ConverseStreamOutput) -> Value {
             }
             json!({"metadata": Value::Object(value)})
         }
-        ConverseStreamOutput::Unknown => json!({"unknown": true}),
         _ => json!({"unknown": true}),
     }
 }
