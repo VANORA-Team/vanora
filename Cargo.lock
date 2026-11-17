@@ -3741,6 +3741,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rquickjs",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

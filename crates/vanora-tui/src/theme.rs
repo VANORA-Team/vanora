@@ -522,6 +522,8 @@ fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
+// SAFETY: This declaration matches the documented Kernel32 MoveFileExW ABI:
+// two NUL-terminated UTF-16 paths, a u32 flag set, and a BOOL result.
 unsafe extern "system" {
     fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
 }
@@ -542,6 +544,8 @@ fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
+    // SAFETY: Both pointers reference live, NUL-terminated UTF-16 vectors for
+    // the duration of the call. MoveFileExW does not retain either pointer.
     let result = unsafe {
         MoveFileExW(
             source.as_ptr(),

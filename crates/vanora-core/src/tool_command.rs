@@ -759,10 +759,9 @@ fn terminate_process_tree(process_id: u32) -> bool {
     let Ok(process_group_id) = i32::try_from(process_id) else {
         return false;
     };
-
-    unsafe extern "C" {
-        fn kill(pid: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
-    }
+    let Some(process_group_id) = rustix::process::Pid::from_raw(process_group_id) else {
+        return false;
+    };
 
     // Every shell is spawned into a fresh process group. Its PGID remains the
     // shell PID after the leader exits while same-group descendants remain, so
@@ -772,11 +771,8 @@ fn terminate_process_tree(process_id: u32) -> bool {
     // the shell from starting another command when a child exits during SIGKILL
     // delivery. This mirrors Pi's killProcessTree behavior.
     #[cfg(target_os = "macos")]
-    unsafe {
-        const SIGSTOP: std::ffi::c_int = 17;
-        let _ = kill(-process_group_id, SIGSTOP);
-    }
-    unsafe { kill(-process_group_id, 9) == 0 }
+    let _ = rustix::process::kill_process_group(process_group_id, rustix::process::Signal::STOP);
+    rustix::process::kill_process_group(process_group_id, rustix::process::Signal::KILL).is_ok()
 }
 
 #[cfg(windows)]
