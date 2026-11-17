@@ -73,6 +73,10 @@ event stream; Pi clients can ignore them. `agent_end.messages` is assembled
 from the actual `message_end` records observed in the pass; `willRetry` is
 always false because this runtime does not retry automatically.
 
+Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
+and `todos` state snapshots. JSON mode and RPC both deliver this event as soon
+as a tool mutation is persisted, before the current turn ends.
+
 Vanora's `assistant_stream` is emitted only by OpenAI Responses and Codex
 Responses (SSE and Codex WebSocket). It retains the provider adapter's raw
 `output_index` as `content_index`, which may have gaps for output items that

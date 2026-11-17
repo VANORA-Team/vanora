@@ -146,7 +146,12 @@ impl PiJsonEventMapper {
                     duration_ms,
                 })?);
             }
-            AgentEvent::GoalTodoStateChanged { .. } => {}
+            AgentEvent::GoalTodoStateChanged { goal, todos } => {
+                records.push(serde_json::to_value(AgentEvent::GoalTodoStateChanged {
+                    goal,
+                    todos,
+                })?);
+            }
             AgentEvent::TurnEnd {
                 turn,
                 tool_calls,
