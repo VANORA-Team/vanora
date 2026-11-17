@@ -206,13 +206,13 @@ pub(super) async fn resolve_federated_token(
             token.access_token.clone(),
         )
     });
-    if let Some((remaining_ms, access_token)) = cached_token {
-        if remaining_ms > FEDERATION_MANDATORY_REFRESH_MS {
-            if remaining_ms <= FEDERATION_ADVISORY_REFRESH_MS {
-                schedule_advisory_federation_refresh(&slot, &mut state, refresh, now);
-            }
-            return Ok((access_token, key));
+    if let Some((remaining_ms, access_token)) = cached_token
+        && remaining_ms > FEDERATION_MANDATORY_REFRESH_MS
+    {
+        if remaining_ms <= FEDERATION_ADVISORY_REFRESH_MS {
+            schedule_advisory_federation_refresh(&slot, &mut state, refresh, now);
         }
+        return Ok((access_token, key));
     }
 
     let pending = state

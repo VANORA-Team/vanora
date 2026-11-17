@@ -108,7 +108,7 @@ pub struct ImagesContext {
 }
 
 /// Per-request authentication and transport options.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ImagesOptions {
     pub api_key: Option<String>,
     /// Provider-scoped environment overrides used while resolving credentials.
@@ -185,24 +185,6 @@ impl std::fmt::Debug for ImagesOptions {
             .field("on_payload", &self.on_payload.as_ref().map(|_| "[hook]"))
             .field("on_response", &self.on_response.as_ref().map(|_| "[hook]"))
             .finish()
-    }
-}
-
-impl Default for ImagesOptions {
-    fn default() -> Self {
-        Self {
-            api_key: None,
-            env: None,
-            identity: None,
-            http_client: None,
-            headers: BTreeMap::new(),
-            timeout: None,
-            max_retries: None,
-            max_retry_delay: None,
-            cancellation: None,
-            on_payload: None,
-            on_response: None,
-        }
     }
 }
 
@@ -1297,16 +1279,16 @@ fn images_identity_headers(
 ) -> BTreeMap<String, String> {
     let identity = identity.cloned().unwrap_or_default();
     let mut headers = BTreeMap::from([("user-agent".to_owned(), identity.format_user_agent())]);
-    if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
-        if let Some(attribution) = identity.attribution {
-            headers.insert("HTTP-Referer".to_owned(), attribution.url);
-            headers.insert("X-OpenRouter-Title".to_owned(), attribution.name);
-            if !attribution.categories.is_empty() {
-                headers.insert(
-                    "X-OpenRouter-Categories".to_owned(),
-                    attribution.categories.join(","),
-                );
-            }
+    if (model.provider == "openrouter" || model.base_url.contains("openrouter.ai"))
+        && let Some(attribution) = identity.attribution
+    {
+        headers.insert("HTTP-Referer".to_owned(), attribution.url);
+        headers.insert("X-OpenRouter-Title".to_owned(), attribution.name);
+        if !attribution.categories.is_empty() {
+            headers.insert(
+                "X-OpenRouter-Categories".to_owned(),
+                attribution.categories.join(","),
+            );
         }
     }
     headers

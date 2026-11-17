@@ -753,48 +753,46 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn pause_before_retry(
+async fn pause_before_retry(
     retry_index: u32,
     retry_after: Option<Duration>,
     max_retry_delay: Option<Duration>,
     provider_error_message: Option<&str>,
     signal: Option<&ClassifierSignal>,
-) -> impl std::future::Future<Output = Result<(), String>> + Send {
-    async move {
-        let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
-        let delay = retry_after.unwrap_or_else(|| {
-            let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
-            // pi-ai applies up to 25% downward jitter to exponential backoff.
-            let mut hasher = RandomState::new().build_hasher();
-            retry_index.hash(&mut hasher);
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .hash(&mut hasher);
-            let jitter = hasher.finish() as f64 / u64::MAX as f64;
-            Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
-        });
-        if retry_after.is_some() && !max_delay.is_zero() && delay > max_delay {
-            let suffix = provider_error_message
-                .map(|message| format!(". {message}"))
-                .unwrap_or_default();
-            return Err(format!(
-                "Server requested {}s retry delay (max: {}s){suffix}",
-                delay.as_secs_f64().ceil(),
-                max_delay.as_secs_f64().ceil()
-            ));
-        }
-        match signal {
-            Some(signal) => tokio::select! {
-                biased;
-                _ = signal.aborted() => Err("Request aborted".to_owned()),
-                _ = tokio::time::sleep(delay) => Ok(()),
-            },
-            None => {
-                tokio::time::sleep(delay).await;
-                Ok(())
-            }
+) -> Result<(), String> {
+    let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
+    let delay = retry_after.unwrap_or_else(|| {
+        let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
+        // pi-ai applies up to 25% downward jitter to exponential backoff.
+        let mut hasher = RandomState::new().build_hasher();
+        retry_index.hash(&mut hasher);
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .hash(&mut hasher);
+        let jitter = hasher.finish() as f64 / u64::MAX as f64;
+        Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
+    });
+    if retry_after.is_some() && !max_delay.is_zero() && delay > max_delay {
+        let suffix = provider_error_message
+            .map(|message| format!(". {message}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "Server requested {}s retry delay (max: {}s){suffix}",
+            delay.as_secs_f64().ceil(),
+            max_delay.as_secs_f64().ceil()
+        ));
+    }
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err("Request aborted".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
         }
     }
 }

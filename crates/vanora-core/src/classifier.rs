@@ -451,7 +451,7 @@ fn js_array_index(key: &str) -> Option<u32> {
     }
     key.parse::<u64>()
         .ok()
-        .filter(|index| *index <= u64::from(u32::MAX) - 1)
+        .filter(|index| *index < u64::from(u32::MAX))
         .map(|index| index as u32)
 }
 

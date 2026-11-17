@@ -315,39 +315,39 @@ impl OpenAiCompletionsProvider {
                                     .map(|text| json!({"type": "text", "text": text})),
                             );
                             assistant["content"] = Value::Array(thinking_as_text);
-                        } else if preserved_reasoning_details.is_none() {
-                            if let Some(signature) = nonempty_thinking_blocks
+                        } else if preserved_reasoning_details.is_none()
+                            && let Some(signature) = nonempty_thinking_blocks
                                 .first()
                                 .and_then(|block| block.thinking_signature.as_deref())
-                            {
-                                let signature =
-                                    if self.provider == "opencode-go" && signature == "reasoning" {
-                                        "reasoning_content"
-                                    } else {
-                                        signature
-                                    };
-                                if matches!(
-                                    signature,
-                                    "reasoning" | "reasoning_content" | "reasoning_text"
-                                ) {
-                                    assistant[signature] = json!(
-                                        nonempty_thinking_blocks
-                                            .iter()
-                                            .map(|block| block.thinking.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    );
-                                }
+                        {
+                            let signature =
+                                if self.provider == "opencode-go" && signature == "reasoning" {
+                                    "reasoning_content"
+                                } else {
+                                    signature
+                                };
+                            if matches!(
+                                signature,
+                                "reasoning" | "reasoning_content" | "reasoning_text"
+                            ) {
+                                assistant[signature] = json!(
+                                    nonempty_thinking_blocks
+                                        .iter()
+                                        .map(|block| block.thinking.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                );
                             }
                         }
                     }
                     if let Some(reasoning_details) = preserved_reasoning_details {
                         assistant["reasoning_details"] = Value::Array(reasoning_details);
                     }
-                    if supports_reasoning && requires_reasoning_content_on_assistant_messages {
-                        if assistant.get("reasoning_content").is_none() {
-                            assistant["reasoning_content"] = json!("");
-                        }
+                    if supports_reasoning
+                        && requires_reasoning_content_on_assistant_messages
+                        && assistant.get("reasoning_content").is_none()
+                    {
+                        assistant["reasoning_content"] = json!("");
                     }
                     if !replay_tool_calls.is_empty() {
                         if requires_tool_result_name {
@@ -460,9 +460,8 @@ impl OpenAiCompletionsProvider {
                         }
                         transcript.push(tool_result);
 
-                        if supports_images {
-                            if let Some(replay) = replay {
-                                image_blocks.extend(replay.content.iter().filter_map(|block| match block {
+                        if supports_images && let Some(replay) = replay {
+                            image_blocks.extend(replay.content.iter().filter_map(|block| match block {
                                     crate::model::PiInputContent::Image(image) => Some(json!({
                                         "type": "image_url",
                                         "image_url": {
@@ -471,7 +470,6 @@ impl OpenAiCompletionsProvider {
                                     })),
                                     crate::model::PiInputContent::Text(_) => None,
                                 }));
-                            }
                         }
                         next_index += 1;
                     }
@@ -1672,7 +1670,7 @@ fn completions_sse_frame_data(frame: &str) -> Option<String> {
     let data = frame
         .strip_prefix('\u{feff}')
         .unwrap_or(frame)
-        .split(|character| matches!(character, '\r' | '\n'))
+        .split(['\r', '\n'])
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|line| line.strip_prefix(' ').unwrap_or(line))
         .collect::<Vec<_>>();
@@ -1749,18 +1747,20 @@ fn apply_completions_reasoning_options(
                 } else {
                     json!({"type": "disabled"})
                 };
-                if reasoning_level.is_some() && supports_reasoning_effort {
-                    if let Some(effort) = mapped_effort {
-                        request_body["reasoning_effort"] = json!(effort);
-                    }
+                if reasoning_level.is_some()
+                    && supports_reasoning_effort
+                    && let Some(effort) = mapped_effort
+                {
+                    request_body["reasoning_effort"] = json!(effort);
                 }
             }
             "qwen" => {
                 request_body["enable_thinking"] = json!(reasoning_level.is_some());
-                if reasoning_level.is_some() && supports_reasoning_effort {
-                    if let Some(effort) = mapped_effort {
-                        request_body["reasoning_effort"] = json!(effort);
-                    }
+                if reasoning_level.is_some()
+                    && supports_reasoning_effort
+                    && let Some(effort) = mapped_effort
+                {
+                    request_body["reasoning_effort"] = json!(effort);
                 }
             }
             "qwen-chat-template" => {
@@ -1788,12 +1788,11 @@ fn apply_completions_reasoning_options(
                 ) {
                     request_body["chat_template_args"] = values;
                 }
-                if supports_reasoning_effort {
-                    if let Some(effort) =
+                if supports_reasoning_effort
+                    && let Some(effort) =
                         resolve_template_effort(reasoning_level, thinking_level_map)
-                    {
-                        request_body["reasoning_effort"] = json!(effort);
-                    }
+                {
+                    request_body["reasoning_effort"] = json!(effort);
                 }
             }
             "deepseek" => {
@@ -1805,10 +1804,11 @@ fn apply_completions_reasoning_options(
                 {
                     request_body["thinking"] = json!({"type": "disabled"});
                 }
-                if reasoning_level.is_some() && supports_reasoning_effort {
-                    if let Some(effort) = mapped_effort {
-                        request_body["reasoning_effort"] = json!(effort);
-                    }
+                if reasoning_level.is_some()
+                    && supports_reasoning_effort
+                    && let Some(effort) = mapped_effort
+                {
+                    request_body["reasoning_effort"] = json!(effort);
                 }
             }
             "openrouter" => {
@@ -1834,10 +1834,11 @@ fn apply_completions_reasoning_options(
             }
             "together" => {
                 request_body["reasoning"] = json!({"enabled": reasoning_level.is_some()});
-                if reasoning_level.is_some() && supports_reasoning_effort {
-                    if let Some(effort) = mapped_effort {
-                        request_body["reasoning_effort"] = json!(effort);
-                    }
+                if reasoning_level.is_some()
+                    && supports_reasoning_effort
+                    && let Some(effort) = mapped_effort
+                {
+                    request_body["reasoning_effort"] = json!(effort);
                 }
             }
             "string-thinking" => {
@@ -2511,7 +2512,7 @@ fn is_nonstandard_completions_provider(provider: &str, base_url: &str) -> bool {
 fn completions_uses_anthropic_cache_control(
     provider: &str,
     model: &str,
-    base_url: &str,
+    _base_url: &str,
     compat: Option<&Value>,
 ) -> bool {
     if let Some(format) = compat
@@ -3250,15 +3251,14 @@ fn merge_tool_delta(
     let argument_start = call.arguments.len();
     match &mut call.input {
         StreamedToolInput::Function => {
-            if let Some(function) = function {
-                if let Some(arguments) = function.get("arguments")
-                    && is_truthy_json(arguments)
-                {
-                    let arguments = arguments.as_str().context(
-                        "OpenAI Chat Completions function arguments delta is not a string",
-                    )?;
-                    call.arguments.push_str(arguments);
-                }
+            if let Some(function) = function
+                && let Some(arguments) = function.get("arguments")
+                && is_truthy_json(arguments)
+            {
+                let arguments = arguments
+                    .as_str()
+                    .context("OpenAI Chat Completions function arguments delta is not a string")?;
+                call.arguments.push_str(arguments);
             }
         }
         StreamedToolInput::Custom { property, buffer } => {
@@ -3339,12 +3339,12 @@ fn finish_tool_call_partial(mut call: StreamedToolCall) -> (ToolCall, Option<Str
         .map(|index| index.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
     let mut error_message = None;
-    if let StreamedToolInput::Custom { property, buffer } = &mut call.input {
-        if let Err(error) = close_grammar_tool_input(&mut call.arguments, property, buffer) {
-            error_message = Some(format!(
-                "finish OpenAI Chat Completions custom tool call {call_index}: {error:#}"
-            ));
-        }
+    if let StreamedToolInput::Custom { property, buffer } = &mut call.input
+        && let Err(error) = close_grammar_tool_input(&mut call.arguments, property, buffer)
+    {
+        error_message = Some(format!(
+            "finish OpenAI Chat Completions custom tool call {call_index}: {error:#}"
+        ));
     }
     let arguments = if call.arguments.is_empty() {
         "{}"

@@ -418,13 +418,13 @@ impl OpenAiProvider {
                 }
                 let payload: Value =
                     serde_json::from_str(&event).context("parse OpenAI Responses stream event")?;
-                if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                    if let Err(error) = hook(&payload, &call_context).await {
-                        provider_hook_error = Some(error);
-                        return Err(anyhow::anyhow!(
-                            "OpenAI Responses provider stream hook failed"
-                        ));
-                    }
+                if let Some(hook) = options.on_provider_stream_event.as_ref()
+                    && let Err(error) = hook(&payload, &call_context).await
+                {
+                    provider_hook_error = Some(error);
+                    return Err(anyhow::anyhow!(
+                        "OpenAI Responses provider stream hook failed"
+                    ));
                 }
                 if payload.get("type").and_then(Value::as_str).is_some() && !stream_started {
                     on_stream_event(AssistantStreamEvent::Start)?;
@@ -2353,10 +2353,11 @@ fn apply_responses_options(
         .and_then(|compat| compat.get("promptCacheKeyMode"))
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    if retention != CacheRetention::None && prompt_cache_key_mode != "disabled" {
-        if let Some(session_id) = options.session_id.as_deref() {
-            request_body["prompt_cache_key"] = json!(clamp_responses_prompt_cache_key(session_id));
-        }
+    if retention != CacheRetention::None
+        && prompt_cache_key_mode != "disabled"
+        && let Some(session_id) = options.session_id.as_deref()
+    {
+        request_body["prompt_cache_key"] = json!(clamp_responses_prompt_cache_key(session_id));
     }
 
     if !is_chatgpt_sign_in {

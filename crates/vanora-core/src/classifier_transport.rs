@@ -285,10 +285,10 @@ fn request_error_from_reqwest(
     error: reqwest::Error,
     timeout: Option<Duration>,
 ) -> ClassifierRequestError {
-    if error.is_timeout() {
-        if let Some(timeout) = timeout {
-            return timeout_error(Some(timeout));
-        }
+    if error.is_timeout()
+        && let Some(timeout) = timeout
+    {
+        return timeout_error(Some(timeout));
     }
     transport_error(with_source_detail(&error))
 }

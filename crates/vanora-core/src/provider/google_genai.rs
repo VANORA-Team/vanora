@@ -2175,7 +2175,7 @@ fn google_replay_content(
         .filter_map(|block| match block {
             PiAssistantContent::Text(block) => {
                 let signature = same_source
-                    .then(|| block.text_signature.as_deref())
+                    .then_some(block.text_signature.as_deref())
                     .flatten()
                     .filter(|signature| valid_google_thought_signature(signature))
                     .map(str::to_owned);
@@ -2217,7 +2217,7 @@ fn google_replay_content(
 }
 
 fn valid_google_thought_signature(signature: &str) -> bool {
-    if signature.is_empty() || signature.len() % 4 != 0 {
+    if signature.is_empty() || !signature.len().is_multiple_of(4) {
         return false;
     }
     let unpadded_length = signature.trim_end_matches('=').len();
@@ -2438,12 +2438,12 @@ fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
                 };
                 result.insert(key.clone(), rewritten);
             }
-            if !is_name_map && !result.contains_key("enum") {
-                if let Some(constant @ (Value::String(_) | Value::Number(_))) =
+            if !is_name_map
+                && !result.contains_key("enum")
+                && let Some(constant @ (Value::String(_) | Value::Number(_))) =
                     result.remove("const")
-                {
-                    result.insert("enum".to_owned(), Value::Array(vec![constant]));
-                }
+            {
+                result.insert("enum".to_owned(), Value::Array(vec![constant]));
             }
             Value::Object(result)
         }

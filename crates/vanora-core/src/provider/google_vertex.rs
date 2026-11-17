@@ -246,7 +246,7 @@ impl GoogleVertexProvider {
             location.as_deref(),
             &request_model,
         )?;
-        let mut request_model_headers = self.model_headers.clone();
+        let request_model_headers = self.model_headers.clone();
         let mut credential_auth_headers = reqwest::header::HeaderMap::new();
         let access_token = if api_key.is_none() {
             let credentials = self.adc_credentials(options).await?;
@@ -1596,12 +1596,12 @@ fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
                 };
                 result.insert(key.clone(), rewritten);
             }
-            if !is_name_map && !result.contains_key("enum") {
-                if let Some(constant @ (Value::String(_) | Value::Number(_))) =
+            if !is_name_map
+                && !result.contains_key("enum")
+                && let Some(constant @ (Value::String(_) | Value::Number(_))) =
                     result.remove("const")
-                {
-                    result.insert("enum".to_owned(), Value::Array(vec![constant]));
-                }
+            {
+                result.insert("enum".to_owned(), Value::Array(vec![constant]));
             }
             Value::Object(result)
         }

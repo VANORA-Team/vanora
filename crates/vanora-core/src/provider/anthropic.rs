@@ -849,7 +849,7 @@ impl AnthropicProvider {
         );
         let thread_session_id = (cache_control.is_some()
             && anthropic_supports_message_threads(&self.base_url, self.compat.as_ref()))
-        .then(|| options.session_id.as_deref())
+        .then_some(options.session_id.as_deref())
         .flatten()
         .filter(|session_id| !session_id.is_empty());
         let mut request_headers = HeaderMap::new();
@@ -945,16 +945,16 @@ impl AnthropicProvider {
                 let Some(name) = name else { continue };
                 request_headers.insert(name, value);
             }
-            if !is_copilot {
-                if let Some((header, session_id)) = anthropic_session_affinity(
+            if !is_copilot
+                && let Some((header, session_id)) = anthropic_session_affinity(
                     &self.provider,
                     &self.base_url,
                     self.compat.as_ref(),
                     options.session_id.as_deref(),
                     cache_control.is_some(),
-                ) {
-                    insert_anthropic_header(&mut request_headers, header, session_id)?;
-                }
+                )
+            {
+                insert_anthropic_header(&mut request_headers, header, session_id)?;
             }
         }
         for (name, value) in &self.model_headers {
@@ -2789,7 +2789,7 @@ fn parse_anthropic_float_prefix(value: &str) -> Option<f64> {
     if numeric.as_bytes().get(sign_len) == Some(&b'.') {
         numeric.insert(sign_len, '0');
     }
-    if let Some(exponent_index) = numeric.find(|character| matches!(character, 'e' | 'E'))
+    if let Some(exponent_index) = numeric.find(['e', 'E'])
         && numeric.as_bytes().get(exponent_index - 1) == Some(&b'.')
     {
         numeric.insert(exponent_index, '0');

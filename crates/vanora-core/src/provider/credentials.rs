@@ -717,7 +717,7 @@ fn bedrock_ambient_credentials_configured() -> bool {
     let secret_key = env::var("AWS_SECRET_ACCESS_KEY")
         .ok()
         .is_some_and(|value| !value.is_empty());
-    if (access_key && secret_key)
+    (access_key && secret_key)
         || env::var("AWS_WEB_IDENTITY_TOKEN_FILE")
             .ok()
             .is_some_and(|value| !value.is_empty())
@@ -727,11 +727,6 @@ fn bedrock_ambient_credentials_configured() -> bool {
         || env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
             .ok()
             .is_some_and(|value| !value.is_empty())
-    {
-        return true;
-    }
-
-    false
 }
 
 async fn resolve_vertex_scoped_auth(
@@ -1520,10 +1515,8 @@ async fn execute_shell_command(
 
     let output = timeout(Duration::from_secs(10), async {
         let mut child = shell.spawn()?;
-        if command_on_stdin {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(command.as_bytes()).await?;
-            }
+        if command_on_stdin && let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(command.as_bytes()).await?;
         }
         child.wait_with_output().await
     })

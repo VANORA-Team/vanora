@@ -1086,24 +1086,23 @@ impl OpenAiCodexResponsesProvider {
             };
 
             let metadata = response.metadata();
-            if let Some(hook) = options.on_response.as_ref() {
-                if let Err(error) = await_codex_future(
+            if let Some(hook) = options.on_response.as_ref()
+                && let Err(error) = await_codex_future(
                     hook(&metadata, call_context),
                     None,
                     options.signal.as_ref(),
                     None,
                 )
                 .await
+            {
+                if attempt < max_retries
+                    && !codex_request_cancelled(options)
+                    && !error.to_string().contains("usage limit")
                 {
-                    if attempt < max_retries
-                        && !codex_request_cancelled(options)
-                        && !error.to_string().contains("usage limit")
-                    {
-                        codex_retry_sleep(attempt, None, options).await?;
-                        continue;
-                    }
-                    return Err(error);
+                    codex_retry_sleep(attempt, None, options).await?;
+                    continue;
                 }
+                return Err(error);
             }
             if !(200..300).contains(&metadata.status) {
                 let body = match response.read_body(options.signal.as_ref()).await {
@@ -1143,18 +1142,17 @@ impl OpenAiCodexResponsesProvider {
                     }
                     let payload: Value = serde_json::from_str(&event)
                         .context("parse OpenAI Codex Responses stream event")?;
-                    if let Some(hook) = options.on_provider_stream_event.as_ref() {
-                        if let Err(error) = await_codex_future(
+                    if let Some(hook) = options.on_provider_stream_event.as_ref()
+                        && let Err(error) = await_codex_future(
                             hook(&payload, call_context),
                             None,
                             options.signal.as_ref(),
                             None,
                         )
                         .await
-                        {
-                            raw_hook_error = Some(error.context("OpenAI Codex stream event hook"));
-                            return Err(anyhow::anyhow!("OpenAI Codex stream event hook failed"));
-                        }
+                    {
+                        raw_hook_error = Some(error.context("OpenAI Codex stream event hook"));
+                        return Err(anyhow::anyhow!("OpenAI Codex stream event hook failed"));
                     }
                     accumulator.consume(payload, on_text, on_stream_event)?;
                     if accumulator.saw_terminal_response {
@@ -1468,7 +1466,7 @@ fn codex_no_proxy_matches(no_proxy: &str, endpoint: &Url) -> bool {
     let host = endpoint.host_str().unwrap_or_default().to_ascii_lowercase();
     let port = endpoint.port_or_known_default().unwrap_or_default();
     no_proxy
-        .split(|character| matches!(character, ',' | ' ' | '\t' | '\n'))
+        .split([',', ' ', '\t', '\n'])
         .filter(|entry| !entry.trim().is_empty())
         .any(|entry| {
             let entry = entry.trim().to_ascii_lowercase();
@@ -2392,25 +2390,25 @@ impl CodexStreamAccumulator {
                 }
             }
             Some("response.output_text.delta") | Some("response.refusal.delta") => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        let index = output_index(&payload)?;
-                        if !self.message_output_indexes.contains(&index) {
-                            return Ok(());
-                        }
-                        self.text_by_index.entry(index).or_default().push_str(delta);
-                        self.text_delta_indexes.insert(index);
-                        if let Some(PiAssistantContent::Text(block)) =
-                            self.content_by_index.get_mut(&index)
-                        {
-                            block.text.push_str(delta);
-                        }
-                        on_text(delta)?;
-                        on_stream_event(AssistantStreamEvent::TextDelta {
-                            content_index: index,
-                            delta: delta.to_owned(),
-                        })?;
+                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    let index = output_index(&payload)?;
+                    if !self.message_output_indexes.contains(&index) {
+                        return Ok(());
                     }
+                    self.text_by_index.entry(index).or_default().push_str(delta);
+                    self.text_delta_indexes.insert(index);
+                    if let Some(PiAssistantContent::Text(block)) =
+                        self.content_by_index.get_mut(&index)
+                    {
+                        block.text.push_str(delta);
+                    }
+                    on_text(delta)?;
+                    on_stream_event(AssistantStreamEvent::TextDelta {
+                        content_index: index,
+                        delta: delta.to_owned(),
+                    })?;
                 }
             }
             Some("response.output_item.done") => {

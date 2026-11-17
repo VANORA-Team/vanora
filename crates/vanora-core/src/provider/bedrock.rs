@@ -147,7 +147,7 @@ impl BedrockProvider {
             {
                 build_client(self, options).await
             } else {
-                self.client().await.map(Clone::clone)
+                self.client().await.cloned()
             }
         };
         let client = if let Some(signal) = options.signal.as_ref() {
@@ -478,19 +478,16 @@ impl BedrockProvider {
                     let index = event.content_block_index();
                     match event.delta() {
                         Some(ContentBlockDelta::Text(fragment)) => {
-                            if !open_blocks.contains_key(&index) {
+                            if let std::collections::btree_map::Entry::Vacant(e) = open_blocks.entry(index) {
                                 let content_index = content.len();
                                 content.push(PiAssistantContent::Text(PiTextContent {
                                     text: String::new(),
                                     text_signature: None,
                                 }));
-                                open_blocks.insert(
-                                    index,
-                                    BedrockOpenBlock {
+                                e.insert(BedrockOpenBlock {
                                         content_index,
                                         kind: BedrockOpenBlockKind::Text,
-                                    },
-                                );
+                                    });
                                 // Converse never starts text blocks, so Pi opens
                                 // them from the first text delta.
                                 on_stream_event(AssistantStreamEvent::TextStart {
@@ -526,22 +523,19 @@ impl BedrockProvider {
                         }
                         // Pi retains text, signatures, and opaque encrypted reasoning bytes.
                         Some(ContentBlockDelta::ReasoningContent(reasoning)) => {
-                            if !open_blocks.contains_key(&index) {
+                            if let std::collections::btree_map::Entry::Vacant(e) = open_blocks.entry(index) {
                                 let content_index = content.len();
                                 content.push(PiAssistantContent::Thinking(PiThinkingContent {
                                     thinking: String::new(),
                                     thinking_signature: Some(String::new()),
                                     redacted: None,
                                 }));
-                                open_blocks.insert(
-                                    index,
-                                    BedrockOpenBlock {
+                                e.insert(BedrockOpenBlock {
                                         content_index,
                                         kind: BedrockOpenBlockKind::Thinking {
                                             redacted_content: Vec::new(),
                                         },
-                                    },
-                                );
+                                    });
                                 on_stream_event(AssistantStreamEvent::ThinkingStart {
                                     content_index,
                                 })?;

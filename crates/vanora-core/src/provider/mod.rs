@@ -127,10 +127,10 @@ impl ProviderKind {
             .map(|spec| spec.chat_apis.to_vec())
             .unwrap_or_default();
         if let Some(config) = &self.configured {
-            if let Some(api) = config.api {
-                if !apis.contains(&api) {
-                    apis.push(api);
-                }
+            if let Some(api) = config.api
+                && !apis.contains(&api)
+            {
+                apis.push(api);
             }
             for model in &config.models {
                 if let Ok(api) = ChatApi::from_str(&model.api)
@@ -990,7 +990,7 @@ impl ProviderClient {
             );
         }
 
-        let mut completion = match &self.adapter {
+        let completion = match &self.adapter {
             ProviderAdapter::OpenAiResponses(provider) => {
                 provider
                     .complete_with_stream_events(

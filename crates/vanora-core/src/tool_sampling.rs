@@ -138,7 +138,7 @@ pub(crate) fn close_grammar_tool_input_json(
     final_input: Option<&str>,
 ) -> Result<Option<String>> {
     if buffer.closed {
-        if final_input.map_or(true, |final_input| final_input == buffer.input.as_str()) {
+        if final_input.is_none_or(|final_input| final_input == buffer.input.as_str()) {
             return Ok(None);
         }
         bail!("grammar tool input for property {input_property:?} changed after it was closed");
@@ -285,10 +285,10 @@ fn make_json_schema_node_strict(schema: &mut Value) -> Result<()> {
         }
     }
 
-    if let Some(items) = schema.get("items") {
-        if items.is_array() {
-            bail!("tuple schemas are unsupported");
-        }
+    if let Some(items) = schema.get("items")
+        && items.is_array()
+    {
+        bail!("tuple schemas are unsupported");
     }
     if let Some(items) = schema.get_mut("items") {
         make_json_schema_node_strict(items)?;
