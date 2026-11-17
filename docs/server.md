@@ -76,10 +76,13 @@ default trust stores without additional roots.
 ### Rust App client
 
 `RemoteSessionCoordinator` owns one remote session connection. It reconnects
-with backoff, preserves the received event cursor, and emits a fresh snapshot
-of session state, active-branch messages, and the branch tree on first attach
-or after a server resync. Pass `None` for a fresh local view. Pass a saved
-cursor only when the App also has the matching local session state:
+with backoff and preserves the received event cursor. For a fresh attach or
+after a server resync, it reads a snapshot, then resumes events at that
+snapshot's cursor. The snapshot includes session state, active-branch messages,
+and the branch tree. Pass `None` for a fresh view, or a saved cursor alongside
+the matching local session state. For older v4 servers that return an unmarked
+404 from the snapshot endpoint, the coordinator reads state, messages, and the
+tree separately over WebSocket and leaves `Snapshot.cursor` unset.
 
 ```rust,no_run
 use vanora_client::{
@@ -129,6 +132,9 @@ not dispatched again across worker or process restart. It keeps response bodies
 only in the worker's bounded memory cache; after restart, a duplicate reports
 unknown/completed status without restoring the body. Inspect session history
 before submitting replacement work under a new request ID.
+
+To switch sessions in an App, create or fork the session through HTTP and open
+a coordinator for the returned ID. Each coordinator tracks a single session.
 
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
@@ -188,6 +194,7 @@ by route.
 | `GET` | `/v2/models` | Owner or full grant | List provider models currently available to the server process. |
 | `GET` | `/v2/sessions` | Owner or grant | List persisted session IDs; a grant sees only its granted session. |
 | `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
+| `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
@@ -253,8 +260,8 @@ fn server_status(error: &Error) -> Option<u16> {
 }
 ```
 
-Most HTTP failures use only the status code. A rejected session WebSocket
-upgrade can also carry the `x-vanora-error-code` header and a JSON `error`
+Most HTTP failures use only the status code. Failed session snapshot requests
+and WebSocket upgrades can carry the `x-vanora-error-code` header and a JSON `error`
 object containing `code`, `message`, and `retryable`. HTTP `404` with
 `session_not_found` identifies a missing session. HTTP `503` with
 `session_restore_failed` includes a `Retry-After` header. Read the error code
@@ -559,6 +566,16 @@ tail. Each worker starts from a randomized cursor base rather than zero, so a
 reconnected client can detect a replacement worker even when the old stream had
 not emitted any cursor-bearing events. Treat cursor values as opaque. A
 `server_event_stream_ready` envelope announces the starting cursor.
+
+For a fresh view, `GET /v2/sessions/{session_id}/snapshot` returns
+`protocolVersion`, `cursor`, `state` (the `get_state` shape), `entries`, and
+`leafId` when the active branch has a leaf. `entries` is a flat list in append
+order. Each entry has `id`, `parent_id`, `created_at_ms`, `kind`, and `data`.
+Follow `parent_id` from `leafId` to rebuild the active branch. The worker
+captures these fields together and the response carries `Cache-Control: no-store`.
+Open the WebSocket with `after` set to the returned cursor to receive changes
+made after that capture. The snapshot includes persisted history. In-flight
+text and tool output arrive through stream events produced after the cursor.
 
 The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,

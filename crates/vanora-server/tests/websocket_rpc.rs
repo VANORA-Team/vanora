@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::{net::Ipv4Addr, time::Duration};
 
 use common::test_config;
+use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use vanora_client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionReader,
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionReader, RemoteSessionUpdate,
 };
-use vanora_core::{SessionId, SessionStore, ThinkingSelection};
+use vanora_core::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionEventEnvelope,
 };
@@ -23,7 +25,7 @@ struct TestServer {
     url: String,
     sessions: SessionManager,
     task: JoinHandle<anyhow::Result<()>>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl TestServer {
@@ -54,7 +56,7 @@ impl TestServer {
             url: format!("http://{address}"),
             sessions,
             task,
-            _directory: directory,
+            directory,
         }
     }
 
@@ -126,18 +128,25 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .send_request("bash-operation", bash("bash-first"))
         .await
         .expect("start bash");
-    loop {
+    let started_cursor = loop {
         match next_record(&mut reader).await {
             RpcOutputRecord::SessionEvent(envelope)
                 if envelope.event["type"] == "bash_execution_update"
                     && envelope.event["id"] == "bash-first" =>
             {
-                break;
+                break envelope.cursor;
             }
             RpcOutputRecord::Response(reply) => panic!("bash returned before streaming: {reply:?}"),
             _ => {}
         }
-    }
+    };
+
+    let before = timeout(RESPONSE_TIMEOUT, client.session_snapshot(&session_id))
+        .await
+        .expect("snapshot while Bash is running")
+        .expect("read worker snapshot");
+    assert!(before.cursor >= started_cursor);
+    assert_eq!(before.state.message_count, 0);
 
     writer
         .send_request("bash-operation", bash("bash-retry"))
@@ -181,6 +190,17 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .expect("transcript data");
     assert_eq!(history["messages"].as_array().expect("messages").len(), 1);
 
+    let after = client
+        .session_snapshot(&session_id)
+        .await
+        .expect("snapshot after Bash");
+    assert!(after.cursor > before.cursor);
+    assert_eq!(after.state.message_count, 1);
+    assert_eq!(
+        after.entries.entries.last().expect("Bash result entry")["id"].as_str(),
+        after.entries.leaf_id.as_deref()
+    );
+
     writer.close().await.expect("close WebSocket");
     server.stop().await;
 }
@@ -216,6 +236,17 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     let Err(error) = viewer.connect_session(&private).await else {
         panic!("view grant opened an unrelated session");
     };
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        403
+    );
+    let error = viewer
+        .session_snapshot(&private)
+        .await
+        .expect_err("deny snapshot from another session");
     assert_eq!(
         error
             .downcast_ref::<RemoteServerHttpError>()
@@ -273,6 +304,12 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     let live_viewer = next_name_event(&mut view_reader, "shared-name").await;
     assert_eq!(live_owner.cursor, live_viewer.cursor);
     assert!(!live_viewer.replayed);
+    let snapshot = viewer
+        .session_snapshot(&session)
+        .await
+        .expect("view grant can read snapshot");
+    assert_eq!(snapshot.state.session_name.as_deref(), Some("shared-name"));
+    assert_eq!(snapshot.cursor, live_viewer.cursor);
     view_writer.close().await.expect("disconnect viewer");
 
     full_writer
@@ -282,7 +319,7 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     next_success(&mut full_reader).await;
     let live = next_name_event(&mut owner_reader, "while-viewer-offline").await;
     let (mut reconnected_writer, mut reconnected_reader) = viewer
-        .connect_session_after(&session, Some(live_viewer.cursor))
+        .connect_session_after(&session, Some(snapshot.cursor))
         .await
         .expect("reconnect viewer")
         .into_parts();
@@ -314,6 +351,17 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
             .status(),
         401
     );
+    let error = participant
+        .session_snapshot(&session)
+        .await
+        .expect_err("deny snapshot after revocation");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        401
+    );
 
     reconnected_writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
@@ -332,5 +380,100 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
         .await
         .expect("close viewer socket");
     owner_writer.close().await.expect("close owner socket");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn resync_restores_a_deep_active_branch_from_one_snapshot() {
+    let server = TestServer::start().await;
+    let store = SessionStore::project(server.directory.path());
+    let session = store
+        .create(SessionMetadata::new(json!({
+            "provider": "openai", "model": "chat-latest",
+        })))
+        .expect("seed a stored session");
+    let mut anchor = None;
+    for index in 0..80 {
+        let entry = store
+            .append(
+                session.id,
+                "message",
+                json!({"type":"user", "payload":format!("message {index}")}),
+            )
+            .expect("extend deep branch");
+        anchor = Some(entry.id);
+    }
+    let anchor = anchor.expect("last ancestor");
+    store
+        .append(
+            session.id,
+            "message",
+            json!({"type":"user", "payload":"inactive branch"}),
+        )
+        .expect("add sibling branch");
+    store.fork(session.id, anchor).expect("select parent again");
+    let leaf = store
+        .append(
+            session.id,
+            "message",
+            json!({"type":"user", "payload":"active branch"}),
+        )
+        .expect("select active branch tip");
+    let session_id = session.id.to_string();
+    let leaf_id = leaf.id.to_string();
+
+    let client = server.client(OWNER_TOKEN);
+    let wire = client
+        .session_snapshot(&session_id)
+        .await
+        .expect("read flat snapshot");
+    assert_eq!(wire.entries.entries.len(), 82);
+    assert_eq!(wire.entries.leaf_id.as_deref(), Some(leaf_id.as_str()));
+    assert_eq!(wire.state.message_count, 81);
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, &session_id, Some(u64::MAX))
+        .expect("resume from an expired cursor");
+    timeout(RESPONSE_TIMEOUT, async {
+        let mut resyncing = false;
+        let mut recovered = false;
+        while let Some(update) = coordinator.next_update().await {
+            match update {
+                RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Resyncing {
+                    ..
+                }) => {
+                    resyncing = true;
+                }
+                RemoteSessionUpdate::Snapshot(snapshot) => {
+                    assert!(resyncing);
+                    assert_eq!(snapshot.cursor, Some(wire.cursor));
+                    assert_eq!(snapshot.tree.leaf_id.as_deref(), Some(leaf_id.as_str()));
+                    assert_eq!(snapshot.messages.messages.len(), 81);
+                    assert_eq!(snapshot.messages.messages[80]["payload"], "active branch");
+                    recovered = true;
+                }
+                RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(_)) => {
+                    assert!(recovered, "events arrived before the recovery snapshot");
+                }
+                RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Ready {
+                    cursor,
+                    continuity,
+                }) => {
+                    assert!(
+                        recovered,
+                        "connection became ready before the recovery snapshot"
+                    );
+                    assert_eq!(cursor, Some(wire.cursor));
+                    assert_eq!(continuity, RemoteSessionContinuity::Recovered);
+                    return;
+                }
+                RemoteSessionUpdate::SnapshotFailed { error } => panic!("snapshot failed: {error}"),
+                _ => {}
+            }
+        }
+        panic!("coordinator closed before restoring the snapshot");
+    })
+    .await
+    .expect("recover session on the same branch");
+    coordinator.close().await.expect("close coordinator");
     server.stop().await;
 }
