@@ -3,15 +3,17 @@
 //! The transport carries the shared `vanora-protocol` records without coupling
 //! this client to the TUI's local session worker or presentation state.
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use reqwest::{Client as HttpClient, Url};
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Message, client::IntoClientRequest, http::HeaderValue, http::header,
         protocol::WebSocketConfig,
@@ -39,6 +41,7 @@ pub struct RemoteServerClient {
     base_url: Url,
     bearer_token: String,
     http: HttpClient,
+    websocket_tls: Option<Arc<ClientConfig>>,
 }
 
 impl RemoteServerClient {
@@ -75,7 +78,36 @@ impl RemoteServerClient {
             base_url,
             bearer_token,
             http: HttpClient::new(),
+            websocket_tls: None,
         })
+    }
+
+    /// Create a client that additionally trusts one or more PEM-encoded CA
+    /// certificates for HTTPS and WSS connections.
+    ///
+    /// The PEM input must contain one or more `CERTIFICATE` blocks. These
+    /// certificates are added to the normal WebPKI and operating-system root
+    /// stores; they do not replace those roots. Certificate-chain and hostname
+    /// verification remain enabled.
+    pub fn with_additional_ca_pem(
+        server_url: &str,
+        bearer_token: impl Into<String>,
+        ca_certificates_pem: &[u8],
+    ) -> Result<Self> {
+        let additional_roots = parse_ca_certificates(ca_certificates_pem)?;
+        let mut client = Self::new(server_url, bearer_token)?;
+
+        let mut http_builder = HttpClient::builder();
+        for (index, root) in additional_roots.iter().enumerate() {
+            let certificate = reqwest::Certificate::from_der(root.as_ref())
+                .with_context(|| format!("parse additional CA certificate {}", index + 1))?;
+            http_builder = http_builder.add_root_certificate(certificate);
+        }
+        client.http = http_builder
+            .build()
+            .context("build Vanora HTTP client with additional CA roots")?;
+        client.websocket_tls = Some(build_websocket_tls_config(&additional_roots)?);
+        Ok(client)
     }
 
     /// List session IDs available to this authenticated principal.
@@ -301,9 +333,14 @@ impl RemoteServerClient {
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES);
-        let (socket, response) = connect_async_with_config(request, Some(websocket_config), false)
-            .await
-            .context("connect to Vanora session WebSocket")?;
+        let connector = self
+            .websocket_tls
+            .as_ref()
+            .map(|config| Connector::Rustls(Arc::clone(config)));
+        let (socket, response) =
+            connect_async_tls_with_config(request, Some(websocket_config), false, connector)
+                .await
+                .context("connect to Vanora session WebSocket")?;
         let selected_protocol = response
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -365,6 +402,72 @@ impl RemoteServerClient {
         check_protocol_version(response.protocol_version)?;
         Ok(response)
     }
+}
+
+fn parse_ca_certificates(pem_bundle: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    const BEGIN_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+    const END_CERTIFICATE: &str = "-----END CERTIFICATE-----";
+
+    let mut remaining = std::str::from_utf8(pem_bundle)
+        .context("additional CA certificate bundle is not UTF-8 PEM")?
+        .trim();
+    let mut certificates = Vec::new();
+    while !remaining.is_empty() {
+        let body = remaining
+            .strip_prefix(BEGIN_CERTIFICATE)
+            .context("additional CA bundle must contain only PEM CERTIFICATE blocks")?;
+        let (encoded, trailing) = body
+            .split_once(END_CERTIFICATE)
+            .context("additional CA certificate is missing its PEM end marker")?;
+        let encoded: String = encoded
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        if encoded.is_empty() {
+            bail!("additional CA certificate has an empty PEM body");
+        }
+        let der = STANDARD
+            .decode(encoded.as_bytes())
+            .context("decode additional CA certificate PEM body")?;
+        if der.is_empty() {
+            bail!("additional CA certificate has an empty DER body");
+        }
+
+        let certificate = CertificateDer::from(der);
+        RootCertStore::empty()
+            .add(certificate.clone())
+            .context("additional CA PEM block is not a valid X.509 certificate")?;
+        certificates.push(certificate);
+        remaining = trailing.trim();
+    }
+
+    if certificates.is_empty() {
+        bail!("additional CA bundle must contain at least one PEM CERTIFICATE block");
+    }
+    Ok(certificates)
+}
+
+fn build_websocket_tls_config(
+    additional_roots: &[CertificateDer<'static>],
+) -> Result<Arc<ClientConfig>> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let native_roots = rustls_native_certs::load_native_certs();
+    root_store.add_parsable_certificates(native_roots.certs);
+    for (index, certificate) in additional_roots.iter().enumerate() {
+        root_store
+            .add(certificate.clone())
+            .with_context(|| format!("add additional WebSocket CA root {}", index + 1))?;
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure WebSocket TLS protocol versions")?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 #[derive(Deserialize)]

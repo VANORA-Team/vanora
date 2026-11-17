@@ -3708,13 +3708,17 @@ name = "vanora-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
  "reqwest 0.12.28",
+ "rustls 0.23.46",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "vanora-protocol",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

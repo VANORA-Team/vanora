@@ -49,6 +49,29 @@ bearer tokens to a remote HTTP listener or disable certificate verification.
 Supplying `--tls-cert` and `--tls-key` also enables HTTPS on loopback; that
 listener then serves HTTPS only.
 
+Rust clients can supply an app-specific private CA bundle directly to
+`vanora-client`:
+
+```rust,no_run
+use vanora_client::RemoteServerClient;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ca_bundle = std::fs::read("/path/to/private-ca.pem")?;
+    let _client = RemoteServerClient::with_additional_ca_pem(
+        "https://vanora.example:7717",
+        "owner-or-session-grant-token",
+        &ca_bundle,
+    )?;
+    Ok(())
+}
+```
+
+The bundle must contain one or more PEM `CERTIFICATE` blocks. These CA roots
+are added to the normal WebPKI and operating-system roots and apply to both
+HTTPS requests and WSS session connections. The server hostname and certificate
+chain are still verified. `RemoteServerClient::new` continues to use the
+default trust stores without additional roots.
+
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
 HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
