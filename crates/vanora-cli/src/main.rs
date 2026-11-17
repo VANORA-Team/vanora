@@ -23,7 +23,7 @@ use vanora_core::model_catalog::{
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, PromptTemplates,
-    ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog, ThinkingLevel,
     ThinkingSelection, ToolExecutionMode, fetch_radius_gateway_config,
     load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
 };
@@ -124,6 +124,14 @@ struct RuntimeArgs {
     /// Skip default prompt template directories.
     #[arg(long)]
     no_prompt_templates: bool,
+
+    /// Load an Agent Skills Markdown file or directory. May be repeated.
+    #[arg(long = "skill", value_name = "PATH")]
+    skills: Vec<PathBuf>,
+
+    /// Skip default skill directories.
+    #[arg(long)]
+    no_skills: bool,
 
     /// Replace the default system prompt with text or a file's contents.
     #[arg(long)]
@@ -245,6 +253,7 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
     }
     let config = build_run_config(&args.runtime).await?;
     let templates = runtime_prompt_templates(&args.runtime, Some(&config.agent_user_dir));
+    let skills = runtime_skill_catalog(&args.runtime, Some(&config.agent_user_dir));
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config)?
     } else if let Some(id) = args.runtime.session {
@@ -253,6 +262,7 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
         AgentSession::create(config, session_store)?
     };
     agent.set_prompt_templates(templates);
+    agent.set_skill_catalog(skills);
     if let Some(name) = args.name.as_deref() {
         agent.set_session_name(name)?;
     }
@@ -550,7 +560,9 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
     let templates = runtime_prompt_templates(&args.runtime, None);
-    let sessions = vanora_server::SessionManager::with_prompt_templates(store, config, templates);
+    let skills = runtime_skill_catalog(&args.runtime, None);
+    let sessions =
+        vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills);
     let session = if let Some(id) = args.runtime.session {
         match resume_config {
             Some(config) => sessions.resume_session_with_config(id, config).await?,
@@ -1131,6 +1143,22 @@ fn runtime_prompt_templates(
         defaults.then_some(args.tool_dir.as_path()),
         user_dir.as_deref(),
         &args.prompt_templates,
+    ))
+}
+
+fn runtime_skill_catalog(args: &RuntimeArgs, agent_user_dir: Option<&Path>) -> Arc<SkillCatalog> {
+    let defaults = !args.no_skills;
+    let mut user_dirs = Vec::new();
+    if let Some(data_dir) = agent_user_dir.filter(|_| defaults).and_then(Path::parent) {
+        user_dirs.push(data_dir.join("skills"));
+        if let Some(user_dir) = data_dir.parent() {
+            user_dirs.push(user_dir.join(".agents/skills"));
+        }
+    }
+    Arc::new(SkillCatalog::discover(
+        defaults.then_some(args.tool_dir.as_path()),
+        &user_dirs,
+        &args.skills,
     ))
 }
 

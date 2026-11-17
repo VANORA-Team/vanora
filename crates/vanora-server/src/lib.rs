@@ -63,8 +63,8 @@ use vanora_core::{
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
     ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
     RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, SessionSnapshot, SessionStore, SessionTreeOrder, ThinkingLevel,
-    ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
+    SessionReadSnapshot, SessionSnapshot, SessionStore, SessionTreeOrder, SkillCatalog,
+    ThinkingLevel, ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -1032,6 +1032,7 @@ pub struct SessionManager {
     store: SessionStore,
     config: Arc<RunConfig>,
     prompt_templates: Arc<PromptTemplates>,
+    skills: Arc<SkillCatalog>,
 }
 
 impl SessionManager {
@@ -1051,6 +1052,21 @@ impl SessionManager {
         config: RunConfig,
         prompt_templates: Arc<PromptTemplates>,
     ) -> Self {
+        let skills = Arc::new(SkillCatalog::discover(
+            Some(config.tool_dir.as_path()),
+            &[],
+            &[],
+        ));
+        Self::with_prompt_resources(store, config, prompt_templates, skills)
+    }
+
+    /// Start workers with the same server-selected templates and skills.
+    pub fn with_prompt_resources(
+        store: SessionStore,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    ) -> Self {
         let database_directory = store
             .sessions_dir()
             .parent()
@@ -1063,11 +1079,13 @@ impl SessionManager {
             store,
             config: Arc::new(config),
             prompt_templates,
+            skills,
         }
     }
 
     fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
         agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
+        agent.set_skill_catalog(Arc::clone(&self.skills));
         self.supervisor.register(agent)
     }
 

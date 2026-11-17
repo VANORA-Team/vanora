@@ -19,6 +19,7 @@ pub mod model_catalog;
 mod model_config;
 mod prompt_templates;
 mod provider;
+mod skills;
 pub mod subagent_request;
 pub mod subagent_runtime;
 mod subagent_workspace;
@@ -86,6 +87,7 @@ pub use provider::{
     resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
+pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
 };
@@ -317,7 +319,13 @@ impl QueueRunState {
 struct QueueController {
     state: Mutex<PendingQueue>,
     updates: watch::Sender<AgentQueueSnapshot>,
-    prompt_templates: Mutex<Arc<PromptTemplates>>,
+    prompt_resources: Mutex<PromptResources>,
+}
+
+#[derive(Clone, Default)]
+struct PromptResources {
+    templates: Arc<PromptTemplates>,
+    skills: Arc<SkillCatalog>,
 }
 
 /// Cloneable controls for steering a session while its owner is running a
@@ -398,46 +406,63 @@ impl AgentQueueHandle {
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
             updates,
-            prompt_templates: Mutex::default(),
+            prompt_resources: Mutex::default(),
         }))
     }
 
-    fn prompt_templates(&self) -> Arc<PromptTemplates> {
+    fn prompt_resources(&self) -> PromptResources {
         self.0
-            .prompt_templates
+            .prompt_resources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     fn expand_prompt(&self, prompt: String) -> Result<String> {
-        self.prompt_templates().expand(prompt)
+        let resources = self.prompt_resources();
+        resources.templates.expand(resources.skills.expand(prompt)?)
     }
 
-    /// Describe the templates available to a prompt or queued input.
+    /// Describe templates and skills available to a prompt or queued input.
     /// Remote transports use the file name as the resource path.
     pub fn prompt_command_metadata(&self, include_host_paths: bool) -> Value {
-        let templates = self.prompt_templates();
+        let resources = self.prompt_resources();
+        let templates = resources.templates.commands().map(|command| {
+            (
+                command.name.clone(),
+                "prompt",
+                &command.description,
+                &command.path,
+                command.source,
+                command.scope,
+            )
+        });
+        let skills = resources.skills.iter().map(|skill| {
+            (
+                format!("skill:{}", skill.name),
+                "skill",
+                &skill.description,
+                &skill.path,
+                skill.source,
+                skill.scope,
+            )
+        });
         let commands = templates
-            .commands()
-            .map(|command| {
+            .chain(skills)
+            .map(|(name, kind, description, path, source, scope)| {
                 let path = if include_host_paths {
-                    command.path.to_string_lossy()
+                    path.to_string_lossy()
                 } else {
-                    command
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
+                    path.file_name().unwrap_or_default().to_string_lossy()
                 };
                 serde_json::json!({
-                    "name": command.name,
-                    "description": command.description,
-                    "source": "prompt",
+                    "name": name,
+                    "description": description,
+                    "source": kind,
                     "sourceInfo": {
                         "path": path,
-                        "source": command.source,
-                        "scope": command.scope,
+                        "source": source,
+                        "scope": scope,
                         "origin": "top-level",
                     },
                 })
@@ -3837,7 +3862,8 @@ impl AgentSession {
     /// The configured tool directory is still used as the process working
     /// directory for bash and as the parent scope for native subagents. The
     /// supplied workspace must refer to the same logical working directory.
-    pub fn set_tool_workspace(&mut self, workspace: ToolWorkspace) {
+    pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
+        workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
     }
 
@@ -3868,12 +3894,34 @@ impl AgentSession {
 
     /// Configure resources for future user prompts and queued commands.
     pub fn set_prompt_templates(&mut self, templates: Arc<PromptTemplates>) {
-        *self
-            .queue
+        self.queue
             .0
-            .prompt_templates
+            .prompt_resources
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = templates;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .templates = templates;
+    }
+
+    /// Configure the skill commands and catalog used by the headless agent.
+    pub fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {
+        self.tool_workspace.set_skill_catalog(Arc::clone(&skills));
+        self.queue
+            .0
+            .prompt_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skills = skills;
+    }
+
+    fn system_prompt_with_skills(&self) -> String {
+        let mut prompt = self.system_prompt.clone();
+        if self.tool_workspace.has_local_skill_reader() {
+            self.queue
+                .prompt_resources()
+                .skills
+                .append_to_system_prompt(&mut prompt);
+        }
+        prompt
     }
 
     /// Submit one prompt while retaining prior turns in this conversation.
@@ -3978,6 +4026,7 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         let queue = self.queue.clone();
+        let system_prompt = self.system_prompt_with_skills();
         let retry_control = self.retry_control.clone();
         let auto_compaction_enabled = self.auto_compaction_enabled;
         let auto_retry_enabled = self.auto_retry_enabled;
@@ -4166,7 +4215,7 @@ impl AgentSession {
                     &mut self.mid_convo_state,
                     next_prompt.take(),
                     cancellation,
-                    &self.system_prompt,
+                    &system_prompt,
                     None,
                     &mut persist,
                     &mut persist_goal,
@@ -4360,6 +4409,7 @@ impl AgentSession {
             .queue
             .start(QueueRunState::Compaction, cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
+        let system_prompt = self.system_prompt_with_skills();
 
         sink(AgentEvent::CompactionStart {
             reason: CompactionReason::Manual,
@@ -4393,7 +4443,7 @@ impl AgentSession {
                 &self.provider,
                 &mut self.messages,
                 &self.mcp,
-                &self.system_prompt,
+                &system_prompt,
                 &cancellation,
                 &self.request_options,
                 self.auto_retry_enabled,

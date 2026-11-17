@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream, stream::BoxStream};
 use tokio::{fs, io::AsyncRead};
 
-use crate::CancellationToken;
+use crate::{CancellationToken, skills::SkillCatalog};
 
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -338,6 +338,8 @@ pub trait ToolFileSystem: Send + Sync {
 pub struct ToolWorkspace {
     pub(crate) file_system: Arc<dyn ToolFileSystem>,
     pub(crate) root: ToolPath,
+    /// Readable skill resources are supported by the native local backend.
+    skills: Option<Arc<SkillCatalog>>,
     /// Per-path locks shared by cloned/scoped handles, used to serialize
     /// built-in reads and writes without blocking operations on other files.
     path_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
@@ -349,6 +351,7 @@ impl ToolWorkspace {
         Self {
             file_system,
             root,
+            skills: None,
             path_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -362,14 +365,50 @@ impl ToolWorkspace {
         if !root.is_dir() {
             bail!("tool directory {} is not a directory", root.display());
         }
-        Ok(Self::new(
-            ToolPath::new(root.to_string_lossy().into_owned()),
-            Arc::new(LocalToolFileSystem),
-        ))
+        Ok(Self {
+            skills: Some(Arc::default()),
+            ..Self::new(
+                ToolPath::new(root.to_string_lossy().into_owned()),
+                Arc::new(LocalToolFileSystem),
+            )
+        })
     }
 
     pub(crate) fn local_root(&self) -> Option<PathBuf> {
         self.file_system.local_path(&self.root)
+    }
+
+    pub(crate) fn has_local_skill_reader(&self) -> bool {
+        self.skills.is_some()
+    }
+
+    pub(crate) fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {
+        if let Some(catalog) = &mut self.skills {
+            *catalog = skills;
+        }
+    }
+
+    /// Resolve a path supplied to the built-in read tool.
+    pub(crate) async fn resolve_for_read(&self, input: &str) -> Result<ToolPath> {
+        let workspace_result = self.file_system.resolve_existing(&self.root, input).await;
+        let requested_path = Path::new(input);
+        if workspace_result.is_ok() || !requested_path.is_absolute() {
+            return workspace_result;
+        }
+        let Some(skills) = &self.skills else {
+            return workspace_result;
+        };
+        let Some(skill_root) = skills.read_root(requested_path) else {
+            return workspace_result;
+        };
+        let root = ToolPath::new(skill_root.to_string_lossy().into_owned());
+        let path = self.file_system.resolve_existing(&root, input).await?;
+        // The parent of a standalone skill provides only a containment check.
+        // The canonical destination must still be a selected skill resource.
+        if skills.read_root(Path::new(path.as_str())).is_none() {
+            bail!("path escapes the configured skill: {input}");
+        }
+        Ok(path)
     }
 
     /// Acquire the shared per-path lock used by built-in readers and writers.
