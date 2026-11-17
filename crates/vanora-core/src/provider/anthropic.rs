@@ -364,6 +364,7 @@ fn anthropic_reply_message(
         model,
         allow_empty_signature,
         true,
+        None,
     )
     .into_iter()
     .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
@@ -641,6 +642,12 @@ impl AnthropicProvider {
                     .iter()
                     .any(|modality| modality == "image")
             });
+        let supports_mid_conversation_effort = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsMidConvoEffort"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut request_messages = anthropic_messages(
             messages,
             is_oauth_token,
@@ -648,6 +655,9 @@ impl AnthropicProvider {
             &self.model,
             allow_empty_signature,
             supports_images,
+            supports_mid_conversation_effort
+                .then_some(self.thinking_level_map.as_ref())
+                .flatten(),
         );
         let cache_control = prompt_cache_control(self.compat.as_ref(), options);
         add_conversation_cache_control(&mut request_messages, cache_control.as_ref());
@@ -1626,6 +1636,7 @@ fn anthropic_messages(
     model: &str,
     allow_empty_signature: bool,
     supports_images: bool,
+    historical_effort: Option<&BTreeMap<String, Option<String>>>,
 ) -> Vec<Value> {
     let mut result = Vec::new();
     let mut pending_tool_calls = Vec::<String>::new();
@@ -1841,6 +1852,21 @@ fn anthropic_messages(
                     }
                 }
                 if !content.is_empty() {
+                    // pi-ai replays the level each earlier reply was produced with
+                    // (anthropic-messages.ts:1830-1844), so a later request keeps the
+                    // historical effort instead of applying the current one to it.
+                    if let Some(thinking_level_map) = historical_effort
+                        && let Some(level) = replay
+                            .as_ref()
+                            .and_then(|replay| replay.thinking_level.as_deref())
+                            .and_then(thinking_level_from_str)
+                    {
+                        result.push(json!({
+                            "role": "system",
+                            "content": [],
+                            "output_config": {"effort": anthropic_effort(level, Some(thinking_level_map))}
+                        }));
+                    }
                     result.push(json!({"role": "assistant", "content": content}));
                 }
                 index += 1;
@@ -2383,6 +2409,19 @@ fn apply_generation_options(
         "display": thinking_display
     });
     Ok(())
+}
+
+/// Parse a recorded thinking level back into its enum form.
+fn thinking_level_from_str(value: &str) -> Option<ThinkingLevel> {
+    match value {
+        "minimal" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" => Some(ThinkingLevel::Xhigh),
+        "max" => Some(ThinkingLevel::Max),
+        _ => None,
+    }
 }
 
 fn anthropic_effort(

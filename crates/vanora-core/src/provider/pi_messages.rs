@@ -1266,6 +1266,7 @@ fn legacy_assistant_value(
         "model": model,
         "usage": usage,
         "stopReason": stop_reason.unwrap_or(if tool_calls.is_empty() { "stop" } else { "toolUse" }),
+        // The legacy projection carries no timestamp; replay records keep theirs.
         "timestamp": 0
     });
     if let Some(response_id) = response_id {
