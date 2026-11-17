@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
+
 /// An interaction a frontend must resolve before the agent can continue.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -60,9 +62,28 @@ pub struct InteractionIdAllocator {
 impl InteractionIdAllocator {
     /// Create an allocator whose first generated ID is 1.
     pub fn new() -> Self {
+        Self::starting_at(1)
+    }
+
+    /// Start a remote worker's sequence from a fresh random seed. The sequence
+    /// has room to advance while keeping IDs exactly representable in JavaScript.
+    pub fn for_remote(seed: u64) -> Self {
+        Self::starting_at((seed & (MAX_INTERACTION_ID >> 1)) + 1)
+    }
+
+    fn starting_at(first_id: u64) -> Self {
         Self {
-            next_id: Arc::new(AtomicU64::new(1)),
+            next_id: Arc::new(AtomicU64::new(first_id)),
         }
+    }
+
+    fn allocate(&self) -> Result<u64> {
+        self.next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| match id {
+                ..=MAX_INTERACTION_ID => Some(id + 1),
+                _ => None,
+            })
+            .map_err(|_| anyhow!("interaction IDs exhausted"))
     }
 }
 
@@ -112,7 +133,7 @@ impl InteractionClient {
 
     /// Send an interaction to the frontend and wait for its response.
     pub async fn request(&self, kind: InteractionKind) -> Result<InteractionResponse> {
-        let id = self.id_allocator.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.id_allocator.allocate()?;
         let expected_kind = kind.clone();
         let (responder, response) = oneshot::channel();
 
@@ -152,7 +173,7 @@ impl InteractionReceiver {
 }
 
 impl InteractionRequest {
-    /// Return this request's unique channel-local identifier.
+    /// Return the identifier assigned by this channel's allocator.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -162,11 +183,16 @@ impl InteractionRequest {
         &self.kind
     }
 
+    /// Check a reply without consuming the pending request.
+    pub fn validate_response(&self, response: &InteractionResponse) -> Result<()> {
+        ensure_response_matches(self.id, &self.kind, response)
+    }
+
     /// Resolve this request. Dropping a request without calling this method
     /// closes its response channel, which makes the waiting client return an
     /// error instead of treating the missing decision as permission.
     pub fn respond(self, response: InteractionResponse) -> Result<()> {
-        ensure_response_matches(self.id, &self.kind, &response)?;
+        self.validate_response(&response)?;
         self.responder.send(response).map_err(|_| {
             anyhow!(
                 "interaction request {} no longer has a waiting client",
@@ -198,5 +224,22 @@ fn ensure_response_matches(
         Err(anyhow!(
             "interaction request {id} received a response of the wrong kind"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interaction_ids_advance_and_stop_at_javascript_safe_limit() {
+        assert_eq!(InteractionIdAllocator::new().allocate().unwrap(), 1);
+        let remote = InteractionIdAllocator::for_remote(u64::MAX);
+        assert_eq!(remote.allocate().unwrap(), 1 << 52);
+        assert_eq!(remote.clone().allocate().unwrap(), (1 << 52) + 1);
+
+        let last = InteractionIdAllocator::starting_at(MAX_INTERACTION_ID);
+        assert_eq!(last.allocate().unwrap(), MAX_INTERACTION_ID);
+        assert!(last.allocate().is_err());
     }
 }
