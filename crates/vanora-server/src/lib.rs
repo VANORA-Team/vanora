@@ -1092,27 +1092,24 @@ fn fork_session_error_text(error: ForkSessionError) -> String {
 fn fork_rpc_response(
     id: Option<String>,
     command: impl Into<String>,
-    result: std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), String>,
+    session_id: SessionId,
+    selected_text: Option<String>,
+    selected_images: Vec<ImageContent>,
     include_text: bool,
 ) -> RpcResponse {
-    match result {
-        Ok((session, selected_text, selected_images)) => {
-            let mut data = json!({
-                "cancelled": false,
-                "sessionId": session.session_id().to_string(),
-            });
-            if include_text {
-                if let Some(selected_text) = selected_text {
-                    data["text"] = json!(selected_text);
-                }
-                if !selected_images.is_empty() {
-                    data["selectedImages"] = json!(selected_images);
-                }
-            }
-            RpcResponse::success(id, command, Some(data))
+    let mut data = json!({
+        "cancelled": false,
+        "sessionId": session_id.to_string(),
+    });
+    if include_text {
+        if let Some(selected_text) = selected_text {
+            data["text"] = json!(selected_text);
         }
-        Err(error) => RpcResponse::failure(id, command, error),
+        if !selected_images.is_empty() {
+            data["selectedImages"] = json!(selected_images);
+        }
     }
+    RpcResponse::success(id, command, Some(data))
 }
 
 impl std::fmt::Display for SessionAccessError {
@@ -2790,6 +2787,54 @@ async fn websocket_connection(
     }
 }
 
+async fn switch_websocket_session(
+    current_session: &mut SessionHandle,
+    new_session: SessionHandle,
+    outbound: &mpsc::Sender<SocketOutput>,
+    subscription_switches: &mpsc::Sender<SubscriptionSwitch>,
+) -> bool {
+    let (prepare_acknowledged, prepare_response) = oneshot::channel();
+    if subscription_switches
+        .send(SubscriptionSwitch::Prepare {
+            session: new_session.clone(),
+            acknowledged: prepare_acknowledged,
+        })
+        .await
+        .is_err()
+        || prepare_response.await.is_err()
+    {
+        return false;
+    }
+
+    let (session_acknowledged, session_response) = oneshot::channel();
+    if outbound
+        .send(SocketOutput::SetSession {
+            session_id: new_session.session_id(),
+            acknowledged: session_acknowledged,
+        })
+        .await
+        .is_err()
+        || session_response.await.is_err()
+    {
+        return false;
+    }
+
+    let (activate_acknowledged, activate_response) = oneshot::channel();
+    if subscription_switches
+        .send(SubscriptionSwitch::Activate {
+            acknowledged: activate_acknowledged,
+        })
+        .await
+        .is_err()
+        || activate_response.await.is_err()
+    {
+        return false;
+    }
+
+    *current_session = new_session;
+    true
+}
+
 async fn dispatch_requests(
     mut requests: mpsc::Receiver<SocketRpcRequest>,
     mut session: SessionHandle,
@@ -2866,45 +2911,16 @@ async fn dispatch_requests(
                 }
             };
 
-            let (prepare_acknowledged, prepare_response) = oneshot::channel();
-            if subscription_switches
-                .send(SubscriptionSwitch::Prepare {
-                    session: new_session.clone(),
-                    acknowledged: prepare_acknowledged,
-                })
-                .await
-                .is_err()
-                || prepare_response.await.is_err()
+            if !switch_websocket_session(
+                &mut session,
+                new_session,
+                &outbound,
+                &subscription_switches,
+            )
+            .await
             {
                 break;
             }
-
-            let (session_acknowledged, session_response) = oneshot::channel();
-            if outbound
-                .send(SocketOutput::SetSession {
-                    session_id: new_session.session_id(),
-                    acknowledged: session_acknowledged,
-                })
-                .await
-                .is_err()
-                || session_response.await.is_err()
-            {
-                break;
-            }
-
-            let (activate_acknowledged, activate_response) = oneshot::channel();
-            if subscription_switches
-                .send(SubscriptionSwitch::Activate {
-                    acknowledged: activate_acknowledged,
-                })
-                .await
-                .is_err()
-                || activate_response.await.is_err()
-            {
-                break;
-            }
-
-            session = new_session;
             let response = RpcOutputRecord::Response(RpcResponse::success(
                 id.clone(),
                 "new_session",
@@ -2929,7 +2945,7 @@ async fn dispatch_requests(
             ),
             RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
         };
-        let fork_response = match &record {
+        let fork_result = match &record {
             RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
                 let result = match entry_id.parse::<EntryId>() {
                     Ok(entry_id) => sessions
@@ -2942,29 +2958,49 @@ async fn dispatch_requests(
                         .map_err(fork_session_error_text),
                     Err(error) => Err(error.to_string()),
                 };
-                Some(fork_rpc_response(id.clone(), command.clone(), result, true))
+                Some((result, true))
             }
             RpcInputRecord::Command(RpcCommand::Clone { .. }) => {
                 let result = sessions
                     .fork_session(session.session_id(), None, Some(SessionForkPosition::At))
                     .await
                     .map_err(fork_session_error_text);
-                Some(fork_rpc_response(
-                    id.clone(),
-                    command.clone(),
-                    result,
-                    false,
-                ))
+                Some((result, false))
             }
             _ => None,
         };
-        if let Some(response) = fork_response {
-            if outbound
-                .send(SocketOutput::Record(RpcOutputRecord::Response(response)))
-                .await
-                .is_err()
-            {
-                break;
+        if let Some((result, include_text)) = fork_result {
+            match result {
+                Ok((new_session, selected_text, selected_images)) => {
+                    let response = RpcOutputRecord::Response(fork_rpc_response(
+                        id,
+                        command,
+                        new_session.session_id(),
+                        selected_text,
+                        selected_images,
+                        include_text,
+                    ));
+                    if !switch_websocket_session(
+                        &mut session,
+                        new_session,
+                        &outbound,
+                        &subscription_switches,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let response =
+                        RpcOutputRecord::Response(RpcResponse::failure(id, command, error));
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                }
             }
             continue;
         }
