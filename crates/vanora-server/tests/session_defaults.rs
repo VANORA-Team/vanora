@@ -1,0 +1,269 @@
+mod common;
+
+use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
+
+use common::test_config;
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora_core::{QueueMode, SessionDefaults, SessionStore, ThinkingSelection};
+use vanora_protocol::{
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
+};
+use vanora_server::{DurableManager, SessionManager, serve};
+
+const OWNER_TOKEN: &str = "loopback-only-vanora-session-defaults-token";
+const CREATE_REQUEST: &str = "create-with-session-defaults";
+const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn captures_startup_defaults_for_new_sessions_and_restores_session_settings() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let prompts = directory.path().join(".vanora/prompts");
+    fs::create_dir_all(&prompts).expect("create project prompt directory");
+    fs::write(prompts.join("review.md"), "Review the changes.").expect("write project template");
+    let initial = SessionDefaults {
+        steering_mode: QueueMode::All,
+        follow_up_mode: QueueMode::All,
+        auto_compaction_enabled: false,
+        auto_retry_enabled: false,
+    };
+    let updated = SessionDefaults {
+        auto_retry_enabled: true,
+        ..initial
+    };
+    let restarted = SessionDefaults {
+        steering_mode: QueueMode::OneAtATime,
+        follow_up_mode: QueueMode::OneAtATime,
+        auto_compaction_enabled: true,
+        auto_retry_enabled: false,
+    };
+
+    let server = TestServer::start(directory.path(), initial).await;
+    let client = server.client();
+    let ordinary = client.create_session().await.expect("create session");
+    let reserved = client
+        .create_session_with_request_id(CREATE_REQUEST)
+        .await
+        .expect("create session with stable request ID");
+    assert_ne!(ordinary, reserved);
+    for session_id in [&ordinary, &reserved] {
+        assert_snapshot(&client, session_id, initial).await;
+        let mut socket = SessionSocket::connect(&client, session_id).await;
+        socket.assert_state(initial).await;
+        let commands = socket
+            .request(RpcCommand::GetCommands {
+                id: Some("get-commands".into()),
+            })
+            .await
+            .data
+            .expect("get_commands data");
+        assert_eq!(
+            commands
+                .pointer("/commands/0/name")
+                .and_then(serde_json::Value::as_str),
+            Some("review"),
+            "missing project template on {session_id}"
+        );
+        socket.close().await;
+    }
+
+    let mut socket = SessionSocket::connect(&client, &ordinary).await;
+    socket
+        .request(RpcCommand::SetAutoRetry {
+            id: Some("enable-retry".into()),
+            enabled: true,
+        })
+        .await;
+    socket
+        .request(RpcCommand::SetSteeringMode {
+            id: Some("change-steering".into()),
+            mode: RpcQueueMode::OneAtATime,
+        })
+        .await;
+    socket
+        .assert_state(SessionDefaults {
+            steering_mode: QueueMode::OneAtATime,
+            ..updated
+        })
+        .await;
+    socket.close().await;
+    server.stop().await;
+
+    let server = TestServer::start(directory.path(), restarted).await;
+    let client = server.client();
+    assert_eq!(
+        client
+            .create_session_with_request_id(CREATE_REQUEST)
+            .await
+            .expect("replay reserved create after restart"),
+        reserved
+    );
+    let fresh = client
+        .create_session()
+        .await
+        .expect("create under new startup defaults");
+    let fork = client
+        .fork_session(&ordinary, None, None)
+        .await
+        .expect("fork after runtime settings change");
+
+    for (session_id, expected) in [
+        (&ordinary, updated),
+        (&reserved, initial),
+        (&fresh, restarted),
+        (&fork.session_id, updated),
+    ] {
+        assert_snapshot(&client, session_id, expected).await;
+        let mut socket = SessionSocket::connect(&client, session_id).await;
+        socket.assert_state(expected).await;
+        socket.close().await;
+    }
+    server.stop().await;
+}
+
+async fn assert_snapshot(client: &RemoteServerClient, session_id: &str, expected: SessionDefaults) {
+    let snapshot = timeout(WAIT, client.session_snapshot(session_id))
+        .await
+        .expect("HTTP snapshot timeout")
+        .expect("read HTTP session snapshot");
+    assert_eq!(snapshot.state.session_id.as_deref(), Some(session_id));
+    assert_state(&snapshot.state, expected);
+}
+
+fn assert_state(state: &RpcSessionState, expected: SessionDefaults) {
+    let rpc_mode = |mode| match mode {
+        QueueMode::All => Some(RpcQueueMode::All),
+        QueueMode::OneAtATime => Some(RpcQueueMode::OneAtATime),
+    };
+    assert_eq!(state.steering_mode, rpc_mode(expected.steering_mode));
+    assert_eq!(state.follow_up_mode, rpc_mode(expected.follow_up_mode));
+    assert_eq!(
+        state.auto_compaction_enabled,
+        expected.auto_compaction_enabled
+    );
+    assert_eq!(state.auto_retry_enabled, expected.auto_retry_enabled);
+}
+
+struct SessionSocket {
+    writer: RemoteSessionWriter,
+    reader: RemoteSessionReader,
+}
+
+impl SessionSocket {
+    async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
+        let (writer, reader) = timeout(WAIT, client.connect_session(session_id))
+            .await
+            .expect("WebSocket connection timeout")
+            .expect("connect WebSocket")
+            .into_parts();
+        Self { writer, reader }
+    }
+
+    async fn assert_state(&mut self, expected: SessionDefaults) {
+        let response = self
+            .request(RpcCommand::GetState {
+                id: Some("get-state".into()),
+            })
+            .await;
+        let state = serde_json::from_value(response.data.expect("get_state data"))
+            .expect("decode WebSocket session state");
+        assert_state(&state, expected);
+    }
+
+    async fn request(&mut self, command: RpcCommand) -> RpcResponse {
+        let id = command.id().expect("command ID").to_owned();
+        let name = command.command_name();
+        timeout(WAIT, async {
+            self.writer
+                .send_record(RpcInputRecord::Command(command))
+                .await
+                .expect("send WebSocket command");
+            loop {
+                let record = self
+                    .reader
+                    .receive_record()
+                    .await
+                    .expect("read WebSocket record")
+                    .expect("WebSocket closed without a response");
+                if let RpcOutputRecord::Response(response) = record {
+                    assert_eq!(response.id.as_deref(), Some(id.as_str()));
+                    assert_eq!(response.command, name);
+                    assert!(response.success, "{name} failed: {:?}", response.error);
+                    return response;
+                }
+            }
+        })
+        .await
+        .expect("WebSocket response timeout")
+    }
+
+    async fn close(mut self) {
+        self.writer.close().await.expect("close WebSocket");
+    }
+}
+
+struct TestServer {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(directory: &Path, defaults: SessionDefaults) -> Self {
+        let directory = directory.to_path_buf();
+        let (ready, address) = oneshot::channel();
+        let (shutdown, stopping) = oneshot::channel();
+        // Dropping the dedicated runtime releases the listener and database handles.
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build server runtime")
+                .block_on(async move {
+                    let config =
+                        test_config(&directory, "chat-latest", ThinkingSelection::Unspecified);
+                    let sessions = SessionManager::new(SessionStore::project(&directory), config)
+                        .with_session_defaults(defaults);
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("bind server");
+                    let url = format!("http://{}", listener.local_addr().expect("local address"));
+                    let durable = DurableManager::open(directory.join("durable.sqlite"))
+                        .expect("open Durable database");
+                    ready.send(url).expect("report server address");
+                    tokio::select! {
+                        result = serve(
+                            listener,
+                            sessions.clone(),
+                            durable,
+                            OWNER_TOKEN.to_owned(),
+                            directory.join("grants.sqlite"),
+                        ) => panic!("test server stopped early: {result:?}"),
+                        _ = stopping => {},
+                    }
+                    sessions.shutdown_workers().await.expect("stop workers");
+                });
+        });
+        let url = timeout(WAIT, address)
+            .await
+            .expect("server startup timeout")
+            .expect("server address");
+        Self {
+            url,
+            shutdown,
+            task,
+        }
+    }
+
+    fn client(&self) -> RemoteServerClient {
+        RemoteServerClient::new(&self.url, OWNER_TOKEN).expect("build remote client")
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).expect("stop server");
+        timeout(WAIT, self.task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server runtime");
+    }
+}
