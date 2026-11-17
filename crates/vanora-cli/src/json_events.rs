@@ -133,7 +133,6 @@ impl PiJsonEventMapper {
                         empty_usage(),
                     ));
                 }
-                records.push(json!({"type": "text_delta", "text": text}));
             }
             AgentEvent::AssistantStream { event } => {
                 if matches!(&event, AssistantStreamEvent::Start) {
@@ -142,13 +141,9 @@ impl PiJsonEventMapper {
                 if let Some(assistant_message_event) = self.assistant_message_event(&event) {
                     records.push(message_update(assistant_message_event, empty_usage()));
                 }
-                records.push(serde_json::to_value(AgentEvent::AssistantStream { event })?);
             }
             AgentEvent::ToolCallStart {
-                id,
-                name,
-                input,
-                arguments_error,
+                id, name, input, ..
             } => {
                 self.streaming_tools.insert(
                     id.clone(),
@@ -160,12 +155,6 @@ impl PiJsonEventMapper {
                     "toolName": name,
                     "args": input,
                 }));
-                records.push(serde_json::to_value(AgentEvent::ToolCallStart {
-                    id,
-                    name,
-                    input,
-                    arguments_error,
-                })?);
             }
             // Edit previews are a TUI/server presentation event, not a Pi JSONL event.
             AgentEvent::ToolCallPreview { .. } => {}
@@ -192,12 +181,6 @@ impl PiJsonEventMapper {
                         },
                     }));
                 }
-                records.push(json!({
-                    "type": "tool_call_output",
-                    "id": id,
-                    "delta": delta,
-                    "truncated": truncated,
-                }));
             }
             AgentEvent::ToolCallEnd {
                 id,
@@ -222,14 +205,6 @@ impl PiJsonEventMapper {
                     pi_event["durationMs"] = json!(duration_ms);
                 }
                 records.push(pi_event);
-                records.push(serde_json::to_value(AgentEvent::ToolCallEnd {
-                    id,
-                    name,
-                    content,
-                    is_error,
-                    details,
-                    duration_ms,
-                })?);
             }
             AgentEvent::GoalTodoStateChanged { goal, todos } => {
                 records.push(serde_json::to_value(AgentEvent::GoalTodoStateChanged {
