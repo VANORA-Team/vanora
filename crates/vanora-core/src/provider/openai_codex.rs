@@ -3178,26 +3178,6 @@ fn split_tool_call_id(id: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn normalize_item_id(id: &str) -> String {
-    let id = id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect::<String>();
-    let id = id.trim_end_matches('_');
-    if id.starts_with("fc_") {
-        id.to_owned()
-    } else {
-        format!("fc_{id}").chars().take(64).collect()
-    }
-}
-
 fn normalize_call_id(id: &str) -> String {
     id.chars()
         .map(|character| {
@@ -3455,9 +3435,7 @@ fn response_tool_call(
         }
     };
     let id = match item.get("id").and_then(Value::as_str) {
-        Some(item_id) if !item_id.is_empty() => {
-            format!("{call_id}|{}", normalize_item_id(item_id))
-        }
+        Some(item_id) if !item_id.is_empty() => format!("{call_id}|{item_id}"),
         _ => call_id.to_owned(),
     };
     Ok(ToolCall {
