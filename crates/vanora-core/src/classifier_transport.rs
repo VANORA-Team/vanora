@@ -5,10 +5,9 @@ use std::{collections::BTreeMap, future::Future, time::Duration};
 use reqwest::{Client, Response, header::HeaderMap};
 use serde_json::Value;
 
-use crate::classifier::js_order_classifier_value;
+use crate::classifier::{ClassifierSignal, js_order_classifier_value};
 use crate::{
-    ClassifierModel, ClassifierOptions, ClassifierSignal, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderResponse,
+    ClassifierModel, ClassifierOptions, ProviderHttpMethod, ProviderHttpRequest, ProviderResponse,
 };
 
 /// Classifier payload after its per-logical-request hook has run and JSON is encoded.
