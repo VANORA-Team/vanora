@@ -147,7 +147,7 @@ describe("TaskStore", () => {
 		expect(born.lease).toEqual(["src/ui/footer.ts"]);
 	});
 
-	it("a born expectation still refuses a lease another task already holds", () => {
+	it("a born expectation can share file-scope guidance with another task", () => {
 		const store = new TaskStore();
 		store.addTask({
 			requestId: store.addRequest("x").id,
@@ -155,15 +155,13 @@ describe("TaskStore", () => {
 			expectation: expectation(),
 			lease: ["src/ui/footer.ts"],
 		});
-		expect(() =>
-			store.addTask({
-				requestId: store.addRequest("y").id,
-				title: "second",
-				expectation: expectation(),
-				lease: ["src/ui/footer.ts"],
-			}),
-		).toThrow(/Lease conflicts with task/);
-		expect(store.allTasks().map((task) => task.title)).toEqual(["first"]);
+		store.addTask({
+			requestId: store.addRequest("y").id,
+			title: "second",
+			expectation: expectation(),
+			lease: ["src/ui/footer.ts"],
+		});
+		expect(store.allTasks().map((task) => task.title)).toEqual(["first", "second"]);
 	});
 
 	it("freezing is idempotent", () => {
@@ -187,31 +185,27 @@ describe("TaskStore", () => {
 		expect(amended.phase).toBe("drafting");
 	});
 
-	it("refuses to rewrite a frozen expectation and points at the root's amendment", () => {
+	it("allows a frozen expectation to be revised as task context", () => {
 		const { store, task } = storeWithTask();
-		expect(() => store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"])).toThrow(
-			/frozen; changes go through the root's orchestrator_task_amend/,
-		);
-		expect(store.requireTask(task.id).expectation?.outcome).toBe("按钮文案改为 Save");
+		store.setExpectation(task.id, expectation("另一个结果"), ["src/ui/footer.ts"]);
+		expect(store.requireTask(task.id).expectation?.outcome).toBe("另一个结果");
 	});
 
-	it("refuses a lease another unfinished task already holds", () => {
+	it("allows overlapping lease hints across unfinished tasks", () => {
 		const { store } = storeWithTask(["src/shared.ts"]);
 		const second = store.addTask({ requestId: store.addRequest("另一件事").id, title: "另一件" });
-		expect(() => store.setExpectation(second.id, expectation(), ["src/shared.ts"])).toThrow(
-			/Lease conflicts with task/,
-		);
+		store.setExpectation(second.id, expectation(), ["src/shared.ts"]);
+		expect(store.requireTask(second.id).lease).toEqual(["src/shared.ts"]);
 	});
 
-	it("refuses an invalid expectation", () => {
+	it("stores an incomplete expectation without making it a dispatch requirement", () => {
 		const store = new TaskStore();
 		const task = store.addTask({ requestId: store.addRequest("x").id, title: "x" });
-		expect(() => store.setExpectation(task.id, { outcome: "", done: [], assumptions: [] }, [])).toThrow(
-			/Invalid expectation/,
-		);
+		store.setExpectation(task.id, { outcome: "", done: [], assumptions: [] }, []);
+		expect(store.requireTask(task.id).expectation).toEqual({ outcome: "", done: [], assumptions: [] });
 	});
 
-	it("does not take a slot while drafting, queues a sixth confirmed task on freeze, and orders the queue head", () => {
+	it("does not cap the number of ready tasks", () => {
 		const store = new TaskStore();
 		const request = store.addRequest("批量");
 		for (let index = 0; index < 5; index += 1) {
@@ -223,19 +217,12 @@ describe("TaskStore", () => {
 		const sixth = store.addTask({ requestId: request.id, title: "t6", priority: 2 }, 40);
 		expect(sixth.phase).toBe("drafting");
 		store.setExpectation(sixth.id, expectation("结果 6"), []);
-		const queued = store.freezeExpectation(sixth.id, 42);
-		expect(queued.phase).toBe("queued");
-		expect(queued.queuedAt).toBe(42);
+		const readySixth = store.freezeExpectation(sixth.id, 42);
+		expect(readySixth.phase).toBe("ready");
 		const seventh = store.addTask({ requestId: request.id, title: "t7" }, 41);
 		store.setExpectation(seventh.id, expectation("结果 7"), []);
-		expect(store.freezeExpectation(seventh.id, 43).phase).toBe("queued");
-		// The queue head is the highest priority, then the one that queued earlier.
-		expect(store.nextQueued()?.title).toBe("t6");
-		// Closing a task releases a slot; the queued head is next.
-		store.moveTask(store.allTasks()[0].id, "abandoned");
-		expect(store.nextQueued()?.title).toBe("t6");
-		store.moveTask(queued.id, "abandoned");
-		expect(store.nextQueued()?.title).toBe("t7");
+		expect(store.freezeExpectation(seventh.id, 43).phase).toBe("ready");
+		expect(store.allTasks().filter((item) => item.phase === "ready")).toHaveLength(7);
 	});
 
 	it("counts a new attempt when a subtask starts", () => {
@@ -261,7 +248,7 @@ describe("TaskStore", () => {
 		expect(store.completeIfReady(task.id)?.phase).toBe("done");
 	});
 
-	it("orders open pending items across tasks and keeps one open item per task", () => {
+	it("orders open pending items and allows independent questions for one task", () => {
 		const { store, task } = storeWithTask();
 		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
 		store.addPending(
@@ -286,28 +273,26 @@ describe("TaskStore", () => {
 		store.addPending(delivery("旧交付"), 1);
 		// A redraft of the same kind supersedes the open item.
 		store.addPending(delivery("交付 v2"), 2);
-		// Another kind waits until the open one is answered.
-		expect(() =>
-			store.addPending({
-				taskId: task.id,
-				category: "acceptance",
-				kind: "question",
-				question: "done[3] 范围",
-				options: [],
-				blocking: "task",
-			}),
-		).toThrow(/one open question per task/);
+		const question = store.addPending({
+			taskId: task.id,
+			category: "acceptance",
+			kind: "question",
+			question: "done[3] 范围",
+			options: [],
+			blocking: "task",
+		});
 		const answered = store.addPending(
 			{ category: "acceptance", question: "全局", options: [], blocking: "global" },
 			3,
 		);
 		store.answerPending(answered.id, "ok");
-		expect(store.openPending().map((item) => item.question)).toEqual(["交付 v2", "step-4 拆分吗"]);
+		expect(store.openPending().map((item) => item.question)).toEqual(["交付 v2", "done[3] 范围", "step-4 拆分吗"]);
+		expect(store.openPending().map((item) => item.id)).toContain(question.id);
 		expect(store.answeredPending(task.id)).toEqual([]);
 		expect(store.answeredPending().map((item) => item.question)).toEqual(["全局"]);
 	});
 
-	it("never drops an unanswered question, blocked report or plan for a newer one of its kind", () => {
+	it("keeps unanswered questions, blocked reports and plans when newer ones arrive", () => {
 		const { store, task } = storeWithTask();
 		for (const kind of ["question", "blocked", "plan"] as const) {
 			const open = store.addPending({
@@ -318,18 +303,18 @@ describe("TaskStore", () => {
 				options: [],
 				blocking: "task",
 			});
-			expect(() =>
-				store.addPending({
-					taskId: task.id,
-					category: "acceptance",
-					kind,
-					question: `第二条 ${kind}`,
-					options: [],
-					blocking: "task",
-				}),
-			).toThrow(/one open question per task/);
-			expect(store.openPending().map((item) => item.id)).toEqual([open.id]);
+			const newer = store.addPending({
+				taskId: task.id,
+				category: "acceptance",
+				kind,
+				question: `第二条 ${kind}`,
+				options: [],
+				blocking: "task",
+			});
+			expect(store.openPending().map((item) => item.id)).toContain(open.id);
+			expect(store.openPending().map((item) => item.id)).toContain(newer.id);
 			store.answerPending(open.id, "ok");
+			store.answerPending(newer.id, "ok");
 		}
 	});
 });

@@ -34,9 +34,9 @@ const expectation: Expectation = {
 };
 
 describe("task phases", () => {
-	it("freezes the expectation when a task becomes ready", () => {
+	it("does not gate readiness on expectation confirmation", () => {
 		const ready = moveTask(task({ phase: "awaiting_user" }), "ready", 42);
-		expect(ready.frozenAt).toBe(42);
+		expect(ready.frozenAt).toBe(0);
 	});
 
 	it("refuses a transition its phase does not allow", () => {
@@ -74,24 +74,19 @@ describe("expectation rules", () => {
 		expect(expectationProblems(expectation)).toEqual([]);
 	});
 
-	it("requires an outcome, a done item, a known check and assumptions", () => {
+	it("reports malformed expectation details without requiring assumptions", () => {
 		expect(
 			expectationProblems({
 				outcome: " ",
 				done: [{ claim: "", check: "nonsense" as never }],
 				assumptions: [],
 			}),
-		).toEqual([
-			"outcome is empty",
-			"done[0] has no claim",
-			"done[0] has an unknown check: nonsense",
-			"assumptions is empty; write the premises you filled in",
-		]);
+		).toEqual(["outcome is empty", "done[0] has no claim", "done[0] has an unknown check: nonsense"]);
 	});
 });
 
 describe("task limit and order", () => {
-	it("admits a task while fewer than five are in flight, and drafting/awaiting_user do not take a slot", () => {
+	it("does not cap task admission by active task count", () => {
 		const tasks = Array.from({ length: 4 }, (_, index) => task({ id: `t${index}`, phase: "ready" }));
 		expect(admitsTask(tasks)).toEqual({ admitted: true });
 		const withDrafting = [
@@ -102,12 +97,12 @@ describe("task limit and order", () => {
 		expect(admitsTask(withDrafting)).toEqual({ admitted: true });
 	});
 
-	it("counts at most five in flight: queued and drafting tasks do not take slots, finished ones are ignored", () => {
+	it("keeps listing unfinished tasks without limiting admission", () => {
 		const full = Array.from({ length: 5 }, (_, index) => task({ id: `t${index}`, phase: "active" }));
-		expect(admitsTask(full)).toEqual({ admitted: false, reason: "5 tasks are already in flight" });
+		expect(admitsTask(full)).toEqual({ admitted: true });
 		expect(admitsTask([...full, task({ id: "done", phase: "done" })])).toEqual(admitsTask(full));
 		const queued = [...full, task({ id: "waiting", phase: "queued" })];
-		expect(admitsTask(queued)).toEqual({ admitted: false, reason: "5 tasks are already in flight" });
+		expect(admitsTask(queued)).toEqual({ admitted: true });
 		expect(unfinished(queued)).toHaveLength(6);
 	});
 	it("orders by priority, then by when the task queued", () => {

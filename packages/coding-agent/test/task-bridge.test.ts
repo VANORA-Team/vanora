@@ -156,12 +156,10 @@ describe("TaskDispatcher", () => {
 		expect(created[0]?.plannerPath).toBe(".vanora/plans/save.md");
 	});
 
-	it("refuses a worker before the user freezes the expectation", async () => {
+	it("dispatches a worker before any expectation is drafted", async () => {
 		const { store, task, dispatcher, created } = setup();
-		await expect(
-			dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" }),
-		).rejects.toThrow(/no confirmed expectation/);
-		expect(created).toEqual([]);
+		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
+		expect(created[0]?.role).toBe("worker");
 		store.setTaskPlannerPath(task.id, ".vanora/plans/save.md");
 		store.setExpectation(
 			task.id,
@@ -174,7 +172,7 @@ describe("TaskDispatcher", () => {
 		);
 		store.freezeExpectation(task.id);
 		await dispatcher.dispatch({ taskId: task.id, role: "worker", task: "改文案", ref: "step-1" });
-		expect(created[0]?.role).toBe("worker");
+		expect(created).toHaveLength(2);
 	});
 
 	it("clears an existing task review before worker work starts", async () => {

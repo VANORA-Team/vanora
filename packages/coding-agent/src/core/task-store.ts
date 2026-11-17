@@ -806,9 +806,8 @@ export class TaskStore {
 	}
 
 	/**
-	 * Raise one decision for the user. A task has at most one unanswered item: a redraft (a newer
-	 * expectation or delivery) supersedes the open item of its kind; anything else is refused until
-	 * the open item is answered, so an unanswered question is never dropped.
+	 * Raise a decision for the user. Different questions can stay open together; a newer expectation
+	 * or delivery replaces only an unanswered item of the same kind.
 	 */
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
 		const ops: StoreOp[] = [];

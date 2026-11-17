@@ -70,11 +70,10 @@ describe("scheduler gateway", () => {
 		expect(requests[0].assignmentPacket).toBeUndefined();
 	});
 
-	it("refuses a worker without a planner path", async () => {
-		const { gateway } = recorder();
-		await expect(gateway.createAssignment({ role: "worker", task: "step two", ref: "step-2" })).rejects.toThrow(
-			/planner path/,
-		);
+	it("lets a worker run without a planner path", async () => {
+		const { gateway, requests } = recorder();
+		await gateway.createAssignment({ role: "worker", task: "step two", ref: "step-2" });
+		expect(requests[0]).toMatchObject({ role: "worker", task: "step two", scope: "step-2" });
 	});
 
 	it("passes the task worktree to the scheduler", async () => {

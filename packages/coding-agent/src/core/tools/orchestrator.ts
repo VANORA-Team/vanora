@@ -1161,7 +1161,6 @@ export function createOrchestratorExpectationTool(host: OrchestratorToolHost) {
 					blocking: "none",
 				}).id;
 			}
-			if (drafted.phase === "drafting") store.moveTask(task.id, "awaiting_user");
 			return result({
 				taskId: task.id,
 				phase: store.requireTask(task.id).phase,

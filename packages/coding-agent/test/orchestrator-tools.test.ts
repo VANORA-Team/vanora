@@ -28,8 +28,7 @@ function setup() {
 	const store = new TaskStore();
 	const request = store.addRequest("把按钮文案改成 Save");
 	const task = store.addTask({ requestId: request.id, title: "保存按钮文案" });
-	const dispatched: Array<{ role: string; ref?: string; packet?: unknown; plannerPath?: string; claims?: string[] }> =
-		[];
+	const dispatched: Array<{ role: string; ref?: string; packet?: unknown; plannerPath?: string }> = [];
 	const stopped: string[] = [];
 	const steered: Array<{ assignmentId: string; text: string }> = [];
 	const scouts: Array<{ task: string; packet?: unknown }> = [];
@@ -161,7 +160,11 @@ describe("orchestrator_subtask_create", () => {
 	it("starts a scout subtask in the lead's own task", async () => {
 		const { host, task, dispatched } = setup();
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
-		const details = (await run(tool, { role: "scout", objective: "查 footer 引用点" })) as {
+		const details = (await run(tool, {
+			role: "scout",
+			objective: "查 footer 引用点",
+			question: "查 footer 引用点",
+		})) as {
 			subtaskId: string;
 			agentId: string;
 		};
@@ -169,15 +172,14 @@ describe("orchestrator_subtask_create", () => {
 		expect(dispatched[0]?.packet).toMatchObject({ role: "scout", question: "查 footer 引用点" });
 	});
 
-	it("refuses a worker with neither a plan step nor a direct implementation", async () => {
-		const { host, task } = setup();
+	it("starts a worker with only an objective", async () => {
+		const { host, task, dispatched } = setup();
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
-		await expect(run(tool, { role: "worker", objective: "改文案" })).rejects.toThrow(
-			/ref to a plan step, or a direct implementation with instructions, scope/,
-		);
+		await run(tool, { role: "worker", objective: "改文案" });
+		expect(dispatched[0]).toMatchObject({ role: "worker" });
 	});
 
-	it("refuses a worker while the task's plan proposal is unanswered, and dispatches once it is answered", async () => {
+	it("dispatches work while a plan proposal is unanswered", async () => {
 		const { host, task, store, dispatched } = setup();
 		store.setTaskPlannerPath(task.id, "plan.json");
 		store.addPending({
@@ -190,19 +192,15 @@ describe("orchestrator_subtask_create", () => {
 			blocksWhat: ["按此计划执行"],
 		});
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
-		await expect(run(tool, { role: "worker", objective: "按计划改", ref: "step-1" })).rejects.toThrow(
-			/plan proposal is unanswered/,
-		);
+		await run(tool, { role: "worker", objective: "按计划改", ref: "step-1" });
 		await expect(run(tool, { role: "planner", objective: "修计划" })).resolves.toBeDefined();
 		await expect(run(tool, { role: "scout", objective: "补查" })).resolves.toBeDefined();
-		store.answerPending(store.openPending()[0]!.id, "确认");
-		await run(tool, { role: "worker", objective: "按计划改", ref: "step-1" });
 		const workerDispatch = dispatched.filter((d) => d.role === "worker");
 		expect(workerDispatch).toHaveLength(1);
 		expect(workerDispatch[0]).toMatchObject({ role: "worker", ref: "step-1" });
 	});
 
-	it("leases a direct implementation's scope and a plan step's files", async () => {
+	it("passes scope and plan links as hints without creating file leases", async () => {
 		const { host, task, store, dispatched } = setup();
 		store.setTaskPlannerPath(task.id, "plan.json");
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
@@ -215,20 +213,18 @@ describe("orchestrator_subtask_create", () => {
 			verification: [{ command: "npm test", expected: "pass" }],
 		});
 		await run(tool, { role: "worker", objective: "按计划改", ref: "step-1" });
-		expect(dispatched[0]?.claims).toEqual(["src/ui/button.ts"]);
-		expect(dispatched[0]?.packet).toMatchObject({ role: "worker", files: ["src/ui/button.ts"] });
-		expect(dispatched[1]).toMatchObject({ ref: "step-1", claims: ["src/ui/footer.ts"] });
-		expect(dispatched[1]?.packet).toBeUndefined();
+		expect(dispatched[0]?.packet).toMatchObject({ role: "worker", scope: ["src/ui/button.ts"] });
+		expect(dispatched[1]).toMatchObject({ ref: "step-1", plannerPath: "plan.json" });
+		expect(dispatched[1]?.packet).toMatchObject({ role: "worker" });
 	});
 
-	it("refuses a reviewer subtask that names a ref instead of the task", async () => {
+	it("lets a reviewer carry a ref as context", async () => {
 		const { host, task, dispatched } = setup();
 		const tool = createOrchestratorSubtaskCreateTool({ ...host, scopeTaskId: task.id });
 		const worker = (await run(tool, { role: "scout", objective: "查" })) as { subtaskId: string };
-		await expect(run(tool, { role: "reviewer", objective: "评审改动", ref: worker.subtaskId })).rejects.toThrow(
-			/reviewer reviews the task, not a subtask/,
-		);
-		expect(dispatched).toHaveLength(1);
+		await run(tool, { role: "reviewer", objective: "评审改动", ref: worker.subtaskId });
+		expect(dispatched).toHaveLength(2);
+		expect(dispatched[1]).toMatchObject({ role: "reviewer", ref: worker.subtaskId });
 	});
 
 	it("refuses a subtask in another task", async () => {
@@ -279,7 +275,7 @@ describe("subtask and task control", () => {
 		expect(details).toMatchObject({ phase: "drafting", restored: true });
 		expect(store.requireTask(task.id).settledAt).toBeUndefined();
 		expect(resumed[0]).toMatchObject({ taskId: task.id });
-		expect(resumed[0]?.message).toContain("任务已从废弃撤回");
+		expect(resumed[0]?.message).toContain("任务已恢复。沿用已有上下文继续");
 	});
 
 	it("refuses to restore a task whose worktree was deleted", async () => {
@@ -364,23 +360,15 @@ describe("subtask and task control", () => {
 		expect(created[0]).toMatchObject({ expectation, lease: ["src/ui/export.ts"] });
 	});
 
-	it("takes prohibitions only when the quote is verbatim in the user's request", async () => {
+	it("carries prohibition hints with the task", async () => {
 		const { host, created } = setup();
 		const tool = createOrchestratorTaskCreateTool(host);
-		await expect(
-			run(tool, {
-				title: "导出 CSV",
-				request: "做个导出，别碰 vendor 目录",
-				prohibitions: [{ quote: "不要修改 vendor", paths: ["vendor/"] }],
-			}),
-		).rejects.toThrow(/not verbatim in the request/);
-		expect(created).toEqual([]);
 		await run(tool, {
 			title: "导出 CSV",
 			request: "做个导出，别碰 vendor 目录",
-			prohibitions: [{ quote: "别碰 vendor 目录", paths: ["vendor/"] }],
+			prohibitions: [{ quote: "不要修改 vendor", paths: ["vendor/"] }],
 		});
-		expect(created[0]).toMatchObject({ prohibitions: [{ quote: "别碰 vendor 目录", paths: ["vendor/"] }] });
+		expect(created[0]).toMatchObject({ prohibitions: [{ quote: "不要修改 vendor", paths: ["vendor/"] }] });
 	});
 
 	it("starts a standalone root scout", async () => {
@@ -393,7 +381,7 @@ describe("subtask and task control", () => {
 });
 
 describe("orchestrator_task_amend", () => {
-	it("sends a task without dispatched workers back to drafting, keeping answered questions", async () => {
+	it("forwards a task amendment without resetting its state", async () => {
 		const { host, task, store, steered, released } = setup();
 		store.setTaskLeadAssignment(task.id, "lead-1");
 		const question = store.addPending({
@@ -410,17 +398,17 @@ describe("orchestrator_task_amend", () => {
 		const details = (await run(createOrchestratorTaskAmendTool(host), {
 			taskId: task.id,
 			text: "另外按钮颜色改成蓝色",
-		})) as { phase: string; redrafting: boolean };
-		expect(details).toMatchObject({ phase: "drafting", redrafting: true });
-		expect(store.requireTask(task.id).frozenAt).toBe(0);
-		expect(released()).toBe(1);
+		})) as { phase: string; forwarded: boolean };
+		expect(details).toMatchObject({ phase: "ready", forwarded: true });
+		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
+		expect(released()).toBe(0);
 		expect(store.answeredPending(task.id).map((item) => item.answer)).toEqual(["要"]);
 		expect(steered[0]?.assignmentId).toBe("lead-1");
 		expect(steered[0]?.text).toContain("另外按钮颜色改成蓝色");
-		expect(steered[0]?.text).toContain("截图要更新吗？ → 要");
+		expect(steered[0]?.text).not.toContain("截图要更新吗？");
 	});
 
-	it("amends a started task in place: subtasks stop, their work commits to the branch, the lead redrafts", async () => {
+	it("forwards an amendment while existing subtasks continue", async () => {
 		const { host, task, store, created, steered, released } = setup();
 		store.setTaskLeadAssignment(task.id, "lead-1");
 		store.setExpectation(task.id, draft, []);
@@ -444,23 +432,18 @@ describe("orchestrator_task_amend", () => {
 				},
 			}),
 			{ taskId: task.id, text: "改成 Save changes" },
-		)) as { phase: string; redrafting: boolean; stopped: string[]; notes: string[] };
-		// The task keeps its identity: the subtasks stop, their leftover work commits to the same
-		// branch, and the same lead re-enters the expectation round.
-		expect(order).toEqual([`stop ${worker.id}`, `settle ${task.id}`]);
-		expect(details).toMatchObject({
-			phase: "drafting",
-			redrafting: true,
-			stopped: [worker.id],
-			notes: ["改动未能提交"],
-		});
+		)) as { phase: string; forwarded: boolean };
+		// An amendment reaches the lead while the worker keeps its current assignment.
+		expect(order).toEqual([]);
+		expect(details).toMatchObject({ phase: "active", forwarded: true });
 		expect(created).toEqual([]);
-		expect(store.requireTask(task.id)).toMatchObject({ phase: "drafting", frozenAt: 0, doneResults: [] });
-		expect(released()).toBe(1);
+		expect(store.requireSubtask(worker.id).state).toBe("running");
+		expect(store.requireTask(task.id)).toMatchObject({ phase: "active", doneResults: [{ passed: true }] });
+		expect(store.requireTask(task.id).frozenAt).toBeGreaterThan(0);
+		expect(released()).toBe(0);
 		expect(store.openPending()).toEqual([]);
 		expect(steered[0]?.assignmentId).toBe("lead-1");
 		expect(steered[0]?.text).toContain("改成 Save changes");
-		expect(steered[0]?.text).toContain("分支与工作区不变");
 	});
 
 	it("keeps the task's prohibitions on the amended task itself", async () => {
@@ -479,7 +462,7 @@ describe("orchestrator_task_amend", () => {
 		})) as {
 			phase: string;
 		};
-		expect(details.phase).toBe("drafting");
+		expect(details.phase).toBe("active");
 		expect(created).toEqual([]);
 		expect(store.requireTask(guarded.id)).toMatchObject({
 			prohibitions: [{ quote: "别碰 vendor", paths: ["vendor/"] }],
@@ -488,7 +471,7 @@ describe("orchestrator_task_amend", () => {
 });
 
 describe("orchestrator_expectation", () => {
-	it("raises only the question when one is asked, and the confirmation otherwise", async () => {
+	it("keeps a question open while the lead drafts an expectation", async () => {
 		const { store, task, host } = setup();
 		const tool = createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id });
 		await run(tool, {
@@ -496,18 +479,18 @@ describe("orchestrator_expectation", () => {
 			lease: ["src/ui/footer.ts"],
 			questions: [{ question: "截图要不要一起更新？", options: ["要", "不要"] }],
 		});
-		expect(store.openPending().map((item) => ({ kind: item.kind, blocksWhat: item.blocksWhat }))).toEqual([
-			{ kind: "question", blocksWhat: ["预期确认"] },
-		]);
-		await expect(run(tool, draft)).rejects.toThrow(/Wait for the user to answer the current question/);
-		store.answerPending(store.openPending()[0]!.id, "要");
+		const question = store.openPending().find((item) => item.kind === "question");
+		expect(question).toMatchObject({ kind: "question", blocking: "none" });
+		await run(tool, draft);
+		expect(store.openPending().map((item) => item.kind)).toEqual(["question", "expectation"]);
+		store.answerPending(question!.id, "要");
 		const details = (await run(tool, draft)) as { phase: string };
 		const open = store.openPending();
 		expect(open).toHaveLength(1);
-		expect(open[0]).toMatchObject({ kind: "expectation", blocksWhat: ["开工"] });
-		expect(open[0]?.options.map((option) => option.label)).toEqual(["确认", "修改"]);
+		expect(open[0]).toMatchObject({ kind: "expectation", blocking: "none" });
+		expect(open[0]?.options.map((option) => option.label)).toEqual(["继续", "补充"]);
 		expect(store.requireTask(task.id).frozenAt).toBe(0);
-		expect(details.phase).toBe("awaiting_user");
+		expect(details.phase).toBe("drafting");
 	});
 
 	it("batches several questions into one pending item", async () => {
@@ -516,33 +499,35 @@ describe("orchestrator_expectation", () => {
 		await run(tool, {
 			...draft,
 			questions: [
-				{ question: "截图要不要一起更新？", doneIndex: 0 },
+				{ question: "截图要不要一起更新？", options: ["要", "不要"], doneIndex: 0 },
 				{ question: "旧文案测试一并改吗？", context: "涉及 test/footer.test.ts", doneIndex: 0 },
 			],
 		});
 		const open = store.openPending();
 		expect(open).toHaveLength(1);
 		expect(open[0]?.kind).toBe("question");
-		expect(open[0]?.blocksWhat).toEqual(["预期确认"]);
+		expect(open[0]?.blocking).toBe("none");
 		expect(open[0]?.question).toContain("1. 截图要不要一起更新？");
 		expect(open[0]?.question).toContain("2. 旧文案测试一并改吗？");
 		expect(open[0]?.question).toContain("背景：涉及 test/footer.test.ts");
 		expect(open[0]?.question).toContain("关联完成标准：e2e 通过");
+		expect(open[0]?.question).toContain("可选回答：要 / 不要");
 		expect(open[0]?.options).toEqual([]);
 	});
 
-	it("refuses preset options on a batch of questions", async () => {
-		const { task, host } = setup();
+	it("supports answer choices on individual questions in a batch", async () => {
+		const { task, host, store } = setup();
 		const tool = createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id });
-		await expect(
-			run(tool, {
-				...draft,
-				questions: [
-					{ question: "截图要不要一起更新？", options: ["要", "不要"] },
-					{ question: "旧文案测试一并改吗？" },
-				],
-			}),
-		).rejects.toThrow(/`options` applies to a single question/);
+		await run(tool, {
+			...draft,
+			questions: [
+				{ question: "截图要不要一起更新？", options: ["要", "不要"] },
+				{ question: "旧文案测试一并改吗？" },
+			],
+		});
+		const pending = store.openPending()[0]!;
+		expect(pending.question).toContain("可选回答：要 / 不要");
+		expect(pending.options).toEqual([]);
 	});
 
 	it("shows a capture:none visual and its draft inside the confirmation", async () => {
@@ -608,26 +593,27 @@ describe("orchestrator_expectation", () => {
 		expect(open[0]?.question).toContain("可重放");
 	});
 
-	it("refuses a frozen expectation and names the root's amendment", async () => {
+	it("allows the lead to revise a frozen expectation", async () => {
 		const { store, task, host } = setup();
 		store.setExpectation(task.id, draft, []);
 		store.freezeExpectation(task.id);
-		await expect(run(createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id }), draft)).rejects.toThrow(
-			/frozen; changes go through the root's orchestrator_task_amend/,
-		);
+		await run(createOrchestratorExpectationTool({ ...host, scopeTaskId: task.id }), {
+			...draft,
+			outcome: "按钮文案继续使用 Save",
+		});
+		expect(store.requireTask(task.id).expectation?.outcome).toBe("按钮文案继续使用 Save");
+		expect(store.openPending()[0]?.blocking).toBe("none");
 	});
 
-	it("asks the root to arbitrate a lease conflict instead of failing the draft", async () => {
+	it("keeps overlapping lease suggestions as independent expectation drafts", async () => {
 		const { store, task, host } = setup();
 		const tool = createOrchestratorExpectationTool(host);
 		await run(tool, { ...draft, taskId: task.id, lease: ["src/shared.ts"] });
 		const second = store.addTask({ requestId: task.requestId, title: "另一件" });
-		const details = (await run(tool, { ...draft, taskId: second.id, lease: ["src/shared.ts"] })) as {
-			conflictPendingId: string;
-		};
-		const arbitration = store.openPending().find((item) => item.id === details.conflictPendingId);
-		expect(arbitration).toMatchObject({ kind: "blocked", blocking: "global" });
-		expect(arbitration?.taskId).toBeUndefined();
+		await run(tool, { ...draft, taskId: second.id, lease: ["src/shared.ts"] });
+		expect(store.openPending()).toHaveLength(2);
+		expect(store.openPending().map((item) => item.kind)).toEqual(["expectation", "expectation"]);
+		expect(store.openPending().every((item) => item.blocking === "none")).toBe(true);
 	});
 });
 
@@ -654,23 +640,26 @@ describe("orchestrator_deliver", () => {
 			{ claim: "界面显示导出", check: "manual" },
 		]);
 		const tool = createOrchestratorDeliverTool(host);
-		await expect(
-			run(tool, { taskId: task.id, summary: "交付", done: [{ index: 0, validationCallId: "v-pass" }] }),
-		).rejects.toThrow("lacks a conclusion for done item 1");
-		await expect(
-			run(tool, {
-				taskId: task.id,
-				summary: "交付",
-				done: [{ index: 0, validationCallId: "no-such" }, { index: 1 }],
-			}),
-		).rejects.toThrow("not on this task's subtasks");
-		await expect(
-			run(tool, {
-				taskId: task.id,
-				summary: "交付",
-				done: [{ index: 0, validationCallId: "v-fail" }, { index: 1 }],
-			}),
-		).rejects.toThrow("did not pass");
+		await run(tool, { taskId: task.id, summary: "交付", done: [{ index: 0, validationCallId: "v-pass" }] });
+		let decision = host.store.openPending()[0]!;
+		expect(decision.question).toContain("pass 命令可跑 — validation v-pass");
+		expect(decision.question).toContain("pass 界面显示导出 — manual");
+
+		await run(tool, {
+			taskId: task.id,
+			summary: "交付",
+			done: [{ index: 0, validationCallId: "no-such" }, { index: 1 }],
+		});
+		decision = host.store.openPending()[0]!;
+		expect(decision.question).toContain("FAIL 命令可跑 — 未提供验证记录");
+
+		await run(tool, {
+			taskId: task.id,
+			summary: "交付",
+			done: [{ index: 0, validationCallId: "v-fail" }, { index: 1 }],
+		});
+		decision = host.store.openPending()[0]!;
+		expect(decision.question).toContain("FAIL 命令可跑 — validation v-fail: exited, exit 1");
 	});
 
 	it("grades every candidate like the main checks and offers one approval per candidate", async () => {
@@ -683,14 +672,13 @@ describe("orchestrator_deliver", () => {
 			branch: `vanora/${label}`,
 			done: [{ index: 0, ...(callId ? { validationCallId: callId } : {}) }],
 		});
-		await expect(
-			run(tool, {
-				taskId: task.id,
-				summary: "交付",
-				done: [{ index: 0, validationCallId: "v-pass" }],
-				candidates: [candidate("a", "v-pass"), candidate("b")],
-			}),
-		).rejects.toThrow(/candidate「b」.*must cite a validationCallId/);
+		await run(tool, {
+			taskId: task.id,
+			summary: "交付",
+			done: [{ index: 0, validationCallId: "v-pass" }],
+			candidates: [candidate("a", "v-pass"), candidate("b")],
+		});
+		expect(store.openPending()[0]?.question).toMatch(/b: b 做法[\s\S]*FAIL 命令可跑 — 未提供验证记录/);
 		await run(tool, {
 			taskId: task.id,
 			summary: "交付",
@@ -708,7 +696,7 @@ describe("orchestrator_deliver", () => {
 		expect(decision.question).toMatch(/b: b 做法[\s\S]*pass 命令可跑 — validation v-pass/);
 	});
 
-	it("requires the structured verification for a capture:none visual and lists out-of-bounds changes", async () => {
+	it("reports optional visual verification and changes outside the suggested scope", async () => {
 		const store = new TaskStore();
 		const task = store.addTask({ requestId: store.addRequest("导出功能").id, title: "导出" });
 		store.setExpectation(
@@ -731,9 +719,8 @@ describe("orchestrator_deliver", () => {
 		const worker = store.addSubtask({ taskId: task.id, role: "worker" });
 		store.recordBoundViolations(worker.id, [{ at: 1, criterion: "lease", files: ["src/shared.ts"], taskId: "t-9" }]);
 		const tool = createOrchestratorDeliverTool({ store });
-		await expect(run(tool, { taskId: task.id, summary: "交付", done: [{ index: 0 }] })).rejects.toThrow(
-			/Visual 0（导出按钮）has capture none; deliver needs visuals\[\]\.verification/,
-		);
+		await run(tool, { taskId: task.id, summary: "交付", done: [{ index: 0 }] });
+		expect(store.openPending()[0]?.question).toContain("[0] 导出按钮（采集：none）");
 		await run(tool, {
 			taskId: task.id,
 			summary: "交付",
@@ -752,8 +739,8 @@ describe("orchestrator_deliver", () => {
 			],
 		});
 		const question = store.openPending()[0]!.question;
-		expect(question).toContain("out of bounds:");
-		expect(question).toContain(`${worker.id} 改动 src/shared.ts — 在任务 t-9 的租约内`);
+		expect(question).toContain("outside suggested scope: (none)");
+		expect(question).toContain(`${worker.id} 改动 src/shared.ts — 与任务 t-9 的建议写入范围重叠`);
 		expect(question).toContain("建议：存疑 — 只读了代码");
 		expect(question).toContain("按钮渲染导出文案（src/export.ts:12）");
 		expect(question).toContain("真实终端里的颜色");
@@ -809,11 +796,13 @@ describe("orchestrator_report", () => {
 			question: "能改 CI 吗？",
 		});
 		const pending = store.openPending();
-		expect(pending).toHaveLength(1);
-		expect(pending[0]?.question).toContain("用哪个接口？");
+		expect(pending).toHaveLength(2);
+		expect(pending.map((item) => item.question)).toEqual(
+			expect.arrayContaining(["[decision] 用哪个接口？", "[permission] 能改 CI 吗？"]),
+		);
 		expect(steered).toHaveLength(2);
 		expect(steered[1]?.text).toContain("能改 CI 吗？");
-		expect(steered[1]?.text).toContain("未能登记");
+		expect(steered[1]?.text).toContain("已进入待决定窗口");
 	});
 
 	it("records a reviewer's plain-claim evidence without any validation citation", async () => {
@@ -839,7 +828,7 @@ describe("orchestrator_report", () => {
 		expect(store.requireSubtask(reviewer.id).state).toBe("running");
 	});
 
-	it("rejects a conclusive verdict that claims no evidence", async () => {
+	it("records verdicts without requiring evidence claims", async () => {
 		const { host, reviewer } = frozenTask([{ claim: "命令可跑", check: "test" }]);
 		const verdicts: string[] = [];
 		const report = createOrchestratorReportTool({
@@ -849,14 +838,10 @@ describe("orchestrator_report", () => {
 				verdicts.push(input.verdict);
 			},
 		});
-		await expect(run(report, { state: "ready", summary: "没发现", verdict: "issues_found" })).rejects.toThrow(
-			/conclusive verdict needs at least one evidence claim/,
-		);
-		await expect(run(report, { state: "ready", summary: "通过", verdict: "passed" })).rejects.toThrow(
-			/conclusive verdict needs at least one evidence claim/,
-		);
+		await run(report, { state: "ready", summary: "没发现", verdict: "issues_found" });
+		await run(report, { state: "ready", summary: "通过", verdict: "passed" });
 		await run(report, { state: "ready", summary: "还没跑完", verdict: "incomplete" });
-		expect(verdicts).toEqual(["incomplete"]);
+		expect(verdicts).toEqual(["issues_found", "passed", "incomplete"]);
 	});
 
 	it("refuses a child report it cannot attribute", async () => {

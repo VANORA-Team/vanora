@@ -46,10 +46,13 @@ type MessageEndContext = {
 	footer: { invalidate: () => void };
 	programStatus: { handleEvent: (event: AgentSessionEvent) => void };
 	orchestratorPanel: { refresh: () => void };
+	orchestratorPanelRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	scheduleOrchestratorPanelRefresh: (this: MessageEndContext) => void;
 };
 
 type InteractiveModePrivate = {
 	handleEvent(this: MessageEndContext, event: AgentSessionEvent): Promise<void>;
+	scheduleOrchestratorPanelRefresh(this: MessageEndContext): void;
 	handleStartupSubmit(this: StartupSubmitContext, text: string): void;
 	setupEditorSubmitHandler(this: SubmitContext): void;
 	startConversation(this: SubmitContext, text?: string): void;
@@ -177,12 +180,14 @@ describe("InteractiveMode startup input", () => {
 			footer: { invalidate: vi.fn() },
 			programStatus: { handleEvent: vi.fn() },
 			orchestratorPanel: { refresh },
+			orchestratorPanelRefreshTimer: undefined,
+			scheduleOrchestratorPanelRefresh: interactiveModePrototype.scheduleOrchestratorPanelRefresh,
 		};
 		const message: UserMessage = { role: "user", content: "first prompt", timestamp: Date.now() };
 
 		await interactiveModePrototype.handleEvent.call(context, { type: "message_end", message });
 
-		expect(refresh).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
 	});
 
 	it("keeps the landing page for an empty submission", async () => {

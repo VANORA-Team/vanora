@@ -172,6 +172,8 @@ interface ToolResult {
 	subtaskId?: string;
 	state?: string;
 	phase?: string;
+	delivered?: boolean;
+	checks?: { claim: string; passed: boolean; detail?: string }[];
 	deliveryPendingId?: string;
 	gate?: string;
 	pendingId?: string;
@@ -187,7 +189,7 @@ async function call(
 	return (await runCommand(expectTool(parent, name), id, params)).details as ToolResult;
 }
 
-/** A direct-implementation worker; the expectation gate refuses it before the user freezes. */
+/** A direct-implementation worker with optional work hints. */
 const DIRECT_WORKER = {
 	role: "worker",
 	objective: "改文案",
@@ -248,7 +250,7 @@ async function attach(root: Harness, options: AttachOptions = {}): Promise<Orche
 
 describe("orchestrator e2e", () => {
 	it(
-		"runs a request through seeds, frozen expectation, planner, worker, reviewer, delivery and both merge gates, then starts the queued task",
+		"runs multiple tasks through planning, work, review, delivery and landing without a task cap",
 		{ timeout: 240_000 },
 		async () => {
 			const { root } = await bootstrapRepo("main");
@@ -260,6 +262,7 @@ describe("orchestrator e2e", () => {
 					await call(root, "orchestrator_task_create", `seed-${index}`, {
 						title: `保存按钮任务 ${index}`,
 						request: `保存按钮任务 ${index}`,
+						target: "isolated",
 						context: [`任务 ${index} 的用户背景`],
 						scoutFindings: ["按钮文案位于 src/button.ts"],
 					}),
@@ -288,12 +291,15 @@ describe("orchestrator e2e", () => {
 			const leadExpectation = expectTool(lead, "orchestrator_expectation");
 			const leadRead = expectTool(lead, "orchestrator_read");
 
-			// A worker cannot start before the user freezes the expectation.
-			await expect(
-				call(lead, "orchestrator_subtask_create", "early-worker", { ...DIRECT_WORKER, taskId }),
-			).rejects.toThrow(/no confirmed expectation/);
+			// Work can start while the optional expectation is still a draft.
+			const earlyWorker = await call(lead, "orchestrator_subtask_create", "early-worker", {
+				...DIRECT_WORKER,
+				taskId,
+			});
+			await settled(orchestrator, earlyWorker.assignmentId!, "completed");
+			expect(taskTree(orchestrator, taskId).phase).toBe("active");
 
-			// The lead drafts; only the user's answer freezes that draft.
+			// The draft stays non-blocking until the user chooses to confirm it.
 			const drafted = await runCommand(leadExpectation, "draft", {
 				taskId,
 				outcome: "保存按钮显示 Save",
@@ -301,10 +307,10 @@ describe("orchestrator e2e", () => {
 				assumptions: ["文案就是按钮上的文字"],
 			});
 			expect((drafted.details as { frozenAt: number }).frozenAt).toBe(0);
-			expect(taskTree(orchestrator, taskId).phase).toBe("awaiting_user");
+			expect(taskTree(orchestrator, taskId).phase).toBe("active");
 			await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
-			expect(taskTree(orchestrator, taskId).phase).toBe("ready");
-			// Freeze tasks 1..4 to fill the 5 in-flight execution slots, then freeze task 5 so it queues.
+			expect(taskTree(orchestrator, taskId).phase).toBe("active");
+			// All other tasks have already started; expectations do not consume task slots.
 			for (let index = 1; index < 6; index++) {
 				const otherTaskId = created[index]!.taskId!;
 				const otherAssignmentId = created[index]!.assignmentId!;
@@ -324,7 +330,7 @@ describe("orchestrator e2e", () => {
 				});
 				await orchestrator.answerPending!(pendingOf(orchestrator, "expectation").id, "确认");
 			}
-			expect(taskTree(orchestrator, queuedTaskId).phase).toBe("queued");
+			expect(taskTree(orchestrator, queuedTaskId).phase).toBe("drafting");
 			// The lead plans inside the task's own worktree; the plan lands on the task.
 			const planned = await call(lead, "orchestrator_subtask_create", "plan", {
 				taskId,
@@ -371,16 +377,7 @@ describe("orchestrator e2e", () => {
 				state: "succeeded",
 			});
 
-			// An automatic done item is graded: a forged validation call id is refused.
-			await expect(
-				call(lead, "orchestrator_deliver", "forged-deliver", {
-					taskId,
-					summary: "保存按钮显示 Save",
-					done: [{ index: 0, validationCallId: "test-validation-bogus" }],
-				}),
-			).rejects.toThrow("is not on this task's subtasks");
-
-			// The lead reads the recorded validation call id from its task page; only the user records the exit.
+			// The lead reads the recorded validation call id, then isolated delivery lands automatically.
 			const taskPage = (await call(lead, "orchestrator_read", "read-validation", {
 				resource: `task/${taskId}`,
 			})) as ToolResult & {
@@ -396,17 +393,12 @@ describe("orchestrator e2e", () => {
 				summary: "保存按钮显示 Save",
 				done: [{ index: 0, validationCallId }],
 			});
-			const deliveryDecision = orchestrator.pendingItems!()
-				.map((entry) => entry.item)
-				.find((item) => item.id === delivered.deliveryPendingId)!;
-			expect(deliveryDecision).toMatchObject({ kind: "delivery", blocking: "task" });
-			expect(deliveryDecision.question).toContain("保存按钮显示 Save");
-			await orchestrator.answerPending!(delivered.deliveryPendingId!, "批准");
-			// The approval merges by itself: admit, rebase onto the mainline, land — no further gates.
+			expect(delivered.delivered).toBe(true);
+			// The isolated task lands by itself: admit, rebase onto the mainline, and complete.
 			await vi.waitFor(() => expect(taskTree(orchestrator, taskId).phase).toBe("done"));
-			const approvedPage = await runCommand(leadRead, "page-approved", { resource: `task/${taskId}` });
+			const deliveredPage = await runCommand(leadRead, "page-delivered", { resource: `task/${taskId}` });
 			const approvedTask = (
-				approvedPage.details as {
+				deliveredPage.details as {
 					task: { landings: string[]; doneResults: { index: number; passed: boolean }[] };
 				}
 			).task;
@@ -421,16 +413,16 @@ describe("orchestrator e2e", () => {
 			// The merged landing left the merge queue.
 			await vi.waitFor(async () => expect(await listState()).toBeUndefined());
 
-			// Task done: the lead stopped, the queued task started, and the finished task left the states.
-			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignmentId).status).toBe("cancelled"));
-			await vi.waitFor(() => expect(taskTree(orchestrator, queuedTaskId).phase).toBe("ready"));
+			// Task done: the lead finished and another independently running task remains available.
+			await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignmentId).status).toBe("completed"));
+			expect(taskTree(orchestrator, queuedTaskId).phase).toBe("drafting");
 			const states = orchestrator.taskStates!();
 			expect(states.find((row) => row.taskId === taskId)).toBeUndefined();
 			expect(states.some((row) => row.taskId === queuedTaskId)).toBe(true);
 		},
 	);
 
-	it("refuses forged deliveries, model-side merging, and unknown landings", { timeout: 120_000 }, async () => {
+	it("reports unverified validation references without blocking mainline delivery", { timeout: 120_000 }, async () => {
 		const { root } = await bootstrapRepo("counterexamples");
 		const orchestrator = await attach(root);
 		const created = await call(root, "orchestrator_task_create", "task", {
@@ -444,10 +436,12 @@ describe("orchestrator e2e", () => {
 			childOf(orchestrator, leadAssignmentId).appendResponses([fauxAssistantMessage("led")]);
 		const leadExpectation = expectTool(lead, "orchestrator_expectation");
 
-		// A worker before the user's freeze is refused at the entry gate.
-		await expect(
-			call(lead, "orchestrator_subtask_create", "early-worker", { ...DIRECT_WORKER, taskId }),
-		).rejects.toThrow(/no confirmed expectation/);
+		// A worker can start before any expectation is drafted or confirmed.
+		const earlyWorker = await call(lead, "orchestrator_subtask_create", "early-worker", {
+			...DIRECT_WORKER,
+			taskId,
+		});
+		await settled(orchestrator, earlyWorker.assignmentId!, "completed");
 
 		await runCommand(leadExpectation, "draft", {
 			taskId,
@@ -467,115 +461,88 @@ describe("orchestrator e2e", () => {
 		await settled(orchestrator, reviewed.assignmentId!, "completed");
 		await vi.waitFor(() => expect(taskTree(orchestrator, taskId).review?.verdict).toBe("passed"));
 
-		// The automatic done item is graded against this task's subtasks; a forged id is refused.
-		await expect(
-			call(lead, "orchestrator_deliver", "forged-deliver", {
-				taskId,
-				summary: "导出按钮可用",
-				done: [{ index: 0, validationCallId: "test-validation-bogus" }],
-			}),
-		).rejects.toThrow("is not on this task's subtasks");
+		// A forged validation reference is not counted as evidence, but delivery still proceeds.
+		const delivered = await call(lead, "orchestrator_deliver", "unverified-deliver", {
+			taskId,
+			summary: "导出按钮可用",
+			done: [{ index: 0, validationCallId: "test-validation-bogus" }],
+		});
+		expect(delivered).toMatchObject({ delivered: true, checks: [{ passed: false }] });
 	});
 
-	it(
-		"routes overlapping expectation leases to root arbitration and refuses duplicate worker claims",
-		{ timeout: 120_000 },
-		async () => {
-			const { root } = await bootstrapRepo("leases");
-			const orchestrator = await attach(root);
-			const created = [
-				await call(root, "orchestrator_task_create", "task-a", {
-					title: "任务甲 更新配置面板",
-					request: "任务甲 更新配置面板",
-				}),
-				await call(root, "orchestrator_task_create", "task-b", {
-					title: "任务乙 更新配置面板",
-					request: "任务乙 更新配置面板",
-				}),
-			];
-			const [taskA, taskB] = created;
-			if (!taskA?.taskId || !taskB?.taskId) throw new Error("Both tasks should exist");
-			for (const started of [taskA, taskB]) {
-				if (!started.assignmentId) throw new Error("Both tasks should start leads");
-				for (let index = 0; index < 4; index++)
-					childOf(orchestrator, started.assignmentId).appendResponses([fauxAssistantMessage("led")]);
-			}
-			const leadA = orchestrator.scheduler.host.session(
-				orchestrator.scheduler.inspect(taskA.assignmentId!).agentId!,
-			);
-			const leadB = orchestrator.scheduler.host.session(
-				orchestrator.scheduler.inspect(taskB.assignmentId!).agentId!,
-			);
+	it("allows overlapping task and worker file hints without arbitration", { timeout: 120_000 }, async () => {
+		const { root } = await bootstrapRepo("leases");
+		const orchestrator = await attach(root);
+		const created = [
+			await call(root, "orchestrator_task_create", "task-a", {
+				title: "任务甲 更新配置面板",
+				request: "任务甲 更新配置面板",
+			}),
+			await call(root, "orchestrator_task_create", "task-b", {
+				title: "任务乙 更新配置面板",
+				request: "任务乙 更新配置面板",
+			}),
+		];
+		const [taskA, taskB] = created;
+		if (!taskA?.taskId || !taskB?.taskId) throw new Error("Both tasks should exist");
+		for (const started of [taskA, taskB]) {
+			if (!started.assignmentId) throw new Error("Both tasks should start leads");
+			for (let index = 0; index < 4; index++)
+				childOf(orchestrator, started.assignmentId).appendResponses([fauxAssistantMessage("led")]);
+		}
+		const leadA = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(taskA.assignmentId!).agentId!);
+		const leadB = orchestrator.scheduler.host.session(orchestrator.scheduler.inspect(taskB.assignmentId!).agentId!);
 
-			// Task 甲 drafts and leases the shared file; the draft waits for the user.
-			await runCommand(expectTool(leadA, "orchestrator_expectation"), "draft-a", {
-				taskId: taskA.taskId,
-				outcome: "配置面板展示新字段",
-				done: [{ claim: "面板展示新字段", check: "manual" }],
-				assumptions: ["字段由用户填写"],
-				lease: ["src/a.ts", "src/shared.ts"],
-			});
-			await vi.waitFor(() => expect(taskTree(orchestrator, taskA.taskId!).phase).toBe("awaiting_user"));
+		// File leases are optional hints. Overlapping drafts do not create a global decision.
+		await runCommand(expectTool(leadA, "orchestrator_expectation"), "draft-a", {
+			taskId: taskA.taskId,
+			outcome: "配置面板展示新字段",
+			done: [{ claim: "面板展示新字段", check: "manual" }],
+			assumptions: ["字段由用户填写"],
+			lease: ["src/a.ts", "src/shared.ts"],
+		});
+		expect(taskTree(orchestrator, taskA.taskId!).phase).toBe("drafting");
 
-			// Task 乙 claims the same file: the cross-task conflict becomes the root's decision.
-			const conflicted = await runCommand(leadB.getToolDefinition("orchestrator_expectation")!, "draft-b", {
-				taskId: taskB.taskId,
-				outcome: "配置面板展示另一个新字段",
-				done: [{ claim: "面板展示另一个新字段", check: "manual" }],
-				assumptions: ["字段由用户填写"],
-				lease: ["src/shared.ts"],
-			});
-			const conflict = conflicted.details as { taskId: string; conflict: boolean; conflictPendingId: string };
-			expect(conflict.conflict).toBe(true);
-			const arbitration = orchestrator.pendingItems!()
-				.map((entry) => entry.item)
-				.find((item) => item.id === conflict.conflictPendingId)!;
-			expect(arbitration).toMatchObject({ kind: "blocked", blocking: "global" });
-			expect(
-				arbitration.question.startsWith(`任务 ${taskB.taskId}「任务乙 更新配置面板」：Lease conflicts with task`),
-			).toBe(true);
-			const arbitrationSpy = vi.fn();
-			root.session.sendCustomMessage = arbitrationSpy as never;
-			await orchestrator.answerPending!(conflict.conflictPendingId, "src/shared.ts 归任务乙");
-			expect(arbitrationSpy).toHaveBeenCalledWith(
-				expect.objectContaining({
-					customType: "vanora.orchestrator.pending-decision",
-					content: `用户裁决「${arbitration.question}」：src/shared.ts 归任务乙`,
-				}),
-				expect.objectContaining({ triggerTurn: true, deliverAs: "steer" }),
-			);
+		await runCommand(leadB.getToolDefinition("orchestrator_expectation")!, "draft-b", {
+			taskId: taskB.taskId,
+			outcome: "配置面板展示另一个新字段",
+			done: [{ claim: "面板展示另一个新字段", check: "manual" }],
+			assumptions: ["字段由用户填写"],
+			lease: ["src/shared.ts"],
+		});
+		expect(taskTree(orchestrator, taskB.taskId!).phase).toBe("drafting");
+		expect(orchestrator.pendingItems!().filter((entry) => entry.item.kind === "expectation")).toHaveLength(2);
+		expect(orchestrator.pendingItems!().every((entry) => entry.item.blocking === "none")).toBe(true);
 
-			// Two worker assignments cannot claim the same file while the first stays live.
-			const packet: AssignmentPacket = {
-				role: "worker",
-				goal: "更新配置面板",
-				files: ["src/shared.ts"],
-				symbols: [],
-				instructions: "只更新配置面板的展示字段字段。",
-				scope: ["src/shared.ts"],
-				constraints: ["不改变协议"],
-				acceptance: ["面板展示新字段"],
-				verification: [{ command: "git diff --check", expected: "exit code 0" }],
-			};
-			const first = await orchestrator.scheduler.createAssignment({
-				role: "worker",
-				task: "先更新字段",
-				skipPlanningReason: "e2e claim-conflict test",
-				assignmentPacket: packet,
-			});
-			// The claim lives while the assignment stays created/queued/running.
-			await expect(
-				orchestrator.scheduler.createAssignment({
-					role: "worker",
-					task: "后更新字段",
-					skipPlanningReason: "e2e claim-conflict test",
-					assignmentPacket: packet,
-				}),
-			).rejects.toThrow(/already claimed/);
-			// The first assignment is never started; cancel it so cleanup stops it cleanly.
-			await orchestrator.scheduler.cancel(first.id);
-		},
-	);
+		// Worker file hints can overlap too; the agents decide how to coordinate their work.
+		const packet: AssignmentPacket = {
+			role: "worker",
+			goal: "更新配置面板",
+			files: ["src/shared.ts"],
+			symbols: [],
+			instructions: "只更新配置面板的展示字段字段。",
+			scope: ["src/shared.ts"],
+			constraints: ["不改变协议"],
+			acceptance: ["面板展示新字段"],
+			verification: [{ command: "git diff --check", expected: "exit code 0" }],
+		};
+		const first = await orchestrator.scheduler.createAssignment({
+			role: "worker",
+			task: "先更新字段",
+			skipPlanningReason: "e2e claim-conflict test",
+			assignmentPacket: packet,
+		});
+		const second = await orchestrator.scheduler.createAssignment({
+			role: "worker",
+			task: "后更新字段",
+			skipPlanningReason: "e2e claim-conflict test",
+			assignmentPacket: packet,
+		});
+		expect(first.status).toBe("created");
+		expect(second.status).toBe("created");
+		await orchestrator.scheduler.cancel(first.id);
+		await orchestrator.scheduler.cancel(second.id);
+	});
 
 	it(
 		"interrupts running work across a restart and continues it only through explicit resumes",
@@ -751,7 +718,7 @@ describe("orchestrator e2e", () => {
 			await settled(orchestrator, dispatched.assignmentId!, "completed");
 			const workerRows = subtasksOf(orchestrator, taskId);
 
-			// The plain subagent lives under the worker's session, in the task's worktree, and it
+			// The plain subagent lives under the worker's session, in the selected mainline checkout, and it
 			// never becomes a task-tree row.
 			const workerAgentId = orchestrator.scheduler.inspect(dispatched.assignmentId!).agentId!;
 			const subagent = orchestrator.scheduler.host.list(workerAgentId)[0];
@@ -761,7 +728,7 @@ describe("orchestrator e2e", () => {
 				orchestrator.scheduler.host.session(workerAgentId).sessionManager.getCwd(),
 			);
 			const workerCwd = orchestrator.scheduler.host.session(workerAgentId).sessionManager.getCwd();
-			expect(workerCwd.startsWith(repo) && workerCwd !== repo).toBe(true);
+			expect(workerCwd).toBe(repo);
 			expect(orchestrator.scheduler.host.inspect(subagent.id).parentId).toBe(workerAgentId);
 			expect(subtasksOf(orchestrator, taskId).map((row) => row.id)).toEqual(workerRows.map((row) => row.id));
 		},

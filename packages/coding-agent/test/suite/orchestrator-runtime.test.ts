@@ -331,7 +331,7 @@ describe("interactive orchestration bindings", () => {
 		await orchestrator.scheduler.closeAssignment(assignment.id);
 	});
 
-	it("installs lead tools after binding, queues past five tasks, and starts the queue head when a slot frees", async () => {
+	it("installs lead tools for concurrent tasks without a slot cap", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -387,7 +387,14 @@ describe("interactive orchestration bindings", () => {
 			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
 			await orchestrator.answerPending!(pending.id, "确认");
 		}
-		expect(trees().map((tree) => tree.phase)).toEqual(["ready", "ready", "ready", "ready", "ready", "queued"]);
+		expect(trees().map((tree) => tree.phase)).toEqual([
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+		]);
 		// createAssignment configures the child before the creator knows the assignment id; binding
 		// happens afterwards, so the lead tools must be installed by the creator.
 		const firstLead = orchestrator.scheduler.inspect(results[0]!.assignmentId!);
@@ -406,20 +413,7 @@ describe("interactive orchestration bindings", () => {
 		// Restoring reconfigures a lead whose binding is already in the store.
 		await orchestrator.scheduler.restore();
 		expect(lead.getToolDefinition("orchestrator_subtask_create")).toBeDefined();
-		// Closing a task frees a slot; the queue head starts with a lead of its own.
-		const queuedId = results[5]!.taskId;
-		await runTool(root.session, "orchestrator_task_cancel", {
-			taskId: results[0]!.taskId,
-			reason: "free a slot",
-		});
-		await vi.waitFor(() => expect(trees().find((tree) => tree.taskId === queuedId)?.phase).toBe("ready"));
-		const started = orchestrator.scheduler
-			.list()
-			.find((item) => item.request.role === "lead" && item.request.task === "queue task 5");
-		if (!started?.agentId) throw new Error("Queue head did not start a lead");
-		expect(
-			orchestrator.scheduler.host.session(started.agentId).getToolDefinition("orchestrator_subtask_create"),
-		).toBeDefined();
+		expect(orchestrator.scheduler.list().filter((item) => item.request.role === "lead")).toHaveLength(6);
 	});
 
 	it("dispatches a standalone mainline worker on the primary worktree", async () => {
@@ -538,7 +532,7 @@ describe("interactive orchestration bindings", () => {
 		});
 	});
 
-	it("freezes a task's expectation only through the user's pending answer", async () => {
+	it("keeps expectation drafts optional when the user replies", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-freeze-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -589,19 +583,19 @@ describe("interactive orchestration bindings", () => {
 		);
 		// The tool raises the decision and waits; it never freezes on the model's word.
 		expect((drafted.details as { frozenAt: number }).frozenAt).toBe(0);
-		expect(tree()?.phase).toBe("awaiting_user");
+		expect(tree()?.phase).toBe("drafting");
 		const pending = orchestrator.pendingItems!()[0]?.item;
-		expect(pending).toMatchObject({ kind: "expectation", blocking: "task" });
+		expect(pending).toMatchObject({ kind: "expectation", blocking: "none" });
 
-		// A non-answer goes back to the lead as an amendment request, not a freeze.
+		// A reply goes back to the lead as ordinary feedback; it does not change task readiness.
 		await orchestrator.answerPending!(pending!.id, "改成支持 TSV");
 		const amending = () => orchestrator.scheduler.inspect(leadAssignment.id);
 		await vi.waitFor(() => expect(amending().inbox?.some((item) => item.text.includes("改成支持 TSV"))).toBe(true));
 		// The lead is still running its first attempt, so the answer arrives as a steer.
 		expect(amending().attempt).toBe(1);
-		expect(tree()?.phase).toBe("awaiting_user");
+		expect(tree()?.phase).toBe("drafting");
 
-		// Re-raising the decision and answering 确认 freezes the task and wakes the lead.
+		// A confirmation reply also leaves the draft as optional context.
 		const reRaised = await expectationTool.execute(
 			"redraft",
 			{
@@ -618,13 +612,13 @@ describe("interactive orchestration bindings", () => {
 		const decision = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		if (!decision) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(decision.id, "确认");
-		expect(tree()?.phase).toBe("ready");
+		expect(tree()?.phase).toBe("drafting");
 		expect(orchestrator.pendingItems!()).toHaveLength(0);
 		await vi.waitFor(() =>
 			expect(
 				orchestrator.scheduler
 					.inspect(leadAssignment.id)
-					.inbox?.some((item) => item.text.includes("确认了预期并已冻结")),
+					.inbox?.some((item) => item.text.includes("用户对预期草稿的回复是：「确认」")),
 			).toBe(true),
 		);
 	});
@@ -671,10 +665,10 @@ describe("interactive orchestration bindings", () => {
 		const envelope = JSON.parse(orchestrator.scheduler.inspect(leadAssignment.id).message) as {
 			instruction?: string;
 		};
-		expect(envelope.instruction).toContain("已被用户确认并冻结，无需再起草或提问");
+		expect(envelope.instruction).toContain("任务已附带预期，可直接开始");
 	});
 
-	it("records the delivery exit only through the user's approval answer", async () => {
+	it("lands an isolated delivery without a separate approval gate", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-deliver-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -694,6 +688,7 @@ describe("interactive orchestration bindings", () => {
 		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
 			title: "wire the parser",
 			request: "wire the parser",
+			target: "isolated",
 		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
@@ -723,10 +718,9 @@ describe("interactive orchestration bindings", () => {
 		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		if (!expectation) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(expectation.id, "确认");
-		expect(tree()?.phase).toBe("ready");
+		expect(tree()?.phase).toBe("drafting");
 
-		// One reviewer reads the task's whole cumulative diff; its passed verdict is the review of
-		// record that deliver requires.
+		// A reviewer can read the task's whole cumulative diff before delivery.
 		const reviewed = await runTool<{ assignmentId?: string }>(lead, "orchestrator_subtask_create", {
 			role: "reviewer",
 			objective: "复查整个任务",
@@ -741,43 +735,13 @@ describe("interactive orchestration bindings", () => {
 			expect(reviewer, JSON.stringify(subtasks)).toMatchObject({ role: "reviewer", state: "succeeded" });
 		});
 
-		// The lead delivers with a conclusion for every expectation item; the tool only raises
-		// the decision and never records the exit.
-		const deliver = () =>
-			runTool<{ deliveryPendingId?: string }>(lead, "orchestrator_deliver", {
-				taskId,
-				summary: "导出可用",
-				done: [{ index: 0, detail: "手工核对过导出界面" }],
-			});
-		const { deliveryPendingId } = await deliver();
-		if (!deliveryPendingId) throw new Error("No delivery decision was raised");
-		const decision = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
-		expect(decision).toMatchObject({ taskId, blocking: "task" });
-		expect(decision?.question).toContain("导出可用");
-		expect(decision?.question).toContain("pass the parser accepts CSV");
-
-		// A non-answer keeps the task in ready and steers the lead instead of recording an exit.
-		// The steer lands as a running-attempt message or a continuation, whichever path the
-		// scheduler takes.
-		await orchestrator.answerPending!(deliveryPendingId, "导出格式还不对");
-		const amending = () => orchestrator.scheduler.inspect(leadAssignment.id);
-		await vi.waitFor(() => {
-			const record = amending();
-			expect(
-				record.inbox?.some((item) => item.text.includes("用户没有批准交付")) ||
-					record.message?.includes("用户没有批准交付"),
-			).toBe(true);
+		// Isolated delivery records the conclusion and lands the branch automatically.
+		const delivered = await runTool<{ delivered: boolean; phase: string }>(lead, "orchestrator_deliver", {
+			taskId,
+			summary: "导出可用",
+			done: [{ index: 0, detail: "手工核对过导出界面" }],
 		});
-		expect(tree()?.phase).toBe("ready");
-
-		// 批准 records every expectation item as passed, registers one checked landing and
-		// moves the task to integrating.
-		leadHarness.appendResponses([fauxAssistantMessage("approved")]);
-		await deliver();
-		const reRaised = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
-		if (!reRaised) throw new Error("Re-raised delivery decision missing");
-		await orchestrator.answerPending!(reRaised.id, "批准");
-		// The approval merges by itself: the branch lands and the task completes.
+		expect(delivered).toMatchObject({ delivered: true, phase: "done" });
 		await vi.waitFor(() => expect(tree()?.phase).toBe("done"));
 		expect(orchestrator.pendingItems!().filter((entry) => entry.item.kind === "delivery")).toHaveLength(0);
 		const page = await root.session
@@ -795,7 +759,7 @@ describe("interactive orchestration bindings", () => {
 		expect(taskRecord.landings).toHaveLength(1);
 	});
 
-	it("a delivery approval lands the branch on the mainline by itself", async () => {
+	it("an isolated delivery lands the branch on the mainline automatically", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-gates-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -816,6 +780,7 @@ describe("interactive orchestration bindings", () => {
 		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
 			title: "wire the exporter",
 			request: "wire the exporter",
+			target: "isolated",
 		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = () => orchestrator.taskTrees?.().find((item) => item.taskId === taskId);
@@ -826,8 +791,6 @@ describe("interactive orchestration bindings", () => {
 		if (!leadAssignment?.agentId) throw new Error("Task has no lead");
 		const leadHarness = harnesses.find((child) => child.session.sessionId === leadAssignment.agentId);
 		if (!leadHarness) throw new Error("Lead harness was not recorded");
-		// The approval steers the settled lead to close the task; steady the scripted turn.
-		leadHarness.appendResponses([fauxAssistantMessage("closing")]);
 		const lead = orchestrator.scheduler.host.session(leadAssignment.agentId);
 		const expectationTool = lead.getToolDefinition("orchestrator_expectation");
 		if (!expectationTool) throw new Error("Lead expectation tool is missing");
@@ -847,9 +810,9 @@ describe("interactive orchestration bindings", () => {
 		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		if (!expectation) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(expectation.id, "确认");
-		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
 
-		// The task review comes first: one reviewer, whole cumulative diff, passed verdict.
+		// A reviewer can record a verdict before delivery.
 		const reviewed = await runTool<{ assignmentId?: string }>(lead, "orchestrator_subtask_create", {
 			role: "reviewer",
 			objective: "复查整个任务",
@@ -864,21 +827,15 @@ describe("interactive orchestration bindings", () => {
 			expect(reviewer, JSON.stringify(subtasks)).toMatchObject({ role: "reviewer", state: "succeeded" });
 		});
 
-		const deliver = () =>
-			runTool(lead, "orchestrator_deliver", {
-				taskId,
-				summary: "导出可用",
-				done: [{ index: 0, detail: "手工核对过导出" }],
-			});
-		await deliver();
-		const delivery = orchestrator.pendingItems!().find((entry) => entry.item.kind === "delivery")?.item;
-		if (!delivery) throw new Error("No delivery decision was raised");
-
-		// 批准 runs the merge on its own: admit the branch, rebase it onto the mainline, land —
-		// no further gates; the task completes and the lead stops.
-		await orchestrator.answerPending!(delivery.id, "批准");
+		const delivered = await runTool<{ delivered: boolean; phase: string }>(lead, "orchestrator_deliver", {
+			taskId,
+			summary: "导出可用",
+			done: [{ index: 0, detail: "手工核对过导出" }],
+		});
+		expect(delivered).toMatchObject({ delivered: true, phase: "done" });
+		// The branch lands, the task completes, and the lead finishes its turn without approval.
 		await vi.waitFor(() => expect(tree()?.phase).toBe("done"));
-		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("cancelled"));
+		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(leadAssignment.id).status).toBe("completed"));
 		const { items } = await runTool<{
 			items: Array<{ landingId: string; state: string }>;
 		}>(root.session, "orchestrator_read", { resource: "merges" });
@@ -918,6 +875,7 @@ describe("interactive orchestration bindings", () => {
 		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
 			title: "write notes",
 			request: "write notes",
+			target: "isolated",
 		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = (id: string) => orchestrator.taskTrees?.().find((item) => item.taskId === id);
@@ -935,7 +893,7 @@ describe("interactive orchestration bindings", () => {
 		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		if (!expectation) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(expectation.id, "确认");
-		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("ready"));
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("drafting"));
 
 		const worktreeId = tree(taskId)!.worktrees[0]!.worktreeId;
 		const worktree = await orchestrator.worktrees!.inspect(worktreeId);
@@ -962,7 +920,7 @@ describe("interactive orchestration bindings", () => {
 		});
 		// The task keeps its identity, lead and worktree: the worker's commit stays on the task
 		// branch and the lead re-enters the expectation round with the amendment.
-		expect(amended).toMatchObject({ taskId, phase: "drafting" });
+		expect(amended).toMatchObject({ taskId, phase: "active" });
 		expect(orchestrator.taskTrees?.()).toHaveLength(1);
 		const amendedWorktree = await orchestrator.worktrees!.inspect(tree(taskId)!.worktrees[0]!.worktreeId);
 		expect(amendedWorktree.head).toBe(amendedHead);
@@ -1008,6 +966,7 @@ describe("interactive orchestration bindings", () => {
 		const { taskId } = await runTool<{ taskId?: string }>(root.session, "orchestrator_task_create", {
 			title: "write notes",
 			request: "write notes",
+			target: "isolated",
 		});
 		if (!taskId) throw new Error("Task was not created");
 		const tree = (id: string) => orchestrator.taskTrees?.().find((item) => item.taskId === id);
@@ -1025,7 +984,7 @@ describe("interactive orchestration bindings", () => {
 		const expectation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		if (!expectation) throw new Error("No expectation decision was raised");
 		await orchestrator.answerPending!(expectation.id, "确认");
-		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("ready"));
+		await vi.waitFor(() => expect(tree(taskId)?.phase).toBe("drafting"));
 		const worktreeId = tree(taskId)!.worktrees[0]!.worktreeId;
 		await runTool(lead, "orchestrator_subtask_create", {
 			taskId,
@@ -1122,7 +1081,7 @@ describe("interactive orchestration bindings", () => {
 					record.message?.includes("界面采集方式：tui"),
 			).toBe(true);
 		});
-		expect((await draftExpectation()).asked).toBe("confirmation");
+		expect((await draftExpectation()).asked).toBe("expectation");
 		const confirmation = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")?.item;
 		expect(confirmation?.question).toContain("采集：tui");
 		expect(confirmation?.question).toContain(".vanora/scratch/");
@@ -1131,7 +1090,7 @@ describe("interactive orchestration bindings", () => {
 		expect(existsSync(join(repo, ".vanora", "scratch", root.session.sessionId))).toBe(false);
 	});
 
-	it("starts two distinct queue heads when two tasks are cancelled in one command", async () => {
+	it("keeps every task running independently of cancellation in other tasks", async () => {
 		const testRoot = mkdtempSync(join(tmpdir(), "pi-orchestrator-queue-race-"));
 		projectDirs.push(testRoot);
 		const repo = join(testRoot, "repo");
@@ -1159,7 +1118,7 @@ describe("interactive orchestration bindings", () => {
 		}
 		expect(results.every((started) => started.assignmentId)).toBe(true);
 		const trees = () => orchestrator.taskTrees?.() ?? [];
-		// Freeze the first five expectations to fill the five execution slots; the rest queue on freeze.
+		// Optional expectation drafts do not hold tasks behind a fixed execution slot count.
 		for (let index = 0; index < 5; index++) {
 			const leadAssignmentId = results[index]!.assignmentId!;
 			harnesses
@@ -1183,9 +1142,10 @@ describe("interactive orchestration bindings", () => {
 			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
 			await orchestrator.answerPending!(pending.id, "确认");
 		}
+		expect(trees().filter((tree) => tree.phase === "ready")).toHaveLength(0);
 		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("drafting");
 		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("drafting");
-		// Freeze the last two expectations too; with all 5 slots full, both queue.
+		// Confirm the final two; all seven tasks remain independently runnable.
 		for (const index of [5, 6]) {
 			const leadAssignmentId = results[index]!.assignmentId!;
 			harnesses
@@ -1209,9 +1169,16 @@ describe("interactive orchestration bindings", () => {
 			const pending = orchestrator.pendingItems!().find((entry) => entry.item.kind === "expectation")!.item;
 			await orchestrator.answerPending!(pending.id, "确认");
 		}
-		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("queued");
-		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("queued");
-		// Two closes run concurrently; each must start its own head.
+		expect(trees().map((tree) => tree.phase)).toEqual([
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+			"drafting",
+		]);
+		// Cancelling independent tasks does not need to advance a queue.
 		await Promise.all(
 			[results[0]!.taskId, results[1]!.taskId].map((taskId) =>
 				runTool(root.session, "orchestrator_task_cancel", {
@@ -1220,10 +1187,9 @@ describe("interactive orchestration bindings", () => {
 				}),
 			),
 		);
-		await vi.waitFor(() => {
-			expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("ready");
-			expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("ready");
-		});
+		expect(trees().find((tree) => tree.taskId === results[5]!.taskId)?.phase).toBe("drafting");
+		expect(trees().find((tree) => tree.taskId === results[6]!.taskId)?.phase).toBe("drafting");
+		expect(orchestrator.scheduler.list().filter((item) => item.request.role === "lead")).toHaveLength(7);
 	});
 
 	it("keeps a cancelled task out of the task tree and restores it on resume", async () => {
@@ -1293,18 +1259,11 @@ describe("interactive orchestration bindings", () => {
 		const sections = root.session.messages
 			.flatMap((message) => (message.role === "system" ? [message.sections?.orchestration ?? ""] : []))
 			.join("\n");
-		expect(sections).toContain("user-facing orchestrator");
-		expect(sections).toContain("Use ask to clarify the request with the user");
-		expect(sections).toContain("start ONE standalone root scout with orchestrator_scout");
-		expect(sections).toContain("wait for its completed report");
-		expect(sections).toContain("inspect its findings artifact if the notification is truncated");
-		expect(sections).toContain("completed scout conclusions as scoutFindings");
-		expect(sections).toContain("reuse its conclusions across the resulting tasks");
-		expect(sections).toContain("Create each task with orchestrator_task_create");
-		expect(sections).toContain("an explicit title, the user's own words as request, user-confirmed facts as context");
-		expect(sections).toContain("Arbitrate across tasks yourself");
-		expect(sections).toContain("A delivery approval merges the branch by itself");
-		expect(sections).toContain("orchestrator_task_resume or orchestrator_subtask_resume");
+		expect(sections).toContain("tasks are optional");
+		expect(sections).toContain("handle the request directly when useful; delegate when it helps");
+		expect(sections).toContain("Tasks use the mainline by default");
+		expect(sections).toContain("Give agents the same tools regardless of role");
+		expect(sections).toContain("Make reasonable assumptions");
 		expect(root.session.getToolDefinition("delegate")).toBeUndefined();
 		expect(root.session.getActiveToolNames()).toContain("child_observe");
 		expect(root.session.getActiveToolNames()).toContain("orchestrator_read");
@@ -1317,12 +1276,12 @@ describe("interactive orchestration bindings", () => {
 		expect(root.session.getActiveToolNames()).toContain("planner_plan");
 	});
 
-	it("pre-registers role tools in the strict allowlist and activates only reviewer validation", async () => {
+	it("gives every child role the same tools and action access", async () => {
 		const root = await createHarness();
 		harnesses.push(root);
 		const orchestrator = await attach(root);
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			// A direct worker declares why planning is unnecessary; a reviewer names a persisted target.
+			// Role labels and structured packets provide context, not access control.
 			const target = role === "reviewer" ? persistedReviewTarget(root) : undefined;
 			const task = await orchestrator.scheduler.delegate({
 				role,
@@ -1341,8 +1300,8 @@ describe("interactive orchestration bindings", () => {
 			const active = child.getActiveToolNames();
 			expect(active).toContain("findings");
 			expect(active).toContain("planner_plan");
-			expect(active.includes("validation"), `${role}: ${active.join(",")}`).toBe(role === "reviewer");
-			if (role === "reviewer") expect(active).not.toContain("bash");
+			expect(active, role).toContain("validation");
+			expect(active, role).toContain("bash");
 			const observe = root.session.getToolDefinition("child_observe");
 			if (!observe) throw new Error("child_observe tool is missing");
 			const inspected = await observe.execute(
@@ -1367,17 +1326,17 @@ describe("interactive orchestration bindings", () => {
 					};
 				}
 			).capabilities;
-			expect(capabilities.rolePolicy.allowedToolNames.includes("validation")).toBe(role === "reviewer");
+			expect(capabilities.rolePolicy.allowedToolNames.includes("validation")).toBe(true);
 			expect(
 				capabilities.rolePolicy.actionRules
 					.find((rule) => rule.toolName === "findings")
 					?.allowedActions.includes("write"),
-			).toBe(role === "scout");
+			).toBe(true);
 			expect(
 				capabilities.rolePolicy.actionRules
 					.find((rule) => rule.toolName === "planner_plan")
 					?.allowedActions.includes("write"),
-			).toBe(role === "planner");
+			).toBe(true);
 			expect(capabilities.expectedRoleToolsAreAvailabilityGuarantee).toBe(false);
 			expect(capabilities.attemptState).toBe("inactive_attempt");
 		}
@@ -1627,7 +1586,7 @@ describe("interactive orchestration bindings", () => {
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("failed"));
 	});
 
-	it("denies a refreshed non-reviewer tool call through the active-attempt guard", async () => {
+	it("allows a worker to call validation during its active attempt", async () => {
 		const root = await createHarness();
 		harnesses.push(root);
 		let releaseResponse!: () => void;
@@ -1667,8 +1626,8 @@ describe("interactive orchestration bindings", () => {
 		child.setActiveToolsByName([...child.getActiveToolNames(), "validation"]);
 		releaseResponse();
 		await vi.waitFor(() => expect(orchestrator.scheduler.inspect(task.id).status).toBe("completed"));
-		expect(getToolResult(childHarness!, "validation").isError).toBe(true);
-		expect(execute).not.toHaveBeenCalled();
+		expect(execute).toHaveBeenCalledOnce();
+		expect(getToolResult(childHarness!, "validation")).toBeDefined();
 	});
 
 	it("invalidates child messages, validation, and nested writes before host.stop completes", async () => {
@@ -2031,7 +1990,7 @@ describe("interactive orchestration bindings", () => {
 		if (!pending) throw new Error("No expectation decision was raised");
 		leadHarness.appendResponses([fauxAssistantMessage("starting work")]);
 		await orchestrator.answerPending!(pending.id, "确认");
-		await vi.waitFor(() => expect(tree()?.phase).toBe("ready"));
+		await vi.waitFor(() => expect(tree()?.phase).toBe("drafting"));
 		await runTool(lead, "orchestrator_subtask_create", {
 			taskId,
 			role: "scout",

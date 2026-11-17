@@ -116,8 +116,8 @@ describe("orchestrator task state", () => {
 	it("tells the model that ids are tool keys, never user-facing names", () => {
 		const { event } = createHarness(harnessOptions()).run(true);
 		expect(event.systemPromptOptions.sections.task_state).toContain("never names the user reads");
-		expect(event.systemPromptOptions.sections.orchestration).toContain("never names the user reads");
-		expect(event.systemPromptOptions.sections.orchestration).toContain("build on the conversation so far");
+		expect(event.systemPromptOptions.sections.orchestration).toContain("Keep task IDs inside tool calls");
+		expect(event.systemPromptOptions.sections.orchestration).toContain("speak to the user in plain terms");
 	});
 
 	it("appends a message when the model does not accept them", () => {

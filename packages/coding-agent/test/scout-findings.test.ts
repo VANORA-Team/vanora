@@ -254,9 +254,9 @@ describe("ScoutFindingsStore", () => {
 		expect(inspected.content[0]?.type === "text" ? inspected.content[0].text : "").toContain(draft.finding);
 	});
 
-	it("restricts writes to scouts and verifies owner and active branch", () => {
+	it("allows writes from any role and verifies owner and active branch", () => {
 		const { store, scout, reader, setBranch } = setup();
-		expect(() => store.append(reader, draft)).toThrow("Only scouts");
+		expect(store.append(reader, draft).entries[0]?.finding).toBe(draft.finding);
 		expect(() => store.list({ ...reader, ownerId: "other-root" })).toThrow("owner");
 		expect(() => store.append({ ...scout, branchId: "wrong-branch" }, draft)).toThrow("branch");
 		setBranch("branch-b");

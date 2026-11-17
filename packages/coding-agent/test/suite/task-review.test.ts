@@ -74,7 +74,7 @@ describe("task review", () => {
 		]);
 	});
 
-	it("refuses an outcome from anything but a completed reviewer assignment", async () => {
+	it("requires completion but does not restrict review outcomes to reviewer roles", async () => {
 		const { scheduler } = await setup();
 		const scout = await scheduler.createAssignment({
 			role: "scout",
@@ -88,25 +88,37 @@ describe("task review", () => {
 				deliverable: "persistent_findings_with_concrete_evidence",
 			},
 		});
+		expect(() => scheduler.recordReviewOutcome(scout.id, "passed", ["the parser"], ["a claim"])).toThrow(
+			"Review outcomes require a completed task",
+		);
 		await scheduler.sendAssignment(scout.id);
 		await finish(scheduler, scout.id);
-		expect(() => scheduler.recordReviewOutcome(scout.id, "passed", ["the parser"], ["a claim"])).toThrow(
-			"Review outcomes require a completed reviewer task",
-		);
+		const outcome = scheduler.recordReviewOutcome(scout.id, "passed", ["the parser"], ["a claim"]);
+		expect(outcome.reviewOutcome).toBe("passed");
 	});
 
-	it("refuses a conclusive outcome without evidence or an outcome without scope", async () => {
+	it("accepts review outcomes without evidence or scope", async () => {
 		const { scheduler } = await setup();
 		const reviewer = await runReviewer(scheduler);
-		expect(() => scheduler.recordReviewOutcome(reviewer.id, "passed", ["the parser"], [])).toThrow(
-			"A conclusive review outcome requires evidence",
+		const outcome = scheduler.recordReviewOutcome(reviewer.id, "passed", [], []);
+		expect(outcome).toMatchObject({
+			reviewOutcome: "passed",
+			reviewScope: [],
+			reviewEvidence: [],
+		});
+		const incomplete = scheduler.recordReviewOutcome(reviewer.id, "incomplete", [], [], ["edge cases"]);
+		expect(incomplete.reviewOutcome).toBe("incomplete");
+		expect(incomplete.reviewNotRun).toEqual(["edge cases"]);
+	});
+
+	it("rejects review outcome writes from unfinished tasks", async () => {
+		const { scheduler } = await setup();
+		const scout = await scheduler.createAssignment({
+			role: "scout",
+			task: "inspect the parser",
+		});
+		expect(() => scheduler.recordReviewOutcome(scout.id, "passed", ["the parser"], ["a claim"])).toThrow(
+			"Review outcomes require a completed task",
 		);
-		expect(() => scheduler.recordReviewOutcome(reviewer.id, "incomplete", ["   "], [])).toThrow(
-			"A review outcome requires its scope",
-		);
-		// An incomplete outcome may record without evidence, and its notRun list is kept.
-		const outcome = scheduler.recordReviewOutcome(reviewer.id, "incomplete", ["the parser"], [], ["edge cases"]);
-		expect(outcome.reviewOutcome).toBe("incomplete");
-		expect(outcome.reviewNotRun).toEqual(["edge cases"]);
 	});
 });

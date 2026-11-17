@@ -20,7 +20,7 @@ describe("delivery", () => {
 				"checks:",
 				"  pass e2e 通过",
 				"  FAIL 旧文案测试 — exit 1",
-				"uncovered: src/shared/format.ts",
+				"outside suggested scope: src/shared/format.ts",
 				"choices:",
 				"  candidate/1: 只改按钮",
 				"    files: src/ui/footer.ts",

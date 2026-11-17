@@ -100,7 +100,7 @@ describe("planner Markdown snapshots", () => {
 		});
 		expect(markdown).toContain("# Plan: Implement the parser change");
 		expect(markdown).toContain("### implement");
-		expect(markdown).toContain("- Allowed files: src/parser.ts");
+		expect(markdown).toContain("- Suggested files: src/parser.ts");
 		expect(markdown).toContain("Reproduced with the parser fixture");
 		expect(session.getBranch()).toHaveLength(0);
 		expect(store.list({ ...identity, role: "worker" })).toEqual([
@@ -204,9 +204,9 @@ describe("planner Markdown snapshots", () => {
 		expect(second.path).toBe(".vanora/plans/修复解析器-2.md");
 	});
 
-	it("enforces planner-only writes and root-session ownership", () => {
+	it("allows writes from any role and enforces root-session ownership", () => {
 		const { store, identity, setBranch } = setup();
-		expect(() => store.write({ ...identity, role: "worker" }, planInput)).toThrow("Only planners");
+		expect(store.write({ ...identity, role: "worker" }, planInput).status).toBe("ready");
 		expect(() => store.write({ ...identity, ownerId: "other-session" }, planInput)).toThrow("root session");
 		expect(() => store.list({ ...identity, branchId: "stale-branch" })).toThrow("current root branch");
 		setBranch("new-branch");
@@ -277,26 +277,23 @@ describe("planner Markdown snapshots", () => {
 		]);
 	});
 
-	it("rejects incomplete ready packets and worker-delegated choices", () => {
+	it("accepts minimal steps and worker judgment while rejecting unsafe paths", () => {
 		const { store, identity } = setup();
-		expect(() =>
-			store.write(identity, {
-				...planInput,
-				steps: [{ ...planInput.steps[0]!, acceptance: [] }],
-			}),
-		).toThrow("define acceptance and verification");
-		expect(() =>
-			store.write(identity, {
-				...planInput,
-				steps: [{ ...planInput.steps[0]!, instructions: "Select the appropriate implementation for empty input." }],
-			}),
-		).toThrow("leaves an implementation decision to its worker");
-		expect(() =>
-			store.write(identity, {
-				...planInput,
-				steps: [{ ...planInput.steps[0]!, instructions: "视情况自行决定如何处理空输入。" }],
-			}),
-		).toThrow("leaves an implementation decision to its worker");
+		const incomplete = store.write(identity, {
+			...planInput,
+			steps: [{ ...planInput.steps[0]!, acceptance: [] }],
+		});
+		expect(incomplete.steps[0]?.acceptance).toEqual([]);
+		const delegated = store.write(identity, {
+			...planInput,
+			steps: [{ ...planInput.steps[0]!, instructions: "Select the appropriate implementation for empty input." }],
+		});
+		expect(delegated.steps[0]?.instructions).toContain("Select the appropriate implementation");
+		const delegatedChinese = store.write(identity, {
+			...planInput,
+			steps: [{ ...planInput.steps[0]!, instructions: "视情况自行决定如何处理空输入。" }],
+		});
+		expect(delegatedChinese.steps[0]?.instructions).toContain("自行决定");
 		expect(() =>
 			store.write(identity, {
 				...planInput,

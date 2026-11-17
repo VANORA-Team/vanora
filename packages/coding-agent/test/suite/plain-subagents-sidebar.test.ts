@@ -108,6 +108,8 @@ type PlainSidebarContext = {
 		| undefined;
 	orchestratorPanelUnsubscribes: Array<() => void>;
 	orchestratorPanelHostUnsubscribe: (() => void) | undefined;
+	orchestratorPanelRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	todoSnapshotCache: WeakMap<SessionManager, { version: string; todos: TodoItem[] }>;
 	attentionTracker: { reset(): void };
 	refreshAgentView: () => void;
 	ui: { requestRender(): void };
@@ -119,7 +121,9 @@ type PlainSidebarContext = {
 		target: { taskId?: string; worktreeId?: string; assignmentId?: string },
 	) => Promise<void>;
 	bindOrchestratorPanel: (this: PlainSidebarContext) => void;
+	scheduleOrchestratorPanelRefresh: (this: PlainSidebarContext) => void;
 	refreshAgentViewInternal: (this: PlainSidebarContext) => void;
+	todosForSession: (this: PlainSidebarContext, manager: SessionManager) => TodoItem[];
 };
 
 type PlainAgent = OrchestratorPanelAgent;
@@ -132,7 +136,9 @@ const prototype = InteractiveMode.prototype as unknown as {
 		target: { taskId?: string; worktreeId?: string; assignmentId?: string },
 	): Promise<void>;
 	bindOrchestratorPanel(this: PlainSidebarContext): void;
+	scheduleOrchestratorPanelRefresh(this: PlainSidebarContext): void;
 	refreshAgentView(this: PlainSidebarContext): void;
+	todosForSession(this: PlainSidebarContext, manager: SessionManager): TodoItem[];
 };
 
 function createContext(root: Harness, host: SessionHost): PlainSidebarContext {
@@ -148,6 +154,8 @@ function createContext(root: Harness, host: SessionHost): PlainSidebarContext {
 		orchestratorPanel: panel,
 		orchestratorPanelUnsubscribes: [],
 		orchestratorPanelHostUnsubscribe: undefined,
+		orchestratorPanelRefreshTimer: undefined,
+		todoSnapshotCache: new WeakMap(),
 		attentionTracker: { reset: vi.fn() },
 		refreshAgentView: vi.fn(),
 		ui: { requestRender: vi.fn() },
@@ -156,7 +164,9 @@ function createContext(root: Harness, host: SessionHost): PlainSidebarContext {
 		cancelOrchestratorAgent: prototype.cancelOrchestratorAgent,
 		deleteOrchestrationNode: prototype.deleteOrchestrationNode,
 		bindOrchestratorPanel: prototype.bindOrchestratorPanel,
+		scheduleOrchestratorPanelRefresh: prototype.scheduleOrchestratorPanelRefresh,
 		refreshAgentViewInternal: prototype.refreshAgentView,
+		todosForSession: prototype.todosForSession,
 	};
 	return context;
 }
@@ -246,7 +256,7 @@ describe("plain subagent sidebar", () => {
 
 		expect(host.list(root.session.sessionId).map((info) => info.id)).not.toContain(child.id);
 		expect(context.collectOrchestratorAgents.call(context).map((row) => row.taskId)).not.toContain(child.id);
-		expect(context.orchestratorPanel?.refresh).toHaveBeenCalled();
+		await vi.waitFor(() => expect(context.orchestratorPanel?.refresh).toHaveBeenCalled());
 		expect(context.showError).not.toHaveBeenCalled();
 	});
 
@@ -333,7 +343,7 @@ describe("plain subagent sidebar", () => {
 		vi.mocked(context.orchestratorPanel!.refresh).mockClear();
 		host.setStage(child.id, "waiting_review");
 
-		expect(context.orchestratorPanel?.refresh).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(context.orchestratorPanel?.refresh).toHaveBeenCalledTimes(1));
 	});
 
 	it("feeds the real panel the plain rows", async () => {

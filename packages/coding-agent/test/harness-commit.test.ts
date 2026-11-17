@@ -102,7 +102,7 @@ describe("settleWorkerSubtask", () => {
 		expect(notes.join("\n")).toContain("pre-commit hook failed");
 	});
 
-	it("records out-of-bounds changes: another task's lease and the user's prohibition, and still commits", async () => {
+	it("records a user's prohibition but treats another task's lease as a hint", async () => {
 		const { manager, worktree, store, task, worker } = await setup();
 		const other = store.addTask({ requestId: task.requestId, title: "另一件" });
 		store.setExpectation(other.id, { outcome: "o", done: [{ claim: "c", check: "manual" }], assumptions: ["a"] }, [
@@ -115,14 +115,13 @@ describe("settleWorkerSubtask", () => {
 		const notes = await settleWorkerSubtask({ store, worktrees: manager, subtaskId: worker.id, objective: "x" });
 		const violations = store.requireSubtask(worker.id).boundViolations ?? [];
 		expect(violations).toEqual([
-			expect.objectContaining({ criterion: "lease", taskId: other.id, files: ["shared.ts"] }),
 			expect.objectContaining({
 				criterion: "prohibition",
 				quote: "不要动 vendor/ 目录",
 				files: ["vendor/lib/x.js"],
 			}),
 		]);
-		expect(notes).toHaveLength(2);
+		expect(notes).toHaveLength(1);
 		expect(store.requireSubtask(worker.id).commit?.sha).toBeTruthy();
 		expect(await readFile(join(worktree.path, "app.ts"), "utf8")).toBe("export const a = 4;\n");
 	});

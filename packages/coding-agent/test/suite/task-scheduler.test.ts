@@ -34,7 +34,7 @@ import {
 	TaskScheduler,
 } from "../../src/core/task-scheduler.ts";
 import { latestTodos } from "../../src/core/todo.ts";
-import { completeAssignmentWithReview, createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
+import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
 
 const harnesses: Harness[] = [];
 const orchestrators: Orchestrator[] = [];
@@ -870,54 +870,31 @@ describe("orchestrator task scheduling", () => {
 		await Promise.all([finished(scheduler, first.id), finished(scheduler, second.id)]);
 	});
 
-	it("requires a complete role packet before creating an agent session", async () => {
-		const { root, scheduler, children } = await setup();
+	it("creates an assignment from a role and task without a structured packet", async () => {
+		const { scheduler, children } = await setup();
 		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			await expect(
-				scheduler.createAssignment({
-					role,
-					task: `assign ${role}`,
-					...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
-				}),
-			).rejects.toThrow("structured assignment packet");
-			expect(children).toHaveLength(0);
-		}
-		for (const role of ["scout", "planner", "worker", "reviewer"] as const) {
-			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
-			const assignment = await scheduler.createAssignment({
-				role,
-				task: `assign ${role}`,
-				...(role === "worker" ? { skipPlanningReason: "trivial scheduling assertion" } : {}),
-				assignmentPacket: testAssignmentPacket(role, `assign ${role}`, target?.id),
+			const assignment = await scheduler.createAssignment({ role, task: `assign ${role}` });
+			expect(assignment).toMatchObject({
+				status: "created",
+				request: { role, task: `assign ${role}` },
+				assignmentPacket: { role },
 			});
-			expect(assignment.status).toBe("created");
 		}
 		expect(children).toHaveLength(4);
 		expect(children.every((child) => child.faux.state.callCount === 0)).toBe(true);
 	});
 
-	it("requires a skipPlanningReason before creating a direct worker assignment", async () => {
+	it("creates a direct worker assignment without a planning declaration", async () => {
 		const { scheduler, children } = await setup();
-		await expect(
-			scheduler.createAssignment({
-				role: "worker",
-				task: "direct worker without planning declaration",
-				assignmentPacket: testAssignmentPacket("worker", "direct worker without planning declaration"),
-			}),
-		).rejects.toThrow("explicit skipPlanningReason");
-		expect(children).toHaveLength(0);
-
 		const assignment = await scheduler.createAssignment({
 			role: "worker",
-			task: "direct worker with planning declaration",
-			skipPlanningReason: "trivial scheduling assertion",
-			assignmentPacket: testAssignmentPacket("worker", "direct worker with planning declaration"),
+			task: "direct worker without planning declaration",
 		});
-		expect(assignment.skipPlanningReason).toBe("trivial scheduling assertion");
+		expect(assignment.skipPlanningReason).toBeUndefined();
 		expect(children).toHaveLength(1);
 	});
 
-	it("rejects blocked planner steps while allowing unrelated ready steps", async () => {
+	it("does not gate assignments on planner readiness or dependencies", async () => {
 		const steps = new Map([
 			["needs-decision", plannerStep("needs-decision", "needs_root_decision")],
 			["independent", plannerStep("independent")],
@@ -927,33 +904,35 @@ describe("orchestrator task scheduling", () => {
 			resolvePlannerStep: async (_path, stepId) => steps.get(stepId),
 		});
 		const plannerPath = ".vanora/plans/plan.md";
-		await expect(
-			scheduler.createAssignment({
-				role: "worker",
-				task: "execute plan",
-				plannerPath,
-				planStepId: "needs-decision",
-			}),
-		).rejects.toThrow("needs a root decision");
-		await expect(
-			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "downstream" }),
-		).rejects.toThrow("depends on blocked step");
-		const assignment = await scheduler.createAssignment({
+		const needsDecision = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "needs-decision",
+		});
+		const downstream = await scheduler.createAssignment({
+			role: "worker",
+			task: "execute plan",
+			plannerPath,
+			planStepId: "downstream",
+		});
+		const independent = await scheduler.createAssignment({
 			role: "worker",
 			task: "execute plan",
 			plannerPath,
 			planStepId: "independent",
 		});
-		expect(assignment.assignmentPacket).toMatchObject({
-			role: "worker",
-			goal: "Implement independent",
-			dependencies: [],
+		expect(needsDecision).toMatchObject({ status: "created", planStepId: "needs-decision" });
+		expect(downstream).toMatchObject({
+			status: "created",
+			planStepId: "downstream",
+			assignmentPacket: { dependencies: ["needs-decision"] },
 		});
-		expect(assignment.message).toContain('"planStepId":"independent"');
-		expect(children).toHaveLength(1);
+		expect(independent).toMatchObject({ status: "created", assignmentPacket: { dependencies: [] } });
+		expect(children).toHaveLength(3);
 	});
 
-	it("unlocks a planner dependency only after every assignment for its step completes", async () => {
+	it("passes planner dependencies as context without delaying dispatch", async () => {
 		const steps = new Map([
 			["base", plannerStep("base")],
 			["next", plannerStep("next", "ready", ["base"])],
@@ -974,24 +953,15 @@ describe("orchestrator task scheduling", () => {
 		});
 		await scheduler.sendAssignment(first.id);
 		await finished(scheduler, first.id);
-		// One completed sibling is not enough while another assignment for the step is still running.
-		await expect(
-			scheduler.createAssignment({ role: "worker", task: "execute plan", plannerPath, planStepId: "next" }),
-		).rejects.toThrow("depends on step base, which is not completed");
-		await scheduler.sendAssignment(second.id);
-		await finished(scheduler, second.id);
-		await completeAssignmentWithReview(scheduler, first.id);
-		await completeAssignmentWithReview(scheduler, second.id);
 		const next = await scheduler.createAssignment({
 			role: "worker",
 			task: "execute plan",
 			plannerPath,
 			planStepId: "next",
 		});
-		expect(next).toMatchObject({
-			status: "created",
-			assignmentPacket: { dependencies: ["base"] },
-		});
+		expect(next).toMatchObject({ status: "created", assignmentPacket: { dependencies: ["base"] } });
+		await scheduler.sendAssignment(second.id);
+		await finished(scheduler, second.id);
 	});
 
 	it.each(["completed", "stalled", "cancelled"] as const)("does not reuse %s tasks", async (status) => {
@@ -1455,8 +1425,8 @@ describe("orchestrator task scheduling", () => {
 			context: ["the user confirmed CSV input"],
 			scoutFindings: ["src/parser.ts:12 is the existing entry point"],
 		});
-		expect(childPrompts[0]).toContain("established starting facts");
-		expect(childPrompts[0]).toContain("do not dispatch a scout merely to reconstruct ordinary code evidence");
+		expect(childPrompts[0]).toContain("role label (lead) is context, not a tool or workflow restriction");
+		expect(childPrompts[0]).toContain("Use the available tools and choose a practical way to complete the request");
 	});
 
 	it("continues the same agent after review and transfers only the explicit task context", async () => {
@@ -1553,7 +1523,7 @@ describe("orchestrator task scheduling", () => {
 		expect(children).toHaveLength(1);
 	});
 
-	it("stops auto-rerunning past the cooling budget and reports the stall", async () => {
+	it("continues auto-rerunning through repeated rate-limit stalls", async () => {
 		const { scheduler } = await setup({
 			configureChild: (child) => child.settingsManager.setRetryEnabled(false),
 			response: () => [
@@ -1567,13 +1537,11 @@ describe("orchestrator task scheduling", () => {
 		const task = await scheduler.delegate({ role: "worker", task: "outage outlasts the budget" });
 		try {
 			await finished(scheduler, task.id, "stalled");
-			// Three cooling reruns fire; the fourth stall exhausts the budget and stays put.
-			for (let rerun = 0; rerun < 3; rerun++) await vi.advanceTimersByTimeAsync(65_000);
-			expect(scheduler.inspect(task.id).coolingReruns).toBe(4);
-			expect(scheduler.inspect(task.id).attempt).toBe(4);
-			await vi.advanceTimersByTimeAsync(65_000);
+			// Rate limits keep retrying after the former four-attempt budget.
+			for (let rerun = 0; rerun < 4; rerun++) await vi.advanceTimersByTimeAsync(65_000);
+			expect(scheduler.inspect(task.id).coolingReruns).toBeGreaterThan(3);
+			expect(scheduler.inspect(task.id).attempt).toBeGreaterThan(4);
 			expect(scheduler.inspect(task.id).status).toBe("stalled");
-			expect(scheduler.inspect(task.id).attempt).toBe(4);
 		} finally {
 			vi.useRealTimers();
 			(providerCooldown as unknown as { openUntil: number }).openUntil = 0;
@@ -1645,50 +1613,44 @@ describe("orchestrator task scheduling", () => {
 		expect(sender.messages.some((item) => item.role === "custom" && item.customType === AGENT_MESSAGE)).toBe(false);
 		await expect(scheduler.message("forged-sender", b.agentId!, "take over")).rejects.toThrow("within");
 		await expect(scheduler.message(a.agentId!, a.agentId!, "loop")).rejects.toThrow("yourself");
-		// The root keeps its working tools; only the child roles are scoped.
+		// Root hierarchy controls remain unavailable to children; role labels do not scope tools.
 		expect(root.session.getActiveToolNames()).toEqual(expect.arrayContaining(["edit", "write", "bash"]));
 		expect(root.session.getActiveToolNames()).not.toContain("subagents");
 		for (const child of children) {
 			expect(child.session.getActiveToolNames()).toEqual(
-				expect.arrayContaining(["orchestrator_report", "agent_message"]),
+				expect.arrayContaining(["orchestrator_report", "agent_message", "subagents", "edit", "write", "bash"]),
 			);
-			for (const name of ["delegate", "subagents", "tasks", "ask", "edit", "write", "bash"])
+			for (const name of ["delegate", "tasks", "ask"])
 				expect(child.session.getActiveToolNames()).not.toContain(name);
 		}
 	});
 
-	it.each(["scout", "reviewer"] as const)(
-		"gives read-class %s inspection tools, todo, and reporting without write or delegation tools",
-		async (role) => {
-			const { root, scheduler } = await setup({
-				initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
-			});
-			const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
-			const readTask = await scheduler.delegate({
-				role,
-				task: "decide the change order",
-				assignmentPacket: testAssignmentPacket(role, "decide the change order", target?.id),
-			});
-			const reader = await finished(scheduler, readTask.id);
-			await root.session.waitForIdle();
-			const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
-			expect(readTools).toEqual(
-				expect.arrayContaining(["read", "grep", "find", "ls", "todo", "orchestrator_report"]),
-			);
-			for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal", "edit", "write", "bash"])
-				expect(readTools).not.toContain(name);
+	it.each(["scout", "reviewer"] as const)("gives %s the same tool access as other child roles", async (role) => {
+		const { root, scheduler } = await setup({
+			initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
+		});
+		const target = role === "reviewer" ? persistedTask(root, "review-target", "completed") : undefined;
+		const readTask = await scheduler.delegate({
+			role,
+			task: "decide the change order",
+			assignmentPacket: testAssignmentPacket(role, "decide the change order", target?.id),
+		});
+		const reader = await finished(scheduler, readTask.id);
+		await root.session.waitForIdle();
+		const readTools = scheduler.host.session(reader.agentId!).getActiveToolNames();
+		expect(readTools).toEqual(expect.arrayContaining(["read", "grep", "find", "ls", "todo", "orchestrator_report"]));
+		for (const name of ["delegate", "tasks", "ask", "create_goal"]) expect(readTools).not.toContain(name);
 
-			const workerTask = await scheduler.delegate({ role: "worker", task: "implement the change" });
-			const worker = await finished(scheduler, workerTask.id);
-			const workerTools = scheduler.host.session(worker.agentId!).getActiveToolNames();
-			expect(workerTools).toEqual(
-				expect.arrayContaining(["read", "todo", "edit", "write", "bash", "orchestrator_report"]),
-			);
-			for (const name of ["delegate", "tasks", "ask", "create_goal"]) expect(workerTools).not.toContain(name);
-		},
-	);
+		const workerTask = await scheduler.delegate({ role: "worker", task: "implement the change" });
+		const worker = await finished(scheduler, workerTask.id);
+		const workerTools = scheduler.host.session(worker.agentId!).getActiveToolNames();
+		expect(workerTools).toEqual(
+			expect.arrayContaining(["read", "todo", "edit", "write", "bash", "orchestrator_report"]),
+		);
+		expect(readTools).toEqual(workerTools);
+	});
 
-	it("gives the planner todo and reporting but no file-reading tools", async () => {
+	it("gives the planner the same tool access as other child roles", async () => {
 		const { root, scheduler } = await setup({
 			initialActiveToolNames: ["read", "grep", "find", "ls", "todo", "ask", "write", "edit", "bash"],
 		});
@@ -1696,10 +1658,13 @@ describe("orchestrator task scheduling", () => {
 		const planner = await finished(scheduler, plannerTask.id);
 		await root.session.waitForIdle();
 		const plannerTools = scheduler.host.session(planner.agentId!).getActiveToolNames();
-		expect(plannerTools).toEqual(expect.arrayContaining(["todo", "orchestrator_report"]));
-		for (const name of ["read", "grep", "find", "ls"]) expect(plannerTools).not.toContain(name);
-		for (const name of ["delegate", "tasks", "subagents", "ask", "create_goal", "edit", "write", "bash"])
-			expect(plannerTools).not.toContain(name);
+		expect(plannerTools).toEqual(
+			expect.arrayContaining(["read", "grep", "find", "ls", "todo", "orchestrator_report", "subagents"]),
+		);
+		for (const name of ["delegate", "tasks", "ask", "create_goal"]) expect(plannerTools).not.toContain(name);
+		const workerTask = await scheduler.delegate({ role: "worker", task: "same tools" });
+		const worker = await finished(scheduler, workerTask.id);
+		expect(plannerTools).toEqual(scheduler.host.session(worker.agentId!).getActiveToolNames());
 	});
 
 	it("starts at least 65 independent children concurrently and converges on cancellation", async () => {
@@ -1728,7 +1693,8 @@ describe("orchestrator task scheduling", () => {
 		await finished(scheduler, task.id);
 		expect(children).toHaveLength(1);
 		expect(root.session.systemPrompt).not.toContain("require explicit user confirmation");
-		expect(childPrompts[0]).toContain("Do not choose among unresolved designs");
+		expect(childPrompts[0]).toContain("role label (worker) is context, not a tool or workflow restriction");
+		expect(childPrompts[0]).not.toContain("require explicit user confirmation");
 	});
 
 	it("sends peer messages to independent running scouts without a limit", async () => {
@@ -2530,7 +2496,7 @@ describe("legacy reviewer assignment restore migration", () => {
 		};
 		root.sessionManager.appendCustomEntry(TASK_ENTRY, {
 			...base,
-			assignmentPacket: { ...base.assignmentPacket, evidenceRequirements: [] },
+			assignmentPacket: { ...base.assignmentPacket, evidenceRequirements: [""] },
 		});
 		expect(
 			() =>
@@ -2745,7 +2711,7 @@ describe("legacy task group restore migration", () => {
 		}
 	});
 
-	it("refuses a second worker that claims a file a live assignment already holds", async () => {
+	it("allows overlapping worker file hints", async () => {
 		const { scheduler } = await setup();
 		await scheduler.createAssignment({
 			role: "worker",
@@ -2753,17 +2719,16 @@ describe("legacy task group restore migration", () => {
 			skipPlanningReason: "lease check",
 			assignmentPacket: testAssignmentPacket("worker", "first worker", undefined, ["src/leased.ts"]),
 		});
-		await expect(
-			scheduler.createAssignment({
-				role: "worker",
-				task: "second worker",
-				skipPlanningReason: "lease check",
-				assignmentPacket: testAssignmentPacket("worker", "second worker", undefined, ["src/leased.ts"]),
-			}),
-		).rejects.toThrow(/already claimed/);
+		const second = await scheduler.createAssignment({
+			role: "worker",
+			task: "second worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "second worker", undefined, ["src/leased.ts"]),
+		});
+		expect(second.status).toBe("created");
 	});
 
-	it("lets a directory claim cover the files under it", async () => {
+	it("allows a worker hint under another worker's directory hint", async () => {
 		const { scheduler } = await setup();
 		await scheduler.createAssignment({
 			role: "worker",
@@ -2771,14 +2736,13 @@ describe("legacy task group restore migration", () => {
 			skipPlanningReason: "lease check",
 			assignmentPacket: testAssignmentPacket("worker", "directory worker", undefined, ["src/leased/"]),
 		});
-		await expect(
-			scheduler.createAssignment({
-				role: "worker",
-				task: "nested worker",
-				skipPlanningReason: "lease check",
-				assignmentPacket: testAssignmentPacket("worker", "nested worker", undefined, ["src/leased/file.ts"]),
-			}),
-		).rejects.toThrow(/already claimed/);
+		const nested = await scheduler.createAssignment({
+			role: "worker",
+			task: "nested worker",
+			skipPlanningReason: "lease check",
+			assignmentPacket: testAssignmentPacket("worker", "nested worker", undefined, ["src/leased/file.ts"]),
+		});
+		expect(nested.status).toBe("created");
 	});
 
 	it("frees the claim when the holding assignment ends", async () => {
