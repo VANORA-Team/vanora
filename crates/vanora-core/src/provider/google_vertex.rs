@@ -25,7 +25,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
-    GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions, ThinkingLevel, ToolChoice,
+    AssistantStreamEvent, GoogleThinkingLevel, ProviderCallContext, ProviderRequestOptions,
+    ThinkingLevel, ToolChoice,
     model::{
         Completion, Message, PiAssistantContent, PiToolCall, ToolCall, ToolSpec,
         normalize_tool_call_arguments,
@@ -113,6 +114,23 @@ impl GoogleVertexProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         if options
             .signal
@@ -307,6 +325,7 @@ impl GoogleVertexProvider {
         let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
         let mut text_callback_error = None;
+        let mut stream_started = false;
         let stream_result: Result<()> = async {
             while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
@@ -317,6 +336,10 @@ impl GoogleVertexProvider {
                 check_google_stream_error(&payload)?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
+                }
+                if !stream_started {
+                    on_stream_event(AssistantStreamEvent::Start)?;
+                    stream_started = true;
                 }
                 if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage)
                 {
@@ -358,6 +381,18 @@ impl GoogleVertexProvider {
                             .filter(|signature| !signature.is_empty())
                             .map(str::to_owned);
                         if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                            let open_index = vertex_open_stream_block(&content, is_thought);
+                            // Text and thought fragments share the adapter's own
+                            // assistant content block list, so the content index is
+                            // the index of the block the fragment belongs to.
+                            let content_index = open_index.unwrap_or(content.len());
+                            if open_index.is_none() {
+                                on_stream_event(if is_thought {
+                                    AssistantStreamEvent::ThinkingStart { content_index }
+                                } else {
+                                    AssistantStreamEvent::TextStart { content_index }
+                                })?;
+                            }
                             append_google_text_content(
                                 &mut content,
                                 is_thought,
@@ -371,12 +406,26 @@ impl GoogleVertexProvider {
                                     bail!("Google Vertex AI text callback failed");
                                 }
                             }
+                            on_stream_event(if is_thought {
+                                AssistantStreamEvent::ThinkingDelta {
+                                    content_index,
+                                    delta: fragment.to_owned(),
+                                }
+                            } else {
+                                AssistantStreamEvent::TextDelta {
+                                    content_index,
+                                    delta: fragment.to_owned(),
+                                }
+                            })?;
                         }
 
                         if let Some(function_call) = part
                             .get("functionCall")
                             .filter(|function_call| !function_call.is_null())
                         {
+                            // Pi closes the open text or thinking block before it
+                            // appends the function call block.
+                            emit_vertex_stream_block_end(&content, on_stream_event)?;
                             let name = function_call
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -396,6 +445,7 @@ impl GoogleVertexProvider {
                                 .unwrap_or_else(|| json!({}));
                             let (input, arguments_error) = normalize_tool_call_arguments(value);
                             let arguments = input.as_object().cloned().unwrap_or_default();
+                            let content_index = content.len();
                             content.push(PiAssistantContent::ToolCall(PiToolCall {
                                 id: id.clone(),
                                 name: name.to_owned(),
@@ -404,6 +454,25 @@ impl GoogleVertexProvider {
                                 namespace: None,
                                 arguments_error: arguments_error.clone(),
                             }));
+                            on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                content_index,
+                                id: id.clone(),
+                                name: name.to_owned(),
+                                arguments: String::new(),
+                            })?;
+                            // Google sends the whole argument object in one part, so
+                            // the single delta carries the complete serialized object.
+                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                content_index,
+                                delta: input.to_string(),
+                            })?;
+                            on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                content_index,
+                                id: id.clone(),
+                                name: name.to_owned(),
+                                arguments: input.clone(),
+                                arguments_error: arguments_error.clone(),
+                            })?;
                             calls.push(ToolCall {
                                 id,
                                 name: name.to_owned(),
@@ -446,6 +515,9 @@ impl GoogleVertexProvider {
                 aborted,
             ));
         }
+
+        // Pi reports the final text or thinking block once the stream ends.
+        emit_vertex_stream_block_end(&content, on_stream_event)?;
 
         // The reader can already be marked finished after a terminal event or
         // EOF, in which case its next call returns without polling the signal.
@@ -544,6 +616,7 @@ impl GoogleVertexProvider {
         location: Option<&str>,
         model: &str,
     ) -> Result<Url> {
+        let model_path = vertex_model_path(model)?;
         let (mut url, include_project_location) = match self.base_url.as_deref() {
             Some(base_url) => (
                 Url::parse(base_url).context("parse Vertex AI base URL")?,
@@ -556,12 +629,15 @@ impl GoogleVertexProvider {
             }
             None => (Url::parse("https://aiplatform.googleapis.com")?, false),
         };
+        // @google/genai omits the project/location prefix when the model path is
+        // already a full `projects/...` resource name.
+        let include_project_location =
+            include_project_location && !model_path.starts_with("projects/");
 
         let has_version = url
             .path_segments()
             .is_some_and(|segments| segments.into_iter().any(is_api_version));
         {
-            let method = format!("{model}:streamGenerateContent");
             let mut segments = url
                 .path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("Vertex AI base URL cannot be a base"))?;
@@ -576,11 +652,14 @@ impl GoogleVertexProvider {
                     .push("locations")
                     .push(location.expect("validated location"));
             }
-            segments
-                .push("publishers")
-                .push("google")
-                .push("models")
-                .push(&method);
+            let mut model_segments = model_path.split('/').peekable();
+            while let Some(segment) = model_segments.next() {
+                if model_segments.peek().is_none() {
+                    segments.push(&format!("{segment}:streamGenerateContent"));
+                } else {
+                    segments.push(segment);
+                }
+            }
         }
         // @google/genai sets `alt=sse` with URLSearchParams.set(), replacing
         // the first existing value and dropping duplicate `alt` parameters.
@@ -631,6 +710,44 @@ impl GoogleVertexProvider {
         let credentials = build_vertex_adc(explicit_path.as_deref())?;
         let mut cache = self.adc.lock().await;
         Ok(cache.entry(explicit_path).or_insert(credentials).clone())
+    }
+}
+
+/// Return the index of the assistant content block an incoming text or thought
+/// fragment belongs to when the stream's last block can still absorb it.
+///
+/// Vertex shares the Gemini block rules, but the Google GenAI adapter keeps this
+/// helper private to its own module.
+fn vertex_open_stream_block(content: &[PiAssistantContent], is_thought: bool) -> Option<usize> {
+    match (content.last(), is_thought) {
+        (Some(PiAssistantContent::Thinking(_)), true)
+        | (Some(PiAssistantContent::Text(_)), false) => Some(content.len() - 1),
+        _ => None,
+    }
+}
+
+/// Close the text or thinking block a stream ended on, so its end event carries
+/// the final content. Tool blocks are complete when they are pushed.
+fn emit_vertex_stream_block_end<E>(
+    content: &[PiAssistantContent],
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    let Some(content_index) = content.len().checked_sub(1) else {
+        return Ok(());
+    };
+    match &content[content_index] {
+        PiAssistantContent::Text(block) => on_stream_event(AssistantStreamEvent::TextEnd {
+            content_index,
+            content: block.text.clone(),
+        }),
+        PiAssistantContent::Thinking(block) => on_stream_event(AssistantStreamEvent::ThinkingEnd {
+            content_index,
+            content: block.thinking.clone(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -1125,6 +1242,28 @@ fn valid_api_key(value: &str) -> Option<String> {
         return None;
     }
     Some(value.to_owned())
+}
+
+/// Build the Vertex model resource path the way @google/genai's `tModel()` does:
+/// an id may already be a `publishers/...` resource path, a `publisher/model`
+/// shorthand, or a bare model id, and reserved delimiters are rejected.
+fn vertex_model_path(model: &str) -> Result<String> {
+    if model.is_empty() {
+        bail!("model is required and must be a string");
+    }
+    if model.contains("..") || model.contains('?') || model.contains('&') {
+        bail!("invalid model parameter");
+    }
+    if model.starts_with("publishers/")
+        || model.starts_with("projects/")
+        || model.starts_with("models/")
+    {
+        return Ok(model.to_owned());
+    }
+    if let Some((publisher, model_id)) = model.split_once('/') {
+        return Ok(format!("publishers/{publisher}/models/{model_id}"));
+    }
+    Ok(format!("publishers/google/models/{model}"))
 }
 
 fn vertex_host(location: &str) -> String {
