@@ -14,17 +14,9 @@ concurrency:
 
 jobs:
   linux-checks:
-    name: Linux x64 checks (${{ matrix.name }})
+    name: Linux x64 checks (Debian 13)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Ubuntu 24.04
-            runner: [self-hosted, linux, x64, docker-ubuntu2404]
-          - name: Debian 13
-            runner: [self-hosted, linux, x64, docker-debian13]
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, linux, x64, docker-debian13]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +37,7 @@ jobs:
   cross-build-linux:
     name: Linux cross build (${{ matrix.target }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64, docker-ubuntu2404]
+    runs-on: [self-hosted, linux, x64, docker-debian13]
     env:
       CROSS_CONTAINER_IN_CONTAINER: "true"
     strategy:
