@@ -2999,6 +2999,9 @@ async fn handle_idle_command(
                 is_busy: Some(
                     queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
                 ),
+                pending_message_count: Some(
+                    queue.steering.len().saturating_add(queue.follow_up.len()),
+                ),
                 steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
@@ -3394,6 +3397,8 @@ fn session_read_response(
                     is_busy: queue.map(|queue| {
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
                     }),
+                    pending_message_count: queue
+                        .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
                     steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
                     follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),

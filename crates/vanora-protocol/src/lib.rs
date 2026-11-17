@@ -471,6 +471,10 @@ pub struct RpcSessionState {
     /// readers may omit the field when the runtime is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_busy: Option<bool>,
+    /// Number of queued steering and follow-up messages. Snapshot-only readers
+    /// may omit the field when the runtime queue is not attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_message_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering_mode: Option<RpcQueueMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

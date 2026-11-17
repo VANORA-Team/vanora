@@ -174,9 +174,11 @@ interaction replies, but it does not allow a grant holder to create grants or
 change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
-`goal`, `todos`, and `isBusy`. For a live session worker, `isBusy` is true while
-a run or queued steering/follow-up work remains, and false when the worker is
-idle. A snapshot-only reader may omit `isBusy`.
+`goal`, `todos`, `isBusy`, and `pendingMessageCount`. For a live session worker,
+`isBusy` is true while a run or queued steering/follow-up work remains, and
+false when the worker is idle. `pendingMessageCount` is the sum of queued
+steering and follow-up messages; it does not include the active run. A
+snapshot-only reader may omit both queue-derived fields.
 
 ## Forking sessions
 
