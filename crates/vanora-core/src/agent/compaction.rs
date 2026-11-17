@@ -296,7 +296,7 @@ async fn compact_context(
             return Ok(CompactionOutcome::Cancelled);
         }
         let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-        let cut = compaction_cut(&context, keep_recent_tokens, 0).first_kept;
+        let cut = compaction_cut(&context, keep_recent_tokens, 0, false).first_kept;
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
         } else {
@@ -368,7 +368,26 @@ async fn compact_context(
             .is_some_and(is_compaction_summary_message),
     );
     let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-    let cut = compaction_cut(&local_context, keep_recent_tokens, context_start);
+    let has_omitted_attempt_suffix = local_sources
+        .last()
+        .copied()
+        .flatten()
+        .is_some_and(|last_visible| {
+            let suffix = &messages[last_visible + 1..];
+            suffix
+                .iter()
+                .any(|message| matches!(message, Message::Assistant { .. }))
+                && suffix.iter().enumerate().all(|(offset, message)| {
+                    excluded_messages.contains(&(last_visible + 1 + offset))
+                        && !is_any_checkpoint_message(message)
+                })
+        });
+    let cut = compaction_cut(
+        &local_context,
+        keep_recent_tokens,
+        context_start,
+        has_omitted_attempt_suffix,
+    );
     let history_end = cut.turn_start.unwrap_or(cut.first_kept);
     let history_to_summarize = &local_context[context_start..history_end];
     let turn_prefix = cut
@@ -801,6 +820,7 @@ fn compaction_cut(
     messages: &[Message],
     keep_recent_tokens: u64,
     start_index: usize,
+    has_omitted_attempt_suffix: bool,
 ) -> CompactionCut {
     let start_index = start_index.min(messages.len());
     if start_index == messages.len() {
@@ -833,17 +853,16 @@ fn compaction_cut(
             turn_start: None,
         };
     };
-    let first_kept = target
+    let mut first_kept = target
         .and_then(|target| cut_points.iter().copied().find(|index| *index >= target))
         .or_else(|| target.and_then(|_| cut_points.last().copied()))
         .unwrap_or(first_cut_point);
-    if first_kept >= messages.len() {
-        return CompactionCut {
-            first_kept,
-            turn_start: None,
-        };
+    // An oversized input with an omitted assistant attempt can be summarized
+    // before retrying. A fresh input or any visible tool results stay intact.
+    if has_omitted_attempt_suffix && target.is_some() && first_kept + 1 == messages.len() {
+        first_kept = messages.len();
     }
-    let turn_start = (!is_user_message(&messages[first_kept]))
+    let turn_start = (!messages.get(first_kept).is_some_and(is_user_message))
         .then(|| {
             messages[start_index..first_kept]
                 .iter()
