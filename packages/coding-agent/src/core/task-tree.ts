@@ -1,8 +1,5 @@
 /** The three layers of orchestration: request → task → subtask, with their rules. */
 
-/** How many tasks may be unfinished at once; a sixth waits. */
-export const TASK_LIMIT = 5;
-
 export type RequestStatus = "open" | "done" | "abandoned";
 
 /** A user message, split into one or more tasks. */
@@ -14,7 +11,7 @@ export interface Request {
 	status: RequestStatus;
 }
 
-/** Task phases from wait to rest: queued tasks hold their place until a slot frees. */
+/** Task phases from wait to rest. `queued` remains for sessions restored from older versions. */
 export type TaskPhase =
 	| "queued"
 	| "drafting"
@@ -25,7 +22,7 @@ export type TaskPhase =
 	| "done"
 	| "abandoned";
 
-/** What counts as done, fixed before work starts. */
+/** Optional checklist items that can be reported with a delivery. */
 export interface DoneItem {
 	claim: string;
 	check: "test" | "check" | "diff" | "manual";
@@ -64,7 +61,7 @@ export interface Prohibition {
 	paths: string[];
 }
 
-/** A change a worker subtask made outside its bounds: another task's lease, or the user's explicit prohibition. */
+/** A change a subtask made to a path the user explicitly prohibited. */
 export interface BoundViolation {
 	at: number;
 	criterion: "lease" | "prohibition";
@@ -75,7 +72,7 @@ export interface BoundViolation {
 	quote?: string;
 }
 
-/** A read-only subtask's command that wrote to the worktree; the harness reverted it. */
+/** Legacy record of a command whose worktree changes were reverted by the harness. */
 export interface ReadOnlyViolation {
 	at: number;
 	command: string;
@@ -99,10 +96,10 @@ export interface Task {
 	title: string;
 	phase: TaskPhase;
 	priority: number;
-	/** When its expectation was confirmed; 0 while unconfirmed. */
+	/** Legacy/status timestamp for an expectation; it does not gate work. */
 	frozenAt: number;
 	expectation?: Expectation;
-	/** Files this task may write, one writer per file at a time. */
+	/** Optional file-scope guidance for this task. */
 	lease: string[];
 	/** The one worktree this task works in; subtasks default to it. */
 	worktreeId?: string;
@@ -110,9 +107,8 @@ export interface Task {
 	/** Which `done[]` items are verified, by index; the delivery records them. */
 	doneResults?: { index: number; passed: boolean; at: number; detail?: string }[];
 	/**
-	 * The task-level review: one reviewer subtask's verdict over the whole task against its frozen
-	 * expectation. Delivery requires `passed`; any later worker or planner run, or an amendment,
-	 * clears it until a reviewer reviews the new content again.
+	 * Optional task-level review metadata. Delivery does not require a review; a later subtask can
+	 * make the recorded verdict stale.
 	 */
 	review?: {
 		verdict: "passed" | "issues_found" | "incomplete";
@@ -175,27 +171,26 @@ export interface Subtask {
 	worktreeId?: string;
 	state: SubtaskState;
 	attempt: number;
-	/** Commands of a read-only role that changed the worktree; each was reverted. */
+	/** Legacy records of commands that changed a worktree and were reverted. */
 	violations?: ReadOnlyViolation[];
 	/** Changes of a worker outside its bounds, found when it succeeded. */
 	boundViolations?: BoundViolation[];
-	/** The harness commit after the worker succeeded: its SHA, or why it failed. */
+	/** The harness commit after a subtask succeeded: its SHA, or why it failed. */
 	commit?: { attempt: number; at: number; sha?: string; error?: string };
 }
 
 const TASK_TRANSITIONS: Readonly<Record<TaskPhase, readonly TaskPhase[]>> = {
-	// A queued task is already frozen and enters ready once a slot frees, or falls out on cancel.
+	// A legacy queued task can resume directly or return to drafting.
 	queued: ["drafting", "ready", "abandoned"],
-	// Confirming the expectation freezes a task into ready, or queues it when five slots are full.
-	drafting: ["awaiting_user", "ready", "queued", "abandoned"],
-	awaiting_user: ["drafting", "ready", "queued", "abandoned"],
-	// An amendment sends a confirmed task back to drafting, started or not: the same task redrafts
-	// its expectation with the same lead and branch. Only the user's cancel abandons a task.
+	// Expectation drafts and questions can remain open while work proceeds.
+	drafting: ["awaiting_user", "ready", "active", "queued", "abandoned"],
+	awaiting_user: ["drafting", "ready", "active", "queued", "abandoned"],
+	// Updates can arrive while active work continues; only cancellation stops it.
 	ready: ["drafting", "active", "abandoned"],
 	active: ["integrating", "drafting", "abandoned"],
 	integrating: ["done", "active", "drafting", "abandoned"],
 	done: [],
-	// A cancelled task the user takes back re-enters drafting and re-freezes through the user.
+	// A cancelled task the user takes back re-enters drafting.
 	abandoned: ["drafting"],
 };
 
@@ -219,7 +214,7 @@ export function canMoveTask(from: TaskPhase, to: TaskPhase): boolean {
 export function moveTask(task: Task, to: TaskPhase, now = Date.now()): Task {
 	if (!canMoveTask(task.phase, to)) throw new Error(`A task cannot move from ${task.phase} to ${to}`);
 	const unfreezing = to === "drafting" || to === "awaiting_user";
-	const frozenAt = unfreezing ? 0 : (to === "ready" || to === "queued") && task.frozenAt === 0 ? now : task.frozenAt;
+	const frozenAt = unfreezing ? 0 : task.frozenAt;
 	const settledAt = to === "done" || to === "abandoned" ? now : undefined;
 	const queuedAt = to === "queued" ? (task.queuedAt ?? now) : undefined;
 	const next: Task = { ...task, phase: to, frozenAt };
@@ -246,36 +241,21 @@ const CHECK_KINDS: ReadonlySet<string> = new Set(["test", "check", "diff", "manu
 export function expectationProblems(expectation: Expectation): string[] {
 	const problems: string[] = [];
 	if (!expectation.outcome.trim()) problems.push("outcome is empty");
-	if (expectation.done.length === 0) problems.push("done is empty");
 	expectation.done.forEach((item, index) => {
 		if (!item.claim.trim()) problems.push(`done[${index}] has no claim`);
 		if (!CHECK_KINDS.has(item.check)) problems.push(`done[${index}] has an unknown check: ${String(item.check)}`);
 	});
-	if (expectation.assumptions.length === 0) problems.push("assumptions is empty; write the premises you filled in");
 	return problems;
+}
+
+/** Compatibility helper: admission is no longer capped by the harness. */
+export function admitsTask(_tasks: readonly Task[]): { admitted: true } {
+	return { admitted: true };
 }
 
 /** Tasks that have not finished: what the limit counts. */
 export function unfinished(tasks: readonly Task[]): Task[] {
 	return tasks.filter((task) => task.phase !== "done" && task.phase !== "abandoned");
-}
-
-/**
- * Tasks occupying a concurrency slot: only confirmed work (`ready`, `active`, `integrating`) counts.
- * Expectation alignment (`drafting`, `awaiting_user`) and `queued` tasks never take a slot.
- */
-export function inFlight(tasks: readonly Task[]): Task[] {
-	return unfinished(tasks).filter(
-		(task) => task.phase === "ready" || task.phase === "active" || task.phase === "integrating",
-	);
-}
-
-/** Whether one more task may run now; a sixth waits in the queue. */
-export function admitsTask(tasks: readonly Task[]): { admitted: boolean; reason?: string } {
-	const running = inFlight(tasks);
-	return running.length < TASK_LIMIT
-		? { admitted: true }
-		: { admitted: false, reason: `${TASK_LIMIT} tasks are already in flight` };
 }
 
 /** Waiting order: higher priority first, then the task that queued earlier. */
@@ -293,13 +273,25 @@ export type PendingCategory = "acceptance" | "plan";
 /** What the answer decides; the orchestrator routes a answered item by this. */
 export type PendingKind = "expectation" | "question" | "plan" | "delivery" | "blocked";
 
-/** Answers that mean “the user confirmed”: they freeze an expectation and approve a delivery. */
+/** Answers that mean “the user confirmed” for settings or approved a candidate delivery. */
 export const CONFIRM_ANSWERS: ReadonlySet<string> = new Set([
 	"确认",
+	"可以",
+	"好",
+	"好的",
+	"行",
+	"没问题",
+	"按这个",
+	"开始",
 	"confirm",
 	"confirmed",
 	"yes",
+	"yep",
 	"y",
+	"approve",
+	"approved",
+	"go ahead",
+	"sounds good",
 	"是",
 	"ok",
 	"同意",

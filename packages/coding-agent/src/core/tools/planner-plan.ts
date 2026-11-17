@@ -30,18 +30,18 @@ const VerificationSchema = Type.Object(
 
 const StepInputSchema = Type.Object(
 	{
-		id: Type.String({ minLength: 1, maxLength: 100 }),
-		readiness: StringEnum(["ready", "needs_root_decision"] as const),
-		rootDecisionIds: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 }),
+		id: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+		readiness: Type.Optional(StringEnum(["ready", "needs_root_decision"] as const)),
+		rootDecisionIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 })),
 		goal: Type.String({ minLength: 1, maxLength: 4000 }),
-		files: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 }),
-		symbols: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 }),
-		instructions: Type.String({ minLength: 1, maxLength: 4000 }),
-		scope: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
-		constraints: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
-		dependencies: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 }),
-		acceptance: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
-		verification: Type.Array(VerificationSchema, { maxItems: 100 }),
+		files: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 })),
+		symbols: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 })),
+		instructions: Type.Optional(Type.String({ maxLength: 4000 })),
+		scope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		constraints: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		dependencies: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { maxItems: 100 })),
+		acceptance: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		verification: Type.Optional(Type.Array(VerificationSchema, { maxItems: 100 })),
 	},
 	{ additionalProperties: false },
 );
@@ -63,10 +63,10 @@ const writeParameters = Type.Object(
 	{
 		action: Type.Literal("write"),
 		goal: Type.String({ minLength: 1, maxLength: 4000 }),
-		steps: Type.Array(StepInputSchema, { minItems: 1, maxItems: 200 }),
-		rootDecisions: Type.Array(RootDecisionSchema, { maxItems: 100 }),
-		risks: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
-		evidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
+		steps: Type.Optional(Type.Array(StepInputSchema, { maxItems: 200 })),
+		rootDecisions: Type.Optional(Type.Array(RootDecisionSchema, { maxItems: 100 })),
+		risks: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
+		evidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 	},
 	{ additionalProperties: false },
 );
@@ -100,13 +100,12 @@ export function createPlannerPlanTool(
 		name: "planner_plan",
 		label: "Planner plan",
 		description: actions.includes("write")
-			? "Use write with goal, steps, rootDecisions, risks, and evidence; all five fields are required. Each step must name exact files or symbols, concrete instructions, scope, constraints, dependencies, acceptance, and verification. Mark unresolved steps needs_root_decision and link rootDecisionIds; those steps and their dependent steps cannot be dispatched, while unrelated ready steps remain executable. Record evidence gaps or ambiguous intent as root decisions instead of delegating choices to workers. Same title overwrites; normalized filename collisions get a numeric suffix. Use list for concise paths/statuses or inspect with path to read the full plan. Saving does not approve the main task."
-			: "Orchestrator access is read-only: use list with optional offset/limit for concise paths/statuses or inspect with path to read a full plan. Only planner assignments can write planner Markdown snapshots under .vanora/plans.",
+			? "Plans are optional. Write a goal and any useful steps, then use list or inspect to read the result. A saved plan does not block other work. Same title overwrites; normalized filename collisions get a numeric suffix."
+			: "Use list with optional offset/limit or inspect with a path to read a plan.",
 		...(actions.includes("write")
 			? {
 					promptGuidelines: [
-						"A ready step must provide all files/symbols, concrete instructions, scope, constraints, dependencies, acceptance criteria, and verification commands. If one of these decisions is unsupported by findings or user intent is ambiguous, mark only that step needs_root_decision, associate its rootDecisionIds, and state the required input; do not guess or assign the decision to a worker.",
-						"Keep independent supported steps ready so the root can dispatch them. Steps that depend on blocked steps inherit those blockers. Do not add agent or worktree selection fields; the root owns execution placement.",
+						"Include only the detail that helps execute this task; workers can fill gaps from the request and repository context.",
 					],
 				}
 			: {}),
@@ -116,22 +115,17 @@ export function createPlannerPlanTool(
 			signal?.throwIfAborted();
 			const caller = typeof identity === "function" ? identity() : identity;
 			if (!actions.includes(params.action)) {
-				throw new Error(
-					`Action ${params.action} is not available to ${caller.role}; allowed actions: ${actions.join(", ")}.`,
-				);
+				throw new Error(`Action ${params.action} is unavailable; allowed actions: ${actions.join(", ")}.`);
 			}
 			switch (params.action) {
 				case "write": {
 					rejectUnexpectedFields(params.action, params, ["goal", "steps", "rootDecisions", "risks", "evidence"]);
-					if (!params.goal || !params.steps || !params.rootDecisions || !params.risks || !params.evidence) {
-						throw new Error("write requires goal, steps, rootDecisions, risks, and evidence");
-					}
 					const plan = store.write(caller, {
 						goal: params.goal,
-						steps: params.steps,
-						rootDecisions: params.rootDecisions,
-						risks: params.risks,
-						evidence: params.evidence,
+						steps: params.steps ?? [],
+						rootDecisions: params.rootDecisions ?? [],
+						risks: params.risks ?? [],
+						evidence: params.evidence ?? [],
 					});
 					onWrite?.(plan);
 					const summary = {

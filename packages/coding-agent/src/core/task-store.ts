@@ -11,11 +11,9 @@ import {
 } from "./task-store-legacy-v1.ts";
 import { RECORD_SCHEMAS, STORE_ENTRY, STORE_VERSION, StoreBatchSchema } from "./task-store-schema.ts";
 import {
-	admitsTask,
 	type BoundViolation,
 	CONFIRM_ANSWERS,
 	type Expectation,
-	expectationProblems,
 	type Landing,
 	moveSubtask,
 	moveTask,
@@ -476,15 +474,15 @@ export class TaskStore {
 	}
 
 	/**
-	 * Create a task. With an `expectation` the task is born frozen — the user confirmed it at
-	 * creation, so it lands in `ready` (or `queued` when slots are full) and never drafts; without
-	 * one it starts in `drafting` and its lead aligns the expectation with the user.
+	 * Create a task. An optional expectation is stored as context; without one the task starts
+	 * empty. Either way, work can start without an expectation round.
 	 */
 	addTask(
 		input: {
 			requestId: string;
 			title: string;
 			priority?: number;
+			worktreeId?: string;
 			context?: string[];
 			scoutFindings?: string[];
 			parentTaskId?: string;
@@ -494,7 +492,6 @@ export class TaskStore {
 		},
 		now = Date.now(),
 	): Task {
-		if (input.expectation) this.checkNewExpectation(input.expectation, input.lease ?? []);
 		const task: Task = {
 			id: this.nextId("t"),
 			requestId: input.requestId,
@@ -504,6 +501,7 @@ export class TaskStore {
 			frozenAt: 0,
 			lease: [],
 			landings: [],
+			...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
 			doneResults: [],
 			...(input.context?.length ? { context: input.context } : {}),
 			...(input.scoutFindings?.length ? { scoutFindings: input.scoutFindings } : {}),
@@ -608,8 +606,7 @@ export class TaskStore {
 	}
 
 	/**
-	 * The task-level review describes the content reviewers saw when it was recorded: a worker or
-	 * planner that ran since, or an amendment, makes it stale, so delivery needs a fresh pass.
+	 * The task-level review describes the content seen when recorded; any later subtask can make it stale.
 	 */
 	clearTaskReview(taskId: string): void {
 		const task = this.requireTask(taskId);
@@ -618,22 +615,23 @@ export class TaskStore {
 		this.apply([{ op: "put", kind: "task", record: updated }]);
 	}
 
-	/** Complete means every expectation item passed and every branch landed. */
+	/** Completion means every listed checklist item passed and every isolated branch landed. */
 	taskComplete(taskId: string): boolean {
 		const task = this.requireTask(taskId);
+		if (!task.landings.every((id) => this.landings.get(id)?.state === "merged")) return false;
 		const total = task.expectation?.done.length ?? 0;
-		if (total === 0) return false;
+		if (total === 0) return true;
 		const passed = new Set((task.doneResults ?? []).filter((item) => item.passed).map((item) => item.index));
 		if (passed.size < total) return false;
-		return task.landings.every((id) => this.landings.get(id)?.state === "merged");
+		return true;
 	}
 
-	/** Walk the phase machine to done in one batch once every item passed and branch landed. */
+	/** Walk the phase machine to done once every listed item passed and branch landed. */
 	completeIfReady(taskId: string, now = Date.now()): Task | undefined {
 		const task = this.tasks.get(taskId);
 		if (!task || task.phase === "done" || task.phase === "abandoned") return undefined;
 		if (!this.taskComplete(taskId)) return undefined;
-		// Continue from where the task already is: a worker has usually moved a ready task active.
+		// Continue from the current phase; a task without an expectation can still finish.
 		const remaining: TaskPhase[] =
 			task.phase === "drafting" || task.phase === "awaiting_user"
 				? ["ready", "active", "integrating", "done"]
@@ -728,56 +726,22 @@ export class TaskStore {
 	}
 
 	/**
-	 * Write an expectation round as a draft. Drafts stay writable so a second round can add what
-	 * the code evidence changed; once the user froze it, the expectation is final and only the
-	 * root's amendment can change it.
+	 * Write or revise optional task expectations and scope guidance.
 	 */
 	setExpectation(id: string, expectation: Expectation, lease: string[]): Task {
 		const task = this.requireTask(id);
-		if (task.frozenAt > 0)
-			throw new Error(`Task ${id}'s expectation is frozen; changes go through the root's orchestrator_task_amend`);
-		this.checkNewExpectation(expectation, lease, id);
 		const updated: Task = { ...task, expectation, lease };
 		this.apply([{ op: "put", kind: "task", record: updated }]);
 		return updated;
 	}
 
-	/** An expectation must be well-formed and its lease free of every other unfinished task's. */
-	private checkNewExpectation(expectation: Expectation, lease: string[], excludeId?: string): void {
-		const problems = expectationProblems(expectation);
-		if (problems.length) throw new Error(`Invalid expectation: ${problems.join("; ")}`);
-		const conflicting = [...this.tasks.values()].find(
-			(other) =>
-				other.id !== excludeId &&
-				other.phase !== "done" &&
-				other.phase !== "abandoned" &&
-				leasesConflict(lease, other.lease),
-		);
-		if (conflicting) throw new Error(`Lease conflicts with task ${conflicting.id}`);
-	}
-
-	/** The unfinished task other than `taskId` whose lease holds one of `files`, if any. */
-	leaseHolder(taskId: string, files: readonly string[]): { task: Task; file: string } | undefined {
-		for (const other of this.tasks.values()) {
-			if (other.id === taskId || other.phase === "done" || other.phase === "abandoned") continue;
-			const file = files.find((candidate) => other.lease.includes(candidate));
-			if (file) return { task: other, file };
-		}
-		return undefined;
-	}
-
 	/**
-	 * Which of `files` a task's work may not touch: files in another unfinished task's lease, and
-	 * files an explicit prohibition from the user's words names. Nothing else is out of bounds.
+	 * Which of `files` match an explicit prohibition in the user's words. Leases are scope hints,
+	 * not write restrictions.
 	 */
-	outOfBounds(taskId: string, files: readonly string[], now = Date.now()): BoundViolation[] {
+	prohibitedChanges(taskId: string, files: readonly string[], now = Date.now()): BoundViolation[] {
 		const task = this.requireTask(taskId);
 		const violations: BoundViolation[] = [];
-		for (const other of this.tasks.values()) {
-			if (other.id === taskId || other.phase === "done" || other.phase === "abandoned") continue;
-			const held = files.filter((file) => other.lease.includes(file));
-			if (held.length) violations.push({ at: now, criterion: "lease", files: held, taskId: other.id });
-		}
 		for (const prohibition of task.prohibitions ?? []) {
 			const hit = files.filter((file) => prohibition.paths.some((path) => pathMatches(path, file)));
 			if (hit.length) violations.push({ at: now, criterion: "prohibition", files: hit, quote: prohibition.quote });
@@ -805,21 +769,15 @@ export class TaskStore {
 		return updated;
 	}
 
-	/**
-	 * Freeze the draft expectation because the user confirmed it; the model has no tool for this.
-	 * When five tasks are already in flight (`ready`, `active`, `integrating`), the confirmed task
-	 * enters `queued` and moves to `ready` once a slot frees.
-	 */
+	/** Record optional expectation metadata and move a task to ready when asked. */
 	freezeExpectation(id: string, now = Date.now()): Task {
 		const task = this.requireTask(id);
 		if (task.frozenAt > 0) return task;
 		if (!task.expectation) throw new Error(`Task ${id} has no expectation to freeze`);
-		const otherTasks = [...this.tasks.values()].filter((other) => other.id !== id);
-		const admission = admitsTask(otherTasks);
-		const targetPhase: TaskPhase = admission.admitted ? "ready" : "queued";
+		const targetPhase: TaskPhase = "ready";
 		let updated = task;
 		if (updated.phase === "drafting" || updated.phase === "awaiting_user" || updated.phase === "queued") {
-			updated = updated.phase === targetPhase ? updated : moveTask(updated, targetPhase, now);
+			updated = moveTask(updated, targetPhase, now);
 		}
 		if (updated.frozenAt === 0) updated = { ...updated, frozenAt: now };
 		this.apply([{ op: "put", kind: "task", record: updated }]);
@@ -854,13 +812,9 @@ export class TaskStore {
 	 */
 	addPending(input: Omit<PendingItem, "id" | "createdAt">, now = Date.now()): PendingItem {
 		const ops: StoreOp[] = [];
-		if (input.taskId) {
+		if (input.taskId && input.kind && REDRAFT_KINDS[input.kind]) {
 			for (const existing of this.openPending()) {
-				if (existing.taskId !== input.taskId) continue;
-				if (existing.kind !== input.kind || !input.kind || !REDRAFT_KINDS[input.kind])
-					throw new Error(
-						`Task ${input.taskId} already waits on the user for ${existing.kind ?? "a decision"} (${existing.id}); one open question per task`,
-					);
+				if (existing.taskId !== input.taskId || existing.kind !== input.kind) continue;
 				ops.push({
 					op: "put",
 					kind: "pending",

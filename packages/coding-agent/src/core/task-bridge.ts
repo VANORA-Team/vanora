@@ -7,6 +7,7 @@ import type { Subtask } from "./task-tree.ts";
 export interface AssignmentGateway {
 	createAssignment(input: {
 		role: Subtask["role"];
+		ownerTaskId?: string;
 		task: string;
 		ref?: string;
 		worktreeId?: string;
@@ -57,30 +58,15 @@ export class TaskDispatcher {
 		worktreeId?: string;
 		packet?: unknown;
 		plannerPath?: string;
-		/** Files this subtask writes; another unfinished task's lease on any of them refuses it. */
-		claims?: string[];
 	}): Promise<{
 		subtask: Subtask;
 		assignmentId: string;
 	}> {
 		const task = this.store.requireTask(input.taskId);
-		// The hard entry (5.3): workers implement a confirmed expectation that has an active slot;
-		// scouts, planners and reviewers may still run while the lead drafts.
-		if (input.role === "worker" && task.frozenAt === 0)
-			throw new Error(`Task ${task.id} has no confirmed expectation; a worker waits for the user to freeze it`);
-		if (input.role === "worker" && task.phase === "queued")
-			throw new Error(`Task ${task.id} is queued waiting for an execution slot; a worker cannot start yet`);
 		if (input.worktreeId && task.worktreeId && input.worktreeId !== task.worktreeId)
 			throw new Error(
 				`Subtask worktree ${input.worktreeId} does not match task ${task.id}'s worktree ${task.worktreeId}`,
 			);
-		if (input.claims?.length) {
-			const held = this.store.leaseHolder(task.id, input.claims);
-			if (held)
-				throw new Error(
-					`File ${held.file} is in the lease of unfinished task ${held.task.id}（${held.task.title}）; wait until it releases or ask the root to arbitrate`,
-				);
-		}
 		const worktreeId = input.worktreeId ?? task.worktreeId;
 		// A worker runs a step of the plan its planner wrote; the lead does not repeat the path.
 		const plannerPath = input.plannerPath ?? (input.role === "worker" && input.ref ? task.plannerPath : undefined);
@@ -94,6 +80,7 @@ export class TaskDispatcher {
 		try {
 			const assignment = await this.gateway.createAssignment({
 				role: input.role,
+				ownerTaskId: input.taskId,
 				task: input.task,
 				...(input.ref ? { ref: input.ref } : {}),
 				...(worktreeId ? { worktreeId } : {}),
@@ -101,7 +88,7 @@ export class TaskDispatcher {
 				...(plannerPath ? { plannerPath } : {}),
 			});
 			this.store.setSubtaskAssignment(subtask.id, assignment.id);
-			if (input.role === "worker" || input.role === "planner") this.store.clearTaskReview(input.taskId);
+			this.store.clearTaskReview(input.taskId);
 			await this.gateway.sendAssignment(assignment.id);
 			if (assignment.agentId) this.store.setSubtaskAgent(subtask.id, assignment.agentId);
 			assignmentId = assignment.id;
@@ -112,8 +99,9 @@ export class TaskDispatcher {
 			throw error;
 		}
 		this.store.moveSubtask(subtask.id, "running");
-		// The first worker turns a ready task active; delivery and landing carry it further.
-		if (input.role === "worker" && this.store.requireTask(input.taskId).phase === "ready")
+		// Any role can start useful work; an expectation draft may remain open alongside it.
+		const phase = this.store.requireTask(input.taskId).phase;
+		if (phase === "drafting" || phase === "awaiting_user" || phase === "ready")
 			this.store.moveTask(input.taskId, "active");
 		return { subtask: this.store.requireSubtask(subtask.id), assignmentId };
 	}

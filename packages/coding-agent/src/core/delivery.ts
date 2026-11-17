@@ -33,8 +33,8 @@ export interface DeliveryVisual {
 	verification?: VisualVerification;
 }
 
-/** A recorded out-of-bounds change, with the subtask that made it. */
-export interface OutOfBoundsItem extends BoundViolation {
+/** A recorded scope note, with the subtask that made the change. */
+export interface ScopeNote extends BoundViolation {
 	subtaskId: string;
 }
 
@@ -51,10 +51,10 @@ export interface UnreadMessage {
 
 export interface DeliverySummary {
 	checks: CheckedItem[];
-	/** Files changed that the expectation never mentioned: allowed, only disclosed. */
+	/** Files changed outside the optional lease hint: allowed, only disclosed. */
 	uncoveredFiles: string[];
-	/** Changes recorded as out of bounds: another task's lease, or the user's explicit prohibition. */
-	outOfBounds?: OutOfBoundsItem[];
+	/** Changes to paths the user explicitly prohibited; older records may include lease overlap notes. */
+	scopeNotes?: ScopeNote[];
 	candidates?: CandidateChoice[];
 	visuals?: DeliveryVisual[];
 	/** Delivered to the task's agents but never read: what they may not have acted on. */
@@ -83,12 +83,18 @@ export function formatDelivery(summary: DeliverySummary): string {
 	for (const check of summary.checks) {
 		lines.push(`  ${check.passed ? "pass" : "FAIL"} ${check.claim}${check.detail ? ` — ${check.detail}` : ""}`);
 	}
-	lines.push(summary.uncoveredFiles.length ? `uncovered: ${summary.uncoveredFiles.join(", ")}` : "uncovered: (none)");
-	if (summary.outOfBounds?.length) {
-		lines.push("out of bounds:");
-		for (const item of summary.outOfBounds) {
+	lines.push(
+		summary.uncoveredFiles.length
+			? `outside suggested scope: ${summary.uncoveredFiles.join(", ")}`
+			: "outside suggested scope: (none)",
+	);
+	if (summary.scopeNotes?.length) {
+		lines.push("scope notes:");
+		for (const item of summary.scopeNotes) {
 			const why =
-				item.criterion === "lease" ? `在任务 ${item.taskId} 的租约内` : `违反用户原话「${item.quote}」中的禁止`;
+				item.criterion === "lease"
+					? `与任务 ${item.taskId} 的建议写入范围重叠`
+					: `涉及用户原话「${item.quote}」中提到的路径`;
 			lines.push(`  ${item.subtaskId} 改动 ${item.files.join(", ")} — ${why}`);
 		}
 	}
@@ -134,7 +140,7 @@ export function formatDelivery(summary: DeliverySummary): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** Files a delivery changed that the task's lease never claimed. */
+/** Files a delivery changed outside the task's optional lease hint. */
 export function uncoveredChanges(lease: readonly string[], changed: readonly string[]): string[] {
 	return changed.filter((file) => !lease.includes(file));
 }

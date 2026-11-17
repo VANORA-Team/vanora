@@ -16,10 +16,10 @@ export type FindingsAction = "write" | "list" | "search" | "inspect";
 const writeParameters = Type.Object(
 	{
 		action: Type.Literal("write"),
-		topic: Type.String({ minLength: 1, maxLength: 500 }),
-		paths: Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 }),
+		topic: Type.Optional(Type.String({ maxLength: 500 })),
+		paths: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1000 }), { maxItems: 100 })),
 		finding: Type.String({ minLength: 1, maxLength: 16000 }),
-		evidence: Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 }),
+		evidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4000 }), { maxItems: 100 })),
 		supersedes: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 100 })),
 		conflicts: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 100 })),
 	},
@@ -84,10 +84,10 @@ export function createFindingsTool(
 	const parameters = Type.Union(actionSchemas) as typeof allParameters;
 	return defineTool<typeof parameters, unknown>({
 		name: "findings",
-		label: "Scout findings",
+		label: "Findings",
 		description: actions.includes("write")
-			? "Scout findings are stored as one Markdown file per assignment under .vanora/findings. Use write with topic, paths, finding, and evidence; supersedes and conflicts are optional. Repeated writes and automatically archived report chunks for the same assignment are grouped in that file. Use list for concise file references, search with query, or inspect with path to read the full artifact. Titles produce safe filenames; a same-title collision adds a numeric suffix. Repeated automatic archives with the same archive key are deduplicated."
-			: "Read scout findings stored under .vanora/findings. Use list for concise file references, search with query, or inspect with path to read the full artifact. Only scout assignments can write findings.",
+			? "Notes are stored as one Markdown file per assignment under .vanora/findings. Use write with a finding; topic, paths, evidence, supersedes, and conflicts are optional. Repeated writes and automatically archived scout report chunks are grouped in that file. Use list for concise file references, search with query, or inspect with path to read the full artifact. Titles produce safe filenames; a same-title collision adds a numeric suffix. Repeated automatic archives with the same archive key are deduplicated."
+			: "Read findings stored under .vanora/findings. Use list for concise file references, search with query, or inspect with path to read the full artifact.",
 		exposure: "model-only",
 		parameters,
 		async execute(_id, params, signal): Promise<AgentToolResult<unknown>> {
@@ -107,15 +107,12 @@ export function createFindingsTool(
 						"supersedes",
 						"conflicts",
 					]);
-					if (!params.topic || !params.finding || !params.paths || !params.evidence) {
-						throw new Error("write requires topic, paths, finding, and evidence");
-					}
 					result = summarizeFinding(
 						store.append(caller, {
-							topic: params.topic,
-							paths: params.paths,
+							...(params.topic ? { topic: params.topic } : {}),
+							paths: params.paths ?? [],
 							finding: params.finding,
-							evidence: params.evidence,
+							evidence: params.evidence ?? [],
 							...(params.supersedes ? { supersedes: params.supersedes } : {}),
 							...(params.conflicts ? { conflicts: params.conflicts } : {}),
 						}),

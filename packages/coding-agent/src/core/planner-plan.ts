@@ -20,8 +20,8 @@ const PLAN_METADATA_END = "\n-->";
 export type PlannerRole = AgentRoleOrOrchestrator;
 export type PlannerPlanAction = "write" | "list" | "inspect";
 
-export function plannerPlanActions(role: PlannerRole): readonly PlannerPlanAction[] {
-	return role === "planner" ? ["write", "list", "inspect"] : ["list", "inspect"];
+export function plannerPlanActions(_role: PlannerRole): readonly PlannerPlanAction[] {
+	return ["write", "list", "inspect"];
 }
 
 export interface PlannerPlanIdentity {
@@ -72,6 +72,27 @@ export interface PlannerPlanStoreOptions {
 }
 
 export interface NewPlannerPlan {
+	goal: string;
+	steps?: Array<{
+		id?: string;
+		readiness?: PlannerStepReadiness;
+		rootDecisionIds?: string[];
+		goal: string;
+		files?: string[];
+		symbols?: string[];
+		instructions?: string;
+		scope?: string[];
+		constraints?: string[];
+		dependencies?: string[];
+		acceptance?: string[];
+		verification?: Array<{ command: string; expected: string }>;
+	}>;
+	rootDecisions?: PlannerRootDecision[];
+	risks?: string[];
+	evidence?: string[];
+}
+
+interface NormalizedPlannerPlan {
 	goal: string;
 	steps: PlannerPlanStep[];
 	rootDecisions: PlannerRootDecision[];
@@ -127,7 +148,6 @@ export class PlannerPlanStore {
 
 	write(identity: PlannerPlanIdentity, input: NewPlannerPlan): PlannerPlanArtifact {
 		this.assertIdentity(identity);
-		if (!plannerPlanActions(identity.role).includes("write")) throw new Error("Only planners may write plans");
 		if (!input || typeof input !== "object") throw new Error("A planner plan is required");
 		const normalized = normalizePlan(input);
 		validatePlanContent(normalized);
@@ -307,30 +327,30 @@ export class PlannerPlanStore {
 	}
 }
 
-function normalizePlan(input: NewPlannerPlan): NewPlannerPlan {
+function normalizePlan(input: NewPlannerPlan): NormalizedPlannerPlan {
 	if (typeof input.goal !== "string") throw new Error("A non-empty plan goal is required");
-	if (!Array.isArray(input.steps)) throw new Error("Plan steps must be an array");
-	if (!Array.isArray(input.rootDecisions)) throw new Error("Plan rootDecisions must be an array");
+	const steps = input.steps ?? [];
+	const rootDecisions = input.rootDecisions ?? [];
 	return {
 		goal: input.goal.trim(),
-		steps: input.steps.map((step) => {
+		steps: steps.map((step, index) => {
 			if (!step || typeof step !== "object") throw new Error("Each plan step must be an object");
 			return {
-				id: trimText(step.id, "step id"),
-				readiness: step.readiness,
-				rootDecisionIds: normalizeStringArray(step.rootDecisionIds, "step rootDecisionIds"),
+				id: step.id?.trim() || `step-${index + 1}`,
+				readiness: step.readiness ?? "ready",
+				rootDecisionIds: normalizeStringArray(step.rootDecisionIds ?? [], "step rootDecisionIds"),
 				goal: trimText(step.goal, "step goal"),
-				files: normalizeStringArray(step.files, "step files"),
-				symbols: normalizeStringArray(step.symbols, "step symbols"),
-				instructions: trimText(step.instructions, "step instructions"),
-				scope: normalizeStringArray(step.scope, "step scope"),
-				constraints: normalizeStringArray(step.constraints, "step constraints"),
-				dependencies: normalizeStringArray(step.dependencies, "step dependencies"),
-				acceptance: normalizeStringArray(step.acceptance, "step acceptance"),
-				verification: normalizeVerification(step.verification),
+				files: normalizeStringArray(step.files ?? [], "step files"),
+				symbols: normalizeStringArray(step.symbols ?? [], "step symbols"),
+				instructions: step.instructions?.trim() ?? "",
+				scope: normalizeStringArray(step.scope ?? [], "step scope"),
+				constraints: normalizeStringArray(step.constraints ?? [], "step constraints"),
+				dependencies: normalizeStringArray(step.dependencies ?? [], "step dependencies"),
+				acceptance: normalizeStringArray(step.acceptance ?? [], "step acceptance"),
+				verification: normalizeVerification(step.verification ?? []),
 			};
 		}),
-		rootDecisions: input.rootDecisions.map((decision) => {
+		rootDecisions: rootDecisions.map((decision) => {
 			if (!decision || typeof decision !== "object") throw new Error("Each root decision must be an object");
 			return {
 				id: trimText(decision.id, "root decision id"),
@@ -342,8 +362,8 @@ function normalizePlan(input: NewPlannerPlan): NewPlannerPlan {
 				evidence: normalizeStringArray(decision.evidence, "root decision evidence"),
 			};
 		}),
-		risks: normalizeStringArray(input.risks, "plan risks"),
-		evidence: normalizeStringArray(input.evidence, "plan evidence"),
+		risks: normalizeStringArray(input.risks ?? [], "plan risks"),
+		evidence: normalizeStringArray(input.evidence ?? [], "plan evidence"),
 	};
 }
 
@@ -369,20 +389,20 @@ function trimText(value: string, label: string): string {
 }
 
 function validatePlanContent(input: NewPlannerPlan): void {
-	assertText(input.goal, "plan goal", 4000);
-	if (input.steps.length === 0 || input.steps.length > 200)
-		throw new Error("A plan must contain between 1 and 200 steps");
-	if (input.rootDecisions.length > 100) throw new Error("A plan may contain at most 100 root decisions");
-	assertStringArray(input.risks, "plan risks", 0, 100, 4000);
-	assertStringArray(input.evidence, "plan evidence", 0, 100, 4000);
+	const normalized = normalizePlan(input);
+	assertText(normalized.goal, "plan goal", 4000);
+	if (normalized.steps.length > 200) throw new Error("A plan may contain at most 200 steps");
+	if (normalized.rootDecisions.length > 100) throw new Error("A plan may contain at most 100 root decisions");
+	assertStringArray(normalized.risks, "plan risks", 0, 100, 4000);
+	assertStringArray(normalized.evidence, "plan evidence", 0, 100, 4000);
 	const stepIds = new Set<string>();
-	for (const step of input.steps) {
+	for (const step of normalized.steps) {
 		assertText(step.id, "step id", 100);
 		if (stepIds.has(step.id)) throw new Error(`Duplicate plan step id: ${step.id}`);
 		stepIds.add(step.id);
 	}
 	const decisionIds = new Set<string>();
-	for (const decision of input.rootDecisions) {
+	for (const decision of normalized.rootDecisions) {
 		assertText(decision.id, "root decision id", 100);
 		if (decisionIds.has(decision.id)) throw new Error(`Duplicate root decision id: ${decision.id}`);
 		decisionIds.add(decision.id);
@@ -397,12 +417,13 @@ function validatePlanContent(input: NewPlannerPlan): void {
 		assertText(decision.requiredInput, `root decision ${decision.id} required input`, 4000);
 		assertStringArray(decision.evidence, `root decision ${decision.id} evidence`, 0, 100, 4000);
 	}
-	for (const step of input.steps) {
+	for (const step of normalized.steps) {
 		if (step.readiness !== "ready" && step.readiness !== "needs_root_decision") {
 			throw new Error(`Invalid readiness on step ${step.id}`);
 		}
 		assertText(step.goal, `step ${step.id} goal`, 4000);
-		assertText(step.instructions, `step ${step.id} instructions`, 4000);
+		if (step.instructions.length > 4000)
+			throw new Error(`step ${step.id} instructions must be at most 4000 characters`);
 		assertStringArray(step.files, `step ${step.id} files`, 0, 100, 1000);
 		assertStringArray(step.symbols, `step ${step.id} symbols`, 0, 100, 1000);
 		assertStringArray(step.scope, `step ${step.id} scope`, 0, 100, 4000);
@@ -418,43 +439,11 @@ function validatePlanContent(input: NewPlannerPlan): void {
 			assertText(verification.expected, `step ${step.id} verification expectation ${index + 1}`, 4000);
 		}
 		for (const file of step.files) assertRepositoryPath(file, step.id);
-		if (step.readiness === "ready") {
-			if (step.files.length === 0 && step.symbols.length === 0) {
-				throw new Error(`Ready step ${step.id} must name at least one allowed file or symbol`);
-			}
-			if (step.scope.length === 0 || step.constraints.length === 0) {
-				throw new Error(`Ready step ${step.id} must define scope and constraints`);
-			}
-			if (step.acceptance.length === 0 || step.verification.length === 0) {
-				throw new Error(`Ready step ${step.id} must define acceptance and verification`);
-			}
-			if (step.rootDecisionIds.length > 0) {
-				throw new Error(`Ready step ${step.id} cannot reference unresolved root decisions`);
-			}
-		} else {
-			if (step.rootDecisionIds.length === 0) {
-				throw new Error(`Blocked step ${step.id} must reference at least one root decision`);
-			}
-			if (step.constraints.length === 0) {
-				throw new Error(`Blocked step ${step.id} must state its dispatch constraint`);
-			}
-		}
 		for (const decisionId of step.rootDecisionIds) {
 			if (!decisionIds.has(decisionId)) throw new Error(`Unknown root decision ${decisionId} in step ${step.id}`);
 		}
-		const workerText = [
-			step.goal,
-			step.instructions,
-			...step.scope,
-			...step.constraints,
-			...step.acceptance,
-			...step.verification.flatMap((item) => [item.command, item.expected]),
-		].join("\n");
-		if (containsDelegatedDecision(workerText)) {
-			throw new Error(`Step ${step.id} leaves an implementation decision to its worker`);
-		}
 	}
-	for (const step of input.steps) {
+	for (const step of normalized.steps) {
 		const dependencies = new Set<string>();
 		for (const dependency of step.dependencies) {
 			if (!stepIds.has(dependency)) throw new Error(`Unknown dependency ${dependency} in step ${step.id}`);
@@ -463,16 +452,7 @@ function validatePlanContent(input: NewPlannerPlan): void {
 			dependencies.add(dependency);
 		}
 	}
-	assertDependencyGraphAcyclic(input.steps);
-	for (const decision of input.rootDecisions) {
-		if (
-			!input.steps.some(
-				(step) => step.readiness === "needs_root_decision" && step.rootDecisionIds.includes(decision.id),
-			)
-		) {
-			throw new Error(`Root decision ${decision.id} is not attached to a blocked step`);
-		}
-	}
+	assertDependencyGraphAcyclic(normalized.steps);
 }
 
 function assertText(value: string, label: string, maxLength: number): void {
@@ -542,37 +522,6 @@ function propagateRootDecisions(steps: PlannerPlanStep[]): void {
 
 function planStatus(steps: PlannerPlanStep[]): PlannerPlanStatus {
 	return steps.some((step) => step.readiness === "needs_root_decision") ? "needs_root_decision" : "ready";
-}
-
-function containsDelegatedDecision(text: string): boolean {
-	const patterns = [
-		/自行决定|自行选择|视情况|看情况|酌情(?:决定|处理|调整)?|选择(?:合适|适当|适宜)(?:的)?(?:方案|实现|方式|方法)/gu,
-		/\b(?:choose|select|pick)\s+(?:the\s+)?(?:appropriate|suitable|best|preferred|correct)\s+(?:solution|approach|implementation|option|method)\b/giu,
-		/\b(?:as|if)\s+(?:needed|appropriate|necessary|applicable)\b/giu,
-		/\buse\s+your\s+(?:judgment|discretion)\b/giu,
-		/\b(?:you|the worker)\s+(?:may|can|should|must)\s+(?:choose|select|decide)\b/giu,
-		/\bdecide\s+(?:how|whether|which)\b/giu,
-	];
-	for (const pattern of patterns) {
-		pattern.lastIndex = 0;
-		for (const match of text.matchAll(pattern)) {
-			const before = text.slice(0, match.index ?? 0);
-			const clauseStart = Math.max(
-				before.lastIndexOf("."),
-				before.lastIndexOf("。"),
-				before.lastIndexOf(";"),
-				before.lastIndexOf("；"),
-				before.lastIndexOf("\n"),
-			);
-			const prefix = before.slice(clauseStart + 1);
-			if (
-				!/(?:不(?:要|得|能|可|应)|禁止|避免|don't|do not|never|must not|should not|cannot|avoid)\s*$/iu.test(prefix)
-			) {
-				return true;
-			}
-		}
-	}
-	return false;
 }
 
 function getPersistedPlanSnapshot(metadata?: PlanMetadata): {
@@ -665,15 +614,15 @@ function renderPlanMarkdown(metadata: PlanMetadata, path: string): string {
 			? steps.flatMap((step) => [
 					`### ${step.id} (${step.readiness})`,
 					`- Goal: ${step.goal}`,
-					`- Allowed files: ${step.files.join(", ") || "None; blocked until root decision"}`,
+					`- Suggested files: ${step.files.join(", ") || "Not specified"}`,
 					`- Allowed symbols: ${step.symbols.join(", ") || "None"}`,
 					`- Instructions: ${step.instructions}`,
-					`- Scope: ${step.scope.join("; ") || "None; blocked until root decision"}`,
+					`- Scope: ${step.scope.join("; ") || "Not specified"}`,
 					`- Constraints: ${step.constraints.join("; ")}`,
 					`- Dependencies: ${step.dependencies.join(", ") || "None"}`,
 					`- Root decisions: ${step.rootDecisionIds.join(", ") || "None"}`,
-					`- Acceptance: ${step.acceptance.length ? step.acceptance.join("; ") : "Not defined; blocked"}`,
-					`- Verification: ${step.verification.length ? step.verification.map((item) => `${item.command} → ${item.expected}`).join("; ") : "Not defined; blocked"}`,
+					`- Acceptance: ${step.acceptance.length ? step.acceptance.join("; ") : "Not specified"}`,
+					`- Verification: ${step.verification.length ? step.verification.map((item) => `${item.command} → ${item.expected}`).join("; ") : "Not specified"}`,
 					"",
 				])
 			: ["- None", ""]),

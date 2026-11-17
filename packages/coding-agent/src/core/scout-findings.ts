@@ -54,8 +54,8 @@ export interface ScoutFinding {
 
 export type ScoutRole = AgentRoleOrOrchestrator;
 
-export function scoutFindingActions(role: ScoutRole): readonly string[] {
-	return role === "scout" ? ["list", "search", "inspect", "write"] : ["list", "search", "inspect"];
+export function scoutFindingActions(_role: ScoutRole): readonly string[] {
+	return ["list", "search", "inspect", "write"];
 }
 
 export interface ScoutFindingsIdentity {
@@ -78,8 +78,16 @@ export interface ScoutFindingsStoreOptions {
 
 type NewScoutFinding = Omit<
 	ScoutFindingEntry,
-	"id" | "sourceTaskId" | "sourceAgentId" | "sourceOwnerId" | "sourceBranchId" | "createdAt"
->;
+	| "id"
+	| "topic"
+	| "paths"
+	| "evidence"
+	| "sourceTaskId"
+	| "sourceAgentId"
+	| "sourceOwnerId"
+	| "sourceBranchId"
+	| "createdAt"
+> & { topic?: string; paths?: string[]; evidence?: string[] };
 
 /** Project-backed findings that remain available independently of session history. */
 export class ScoutFindingsStore {
@@ -95,10 +103,9 @@ export class ScoutFindingsStore {
 
 	append(identity: ScoutFindingsIdentity, input: NewScoutFinding): ScoutFinding {
 		this.assertIdentity(identity);
-		if (!scoutFindingActions(identity.role).includes("write")) throw new Error("Only scouts may write findings");
-		const topic = input.topic.replace(/\s+/g, " ").trim();
 		const findingText = input.finding.trim();
-		if (!topic || !findingText) throw new Error("A finding topic and body are required");
+		const topic = (input.topic?.trim() || findingText.slice(0, 80)).replace(/\s+/g, " ").trim();
+		if (!topic || !findingText) throw new Error("A finding body is required");
 
 		const existingFindings = this.list(identity);
 		if (input.archiveKey) {
@@ -112,7 +119,9 @@ export class ScoutFindingsStore {
 		const entry: ScoutFindingEntry = {
 			...structuredClone(input),
 			topic,
+			paths: input.paths ?? [],
 			finding: findingText,
+			evidence: input.evidence ?? [],
 			id: randomUUID(),
 			sourceOwnerId: identity.ownerId,
 			sourceBranchId: identity.branchId,

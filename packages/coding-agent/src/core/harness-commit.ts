@@ -1,7 +1,6 @@
 /**
- * What the harness does once a worker subtask succeeds: record the changes that crossed its
- * bounds, then commit everything in the task's worktree on the task branch. Workers never commit
- * themselves; the git guard refuses it.
+ * What the harness does once a subtask succeeds: record any declared bounds it crossed, then
+ * commit the worktree changes on the task branch.
  */
 import type { TaskStore } from "./task-store.ts";
 import type { Subtask, Task } from "./task-tree.ts";
@@ -24,11 +23,11 @@ export function harnessCommitMessage(
 }
 
 /**
- * Settle one succeeded worker subtask in its task's worktree. Out-of-bounds changes are recorded on
+ * Settle one succeeded subtask in its task's worktree. Out-of-bounds changes are recorded on
  * the subtask (they never stop the commit), then every change is committed. A commit failure is
  * recorded on the subtask too. Returns what the lead has to hear, empty when all went through.
  */
-export async function settleWorkerSubtask(input: {
+export async function settleSubtaskWork(input: {
 	store: TaskStore;
 	worktrees: Pick<WorktreeManager, "changedFiles" | "commitAll">;
 	subtaskId: string;
@@ -51,14 +50,12 @@ export async function settleWorkerSubtask(input: {
 		return [`无法读取子任务 ${subtask.id} 的改动，未提交：${error instanceof Error ? error.message : String(error)}`];
 	}
 	if (changed.length === 0) return notes;
-	const violations = store.outOfBounds(task.id, changed, now());
+	const violations = store.prohibitedChanges(task.id, changed, now());
 	if (violations.length) {
 		store.recordBoundViolations(subtask.id, violations);
 		for (const violation of violations) {
 			notes.push(
-				violation.criterion === "lease"
-					? `子任务 ${subtask.id} 改动了任务 ${violation.taskId} 租约内的文件：${violation.files.join(", ")}（越界，已记录，交付时披露）`
-					: `子任务 ${subtask.id} 改动了用户明确禁止的文件：${violation.files.join(", ")}（原话「${violation.quote}」；越界，已记录，交付时披露）`,
+				`子任务 ${subtask.id} 改动了用户明确禁止的文件：${violation.files.join(", ")}（原话「${violation.quote}」；已记录，交付时披露）`,
 			);
 		}
 	}
@@ -75,6 +72,9 @@ export async function settleWorkerSubtask(input: {
 	}
 	return notes;
 }
+
+/** @deprecated Compatibility alias; every role follows the same subtask work path. */
+export const settleWorkerSubtask = settleSubtaskWork;
 
 /**
  * Commit whatever a stopped task left in its worktree on the task branch, so nothing the task's

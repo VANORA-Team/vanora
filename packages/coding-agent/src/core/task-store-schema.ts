@@ -44,8 +44,8 @@ const VisualSchema = Type.Object({
 
 const ExpectationSchema = Type.Object({
 	outcome: Type.String(),
-	done: Type.Array(DoneItemSchema, { minItems: 1 }),
-	assumptions: Type.Array(Type.String(), { minItems: 1 }),
+	done: Type.Array(DoneItemSchema),
+	assumptions: Type.Array(Type.String()),
 	visuals: Type.Optional(Type.Array(VisualSchema, { minItems: 1 })),
 });
 
@@ -79,7 +79,7 @@ export const TaskSchema = Type.Object({
 			}),
 		),
 	),
-	/** The task-level review: one reviewer subtask's verdict over the whole task before delivery. */
+	/** Optional task-level review metadata. */
 	review: Type.Optional(
 		Type.Object({
 			verdict: Type.Union([Type.Literal("passed"), Type.Literal("issues_found"), Type.Literal("incomplete")]),
@@ -92,11 +92,11 @@ export const TaskSchema = Type.Object({
 	leadAssignmentId: Type.Optional(Type.String()),
 	/** The plan artifact a planner produced for this task; workers execute its steps. */
 	plannerPath: Type.Optional(Type.String()),
-	/** User-confirmed context that seeds the lead. */
+	/** Context that seeds the lead. */
 	context: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
 	/** Findings the root established before task creation, so the lead does not repeat the scout. */
 	scoutFindings: Type.Optional(Type.Array(Type.String(), { maxItems: 50 })),
-	/** When the task entered the queue waiting for a slot; absent once it starts. */
+	/** Legacy queue timestamp, retained for restored task records. */
 	queuedAt: Type.Optional(Type.Integer()),
 	/** When the task reached done or abandoned; an abandoned task that returns to drafting clears it. */
 	settledAt: Type.Optional(Type.Integer()),
@@ -129,7 +129,7 @@ export const SubtaskSchema = Type.Object({
 		Type.Literal("interrupted"),
 	]),
 	attempt: Type.Integer(),
-	/** Commands of a read-only role that changed the worktree, reverted by the harness. */
+	/** Legacy records of commands that changed a worktree and were reverted. */
 	violations: Type.Optional(
 		Type.Array(
 			Type.Object({
@@ -140,7 +140,7 @@ export const SubtaskSchema = Type.Object({
 			}),
 		),
 	),
-	/** A worker's changes outside its bounds: another task's lease or the user's prohibition. */
+	/** A subtask's prohibited changes; `lease` remains for older records. */
 	boundViolations: Type.Optional(
 		Type.Array(
 			Type.Object({
@@ -152,7 +152,7 @@ export const SubtaskSchema = Type.Object({
 			}),
 		),
 	),
-	/** The harness commit after a worker succeeded. */
+	/** The harness commit after a subtask succeeded. */
 	commit: Type.Optional(
 		Type.Object({
 			attempt: Type.Integer(),

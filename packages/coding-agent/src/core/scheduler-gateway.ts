@@ -30,7 +30,10 @@ export interface SchedulerSurface {
  * from the plan again, every other assignment carries the packet it was created with.
  */
 function requestOf(assignment: RecreatableAssignment): TaskRequest {
-	const plannerBacked = assignment.request.role === "worker" && assignment.plannerPath !== undefined;
+	const plannerBacked =
+		assignment.request.role === "worker" &&
+		assignment.plannerPath !== undefined &&
+		assignment.planStepId !== undefined;
 	return {
 		...structuredClone(assignment.request),
 		...(assignment.worktreeId ? { worktreeId: assignment.worktreeId } : {}),
@@ -54,17 +57,18 @@ export function createSchedulerGateway(getScheduler: () => SchedulerSurface): As
 			const request: TaskRequest = {
 				role: input.role,
 				task: input.task,
+				...(input.ownerTaskId ? { ownerTaskId: input.ownerTaskId } : {}),
 				...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
 			};
-			if (input.role === "worker" && input.ref) {
-				if (!input.plannerPath) throw new Error("A worker subtask needs the planner path of its step");
+			if (input.role === "worker" && input.ref && input.plannerPath) {
 				request.plannerPath = input.plannerPath;
 				request.planStepId = input.ref;
 				request.skipPlanningReason = "Planner-backed step";
-			} else if (input.packet !== undefined) {
-				request.assignmentPacket = input.packet as TaskRequest["assignmentPacket"];
-				if (input.role === "worker")
-					request.skipPlanningReason = "Direct implementation the lead specified within the frozen expectation";
+			} else {
+				if (input.ref) request.scope = input.ref;
+				if (input.packet !== undefined) request.assignmentPacket = input.packet as TaskRequest["assignmentPacket"];
+				if (input.role === "worker" && input.packet !== undefined)
+					request.skipPlanningReason = "Direct worker assignment";
 			}
 			const assignment = await getScheduler().createAssignment(request);
 			return { id: assignment.id, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) };
