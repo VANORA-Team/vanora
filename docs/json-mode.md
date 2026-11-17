@@ -82,6 +82,11 @@ attachments are being prepared. The abort response follows settlement of that
 prompt. Pending steering and follow-up input stay queued until processed or
 removed with `clear_queue`.
 
+During attachment preparation, `get_state` reports `isBusy: true` and
+`isStreaming: false`. `isStreaming` covers the prompt lifecycle from
+preparation completion through settlement. Manual compaction reports
+`isCompacting: true` and `isStreaming: false`.
+
 In `--mode rpc`, answer `interaction_request` with `reply_interaction` to
 receive the same `accepted`, `not_pending`, or `wrong_kind` result as the
 [server protocol](server.md#websocket-protocol). Use `interactionId` for the

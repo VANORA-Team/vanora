@@ -419,10 +419,10 @@ change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `goal`, `todos`, `isBusy`, and `pendingMessageCount`. For a live session worker,
-`isBusy` is true while a run or queued steering/follow-up work remains, and
-false when the worker is idle. `pendingMessageCount` is the sum of queued
-steering and follow-up messages; it does not include the active run. A
-snapshot-only reader may omit both queue-derived fields.
+`isBusy` is true from attachment preparation through settlement, during
+manual compaction, and while queued steering or follow-up work remains.
+`pendingMessageCount` counts queued steering and follow-up messages.
+A snapshot-only reader may omit both queue-derived fields.
 
 ## Forking sessions
 
@@ -494,9 +494,10 @@ input. An abort or failure can leave queued input. The snapshot reports it in
 Each runtime event carries the `promptId` of the top-level prompt RPC whose
 agent run emitted it and a server-generated `runId` for that execution. The
 worker serializes top-level runs; `steer`, `follow_up`, and prompt commands
-accepted into an already-running queue are part of that run. Their RPC
-responses keep their supplied request IDs and include the active `runId`,
-while runtime events and the final settlement carry the top-level prompt ID
+accepted into an already-running queue are part of that run. A `prompt` with
+explicit `streamingBehavior` can join while attachments are being prepared.
+Queued RPC responses keep their supplied request IDs and include the active
+`runId`. Runtime events and final settlement carry the top-level prompt ID
 and that same `runId`. A prompt accepted after the current run has settled
 gets a new `runId` when it starts. RPC request IDs correlate requests and
 responses on their connection. Use `runId` for attribution across clients.
@@ -684,7 +685,8 @@ made after that capture.
 
 During a prompt, `activeRun` includes `runId`, optional `promptId` and `turn`,
 and `events` containing current assistant drafts and tool activity in their
-original runtime event format and order. Build the transcript from `entries`,
+original runtime event format and order. The `turn` field is absent during
+attachment preparation. Build the transcript from `entries`,
 replace the live activity display with `activeRun.events`, and then apply
 WebSocket events after `cursor`. Assistant and tool events leave the draft as
 their corresponding messages reach the transcript. A parallel tool that has
