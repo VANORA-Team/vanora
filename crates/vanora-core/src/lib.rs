@@ -187,6 +187,9 @@ async fn normalize_raw_images_for_model(
     images: Vec<RawImageContent>,
     image_resize: Option<ModelImageResizeOptions>,
 ) -> Result<Vec<ImageContent>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
     tokio::task::spawn_blocking(move || model::normalize_raw_images(&images, image_resize.as_ref()))
         .await
         .context("image normalization task failed")?
@@ -246,7 +249,11 @@ pub enum QueueMode {
 /// Current queue contents and lifecycle state for an agent session.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct AgentQueueSnapshot {
+    /// Whether the session owns an active prompt or manual compaction.
     pub running: bool,
+    /// Whether a prepared prompt is in its agent lifecycle through settlement.
+    #[serde(default)]
+    pub streaming: bool,
     pub steering: Vec<String>,
     pub follow_up: Vec<String>,
     pub steering_mode: QueueMode,
@@ -262,7 +269,7 @@ pub struct ClearedQueue {
 
 #[derive(Default)]
 struct PendingQueue {
-    running: bool,
+    run: QueueRunState,
     steering: VecDeque<model::UserInput>,
     follow_up: VecDeque<model::UserInput>,
     steering_mode: QueueMode,
@@ -270,6 +277,25 @@ struct PendingQueue {
     cancellation: Option<CancellationToken>,
     image_resize: Option<ModelImageResizeOptions>,
     image_resize_revision: u64,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum QueueRunState {
+    #[default]
+    Idle,
+    PreparingPrompt,
+    Prompt,
+    SettlingPrompt,
+    Compaction,
+}
+
+impl QueueRunState {
+    fn accepts_queued_prompt(self) -> bool {
+        matches!(
+            self,
+            Self::PreparingPrompt | Self::Prompt | Self::Compaction
+        )
+    }
 }
 
 struct QueueController {
@@ -297,7 +323,11 @@ fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
 
 fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
     AgentQueueSnapshot {
-        running: state.running,
+        running: state.run != QueueRunState::Idle,
+        streaming: matches!(
+            state.run,
+            QueueRunState::Prompt | QueueRunState::SettlingPrompt
+        ),
         steering: state
             .steering
             .iter()
@@ -338,7 +368,7 @@ impl AgentQueueHandle {
     ) -> Result<()> {
         if let RawQueueTarget::Prompt(_) = target {
             let state = queue_lock(&self.0.state);
-            if !state.running {
+            if !state.run.accepts_queued_prompt() {
                 anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
             }
         }
@@ -348,24 +378,20 @@ impl AgentQueueHandle {
                 let state = queue_lock(&self.0.state);
                 (state.image_resize.clone(), state.image_resize_revision)
             };
-            let images_to_process = raw_images.clone();
-            let prepared_images = tokio::task::spawn_blocking(move || {
-                model::normalize_raw_images(&images_to_process, image_resize.as_ref())
-            })
-            .await;
+            let prepared_images =
+                normalize_raw_images_for_model(raw_images.clone(), image_resize).await;
 
             let mut state = queue_lock(&self.0.state);
             if revision != state.image_resize_revision {
                 continue;
             }
-            let prepared_images = prepared_images.context("image normalization task failed")??;
             let input = model::UserInput {
                 text: text.clone(),
-                images: prepared_images,
+                images: prepared_images?,
             };
             match target {
                 RawQueueTarget::Prompt(behavior) => {
-                    if !state.running {
+                    if !state.run.accepts_queued_prompt() {
                         anyhow::bail!(
                             "agent is not running; start an idle prompt through AgentSession"
                         );
@@ -408,7 +434,7 @@ impl AgentQueueHandle {
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
         let mut state = queue_lock(&self.0.state);
-        if !state.running {
+        if !state.run.accepts_queued_prompt() {
             anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
         }
         let behavior = streaming_behavior.ok_or_else(|| {
@@ -434,7 +460,7 @@ impl AgentQueueHandle {
         images: Vec<RawImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        if !queue_lock(&self.0.state).running {
+        if !queue_lock(&self.0.state).run.accepts_queued_prompt() {
             anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
         }
         let behavior = streaming_behavior.ok_or_else(|| {
@@ -561,20 +587,27 @@ impl AgentQueueHandle {
         }
     }
 
-    pub(crate) fn start(&self, cancellation: CancellationToken) -> Result<()> {
+    fn start(&self, run: QueueRunState, cancellation: CancellationToken) -> Result<QueueRunGuard> {
         let mut state = queue_lock(&self.0.state);
-        if state.running {
+        if state.run != QueueRunState::Idle {
             anyhow::bail!("agent is already processing");
         }
-        state.running = true;
+        state.run = run;
         state.cancellation = Some(cancellation);
         self.publish(&state);
-        Ok(())
+        Ok(QueueRunGuard(self.clone()))
     }
 
-    pub(crate) fn finish(&self) {
+    fn start_prepared_prompt(&self) {
         let mut state = queue_lock(&self.0.state);
-        state.running = false;
+        debug_assert!(matches!(state.run, QueueRunState::PreparingPrompt));
+        state.run = QueueRunState::Prompt;
+        self.publish(&state);
+    }
+
+    fn finish(&self) {
+        let mut state = queue_lock(&self.0.state);
+        state.run = QueueRunState::Idle;
         state.cancellation = None;
         self.publish(&state);
     }
@@ -613,14 +646,14 @@ impl AgentQueueHandle {
         messages
     }
 
-    pub(crate) fn settle_if_empty(&self) -> bool {
+    fn settle_if_empty(&self) -> bool {
         let mut state = queue_lock(&self.0.state);
         if !state.steering.is_empty() || !state.follow_up.is_empty() {
             return false;
         }
-        state.running = false;
-        state.cancellation = None;
-        self.publish(&state);
+        // Stop accepting prompts for this run while keeping it active until
+        // the owner emits the final event and releases the guard.
+        state.run = QueueRunState::SettlingPrompt;
         true
     }
 
@@ -3756,11 +3789,27 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        let _run = self
+            .queue
+            .start(QueueRunState::Prompt, cancellation.clone())?;
+        self.run_prepared_prompt(prompt, images, cancellation, sink)
+            .await
+    }
+
+    async fn run_prepared_prompt<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(AgentEvent) -> Result<()>,
+    {
         let queue = self.queue.clone();
         let retry_control = self.retry_control.clone();
         let auto_compaction_enabled = self.auto_compaction_enabled;
         let auto_retry_enabled = self.auto_retry_enabled;
-        queue.start(cancellation.clone())?;
         let sink_failed = AtomicBool::new(false);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
@@ -4011,10 +4060,7 @@ impl AgentSession {
         match result {
             Ok(aborted) => {
                 self.flush_rpc_bash_results(&mut tracked_sink)?;
-                let settled = tracked_sink(AgentEvent::AgentSettled { aborted });
-                queue.finish();
-                settled?;
-                Ok(())
+                tracked_sink(AgentEvent::AgentSettled { aborted })
             }
 
             Err(error) => {
@@ -4085,7 +4131,6 @@ impl AgentSession {
                         aborted: cancellation.is_cancelled(),
                     });
                 }
-                queue.finish();
                 Err(error)
             }
         }
@@ -4104,9 +4149,13 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        let _run = self
+            .queue
+            .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
         let image_resize = self.provider.model_image_resize().cloned();
         let images = normalize_raw_images_for_model(images, image_resize).await?;
-        self.prompt_with_images_with_cancel(prompt, images, cancellation, sink)
+        self.queue.start_prepared_prompt();
+        self.run_prepared_prompt(prompt, images, cancellation, sink)
             .await
     }
 
@@ -4135,9 +4184,10 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         let cancellation = CancellationToken::new();
-        self.queue.start(cancellation.clone())?;
+        let _run = self
+            .queue
+            .start(QueueRunState::Compaction, cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
-        let run_guard = QueueRunGuard(self.queue.clone());
 
         sink(AgentEvent::CompactionStart {
             reason: CompactionReason::Manual,
@@ -4185,7 +4235,6 @@ impl AgentSession {
         }
         .await;
 
-        drop(run_guard);
         match &result {
             Ok(compaction) => sink(AgentEvent::CompactionEnd {
                 reason: CompactionReason::Manual,
@@ -4220,6 +4269,31 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     AgentSession::new(config)?.prompt(prompt, sink).await
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn closing_an_empty_run_keeps_it_active_through_settlement() {
+        let queue = AgentQueueHandle::new(None);
+        let run = queue
+            .start(QueueRunState::Prompt, CancellationToken::new())
+            .unwrap();
+        assert!(queue.settle_if_empty());
+        assert!(queue.snapshot().running);
+        assert!(queue.snapshot().streaming);
+        assert!(
+            queue
+                .prompt("Too late", Some(PromptBehavior::FollowUp))
+                .is_err()
+        );
+
+        drop(run);
+        assert!(!queue.snapshot().running);
+        assert!(!queue.snapshot().streaming);
+    }
 }
 
 #[cfg(test)]
