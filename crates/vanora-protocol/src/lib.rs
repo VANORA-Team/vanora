@@ -552,6 +552,20 @@ pub struct SessionListItem {
     pub entry_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_leaf: Option<String>,
+    /// Time this session was archived, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<u64>,
+}
+
+/// Result of archiving or restoring a server-owned session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveResponse {
+    pub protocol_version: u32,
+    pub session_id: String,
+    /// Present while the session is archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
