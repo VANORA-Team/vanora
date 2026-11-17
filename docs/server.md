@@ -122,8 +122,8 @@ async fn read_remote_session(
 Consume updates continuously; the bounded channel applies backpressure instead
 of silently dropping records. `PendingInteractionsReset` clears the App's old
 ask/permission prompts, then the server's current interaction records arrive
-in stream order. An HTTP `401` or `403`, or a `404` with the Vanora code
-`session_not_found`, emits `Connection(Rejected)` and ends the update stream.
+in stream order. HTTP `401` and `403`, `404 session_not_found`, and
+`409 session_archived` emit `Connection(Rejected)` and end the update stream.
 A network failure, a `404` without that code, or a `503` keeps reconnecting
 with backoff. A `Retry-After` delay in seconds is used up to the five second
 reconnect limit. Commands are never replayed automatically. A write or
@@ -177,8 +177,8 @@ Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
 are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
 hashes rather than bearer tokens. The SQLite database
 `<tool-dir>/.vanora/rpc-requests.sqlite` stores RPC idempotency metadata,
-an active prompt marker, and the most recent terminal prompt outcome for
-each session. Server-owned Durable tasks use the separate SQLite database
+prompt run state, and archive timestamps for project sessions. Server-owned
+Durable tasks use the separate SQLite database
 `<tool-dir>/.vanora/durable.sqlite`. On server startup
 Vanora opens these databases, takes their exclusive process locks, applies
 Durable recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
@@ -194,8 +194,11 @@ by route.
 | `GET` | `/v2/health` | Public | Return status and numeric protocol version. |
 | `GET` | `/v2/access` | Owner or grant | Identify the authenticated principal and, for a grant, its session and permission. |
 | `GET` | `/v2/models` | Owner or full grant | List provider models currently available to the server process. |
-| `GET` | `/v2/sessions` | Owner or grant | List persisted session IDs; a grant sees only its granted session. |
+| `GET` | `/v2/sessions` | Owner or grant | List active sessions. A grant sees only its granted session. |
+| `GET` | `/v2/sessions?archived=true` | Owner | List archived sessions. |
 | `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
+| `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
+| `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
@@ -265,8 +268,9 @@ fn server_status(error: &Error) -> Option<u16> {
 Most HTTP failures use only the status code. Failed session snapshot requests
 and WebSocket upgrades can carry the `x-vanora-error-code` header and a JSON `error`
 object containing `code`, `message`, and `retryable`. HTTP `404` with
-`session_not_found` identifies a missing session. HTTP `503` with
-`session_restore_failed` includes a `Retry-After` header. Read the error code
+`session_not_found` identifies a missing session. HTTP `409` with
+`session_archived` identifies a session the owner can restore. HTTP `503`
+with `session_restore_failed` includes a `Retry-After` header. Read the error code
 from the header when the WebSocket library only exposes part of the HTTP body.
 Failures after a successful upgrade use the versioned RPC response.
 
@@ -304,10 +308,9 @@ the protocol version is reported separately. `GET /v2/access` returns
 `grantId`, `sessionId`, `permission`, and `expiresAtMs`.
 `GET /v2/sessions` returns the `sessions` array of IDs and a parallel
 `sessionSummaries` array. Each summary includes `sessionId`, `createdAtMs`,
-`entryCount`, optional `sessionName`, and optional `activeLeaf`. A grant token is
-bound to one session, so both arrays contain only that session while the grant
-is active. The summary field is additive; existing clients can continue reading
-the ID array.
+`entryCount`, optional `sessionName`, and optional `activeLeaf`. A grant token
+is bound to one session. Both arrays contain that session while it is active
+and the grant allows access.
 
 Create a grant with a JSON body such as `{"permission":"view"}` or
 `{"permission":"full"}`. Add a positive `expiresInMs` integer to set its
@@ -328,6 +331,30 @@ expiry time is reached; idle connections recheck the stored grant once per
 second and close no later than one second after expiry. Work already accepted
 by a session worker may finish, but the expired or revoked token cannot submit
 another RPC or reconnect.
+
+## Archiving sessions
+
+Use `PUT /v2/sessions/{session_id}/archive` as the owner to move a session out
+of the active list. The server persists the archive timestamp, closes the
+session's WebSockets, and waits for its worker to stop. Stopping cancels the
+active run and discards queued input. Transcript entries and the session ID
+stay in storage. The response contains `protocolVersion`, `sessionId`, and
+`archivedAtMs`. Repeating the request returns the original timestamp.
+
+Owners can inspect the archived list with `GET /v2/sessions?archived=true`.
+Archived summaries include `archivedAtMs`. Snapshot, WebSocket, and fork
+requests for an archived session return `409 session_archived` after access
+checks. A grant's active list is empty while the session is archived.
+
+Use `DELETE /v2/sessions/{session_id}/archive` to restore the same session.
+A successful response contains `protocolVersion` and `sessionId`. Restore
+can be repeated and waits for an in-progress archive to finish. The next
+attachment opens a worker with the saved history. Share grants can be used
+again if their original expiry and revocation state permit it.
+
+Rust clients can use `archive_session`, `list_archived_sessions`, and
+`restore_session` on `RemoteServerClient`. Start a new session coordinator
+after the owner restores a session.
 
 ## `view` and `full` access
 
