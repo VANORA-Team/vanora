@@ -50,7 +50,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch},
 };
 use uuid::Uuid;
 use vanora_core::{
@@ -109,6 +109,8 @@ struct SessionWorker {
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
+    /// Serializes conversation mutations with branch creation for this session.
+    operation_gate: Arc<AsyncMutex<()>>,
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -473,6 +475,7 @@ async fn request_with_idempotency(
 #[derive(Clone, Default)]
 pub struct SessionSupervisor {
     sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
+    operation_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
 }
@@ -492,6 +495,15 @@ impl SessionSupervisor {
         Ok(())
     }
 
+    fn operation_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
+        let mut operation_gates = mutex_lock(&self.operation_gates);
+        Arc::clone(
+            operation_gates
+                .entry(session_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     /// Register a persisted session and start its dedicated worker task.
     pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
         let session_id = agent
@@ -508,6 +520,7 @@ impl SessionSupervisor {
         };
         let queue = agent.queue_handle();
         let session_reader = agent.session_read_handle();
+        let operation_gate = self.operation_gate(session_id);
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -516,6 +529,7 @@ impl SessionSupervisor {
             rpc_requests: rpc_requests.clone(),
             queue: queue.clone(),
             session_reader: session_reader.clone(),
+            operation_gate: Arc::clone(&operation_gate),
         };
 
         let mut sessions = write_lock(&self.sessions);
@@ -535,6 +549,7 @@ impl SessionSupervisor {
                 event_tx,
                 pending.clone(),
                 shutdown_receiver,
+                Arc::clone(&operation_gate),
             ));
         sessions.insert(
             session_id,
@@ -545,6 +560,7 @@ impl SessionSupervisor {
                 rpc_requests,
                 queue,
                 session_reader,
+                operation_gate,
                 bash_control,
                 shutdown,
                 task,
@@ -564,6 +580,7 @@ impl SessionSupervisor {
             rpc_requests: worker.rpc_requests.clone(),
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
+            operation_gate: Arc::clone(&worker.operation_gate),
         })
     }
 
@@ -802,6 +819,17 @@ impl SessionManager {
         self.supervisor
             .ensure_rpc_request_store()
             .map_err(ForkSessionError::Failed)?;
+        let source_operation_gate = self.supervisor.operation_gate(source_id);
+        let _source_operation = Arc::clone(&source_operation_gate)
+            .try_lock_owned()
+            .map_err(|_| ForkSessionError::Busy)?;
+        let source_worker = self.supervisor.get(source_id);
+        if source_worker
+            .as_ref()
+            .is_some_and(|session| session.is_busy())
+        {
+            return Err(ForkSessionError::Busy);
+        }
         let source = self.store.load(source_id).map_err(|error| match error {
             SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
             error => ForkSessionError::Failed(error.into()),
@@ -1066,6 +1094,7 @@ enum SessionAccessError {
 pub enum ForkSessionError {
     NotFound,
     InvalidTarget,
+    Busy,
     Failed(anyhow::Error),
 }
 
@@ -1074,6 +1103,7 @@ impl std::fmt::Display for ForkSessionError {
         match self {
             Self::NotFound => formatter.write_str("session or entry was not found"),
             Self::InvalidTarget => formatter.write_str("fork position is invalid for this entry"),
+            Self::Busy => formatter.write_str("fork requires an idle agent session"),
             Self::Failed(error) => write!(formatter, "could not create forked session: {error:#}"),
         }
     }
@@ -1083,7 +1113,7 @@ impl std::error::Error for ForkSessionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Failed(error) => Some(error.as_ref()),
-            Self::NotFound | Self::InvalidTarget => None,
+            Self::NotFound | Self::InvalidTarget | Self::Busy => None,
         }
     }
 }
@@ -1092,6 +1122,7 @@ fn fork_session_error_text(error: ForkSessionError) -> String {
     match error {
         ForkSessionError::NotFound => "session or entry was not found".into(),
         ForkSessionError::InvalidTarget => "fork position is invalid for this entry".into(),
+        ForkSessionError::Busy => "fork requires an idle agent session".into(),
         ForkSessionError::Failed(error) => format!("{error:#}"),
     }
 }
@@ -1147,6 +1178,7 @@ pub struct SessionHandle {
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
+    operation_gate: Arc<AsyncMutex<()>>,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
@@ -1993,6 +2025,7 @@ async fn fork_session(
         .map_err(|error| match error {
             ForkSessionError::NotFound => StatusCode::NOT_FOUND,
             ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST,
+            ForkSessionError::Busy => StatusCode::CONFLICT,
             ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
     let mut response = json!({
@@ -3269,6 +3302,7 @@ async fn run_worker(
     events: SessionEventHub,
     pending: PendingInteractionRouter,
     mut shutdown: watch::Receiver<bool>,
+    operation_gate: Arc<AsyncMutex<()>>,
 ) {
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
@@ -3324,6 +3358,7 @@ async fn run_worker(
                     &bash_control,
                     &session_name,
                     &mut shutdown,
+                    &operation_gate,
                 )
                 .await;
             }
@@ -3355,6 +3390,7 @@ async fn run_worker(
                     &retry_control,
                     &session_name,
                     &mut shutdown,
+                    &operation_gate,
                 )
                 .await;
             }
@@ -3374,9 +3410,11 @@ async fn run_worker(
                         session_reader.as_ref(),
                         &session_name,
                         &mut shutdown,
+                        &operation_gate,
                     )
                     .await;
                 } else {
+                    let _operation_guard = operation_gate.lock().await;
                     let response = handle_idle_command(
                         command,
                         &mut agent,
@@ -3409,7 +3447,9 @@ async fn run_bash(
     bash_control: &BashControlHandle,
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
+    operation_gate: &Arc<AsyncMutex<()>>,
 ) {
+    let _operation_guard = operation_gate.lock().await;
     let command_id = id.clone();
     let result = {
         let mut sink = |event| emit(events, event);
@@ -3529,7 +3569,9 @@ async fn run_compact(
     session_reader: Option<&SessionReadHandle>,
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
+    operation_gate: &Arc<AsyncMutex<()>>,
 ) {
+    let _operation_guard = operation_gate.lock().await;
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
     let mut abort_responses = Vec::new();
@@ -3961,7 +4003,9 @@ async fn run_prompt(
     retry_control: &RetryControlHandle,
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
+    operation_gate: &Arc<AsyncMutex<()>>,
 ) {
+    let _operation_guard = operation_gate.lock().await;
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     *write_lock(pending_router) = Arc::clone(&pending);
     let (interaction_client, interaction_receiver) =
