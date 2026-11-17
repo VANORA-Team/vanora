@@ -1361,7 +1361,9 @@ fn session_read_response(
             "get_session_stats",
             session_read_value(reader, |snapshot| {
                 let stats = snapshot.stats;
-                Ok(serde_json::to_value(GetSessionStatsResult {
+                let omit_session_file = stats.session_file.is_none();
+                let omit_context_usage = stats.context_usage.is_none();
+                let mut data = serde_json::to_value(GetSessionStatsResult {
                     session_file: stats.session_file,
                     session_id: stats.session_id,
                     user_messages: stats.user_messages,
@@ -1378,7 +1380,17 @@ fn session_read_response(
                     },
                     cost: stats.cost,
                     context_usage: stats.context_usage,
-                })?)
+                })?;
+                let fields = data
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("session stats result must be a JSON object"))?;
+                if omit_session_file {
+                    fields.remove("sessionFile");
+                }
+                if omit_context_usage {
+                    fields.remove("contextUsage");
+                }
+                Ok(data)
             }),
         ),
         _ => return None,
