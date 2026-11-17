@@ -1778,6 +1778,57 @@ fn handle_tui_tree_command(
     true
 }
 
+fn handle_tui_copy_command(
+    app: &mut App,
+    session_reader: Option<&SessionReadHandle>,
+    prompt: &str,
+) -> bool {
+    if prompt.trim() != "/copy" {
+        return false;
+    }
+    let Some(reader) = session_reader else {
+        app.status = "Copy is available for local tabs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    let text = match reader.load() {
+        Ok(snapshot) => snapshot.last_assistant_text,
+        Err(error) => {
+            app.status = format!("Could not read the last message: {error:#}");
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        app.status = "No assistant message to copy".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    const MAX_COPY_BYTES: usize = 100_000;
+    let (text, truncated) = if text.len() > MAX_COPY_BYTES {
+        let mut end = MAX_COPY_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    } else {
+        (text.as_str(), false)
+    };
+    let encoded = STANDARD.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
+        app.status = "Could not write to the terminal clipboard".to_owned();
+    } else {
+        app.status = if truncated {
+            "Copied last assistant message (truncated to 100 KB)".to_owned()
+        } else {
+            "Copied last assistant message to the terminal clipboard".to_owned()
+        };
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() != "/hotkeys" {
         return false;
@@ -6288,6 +6339,26 @@ impl TerminalIo {
 impl TerminalSession {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        let session = Self {
+            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState::default()))),
+        };
+        if let Err(error) = session.enter_modes() {
+            session.terminal_io.restore();
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    fn reenter(&self) -> Result<()> {
+        terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        if let Err(error) = self.enter_modes() {
+            self.terminal_io.restore();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn enter_modes(&self) -> Result<()> {
         let mut stdout = io::stdout();
         #[cfg(unix)]
         let mut keyboard_enhancement_pushed = false;
@@ -6345,13 +6416,11 @@ impl TerminalSession {
             restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active);
             return Err(error).context("limit terminal mouse events to clicks and wheel input");
         }
-        Ok(Self {
-            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
-                restored: false,
-                keyboard_enhancement_pushed,
-                modify_other_keys_active,
-            }))),
-        })
+        let mut state = self.terminal_io.lock();
+        state.restored = false;
+        state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
+        state.modify_other_keys_active = modify_other_keys_active;
+        Ok(())
     }
 
     fn terminal_io(&self) -> TerminalIo {
@@ -7289,6 +7358,30 @@ async fn main() -> Result<()> {
                                         format!("Could not resume session: {error:#}");
                                 }
                             }
+                        }
+                        Action::Suspend => {
+                            #[cfg(unix)]
+                            {
+                                terminal.terminal_io().restore();
+                                let pid = std::process::id().to_string();
+                                let _ = std::process::Command::new("kill")
+                                    .args(["-TSTP", &pid])
+                                    .status();
+                                terminal.reenter()?;
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                tabs[active_tab].app.status =
+                                    "Suspend is not supported on this platform".to_owned();
+                            }
+                        }
+                        Action::CopyLastMessage => {
+                            let session_reader = tabs[active_tab].session_reader.clone();
+                            handle_tui_copy_command(
+                                &mut tabs[active_tab].app,
+                                session_reader.as_ref(),
+                                "/copy",
+                            );
                         }
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
@@ -11257,6 +11350,8 @@ enum Action {
     NewTab,
     ResumeTab(SessionId),
     OpenTree,
+    CopyLastMessage,
+    Suspend,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -11802,6 +11897,7 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
             "",
             false,
         ),
+        ("copy", "Copy the last assistant message", "", false),
         (
             "export",
             "Export the session as standalone HTML",
@@ -12452,6 +12548,8 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Char('w') => return Action::CloseTab,
             KeyCode::Char('o') => return Action::ToggleProgressDetails,
             KeyCode::Char('t') => return Action::ToggleToolDetails,
+            KeyCode::Char('x') => return Action::CopyLastMessage,
+            KeyCode::Char('z') => return Action::Suspend,
             _ => {}
         }
     }
