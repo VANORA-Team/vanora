@@ -144,6 +144,7 @@ struct Args {
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
 
+    /// Print only the final assistant response.
     #[arg(short, long)]
     print: bool,
 
@@ -186,7 +187,7 @@ struct ServeArgs {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run_cli().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("vanora: {error:#}");
             ExitCode::FAILURE
@@ -194,21 +195,21 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_cli() -> Result<()> {
+async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
     if argv.get(1).is_some_and(|argument| argument == "serve") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
-        return run_server(args).await;
+        run_server(args).await?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let args = Args::parse_from(argv);
     run_agent(args).await
 }
 
-async fn run_agent(mut args: Args) -> Result<()> {
+async fn run_agent(mut args: Args) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
-    let _print_mode = args.print;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
     if rpc_mode && !args.prompt.is_empty() {
@@ -245,7 +246,8 @@ async fn run_agent(mut args: Args) -> Result<()> {
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        return rpc::run(&mut agent).await;
+        rpc::run(&mut agent).await?;
+        return Ok(ExitCode::SUCCESS);
     }
     let interaction_worker = if io::stdin().is_terminal() {
         let (client, receiver) = InteractionClient::channel();
@@ -257,8 +259,12 @@ async fn run_agent(mut args: Args) -> Result<()> {
     if let Some(id) = agent.session_id() {
         eprintln!("session: {id}");
     }
-    let mut wrote_text = false;
     let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let mut text_output = TextPromptOutput {
+        final_only: args.print,
+        ..TextPromptOutput::default()
+    };
     let mut json_event_mapper = json_events::PiJsonEventMapper::default();
     if json_mode {
         let tool_dir = args
@@ -285,47 +291,7 @@ async fn run_agent(mut args: Args) -> Result<()> {
             }
             return Ok(());
         }
-        match event {
-            AgentEvent::Warning { message } => {
-                writeln!(
-                    io::stderr(),
-                    "[warning] {}",
-                    sanitize_terminal_text(&message)
-                )
-                .context("write agent warning")?;
-            }
-            AgentEvent::TextDelta { text } => {
-                stdout
-                    .write_all(text.as_bytes())
-                    .context("write assistant output")?;
-                stdout.flush().context("flush assistant output")?;
-                wrote_text = true;
-            }
-            AgentEvent::TurnEnd {
-                stop_reason,
-                error_message: Some(message),
-                ..
-            } => {
-                if wrote_text {
-                    stdout.write_all(b"\n").context("write output newline")?;
-                    stdout.flush().context("flush output newline")?;
-                    wrote_text = false;
-                }
-                let label = if stop_reason.as_deref() == Some("aborted") {
-                    "request aborted"
-                } else {
-                    "provider error"
-                };
-                writeln!(io::stderr(), "[{label}] {message}").context("write provider error")?;
-            }
-            AgentEvent::AgentEnd | AgentEvent::AgentError { .. } if wrote_text => {
-                stdout.write_all(b"\n").context("write output newline")?;
-                stdout.flush().context("flush output newline")?;
-                wrote_text = false;
-            }
-            _ => {}
-        }
-        Ok(())
+        text_output.on_event(event, &mut stdout, &mut stderr)
     };
     let result = agent
         .prompt_with_raw_images(
@@ -341,7 +307,134 @@ async fn run_agent(mut args: Args) -> Result<()> {
     {
         bail!("interaction worker exited unexpectedly");
     }
-    result
+    result?;
+    if json_mode {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        text_output.finish(&mut stdout, &mut stderr)
+    }
+}
+
+#[derive(Default)]
+struct TextPromptOutput {
+    final_only: bool,
+    wrote_text: bool,
+    final_assistant: Option<serde_json::Value>,
+    stop_reason: Option<String>,
+    pending_error: Option<String>,
+}
+
+impl TextPromptOutput {
+    fn on_event(
+        &mut self,
+        event: AgentEvent,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Result<()> {
+        match event {
+            AgentEvent::Warning { message } => {
+                writeln!(stderr, "[warning] {}", sanitize_terminal_text(&message))
+                    .context("write agent warning")?;
+            }
+            AgentEvent::TextDelta { text } if !self.final_only => {
+                stdout
+                    .write_all(text.as_bytes())
+                    .context("write assistant output")?;
+                stdout.flush().context("flush assistant output")?;
+                self.wrote_text = true;
+            }
+            AgentEvent::TurnEnd {
+                stop_reason,
+                error_message,
+                message,
+                ..
+            } => {
+                self.stop_reason = stop_reason;
+                self.pending_error =
+                    error_message
+                        .filter(|message| !message.is_empty())
+                        .or_else(|| match self.stop_reason.as_deref() {
+                            Some(reason @ ("error" | "aborted")) => {
+                                Some(format!("Request {reason}"))
+                            }
+                            _ => None,
+                        });
+                if self.final_only {
+                    self.final_assistant = message;
+                } else if let Some(error) = self.pending_error.take() {
+                    self.finish_streamed_line(stdout)?;
+                    self.report_error(stderr, &error)?;
+                }
+            }
+            AgentEvent::AgentEnd | AgentEvent::AgentError { .. } => {
+                self.finish_streamed_line(stdout)?;
+            }
+            AgentEvent::AgentSettled { aborted: true }
+                if self.stop_reason.as_deref() != Some("aborted") =>
+            {
+                self.stop_reason = Some("aborted".to_owned());
+                self.pending_error = Some("Request aborted".to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<ExitCode> {
+        let stop_reason = self.stop_reason.as_deref();
+        if matches!(stop_reason, Some("error" | "aborted")) {
+            if let Some(error) = self.pending_error.as_deref() {
+                self.report_error(stderr, error)?;
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        if let Some(content) = self
+            .final_assistant
+            .as_ref()
+            .and_then(|message| message["content"].as_array())
+        {
+            for block in content {
+                if block["type"] == "text"
+                    && let Some(text) = block["text"].as_str()
+                {
+                    writeln!(stdout, "{text}").context("write final assistant output")?;
+                }
+            }
+            stdout.flush().context("flush final assistant output")?;
+        }
+        if stop_reason == Some("length") {
+            writeln!(
+                stderr,
+                "Response was truncated: the model reached its output token limit."
+            )
+            .context("write truncation diagnostic")?;
+            return Ok(ExitCode::FAILURE);
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn finish_streamed_line(&mut self, stdout: &mut impl Write) -> Result<()> {
+        if self.wrote_text {
+            stdout.write_all(b"\n").context("write output newline")?;
+            stdout.flush().context("flush output newline")?;
+            self.wrote_text = false;
+        }
+        Ok(())
+    }
+
+    fn report_error(&self, stderr: &mut impl Write, error: &str) -> Result<()> {
+        if self.final_only {
+            writeln!(stderr, "{error}")
+        } else {
+            let label = if self.stop_reason.as_deref() == Some("aborted") {
+                "request aborted"
+            } else {
+                "provider error"
+            };
+            writeln!(stderr, "[{label}] {error}")
+        }
+        .context("write provider error")
+    }
 }
 
 fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<RawImageContent>> {
@@ -1122,4 +1215,41 @@ fn read_prompt(arguments: Vec<String>) -> Result<String> {
         (false, false) => format!("{stdin_prompt}\n{argument_prompt}"),
     };
     Ok(prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_suppresses_the_last_turn_if_the_run_settles_aborted() {
+        let mut output = TextPromptOutput {
+            final_only: true,
+            ..TextPromptOutput::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let turn = AgentEvent::TurnEnd {
+            turn: 1,
+            tool_calls: 1,
+            usage: None,
+            stop_reason: Some("toolUse".to_owned()),
+            response_id: None,
+            error_message: None,
+            message: Some(serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Incomplete response"}],
+            })),
+            tool_results: Vec::new(),
+        };
+        for event in [turn, AgentEvent::AgentSettled { aborted: true }] {
+            output.on_event(event, &mut stdout, &mut stderr).unwrap();
+        }
+        assert_eq!(
+            output.finish(&mut stdout, &mut stderr).unwrap(),
+            ExitCode::FAILURE
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, b"Request aborted\n");
+    }
 }
