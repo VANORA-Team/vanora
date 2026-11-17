@@ -182,13 +182,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "find".to_owned(),
             description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth."},"path":{"type":"string","description":"Directory to search in (default: current directory)."},"limit":{"type":"number","description":"Maximum number of results (default: 1000)."}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
             name: "ls".to_owned(),
             description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; at most 100000 directory entries are scanned, so very large directories may return a partial sorted listing.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)."},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)."}},"additionalProperties":false}),
             constrained_sampling: None,
         },
         ToolSpec {
@@ -1745,7 +1745,11 @@ async fn list_directory(
     if !workspace.file_system.is_directory(&path).await? {
         bail!("Not a directory: {input_path}");
     }
-    let effective_limit = integer_arg(input, "limit")?.unwrap_or(500).max(1) as usize;
+    let effective_limit = number_arg(input, "limit")?
+        .unwrap_or(500.0)
+        .floor()
+        .max(1.0)
+        .min(usize::MAX as f64) as usize;
     let (mut entries, mut scan_truncated) = workspace
         .file_system
         .read_directory(&path, MAX_LS_SCAN_ENTRIES, cancellation)
@@ -1831,7 +1835,11 @@ async fn find_files(
         bail!("Not a directory: {input_path}");
     }
     let (matcher, match_basename) = find_glob_matcher(pattern)?;
-    let effective_limit = integer_arg(input, "limit")?.unwrap_or(1000).max(1) as usize;
+    let effective_limit = number_arg(input, "limit")?
+        .unwrap_or(1000.0)
+        .floor()
+        .max(1.0)
+        .min(usize::MAX as f64) as usize;
     let walk = workspace
         .file_system
         .walk_entries(&root, MAX_SEARCH_WALK_ENTRIES)
