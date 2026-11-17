@@ -41,7 +41,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_client::{
-    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
+    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteModel, RemoteServerClient,
     RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
     serialized_record_size,
 };
@@ -261,6 +261,7 @@ enum SessionMode {
     Remote {
         client: RemoteServerClient,
         access: RemoteAccess,
+        model_autocomplete_items: Vec<PromptAutocompleteItem>,
     },
 }
 
@@ -289,7 +290,11 @@ impl SessionMode {
                 thinking_autocomplete_items.clone(),
                 event_tx,
             )),
-            Self::Remote { client, access } => {
+            Self::Remote {
+                client,
+                access,
+                model_autocomplete_items,
+            } => {
                 let session_id = match access.session_id() {
                     Some(session_id) => session_id.to_owned(),
                     None => client.create_session().await?,
@@ -300,6 +305,7 @@ impl SessionMode {
                     connection,
                     client.clone(),
                     access.clone(),
+                    model_autocomplete_items.clone(),
                     event_tx,
                 ))
             }
@@ -2647,6 +2653,7 @@ impl Tab {
         connection: RemoteSessionConnection,
         client: RemoteServerClient,
         access: RemoteAccess,
+        model_autocomplete_items: Vec<PromptAutocompleteItem>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = connection.session_id().to_owned();
@@ -2657,6 +2664,7 @@ impl Tab {
             String::new(),
             Some(session_id.clone()),
         );
+        app.model_autocomplete_items = model_autocomplete_items;
         app.remote_access = Some(access);
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
@@ -5659,15 +5667,32 @@ async fn main() -> Result<()> {
         let session_id =
             choose_remote_session(&client, &access, args.session.as_deref(), args.new_session)
                 .await?;
+        let model_autocomplete_items = if access.is_view_only() {
+            Vec::new()
+        } else {
+            match time::timeout(Duration::from_secs(5), client.list_models()).await {
+                Ok(Ok(models)) => remote_model_autocomplete_items(models),
+                Ok(Err(_)) | Err(_) => Vec::new(),
+            }
+        };
         let connection = client.connect_session(&session_id).await?;
         let tab = Tab::new_remote(
             1,
             connection,
             client.clone(),
             access.clone(),
+            model_autocomplete_items.clone(),
             event_tx.clone(),
         );
-        (SessionMode::Remote { client, access }, tab, None)
+        (
+            SessionMode::Remote {
+                client,
+                access,
+                model_autocomplete_items,
+            },
+            tab,
+            None,
+        )
     } else {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
             bail!("--server-token, --session, and --new-session require --server");
@@ -6403,7 +6428,7 @@ async fn main() -> Result<()> {
                             tabs[active_tab].app.set_focused_tool_detail_expanded(false);
                         }
                         Action::ToggleAccess => match &mode {
-                            SessionMode::Remote { client, access } => {
+                            SessionMode::Remote { client, access, .. } => {
                                 let session_id = tabs[active_tab]
                                     .remote_session_id
                                     .clone()
@@ -10132,6 +10157,20 @@ fn prompt_model_autocomplete_item(
         description,
         is_directory: false,
     }
+}
+
+fn remote_model_autocomplete_items(
+    models: impl IntoIterator<Item = RemoteModel>,
+) -> Vec<PromptAutocompleteItem> {
+    let mut seen = HashSet::new();
+    models
+        .into_iter()
+        .filter_map(|model| {
+            let item =
+                prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+            seen.insert(item.value.clone()).then_some(item)
+        })
+        .collect()
 }
 
 fn prompt_model_thinking_items(
