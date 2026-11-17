@@ -255,6 +255,7 @@ enum SessionMode {
         provider: ProviderKind,
         api: Option<ProviderApi>,
         model: String,
+        model_autocomplete_items: Vec<PromptAutocompleteItem>,
     },
     Remote {
         client: RemoteServerClient,
@@ -274,6 +275,7 @@ impl SessionMode {
                 provider,
                 api,
                 model,
+                model_autocomplete_items,
             } => Ok(Tab::new(
                 id,
                 settings.create_session()?,
@@ -281,6 +283,7 @@ impl SessionMode {
                 provider.clone(),
                 *api,
                 model.clone(),
+                model_autocomplete_items.clone(),
                 event_tx,
             )),
             Self::Remote { client, access } => {
@@ -2503,6 +2506,7 @@ struct App {
     prompt_autocomplete_request_id: u64,
     prompt_autocomplete_task: Option<tokio::task::AbortHandle>,
     prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
+    model_autocomplete_items: Vec<PromptAutocompleteItem>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -2568,6 +2572,7 @@ impl Tab {
         provider: ProviderKind,
         api: Option<ProviderApi>,
         model: String,
+        model_autocomplete_items: Vec<PromptAutocompleteItem>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
@@ -2583,6 +2588,7 @@ impl Tab {
             String::new(),
             session_id,
         );
+        app.model_autocomplete_items = model_autocomplete_items;
         app.session_name = session_name.clone();
         app.update_thinking_selection(session.thinking_selection());
         app.update_agent_settings(
@@ -2930,6 +2936,7 @@ impl App {
             prompt_autocomplete_request_id: 0,
             prompt_autocomplete_task: None,
             prompt_autocomplete_menu: None,
+            model_autocomplete_items: Vec::new(),
             pending_images: Vec::new(),
             pending_image_source_bytes: 0,
             prompt,
@@ -2973,12 +2980,24 @@ impl App {
         let provider = model_info
             .get("provider")
             .and_then(serde_json::Value::as_str);
+        let model = model_info.get("id").and_then(serde_json::Value::as_str);
+        if let (Some(provider), Some(model)) = (provider, model) {
+            let name = model_info.get("name").and_then(serde_json::Value::as_str);
+            let item = prompt_model_autocomplete_item(provider, model, name);
+            if !self
+                .model_autocomplete_items
+                .iter()
+                .any(|candidate| candidate.value == item.value)
+            {
+                self.model_autocomplete_items.push(item);
+            }
+        }
         if self.remote_access.is_none()
             && let Some(provider) = provider
         {
             self.provider_label = sanitize_single_line(provider);
         }
-        if let Some(model) = model_info.get("id").and_then(serde_json::Value::as_str) {
+        if let Some(model) = model {
             self.model_label = sanitize_terminal_text(if self.remote_access.is_some() {
                 match provider {
                     Some(provider) => format!("{provider}/{model}"),
@@ -5664,7 +5683,8 @@ async fn main() -> Result<()> {
                 "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
             );
         }
-        let (provider, model, auth) = if let Some(model) = args.model.as_ref() {
+        let (provider, model, auth, autocomplete_models) = if let Some(model) = args.model.as_ref()
+        {
             let provider = requested_provider
                 .context("select a provider with --provider or VANORA_PROVIDER")?;
             validate_provider_api(&provider, args.api)?;
@@ -5676,7 +5696,11 @@ async fn main() -> Result<()> {
             )
             .await?;
             let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
-            (provider, model.clone(), auth)
+            let mut autocomplete_models = model_config.chat_models(provider.id())?;
+            if let Some(api) = args.api {
+                autocomplete_models.retain(|candidate| candidate.api == api.as_str());
+            }
+            (provider, model.clone(), auth, autocomplete_models)
         } else {
             let candidates = vanora_core::configured_chat_models_with_config(
                 requested_provider.clone(),
@@ -5686,6 +5710,10 @@ async fn main() -> Result<()> {
                 Some(&model_config),
             )
             .await?;
+            let autocomplete_models = candidates
+                .iter()
+                .flat_map(|provider| provider.models.iter().cloned())
+                .collect::<Vec<_>>();
             let (selected_provider, selected_model) =
                 vanora_core::select_configured_chat_model(&candidates).with_context(|| {
                     if requested_provider.is_some() {
@@ -5710,9 +5738,27 @@ async fn main() -> Result<()> {
                 selected_provider.provider.clone(),
                 selected_model.id.clone(),
                 auth,
+                autocomplete_models,
             )
         };
         let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
+        let mut model_autocomplete_items = autocomplete_models
+            .iter()
+            .map(|record| {
+                prompt_model_autocomplete_item(&record.provider, &record.id, Some(&record.name))
+            })
+            .collect::<Vec<_>>();
+        let current_model_item = prompt_model_autocomplete_item(
+            provider.id(),
+            &model,
+            model_record.as_ref().map(|record| record.name.as_str()),
+        );
+        if !model_autocomplete_items
+            .iter()
+            .any(|candidate| candidate.value == current_model_item.value)
+        {
+            model_autocomplete_items.push(current_model_item);
+        }
         let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
         let request_options = auth.request_options;
@@ -5803,6 +5849,7 @@ async fn main() -> Result<()> {
             provider.clone(),
             display_api,
             model.clone(),
+            model_autocomplete_items.clone(),
             event_tx.clone(),
         );
         (
@@ -5811,6 +5858,7 @@ async fn main() -> Result<()> {
                 provider,
                 api: display_api,
                 model,
+                model_autocomplete_items,
             },
             tab,
             resumed_transcript,
@@ -10031,8 +10079,27 @@ fn extract_prompt_at_prefix(prompt: &str, cursor_byte: usize) -> Option<PromptAu
     })
 }
 
+fn prompt_model_autocomplete_item(
+    provider: &str,
+    model: &str,
+    name: Option<&str>,
+) -> PromptAutocompleteItem {
+    let value = format!("{provider}/{model}");
+    let description = name
+        .filter(|name| !name.is_empty() && *name != model)
+        .unwrap_or_default()
+        .to_owned();
+    PromptAutocompleteItem {
+        label: value.clone(),
+        value,
+        description,
+        is_directory: false,
+    }
+}
+
 fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
     match command {
+        "model" => Some(&[]),
         "think" | "thinking" => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
         "auto-compact" | "auto-retry" => Some(&["on", "off"]),
         _ => None,
@@ -10213,7 +10280,14 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
     rank_prompt_autocomplete_items(prefix, items)
 }
 
-fn prompt_command_argument_suggestions(command: &str, prefix: &str) -> Vec<PromptAutocompleteItem> {
+fn prompt_command_argument_suggestions(
+    command: &str,
+    prefix: &str,
+    model_items: &[PromptAutocompleteItem],
+) -> Vec<PromptAutocompleteItem> {
+    if command == "model" {
+        return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
+    }
     let Some(values) = prompt_command_argument_values(command) else {
         return Vec::new();
     };
@@ -10260,6 +10334,7 @@ fn schedule_prompt_autocomplete(
     app.cancel_prompt_autocomplete();
     let request_id = app.prompt_autocomplete_request_id;
     let state = app.state;
+    let model_items = app.model_autocomplete_items.clone();
     app.prompt_autocomplete_request = Some(key.clone());
     let event_tx = event_tx.clone();
     let task = tokio::spawn(async move {
@@ -10275,7 +10350,7 @@ fn schedule_prompt_autocomplete(
                 prompt_command_suggestions(&key.prefix, state)
             }
             PromptAutocompleteContext::CommandArgument { command } => {
-                prompt_command_argument_suggestions(command, &key.prefix)
+                prompt_command_argument_suggestions(command, &key.prefix, &model_items)
             }
         };
         let _ = event_tx.send((
