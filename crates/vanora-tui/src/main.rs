@@ -21,6 +21,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Parser, ValueEnum};
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
@@ -4603,6 +4607,7 @@ struct TerminalIo(Arc<Mutex<TerminalState>>);
 #[derive(Default)]
 struct TerminalState {
     restored: bool,
+    keyboard_enhancement_pushed: bool,
 }
 
 impl TerminalIo {
@@ -4616,7 +4621,7 @@ impl TerminalIo {
         let mut state = self.lock();
         if !state.restored {
             state.restored = true;
-            restore_terminal();
+            restore_terminal(state.keyboard_enhancement_pushed);
         }
     }
 }
@@ -4625,6 +4630,10 @@ impl TerminalSession {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut stdout = io::stdout();
+        #[cfg(unix)]
+        let mut keyboard_enhancement_pushed = false;
+        #[cfg(not(unix))]
+        let keyboard_enhancement_pushed = false;
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
@@ -4635,16 +4644,36 @@ impl TerminalSession {
             EnableBracketedPaste,
             EnableMouseCapture
         ) {
-            restore_terminal();
+            restore_terminal(keyboard_enhancement_pushed);
             return Err(error).context("enter alternate screen");
         }
         #[cfg(unix)]
+        {
+            // Keep Shift modifiers intact for existing TUI key bindings while
+            // requesting unambiguous keys and press/repeat/release event kinds.
+            // Kitty terminals ignore unsupported progressive-enhancement flags.
+            keyboard_enhancement_pushed = true;
+            if let Err(error) = execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            ) {
+                restore_terminal(keyboard_enhancement_pushed);
+                return Err(error).context("enable enhanced terminal keyboard input");
+            }
+        }
+        #[cfg(unix)]
         if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
-            restore_terminal();
+            restore_terminal(keyboard_enhancement_pushed);
             return Err(error).context("limit terminal mouse events to clicks and wheel input");
         }
         Ok(Self {
-            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState::default()))),
+            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
+                restored: false,
+                keyboard_enhancement_pushed,
+            }))),
         })
     }
 
@@ -4659,12 +4688,18 @@ impl Drop for TerminalSession {
     }
 }
 
-fn restore_terminal() {
+fn restore_terminal(keyboard_enhancement_pushed: bool) {
     let mut stdout = io::stdout();
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
     let _ = execute!(stdout, DisableBracketedPaste);
     let _ = execute!(stdout, DisableMouseCapture);
+    #[cfg(unix)]
+    if keyboard_enhancement_pushed {
+        // Pop before leaving the alternate screen; Kitty stores these flags
+        // per screen and this preserves the terminal's previous state.
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(stdout, ResetColor);
     let _ = execute!(stdout, Show);
     let _ = execute!(stdout, LeaveAlternateScreen);
