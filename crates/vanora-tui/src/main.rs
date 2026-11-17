@@ -4685,6 +4685,34 @@ impl App {
             .count();
     }
 
+    fn insert_prompt_paste(&mut self, raw_text: &str) {
+        self.exit_prompt_history_browsing();
+        self.record_prompt_atomic_edit();
+        let mut pasted = normalize_bracketed_paste(raw_text);
+        if pasted.is_empty() {
+            return;
+        }
+
+        let byte = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(self.cursor)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        let previous_char_is_word = self.prompt[..byte]
+            .rsplit('\n')
+            .next()
+            .and_then(|line| line.chars().next_back())
+            .is_some_and(is_ascii_word_character);
+        if pasted.starts_with('/') || pasted.starts_with('~') || pasted.starts_with('.') {
+            if previous_char_is_word {
+                pasted.insert(0, ' ');
+            }
+        }
+
+        self.prompt.insert_str(byte, &pasted);
+        self.cursor = self.prompt[..byte + pasted.len()].graphemes(true).count();
+    }
+
     fn delete_interaction_before_cursor(&mut self) {
         if self.interaction_cursor == 0 {
             return;
@@ -5690,16 +5718,14 @@ async fn main() -> Result<()> {
                                     },
                                 ))) =>
                 {
-                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                    for ch in text.chars() {
-                        if matches!(
-                            tabs[active_tab].app.state,
-                            RunState::Editing | RunState::Running
-                        ) {
-                            if ch == '\n' || !ch.is_control() {
-                                tabs[active_tab].app.insert_char(ch);
-                            }
-                        } else if !ch.is_control() {
+                    if matches!(
+                        tabs[active_tab].app.state,
+                        RunState::Editing | RunState::Running
+                    ) {
+                        tabs[active_tab].app.insert_prompt_paste(&text);
+                    } else {
+                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
                             tabs[active_tab].app.insert_interaction_char(ch);
                         }
                     }
@@ -11593,6 +11619,63 @@ fn clip_width(text: &str, width: usize) -> String {
 
 fn normalize_prompt_newlines(prompt: String) -> String {
     prompt.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn is_ascii_word_character(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn normalize_bracketed_paste(text: &str) -> String {
+    let decoded = decode_tmux_csi_u_control_keys(text);
+    let normalized = decoded
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    normalized
+        .chars()
+        .filter(|ch| *ch == '\n' || *ch as u32 >= 32)
+        .collect()
+}
+
+fn decode_tmux_csi_u_control_keys(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'[') {
+            let digits_start = index + 2;
+            let mut digits_end = digits_start;
+            while bytes.get(digits_end).is_some_and(u8::is_ascii_digit) {
+                digits_end += 1;
+            }
+            if digits_end > digits_start
+                && bytes.get(digits_end..digits_end + 3) == Some(&b";5u"[..])
+                && let Ok(codepoint) = text[digits_start..digits_end].parse::<u32>()
+                && ((97..=122).contains(&codepoint) || (65..=90).contains(&codepoint))
+            {
+                let control_code = if codepoint >= 97 {
+                    codepoint - 96
+                } else {
+                    codepoint - 64
+                };
+                if let Some(ch) = char::from_u32(control_code) {
+                    output.push(ch);
+                    index = digits_end + 3;
+                    continue;
+                }
+            }
+        }
+
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index remains at a UTF-8 boundary");
+        output.push(ch);
+        index += ch.len_utf8();
+    }
+
+    output
 }
 
 fn sanitize_terminal_text(text: &str) -> String {
