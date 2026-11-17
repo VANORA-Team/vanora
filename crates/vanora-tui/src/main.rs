@@ -1514,10 +1514,9 @@ fn clear_submitted_command(app: &mut App, command: &str) {
 fn parse_bash_prompt(prompt: &str) -> Option<std::result::Result<(String, bool), String>> {
     let (command, exclude_from_context) = if let Some(command) = prompt.strip_prefix("!!") {
         (command, true)
-    } else if let Some(command) = prompt.strip_prefix('!') {
-        (command, false)
     } else {
-        return None;
+        let command = prompt.strip_prefix('!')?;
+        (command, false)
     };
     let command = command.trim();
     if command.is_empty() {
