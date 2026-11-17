@@ -717,13 +717,30 @@ impl ProviderClient {
         }
         // Adapters that cannot carry mid-conversation system messages receive the
         // updates folded into the leading prompt, so no instruction is dropped.
+        // Chat Completions renders these inline for models that accept mid-conversation
+        // system messages; every other request folds them into the leading prompt, which is
+        // what pi-ai's collapseSystemMessages does for the rest.
+        let keeps_mid_convo = matches!(self.api, ChatApi::OpenAiCompletions)
+            && crate::model_catalog::find_model(&self.provider_id, &self.model)
+                .and_then(|record| record.compat)
+                .and_then(|compat| {
+                    compat
+                        .get("supportsMidConvoSystemMessages")
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false);
         let folded_system;
-        let system = match effective_options.mid_convo.take() {
-            Some(updates) if !updates.is_empty() => {
-                folded_system = fold_mid_convo(system, &updates);
-                folded_system.as_str()
-            }
-            _ => system,
+        let system = if !keeps_mid_convo
+            && effective_options
+                .mid_convo
+                .as_ref()
+                .is_some_and(|updates| !updates.is_empty())
+        {
+            let updates = effective_options.mid_convo.take().unwrap_or_default();
+            folded_system = fold_mid_convo(system, &updates);
+            folded_system.as_str()
+        } else {
+            system
         };
         let options = &effective_options;
         let supported_options: &[&str] = match &self.adapter {
@@ -767,6 +784,7 @@ impl ProviderClient {
                 "max_tokens",
                 "sampling_params",
                 "tool_choice",
+                "mid_convo",
                 "reasoning",
                 "thinking_budgets",
                 "cache_retention",
@@ -1281,7 +1299,7 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
 
 /// Render one mid-conversation update the way pi-ai frames later system messages
 /// (`renderSystemMessageUpdate` in `utils/text.ts`).
-fn render_mid_convo_update(update: &request::MidConvoUpdate) -> String {
+pub(crate) fn render_mid_convo_update(update: &request::MidConvoUpdate) -> String {
     let mut parts = Vec::new();
     if !update.text.is_empty() {
         parts.push(update.text.clone());

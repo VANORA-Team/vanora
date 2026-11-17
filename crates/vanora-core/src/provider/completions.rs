@@ -551,6 +551,26 @@ impl OpenAiCompletionsProvider {
             .and_then(|compat| compat.get("supportsUsageInStreaming"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        // pi-ai renders later system messages in transcript order and sends added
+        // tools as their own system message for models that accept mid-conversation
+        // updates (openai-completions.ts:1184-1262).
+        if let Some(updates) = options.mid_convo.as_ref() {
+            let sends_tool_additions = self
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.get("supportsMidConvoToolAdditions"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            for update in updates {
+                if sends_tool_additions && !update.tools_added.is_empty() {
+                    transcript.push(json!({"role": "system", "tools": update.tools_added}));
+                }
+                let text = super::render_mid_convo_update(update);
+                if !text.is_empty() {
+                    transcript.push(json!({"role": instruction_role, "content": text}));
+                }
+            }
+        }
         let mut request_body = json!({
             "model": request_model,
             "messages": transcript,
