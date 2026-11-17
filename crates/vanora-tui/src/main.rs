@@ -348,6 +348,17 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    ModelCycleFinished {
+        model_info: Option<serde_json::Value>,
+        thinking_level: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+    },
+    ThinkingCycleFinished {
+        level: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     AgentSettingsInfo {
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
@@ -694,9 +705,11 @@ struct SessionInfoRequest {
 #[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
+    CycleModel,
     Name(SessionNameRequest),
     SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),
+    CycleThinkingLevel,
     Agent(AgentSettingRequest),
     RefreshAgentSettings { sync_id: u64 },
     Compact(ManualCompactionRequest),
@@ -1731,6 +1744,19 @@ fn thinking_selection_label(selection: ThinkingSelection) -> &'static str {
     }
 }
 
+fn parse_thinking_level_name(level: &str) -> Option<ThinkingSelection> {
+    match level {
+        "off" => Some(ThinkingSelection::Off),
+        "minimal" => Some(ThinkingSelection::Level(ThinkingLevel::Minimal)),
+        "low" => Some(ThinkingSelection::Level(ThinkingLevel::Low)),
+        "medium" => Some(ThinkingSelection::Level(ThinkingLevel::Medium)),
+        "high" => Some(ThinkingSelection::Level(ThinkingLevel::High)),
+        "xhigh" => Some(ThinkingSelection::Level(ThinkingLevel::Xhigh)),
+        "max" => Some(ThinkingSelection::Level(ThinkingLevel::Max)),
+        _ => None,
+    }
+}
+
 fn thinking_theme_token(selection: ThinkingSelection) -> &'static str {
     match selection {
         ThinkingSelection::Unspecified | ThinkingSelection::Off => "thinkingOff",
@@ -1829,6 +1855,63 @@ fn handle_tui_thinking_command(
         }
     }
     true
+}
+
+fn cycle_tui_model(app: &mut App, setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>) {
+    if app.is_view_only() {
+        app.status = "View-only guest · model changes are disabled".to_owned();
+        return;
+    }
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before cycling models".to_owned();
+        return;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Model cycling is available after the current turn and interaction settle".to_owned();
+        return;
+    }
+    match setting_tx.send(SessionSettingRequest::CycleModel) {
+        Ok(()) => {
+            app.model_switch_pending = true;
+            app.status = "Cycling model…".to_owned();
+        }
+        Err(_) => {
+            app.status = "Session unavailable · model cycle was not sent".to_owned();
+        }
+    }
+}
+
+fn cycle_tui_thinking_level(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+) {
+    if app.is_view_only() {
+        app.status = "View-only guest · thinking level changes are disabled".to_owned();
+        return;
+    }
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before cycling thinking levels"
+                .to_owned();
+        return;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Thinking level changes are available after the current turn and interaction settle"
+                .to_owned();
+        return;
+    }
+    match setting_tx.send(SessionSettingRequest::CycleThinkingLevel) {
+        Ok(()) => {
+            app.thinking_switch_pending = true;
+            app.status = "Cycling thinking level…".to_owned();
+        }
+        Err(_) => {
+            app.status = "Session unavailable · thinking level cycle was not sent".to_owned();
+        }
+    }
 }
 
 enum AgentSettingCommand {
@@ -3070,7 +3153,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -4150,6 +4233,80 @@ impl App {
                     );
                 }
             }
+            UiEvent::ModelCycleFinished {
+                model_info,
+                thinking_level,
+                error,
+                uncertain,
+            } => {
+                self.model_switch_pending = false;
+                if let Some(model_info) = model_info {
+                    self.model_switch_uncertain = false;
+                    self.update_model_info(&model_info);
+                    if let Some(selection) = thinking_level
+                        .as_deref()
+                        .and_then(parse_thinking_level_name)
+                    {
+                        self.update_thinking_selection(selection);
+                    }
+                    let model = model_info
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| model_info.get("id").and_then(serde_json::Value::as_str))
+                        .unwrap_or("selected model");
+                    let reasoning = model_info
+                        .get("reasoning")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let thinking = thinking_level
+                        .as_deref()
+                        .filter(|level| reasoning && *level != "off")
+                        .map(|level| format!(" (thinking: {level})"))
+                        .unwrap_or_default();
+                    self.status =
+                        format!("Switched to {}{thinking}", sanitize_terminal_text(model));
+                } else if let Some(error) = error {
+                    self.model_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Model cycle result is uncertain"
+                        } else {
+                            "Model cycle failed"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    self.status = "Only one model available".to_owned();
+                }
+            }
+            UiEvent::ThinkingCycleFinished {
+                level,
+                error,
+                uncertain,
+            } => {
+                self.thinking_switch_pending = false;
+                if let Some(level) = level {
+                    self.thinking_switch_uncertain = false;
+                    if let Some(selection) = parse_thinking_level_name(&level) {
+                        self.update_thinking_selection(selection);
+                    }
+                    self.status = format!("Thinking level: {}", sanitize_terminal_text(&level));
+                } else if let Some(error) = error {
+                    self.thinking_switch_uncertain = uncertain;
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Thinking level cycle result is uncertain"
+                        } else {
+                            "Thinking level cycle failed"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    self.status = "Current model does not support thinking".to_owned();
+                }
+            }
             UiEvent::AgentSettingsInfo {
                 auto_compaction_enabled,
                 auto_retry_enabled,
@@ -4492,7 +4649,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -6599,6 +6756,14 @@ async fn main() -> Result<()> {
                         Action::PreviousTab => {
                             active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
                         }
+                        Action::CycleModel => {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            cycle_tui_model(&mut tabs[active_tab].app, &setting_tx);
+                        }
+                        Action::CycleThinkingLevel => {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            cycle_tui_thinking_level(&mut tabs[active_tab].app, &setting_tx);
+                        }
                         Action::ToggleProgressDetails => {
                             tabs[active_tab].app.show_progress_details =
                                 !tabs[active_tab].app.show_progress_details;
@@ -7593,6 +7758,27 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::CycleModel => {
+                            let _ = event_tx.send((tab_id, UiEvent::ModelCycleFinished {
+                                model_info: None,
+                                thinking_level: None,
+                                error: Some(
+                                    "connection was lost while cycling the model; the session state will be refreshed after reconnect"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            }));
+                        }
+                        SessionSettingRequest::CycleThinkingLevel => {
+                            let _ = event_tx.send((tab_id, UiEvent::ThinkingCycleFinished {
+                                level: None,
+                                error: Some(
+                                    "connection was lost while cycling the thinking level; the session state will be refreshed after reconnect"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            }));
+                        }
                         SessionSettingRequest::Agent(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::AgentSettingFinished {
                                 command: request.command,
@@ -8083,6 +8269,23 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     id: Some(id),
                                     level,
                                 }))
+                                .await?;
+                        }
+                        SessionSettingRequest::CycleModel => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::CycleModel);
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::CycleModel {
+                                    id: Some(id),
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::CycleThinkingLevel => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::CycleThinkingLevel);
+                            writer
+                                .send_record(RpcInputRecord::Command(
+                                    RpcCommand::CycleThinkingLevel { id: Some(id) },
+                                ))
                                 .await?;
                         }
                         SessionSettingRequest::Compact(request) => {
@@ -8588,6 +8791,92 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 .send((tab_id, UiEvent::ThinkingLevelFinished {
                                     command: request.command,
                                     selection,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "cycle_model" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::CycleModel) =
+                                pending_settings.remove(id)
+                        {
+                            let (model_info, thinking_level, error) = if response.success {
+                                match response.data {
+                                    Some(data) => match data.get("model").cloned() {
+                                        Some(model) => (
+                                            Some(model),
+                                            data.get("thinkingLevel")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::to_owned),
+                                            None,
+                                        ),
+                                        None => (
+                                            None,
+                                            None,
+                                            Some("server returned no cycled model".to_owned()),
+                                        ),
+                                    },
+                                    None => (None, None, None),
+                                }
+                            } else {
+                                (
+                                    None,
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote model cycle error".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ModelCycleFinished {
+                                    model_info,
+                                    thinking_level,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "cycle_thinking_level" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::CycleThinkingLevel) =
+                                pending_settings.remove(id)
+                        {
+                            let (level, error) = if response.success {
+                                match response.data {
+                                    Some(data) => match data
+                                        .get("level")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned)
+                                    {
+                                        Some(level) => (Some(level), None),
+                                        None => (
+                                            None,
+                                            Some(
+                                                "server returned no cycled thinking level"
+                                                    .to_owned(),
+                                            ),
+                                        ),
+                                    },
+                                    None => (None, None),
+                                }
+                            } else {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote thinking level cycle error".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ThinkingCycleFinished {
+                                    level,
                                     error,
                                     uncertain: false,
                                 }))
@@ -9617,13 +9906,51 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                             let selection = request.selection;
                             let result = session.set_thinking_selection(selection);
                             let (selection, error) = match result {
-                                Ok(()) => (Some(selection), None),
+                                Ok(()) => (Some(session.thinking_selection()), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),
                             };
                             event_tx
                                 .send((tab_id, UiEvent::ThinkingLevelFinished {
                                     command,
                                     selection,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::CycleModel => {
+                            let result = session.cycle_model().await;
+                            let (model_info, thinking_level, error) = match result {
+                                Ok(Some(value)) => (
+                                    value.get("model").cloned(),
+                                    value
+                                        .get("thinkingLevel")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned),
+                                    None,
+                                ),
+                                Ok(None) => (None, None, None),
+                                Err(error) => (None, None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ModelCycleFinished {
+                                    model_info,
+                                    thinking_level,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::CycleThinkingLevel => {
+                            let result = session.cycle_thinking_level();
+                            let (level, error) = match result {
+                                Ok(Some(level)) => (Some(level), None),
+                                Ok(None) => (None, None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ThinkingCycleFinished {
+                                    level,
                                     error,
                                     uncertain: false,
                                 }))
@@ -10155,6 +10482,8 @@ enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    CycleModel,
+    CycleThinkingLevel,
     ToggleProgressDetails,
     ToggleToolDetails,
     FocusToolDetails,
@@ -11440,6 +11769,20 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         };
     }
 
+    if prompt_editor_active(app) {
+        if key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            return Action::CycleThinkingLevel;
+        }
+        if key.code == KeyCode::Char('p')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            return Action::CycleModel;
+        }
+    }
+
     if app.state == RunState::Running && app.has_pending_session_operation() {
         return match key.code {
             KeyCode::Esc => Action::Cancel,
@@ -12596,9 +12939,9 @@ fn draw(
     } else if app.manual_compaction_pending {
         " · Esc/Ctrl+C interrupt compaction"
     } else if app.state == RunState::Editing {
-        " · Ctrl+C clear · Ctrl+D exit · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
+        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
     } else if app.state == RunState::Running {
-        " · Ctrl+C clear · Ctrl+D exit · while running: /steer or /follow-up · Esc interrupt"
+        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · while running: /steer or /follow-up · Esc interrupt"
     } else {
         ""
     };
