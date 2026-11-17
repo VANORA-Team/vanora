@@ -7,12 +7,18 @@
 
 mod durable;
 mod grants;
+mod rpc_request_store;
 
 pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
+use rpc_request_store::{
+    ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
+    RpcRequestStore, RpcRequestStoreFactory,
+};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
+    path::PathBuf,
     pin::Pin,
     str::FromStr,
     sync::{
@@ -78,8 +84,6 @@ const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
-const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
-const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
 const RPC_REQUEST_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -158,6 +162,13 @@ struct SocketRpcRequest {
 #[derive(Clone, Default)]
 struct RpcRequestLedger {
     state: Arc<Mutex<RpcRequestLedgerState>>,
+    persistent: Option<PersistentSessionRequestLedger>,
+}
+
+#[derive(Clone)]
+struct PersistentSessionRequestLedger {
+    session_id: SessionId,
+    store: Arc<RpcRequestStore>,
 }
 
 #[derive(Default)]
@@ -187,7 +198,18 @@ enum RpcRequestClaim {
 }
 
 impl RpcRequestLedger {
-    fn claim(&self, request_id: &str, fingerprint: [u8; 32]) -> RpcRequestClaim {
+    fn persistent(session_id: SessionId, store: Arc<RpcRequestStore>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RpcRequestLedgerState::default())),
+            persistent: Some(PersistentSessionRequestLedger { session_id, store }),
+        }
+    }
+
+    fn claim(
+        &self,
+        request_id: &str,
+        fingerprint: [u8; 32],
+    ) -> std::result::Result<RpcRequestClaim, String> {
         let now = Instant::now();
         let mut state = mutex_lock(&self.state);
         let expired = state
@@ -207,15 +229,47 @@ impl RpcRequestLedger {
         }
 
         if let Some(entry) = state.entries.get(request_id) {
-            return if entry.fingerprint == fingerprint {
+            return Ok(if entry.fingerprint == fingerprint {
                 RpcRequestClaim::Existing(entry.completion.subscribe())
             } else {
                 RpcRequestClaim::Conflict
-            };
+            });
         }
 
-        if state.entries.len() >= RPC_REQUEST_LEDGER_CAPACITY {
-            return RpcRequestClaim::Full;
+        match &self.persistent {
+            Some(persistent) => match persistent
+                .store
+                .claim(persistent.session_id, request_id, fingerprint)
+                .map_err(|error| format!("{error:#}"))?
+            {
+                PersistentClaim::New => {}
+                PersistentClaim::Conflict => return Ok(RpcRequestClaim::Conflict),
+                PersistentClaim::Full => return Ok(RpcRequestClaim::Full),
+                PersistentClaim::Existing {
+                    fingerprint: stored_fingerprint,
+                    state: existing_state,
+                } => {
+                    if stored_fingerprint != fingerprint {
+                        return Ok(RpcRequestClaim::Conflict);
+                    }
+                    let reason = match existing_state {
+                        ExistingRequestState::CompletedWithoutCachedResponse => {
+                            "this request already completed; its response is no longer cached, and it was not re-executed; inspect session history or issue a read-only query with a new requestId"
+                        }
+                        ExistingRequestState::OutcomeUnknownAfterRestart => {
+                            "this request was in flight before a server restart; its outcome is unknown and it was not re-executed; inspect session history before submitting new work"
+                        }
+                    };
+                    let (completion, receiver) =
+                        watch::channel(Some(CachedRpcOutcome::Failure(reason.to_owned())));
+                    drop(completion);
+                    return Ok(RpcRequestClaim::Existing(receiver));
+                }
+            },
+            None if state.entries.len() >= RPC_REQUEST_LEDGER_CAPACITY => {
+                return Ok(RpcRequestClaim::Full);
+            }
+            None => {}
         }
 
         let (completion, _) = watch::channel(None);
@@ -228,11 +282,38 @@ impl RpcRequestLedger {
                 completion,
             },
         );
-        RpcRequestClaim::New
+        Ok(RpcRequestClaim::New)
     }
 
-    fn complete(&self, request_id: &str, result: Result<Option<RpcOutputRecord>, String>) {
-        let (mut cached, mut response_bytes) = match result {
+    fn complete(
+        &self,
+        request_id: &str,
+        result: std::result::Result<Option<RpcOutputRecord>, String>,
+    ) -> std::result::Result<Option<RpcOutputRecord>, String> {
+        let mut state = mutex_lock(&self.state);
+        let Some(entry) = state.entries.get(request_id) else {
+            return Err(
+                "the server dropped the idempotent request record before completion".to_owned(),
+            );
+        };
+        if entry.completed_at.is_some() {
+            return Err(
+                "the server completed the idempotent request record more than once".to_owned(),
+            );
+        }
+
+        let result = match &self.persistent {
+            Some(persistent) => {
+                match persistent.store.complete(persistent.session_id, request_id) {
+                    Ok(()) => result,
+                    Err(error) => Err(format!(
+                        "the RPC may have completed, but the server could not persist its idempotency outcome ({error:#}); inspect session history before retrying"
+                    )),
+                }
+            }
+            None => result,
+        };
+        let (mut cached, mut response_bytes) = match result.clone() {
             Ok(response) => {
                 let response_bytes = match response.as_ref() {
                     Some(response) => serialized_json_size(response).unwrap_or(usize::MAX),
@@ -267,14 +348,6 @@ impl RpcRequestLedger {
             }
         };
 
-        let mut state = mutex_lock(&self.state);
-        let Some(entry) = state.entries.get(request_id) else {
-            return;
-        };
-        if entry.completed_at.is_some() {
-            return;
-        }
-
         if state.cached_response_bytes.saturating_add(response_bytes)
             > RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES
         {
@@ -293,6 +366,7 @@ impl RpcRequestLedger {
         entry.response_bytes = response_bytes;
         entry.completion.send_replace(Some(cached));
         state.cached_response_bytes = state.cached_response_bytes.saturating_add(response_bytes);
+        result
     }
 }
 
@@ -351,7 +425,7 @@ async fn request_with_idempotency(
 ) -> Result<Option<RpcOutputRecord>, String> {
     let fingerprint = rpc_request_fingerprint(&record)?;
     let (response_id, command) = rpc_correlation(&record);
-    match session.rpc_requests.claim(&request_id, fingerprint) {
+    match session.rpc_requests.claim(&request_id, fingerprint)? {
         RpcRequestClaim::Conflict => Err(format!(
             "requestId {request_id:?} was already used for a different RPC payload"
         )),
@@ -371,7 +445,7 @@ async fn request_with_idempotency(
                     .request(record)
                     .await
                     .map_err(|error| format!("{error:#}"));
-                ledger.complete(&completion_id, result.clone());
+                let result = ledger.complete(&completion_id, result);
                 let _ = response_sender.send(result);
             });
             let result = response_receiver.await.map_err(|_| {
@@ -398,9 +472,24 @@ async fn request_with_idempotency(
 pub struct SessionSupervisor {
     sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
     shutting_down: Arc<AtomicBool>,
+    rpc_request_store: Option<RpcRequestStoreFactory>,
 }
 
 impl SessionSupervisor {
+    fn with_rpc_request_store(database_path: PathBuf) -> Self {
+        Self {
+            rpc_request_store: Some(RpcRequestStoreFactory::new(database_path)),
+            ..Self::default()
+        }
+    }
+
+    fn ensure_rpc_request_store(&self) -> Result<()> {
+        if let Some(factory) = &self.rpc_request_store {
+            factory.open()?;
+        }
+        Ok(())
+    }
+
     /// Register a persisted session and start its dedicated worker task.
     pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
         let session_id = agent
@@ -411,7 +500,10 @@ impl SessionSupervisor {
         let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
             PendingInteractionState::default(),
         ))));
-        let rpc_requests = RpcRequestLedger::default();
+        let rpc_requests = match &self.rpc_request_store {
+            Some(factory) => RpcRequestLedger::persistent(session_id, factory.open()?),
+            None => RpcRequestLedger::default(),
+        };
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -652,8 +744,15 @@ pub struct SessionManager {
 impl SessionManager {
     /// Create a manager over one persistent session store and runtime config.
     pub fn new(store: SessionStore, config: RunConfig) -> Self {
+        let database_directory = store
+            .sessions_dir()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".vanora"));
         Self {
-            supervisor: SessionSupervisor::default(),
+            supervisor: SessionSupervisor::with_rpc_request_store(
+                database_directory.join("rpc-requests.sqlite"),
+            ),
             store,
             config: Arc::new(config),
         }
@@ -666,12 +765,14 @@ impl SessionManager {
 
     /// Create a new persistent session and start its worker.
     pub fn create_session(&self) -> Result<SessionHandle> {
+        self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create(self.config.as_ref().clone(), self.store.clone())?;
         self.supervisor.register(agent)
     }
 
     /// Create a new persistent session, optionally recording its parent.
     fn create_session_with_parent(&self, parent_session: Option<&str>) -> Result<SessionHandle> {
+        self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create_with_parent(
             self.config.as_ref().clone(),
             self.store.clone(),
@@ -690,6 +791,9 @@ impl SessionManager {
         position: Option<SessionForkPosition>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
+        self.supervisor
+            .ensure_rpc_request_store()
+            .map_err(ForkSessionError::Failed)?;
         let source = self.store.load(source_id).map_err(|error| match error {
             SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
             error => ForkSessionError::Failed(error.into()),
@@ -839,6 +943,9 @@ impl SessionManager {
         session_id: SessionId,
         config_override: Option<RunConfig>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        self.supervisor
+            .ensure_rpc_request_store()
+            .map_err(SessionAccessError::Failed)?;
         if let Some(session) = self.supervisor.get(session_id) {
             return Ok(session);
         }

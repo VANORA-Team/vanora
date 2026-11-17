@@ -154,10 +154,11 @@ server startup.
 
 Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
 are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
-hashes rather than bearer tokens. Server-owned Durable tasks use the separate
-SQLite database `<tool-dir>/.vanora/durable.sqlite`. On server startup Vanora
-opens that database, takes its exclusive owner lock, applies Durable restart
-recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
+hashes rather than bearer tokens. RPC request idempotency metadata is stored in
+`<tool-dir>/.vanora/rpc-requests.sqlite`. Server-owned Durable tasks use the
+separate SQLite database `<tool-dir>/.vanora/durable.sqlite`. On server startup
+Vanora opens these databases, takes their exclusive process locks, applies
+Durable recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
 
 ## HTTP API
 
@@ -387,18 +388,28 @@ session; UUIDs are recommended. The fingerprint ignores only command `id`; all
 other command fields must match. Existing raw Pi RPC records remain accepted
 but do not get deduplicated.
 
-The ledger is scoped to one session worker and the current server process. It
-retains up to 1,024 keys for 15 minutes after each request completes and stores
-only a SHA-256 payload fingerprint plus a bounded response. The ledger rejects
-new idempotent requests while full instead of evicting unexpired keys. Responses
-over 64 KiB, or responses beyond the per-session 1 MiB replay budget, are not
-cached; the original call still receives its response, while a duplicate gets
-a failure stating that the operation completed and was not re-executed. Recover
-the result from session events/history, or use a new key for a safe read-only
-query. `new_session`, `fork`, and `clone` are rejected inside this envelope
-because they create or switch sessions. The raw forms of those commands remain
-available without deduplication. All ledger state is lost on server restart,
-so this does not provide durable exactly-once execution across process crashes.
+The ledger is scoped to one session and retains up to 1,024 keys. Its SQLite
+rows contain a SHA-256 request-ID key, the command fingerprint, lifecycle state,
+and timestamp; prompt text and replay responses are not written to disk. A new
+claim is committed before the command is dispatched. Same-process retries
+reuse the bounded in-memory response cache. On restart, an unfinished claim is
+marked `unknown`; repeating it returns an outcome-unknown failure and never
+dispatches it again. A completed claim also remains reserved across restart,
+but its response is not persisted, so a duplicate receives a failure directing
+the client to inspect session history. The client must not automatically replay
+commands.
+
+Completed and restart-unknown keys expire after 15 minutes; in-flight claims
+do not expire while the server is running. Thus the no-reexecution guarantee
+for an old key lasts through that retention window. A session that retains
+1,024 keys rejects new idempotent requests instead of evicting unexpired keys.
+Responses over 64 KiB, or responses beyond the per-session 1 MiB replay budget,
+are not cached; the original call still receives its response, while a
+same-process duplicate gets a failure stating that the operation completed
+and was not re-executed. Recover the result from session events/history, or use
+a new key for a safe read-only query. `new_session`, `fork`, and `clone` are
+rejected inside this envelope because they create or switch sessions. The raw
+forms of those commands remain available without deduplication.
 
 The `bash` command accepts `command` and optional `excludeFromContext` fields.
 It emits `bash_execution_update` records as stdout and stderr arrive, then
