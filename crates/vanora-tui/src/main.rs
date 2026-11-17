@@ -1287,8 +1287,14 @@ fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
             clear_submitted_command(app, prompt);
         }
         Ok(ThemeCommand::Reload) => match theme::reload_custom_themes() {
-            Ok(count) => {
-                app.status = format!("Reloaded {count} custom theme(s)");
+            Ok((count, fell_back_to_system)) => {
+                app.status = if fell_back_to_system {
+                    format!(
+                        "Reloaded {count} custom theme(s) · selected theme unavailable; switched to system and saved preference"
+                    )
+                } else {
+                    format!("Reloaded {count} custom theme(s)")
+                };
                 clear_submitted_command(app, prompt);
             }
             Err(error) => {

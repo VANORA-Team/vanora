@@ -306,7 +306,7 @@ pub fn save_setting(setting: &str) -> Result<String> {
     Ok(name)
 }
 
-pub fn reload_custom_themes() -> Result<usize> {
+pub fn reload_custom_themes() -> Result<(usize, bool)> {
     let mut manager = manager_write();
     let old_custom_names = manager
         .themes
@@ -320,10 +320,21 @@ pub fn reload_custom_themes() -> Result<usize> {
     let before = manager.themes.len();
     load_custom_themes(&manager.custom_dir, &mut manager.themes, true);
     let loaded = manager.themes.len().saturating_sub(before);
-    let active = resolve_setting(&manager.active_setting, &manager.themes)
-        .or_else(|_| resolve_setting(SYSTEM_THEME_NAME, &manager.themes))?;
-    manager.active = active;
-    Ok(loaded)
+    match resolve_setting(&manager.active_setting, &manager.themes) {
+        Ok(active) => {
+            manager.active = active;
+            Ok((loaded, false))
+        }
+        Err(_) => {
+            let system = resolve_setting(SYSTEM_THEME_NAME, &manager.themes)?;
+            manager.active_setting = SYSTEM_THEME_NAME.to_owned();
+            manager.active = system;
+            persist_theme_setting(&manager.settings_path, SYSTEM_THEME_NAME).context(
+                "the selected theme is unavailable; switched to system theme but could not save the fallback preference",
+            )?;
+            Ok((loaded, true))
+        }
+    }
 }
 
 /// Reload the active user's custom theme after the file changes. Invalid edits keep the last good
@@ -499,19 +510,59 @@ fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
             .context("write staged Vanora settings")?;
         staged.sync_all().context("sync staged Vanora settings")?;
         drop(staged);
-        #[cfg(windows)]
-        if settings_path.exists() {
-            fs::remove_file(settings_path)
-                .with_context(|| format!("replace {}", settings_path.display()))?;
-        }
-        fs::rename(&staged_path, settings_path)
-            .with_context(|| format!("replace {}", settings_path.display()))?;
+        replace_settings_file(&staged_path, settings_path)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(staged_path);
     }
     result
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let destination = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("replace settings file without removing the previous file");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {
+    fs::rename(source, destination).with_context(|| {
+        format!(
+            "replace settings file {} without removing the previous file",
+            destination.display()
+        )
+    })
 }
 
 fn load_custom_themes(
