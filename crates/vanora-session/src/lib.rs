@@ -610,6 +610,7 @@ impl SessionStore {
         let mut line = String::new();
         let mut line_number = 0usize;
         let mut snapshot: Option<SessionSnapshot> = None;
+        let mut seen_entry_ids = HashSet::new();
         let mut saw_head = false;
 
         loop {
@@ -684,7 +685,7 @@ impl SessionStore {
                             message: "entry appears after active-leaf record".into(),
                         });
                     }
-                    if current.entry(entry.id).is_some() {
+                    if seen_entry_ids.contains(&entry.id) {
                         return Err(SessionError::InvalidRecordSequence {
                             path,
                             line: line_number,
@@ -692,7 +693,7 @@ impl SessionStore {
                         });
                     }
                     if let Some(parent_id) = entry.parent_id
-                        && current.entry(parent_id).is_none()
+                        && !seen_entry_ids.contains(&parent_id)
                     {
                         return Err(SessionError::InvalidRecordSequence {
                             path,
@@ -702,6 +703,7 @@ impl SessionStore {
                             ),
                         });
                     }
+                    seen_entry_ids.insert(entry.id);
                     current.entries.push(entry);
                 }
                 DiskRecord::ActiveLeaf { entry_id, .. } => {
@@ -721,7 +723,7 @@ impl SessionStore {
                         });
                     }
                     if let Some(entry_id) = entry_id
-                        && current.entry(entry_id).is_none()
+                        && !seen_entry_ids.contains(&entry_id)
                     {
                         return Err(SessionError::InvalidRecordSequence {
                             path,
@@ -964,6 +966,70 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn load_reports_invalid_entry_references_in_record_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let path = store.session_path(session.id);
+        let existing = EntryId::new();
+        let unseen = EntryId::new();
+        let header = DiskRecord::Header {
+            version: SESSION_SCHEMA_VERSION,
+            id: session.id,
+            created_at_ms: session.created_at_ms,
+            metadata: session.metadata,
+        };
+        let entry = |id, parent_id| DiskRecord::Entry {
+            version: SESSION_SCHEMA_VERSION,
+            entry: SessionEntry {
+                id,
+                parent_id,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: Value::Null,
+            },
+        };
+        let first = entry(existing, None);
+        for (record, expected) in [
+            (
+                entry(existing, Some(unseen)),
+                format!("duplicate entry ID {existing}"),
+            ),
+            (
+                entry(unseen, Some(unseen)),
+                format!("parent entry {unseen} is missing or appears later"),
+            ),
+            (
+                DiskRecord::ActiveLeaf {
+                    version: SESSION_SCHEMA_VERSION,
+                    entry_id: Some(unseen),
+                },
+                format!("active leaf {unseen} does not exist"),
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            for record in [&header, &first, &record] {
+                serde_json::to_writer(&mut bytes, record).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(&path, bytes).unwrap();
+
+            let error = store.load(session.id).unwrap_err();
+            let SessionError::InvalidRecordSequence {
+                path: error_path,
+                line,
+                message,
+            } = error
+            else {
+                panic!("unexpected session error: {error:?}");
+            };
+            assert_eq!(error_path, path);
+            assert_eq!(line, 3);
+            assert_eq!(message, expected);
+        }
+    }
 
     #[test]
     fn reserved_session_keeps_the_first_creation() {
