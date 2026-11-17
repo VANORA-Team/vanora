@@ -79,11 +79,15 @@ default trust stores without additional roots.
 with backoff and preserves the received event cursor. For a fresh attach or
 after a server resync, it reads a snapshot, then resumes events at that
 snapshot's cursor. The snapshot includes session state, active-branch messages,
-the branch tree, current prompt activity, and the last prompt outcome. Pass
-`None` for a fresh view, or a saved cursor alongside the matching local session
-state and activity. For older v4 servers that return an unmarked 404 from the
-snapshot endpoint, the coordinator reads state, messages, and the tree
-separately over WebSocket. The cursor and run details are optional.
+branch history, current prompt activity, and the last prompt outcome. When
+an HTTP snapshot has more than 128 entries along a branch, the coordinator
+exposes the full append-ordered history in `snapshot.flat_entries`. In that
+case, `snapshot.tree.tree` is empty and both history representations retain
+the active leaf ID. Pass `None` for a fresh view, or a saved cursor alongside
+the matching local session state and activity. For older v4 servers that
+return an unmarked 404 from the snapshot endpoint, the coordinator reads
+state, messages, and the tree separately over WebSocket. The cursor and run
+details are optional.
 
 ```rust,no_run
 use vanora_client::{
@@ -102,6 +106,7 @@ async fn read_remote_session(
                 let _state = snapshot.state;
                 let _messages = snapshot.messages.messages;
                 let _tree = snapshot.tree;
+                let _flat_entries = snapshot.flat_entries;
                 let _active_run = snapshot.active_run;
                 let _last_run = snapshot.last_run;
             }
@@ -741,7 +746,10 @@ entries after a known entry ID with `get_entries` (`since` is exclusive).
 `get_messages` reads the active conversation branch, `get_fork_messages`
 returns non-empty user entries with entry IDs, `get_entries` returns entries
 in append order, and `get_tree` returns the parent-linked entry tree and active
-leaf. These queries expose persisted state; the in-memory journal covers
+leaf. If the tree exceeds the JSON nesting limit, `get_tree` returns a failed
+RPC response and the connection stays open. Use `get_entries` with `since`
+for incremental reads, or the HTTP snapshot for full flat history at an event
+cursor. These queries expose persisted state. The in-memory journal covers
 transient stream and lifecycle events only while retained.
 
 ## Current boundary
