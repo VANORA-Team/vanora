@@ -42,6 +42,7 @@ const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
+const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
@@ -88,7 +89,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".to_owned(),
-            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Long lines are shortened.".to_owned(),
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Lines longer than 1 MiB stop the search rather than being buffered without bound; shorter output lines are shortened.".to_owned(),
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
         },
@@ -1761,9 +1762,7 @@ async fn grep_files(
             if cancellation.is_cancelled() {
                 bail!("Operation aborted");
             }
-            line_buffer.clear();
-            let bytes_read = reader
-                .read_until(b'\n', &mut line_buffer)
+            let bytes_read = read_grep_line(&mut reader, &mut line_buffer, cancellation)
                 .await
                 .with_context(|| format!("read {display_path}"))?;
             if bytes_read == 0 {
@@ -1955,6 +1954,38 @@ async fn grep_files(
     }
     append_notices(&mut text, &notices);
     Ok(text)
+}
+
+async fn read_grep_line<R>(
+    reader: &mut R,
+    line_buffer: &mut Vec<u8>,
+    cancellation: &CancellationToken,
+) -> Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    line_buffer.clear();
+    loop {
+        let available = tokio::select! {
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            result = reader.fill_buf() => result.context("read grep line")?,
+        };
+        if available.is_empty() {
+            return Ok(line_buffer.len());
+        }
+
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk_len = newline.map_or(available.len(), |index| index + 1);
+        if line_buffer.len().saturating_add(chunk_len) > MAX_GREP_LINE_BYTES {
+            bail!("grep line exceeds the {MAX_GREP_LINE_BYTES}-byte scan limit");
+        }
+        line_buffer.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len);
+
+        if newline.is_some() {
+            return Ok(line_buffer.len());
+        }
+    }
 }
 
 struct SearchGlob {
