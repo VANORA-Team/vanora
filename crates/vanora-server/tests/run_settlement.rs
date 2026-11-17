@@ -1,0 +1,395 @@
+mod common;
+
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    net::Ipv4Addr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router, body::Body, extract::State, http::header, response::IntoResponse, routing::post,
+};
+use common::test_config;
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use vanora_client::{
+    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
+};
+use vanora_core::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
+use vanora_protocol::{
+    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionEventEnvelope, SessionRunOutcome,
+    SessionRunSummary, SessionSnapshotResponse,
+};
+use vanora_server::{DurableManager, SessionManager, serve};
+
+const OWNER_TOKEN: &str = "loopback-only-vanora-run-settlement-test-token";
+const MODEL: &str = "deepseek-chat";
+const MODEL_ERROR: &str = "The model rejected this input.";
+const PARTIAL_TEXT: &str = "The unfinished answer";
+const FINAL_TEXT: &str = "The finished answer.";
+const WAIT: Duration = Duration::from_secs(10);
+
+type ModelReplies = Arc<Mutex<VecDeque<Body>>>;
+
+#[tokio::test]
+async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let (release_aborted, pause_aborted) = oneshot::channel();
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        Body::from(format!(
+            "data: {}\n\n",
+            json!({ "error": { "type": "invalid_request_error", "message": MODEL_ERROR } })
+        )),
+        completion(PARTIAL_TEXT, Some(pause_aborted)),
+        completion(FINAL_TEXT, None),
+    ])));
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(model_reply))
+        .with_state(Arc::clone(&replies));
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+
+    let server = TestServer::start(directory.path(), config.clone()).await;
+    let (session_id, view_token, finished) = {
+        let owner = server.client(OWNER_TOKEN);
+        let session_id = owner.create_session().await.expect("create session");
+        let view_token = owner
+            .create_session_grant(&session_id, RemoteGrantPermission::View)
+            .await
+            .expect("issue view grant")
+            .bearer_token;
+        let viewer = server.client(&view_token);
+        let (mut writer, mut reader) = owner
+            .connect_session(&session_id)
+            .await
+            .expect("connect owner")
+            .into_parts();
+        let (mut view_writer, mut view_reader) = viewer
+            .connect_session(&session_id)
+            .await
+            .expect("connect viewer")
+            .into_parts();
+
+        let failed = prompt(&mut writer, &mut reader, "reject").await;
+        let failure = next_event(&mut view_reader, "turn_end").await;
+        assert_eq!(failure.event["runId"], failed);
+        assert_eq!(failure.event["stop_reason"], "error");
+        assert!(
+            failure.event["error_message"]
+                .as_str()
+                .is_some_and(|message| message.contains(MODEL_ERROR)),
+            "{:?}",
+            failure.event
+        );
+        let failed_settlement = settlement(
+            &mut view_reader,
+            "reject",
+            &failed,
+            SessionRunOutcome::Failed,
+        )
+        .await;
+        let failed_snapshot = snapshot(&viewer, &session_id).await;
+        assert_settled(
+            &failed_snapshot,
+            &failed,
+            SessionRunOutcome::Failed,
+            failed_settlement,
+        );
+        assert_eq!(last_assistant(&failed_snapshot)["stop_reason"], "error");
+
+        let aborted = prompt(&mut writer, &mut reader, "cancel").await;
+        assert_ne!(aborted, failed);
+        let partial = next_event(&mut view_reader, "text_delta").await;
+        assert_eq!(partial.event["runId"], aborted);
+        assert_eq!(partial.event["text"], PARTIAL_TEXT);
+        let running = snapshot(&viewer, &session_id).await;
+        assert!(running.cursor >= partial.cursor);
+        assert_eq!(running.state.is_busy, Some(true));
+        assert_eq!(running.active_run.expect("active run").run_id, aborted);
+        assert_eq!(running.last_run, failed_snapshot.last_run);
+
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::Abort {
+                id: Some("abort".to_owned()),
+            }))
+            .await
+            .expect("abort prompt");
+        assert_success(&mut reader, "abort").await;
+        let aborted_settlement = settlement(
+            &mut view_reader,
+            "cancel",
+            &aborted,
+            SessionRunOutcome::Aborted,
+        )
+        .await;
+        let aborted_snapshot = snapshot(&viewer, &session_id).await;
+        assert_settled(
+            &aborted_snapshot,
+            &aborted,
+            SessionRunOutcome::Aborted,
+            aborted_settlement,
+        );
+        let partial_answer = last_assistant(&aborted_snapshot);
+        assert_eq!(partial_answer["stop_reason"], "aborted");
+        assert_eq!(partial_answer["text"], PARTIAL_TEXT);
+        drop(release_aborted);
+
+        let completed = prompt(&mut writer, &mut reader, "finish").await;
+        assert_ne!(completed, aborted);
+        assert_ne!(completed, failed);
+        let completed_settlement = settlement(
+            &mut view_reader,
+            "finish",
+            &completed,
+            SessionRunOutcome::Completed,
+        )
+        .await;
+        let finished = snapshot(&viewer, &session_id).await;
+        assert_settled(
+            &finished,
+            &completed,
+            SessionRunOutcome::Completed,
+            completed_settlement,
+        );
+        assert_eq!(last_assistant(&finished)["text"], FINAL_TEXT);
+
+        writer.close().await.expect("close owner WebSocket");
+        view_writer.close().await.expect("close viewer WebSocket");
+        (session_id, view_token, finished)
+    };
+    server.stop().await;
+
+    let reopened = TestServer::start(directory.path(), config).await;
+    let viewer = reopened.client(&view_token);
+    let restored = snapshot(&viewer, &session_id).await;
+    assert_eq!(restored.last_run, finished.last_run);
+    assert_eq!(restored.entries, finished.entries);
+    assert_eq!(restored.state.is_busy, Some(false));
+    assert!(restored.active_run.is_none());
+    assert!(replies.lock().expect("model replies").is_empty());
+    drop(viewer);
+    reopened.stop().await;
+
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+struct TestServer {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(directory: &Path, config: RunConfig) -> Self {
+        let directory = directory.to_path_buf();
+        let (ready, address) = oneshot::channel();
+        let (shutdown, stopping) = oneshot::channel();
+        // The spawned listener holds database handles until its runtime stops.
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build server runtime")
+                .block_on(async move {
+                    let sessions = SessionManager::new(SessionStore::project(&directory), config);
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("bind server");
+                    let url = format!("http://{}", listener.local_addr().expect("local address"));
+                    let durable = DurableManager::open(directory.join("durable.sqlite"))
+                        .expect("open Durable");
+                    ready.send(url).expect("report server address");
+                    tokio::select! {
+                        result = serve(
+                            listener,
+                            sessions.clone(),
+                            durable,
+                            OWNER_TOKEN.to_owned(),
+                            directory.join("grants.sqlite"),
+                        ) => panic!("test server stopped early: {result:?}"),
+                        _ = stopping => {},
+                    }
+                    sessions.shutdown_workers().await.expect("stop workers");
+                });
+        });
+        let url = timeout(WAIT, address)
+            .await
+            .expect("server startup timeout")
+            .expect("server address");
+        Self {
+            url,
+            shutdown,
+            task,
+        }
+    }
+
+    fn client(&self, token: &str) -> RemoteServerClient {
+        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).expect("stop server");
+        timeout(WAIT, self.task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server runtime");
+    }
+}
+
+async fn model_reply(State(replies): State<ModelReplies>) -> impl IntoResponse {
+    let body = replies
+        .lock()
+        .expect("model replies")
+        .pop_front()
+        .expect("unexpected model request");
+    ([(header::CONTENT_TYPE, "text/event-stream")], body)
+}
+
+fn completion(text: &str, pause: Option<oneshot::Receiver<()>>) -> Body {
+    let chunk = |delta: Value, finish_reason: Option<&str>| {
+        let value = json!({
+            "id": "run-outcome-test",
+            "object": "chat.completion.chunk",
+            "model": MODEL,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+        });
+        format!("data: {value}\n\n")
+    };
+    let first = chunk(json!({ "role": "assistant", "content": text }), None);
+    let end = chunk(json!({}), Some("stop"));
+    let rest = stream::once(async move {
+        if let Some(pause) = pause
+            && pause.await.is_err()
+        {
+            return Ok(String::new());
+        }
+        Ok(format!("{end}data: [DONE]\n\n"))
+    });
+    Body::from_stream(stream::iter([Ok::<_, Infallible>(first)]).chain(rest))
+}
+
+async fn prompt(
+    writer: &mut RemoteSessionWriter,
+    reader: &mut RemoteSessionReader,
+    id: &str,
+) -> String {
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some(id.to_owned()),
+            message: format!("Exercise the {id} scenario."),
+            images: Vec::new(),
+            streaming_behavior: None,
+        }))
+        .await
+        .expect("send prompt");
+    assert_success(reader, id).await["runId"]
+        .as_str()
+        .expect("prompt run ID")
+        .to_owned()
+}
+
+async fn assert_success(reader: &mut RemoteSessionReader, id: &str) -> Value {
+    receive(reader, id, |record| match record {
+        RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
+            assert!(response.success, "{:?}", response.error);
+            Some(response.data.unwrap_or(Value::Null))
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn next_event(reader: &mut RemoteSessionReader, event_type: &str) -> SessionEventEnvelope {
+    receive(reader, event_type, |record| match record {
+        RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == event_type => {
+            Some(envelope)
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn settlement(
+    reader: &mut RemoteSessionReader,
+    prompt_id: &str,
+    run_id: &str,
+    outcome: SessionRunOutcome,
+) -> u64 {
+    let envelope = next_event(reader, "session_settled").await;
+    assert_eq!(envelope.event["promptId"], prompt_id);
+    assert_eq!(envelope.event["runId"], run_id);
+    assert_eq!(envelope.event["success"], true);
+    assert_eq!(envelope.event["outcome"], json!(outcome));
+    envelope.cursor
+}
+
+async fn receive<T>(
+    reader: &mut RemoteSessionReader,
+    what: &str,
+    mut find: impl FnMut(RpcOutputRecord) -> Option<T>,
+) -> T {
+    timeout(WAIT, async {
+        loop {
+            let record = reader
+                .receive_record()
+                .await
+                .expect("read WebSocket record")
+                .expect("server closed WebSocket");
+            if let Some(found) = find(record) {
+                return found;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn snapshot(client: &RemoteServerClient, session_id: &str) -> SessionSnapshotResponse {
+    timeout(WAIT, client.session_snapshot(session_id))
+        .await
+        .expect("snapshot timeout")
+        .expect("read snapshot")
+}
+
+fn assert_settled(
+    snapshot: &SessionSnapshotResponse,
+    run_id: &str,
+    outcome: SessionRunOutcome,
+    event_cursor: u64,
+) {
+    assert!(snapshot.cursor >= event_cursor);
+    assert_eq!(snapshot.state.is_busy, Some(false));
+    assert!(snapshot.active_run.is_none());
+    assert_eq!(
+        snapshot.last_run,
+        Some(SessionRunSummary {
+            run_id: run_id.to_owned(),
+            outcome,
+        })
+    );
+}
+
+fn last_assistant(snapshot: &SessionSnapshotResponse) -> &Value {
+    snapshot
+        .entries
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == "message" && entry["data"]["type"] == "assistant")
+        .map(|entry| &entry["data"]["payload"])
+        .expect("last assistant in transcript")
+}
