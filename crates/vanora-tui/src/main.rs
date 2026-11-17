@@ -486,6 +486,13 @@ struct PromptSnapshot {
     cursor: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptAction {
+    Other,
+    Kill,
+    Yank,
+}
+
 struct StreamingToolCall {
     id: String,
     name: String,
@@ -2298,6 +2305,8 @@ struct App {
     prompt_undo: Vec<PromptSnapshot>,
     prompt_redo: Vec<PromptSnapshot>,
     last_prompt_edit_was_word: bool,
+    prompt_kill_ring: VecDeque<String>,
+    last_prompt_action: PromptAction,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
@@ -2705,6 +2714,8 @@ impl App {
             prompt_undo: Vec::new(),
             prompt_redo: Vec::new(),
             last_prompt_edit_was_word: false,
+            prompt_kill_ring: VecDeque::new(),
+            last_prompt_action: PromptAction::Other,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -2896,6 +2907,7 @@ impl App {
         self.prompt_undo.clear();
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
         self.exit_prompt_history_browsing();
     }
 
@@ -2913,6 +2925,7 @@ impl App {
         Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
         self.prompt_vertical_column = None;
     }
 
@@ -2922,6 +2935,7 @@ impl App {
         }
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = ch != '\n';
+        self.last_prompt_action = PromptAction::Other;
         self.prompt_vertical_column = None;
     }
 
@@ -2935,6 +2949,7 @@ impl App {
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn redo_prompt(&mut self) {
@@ -2947,12 +2962,14 @@ impl App {
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn reset_prompt_undo_after_submit(&mut self) {
         self.prompt_undo.clear();
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
         self.prompt_vertical_column = None;
     }
 
@@ -4334,6 +4351,7 @@ impl App {
     fn navigate_prompt_history(&mut self, direction: i8) {
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
         self.prompt_redo.clear();
         if self.prompt_history.is_empty() {
             return;
@@ -4383,6 +4401,7 @@ impl App {
     }
 
     fn move_prompt_cursor_to_visual_row(&mut self, layout: &PromptLayout, direction: i8) {
+        self.last_prompt_action = PromptAction::Other;
         let target_row = if direction < 0 {
             layout.cursor_row.saturating_sub(1)
         } else {
@@ -4400,6 +4419,7 @@ impl App {
             self.cursor = index;
             self.prompt_vertical_column = Some(target_column);
             self.last_prompt_edit_was_word = false;
+            self.last_prompt_action = PromptAction::Other;
         }
     }
 
@@ -4412,6 +4432,7 @@ impl App {
             .map_or(0, |index| index + 1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn move_prompt_cursor_to_line_end(&mut self) {
@@ -4423,84 +4444,186 @@ impl App {
             .map_or(graphemes.len(), |offset| cursor + offset);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn move_prompt_cursor_word_left(&mut self) {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let mut cursor = self.cursor.min(graphemes.len());
-        while cursor > 0 && !prompt_grapheme_is_word(graphemes[cursor - 1]) {
-            cursor -= 1;
-        }
-        while cursor > 0 && prompt_grapheme_is_word(graphemes[cursor - 1]) {
-            cursor -= 1;
-        }
-        self.cursor = cursor;
+        let cursor = self.cursor.min(graphemes.len());
+        let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
+        self.cursor = if cursor == line_start && line_start > 0 {
+            line_start - 1
+        } else {
+            prompt_word_cursor_left(&graphemes[..line_end], cursor, line_start)
+        };
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn move_prompt_cursor_word_right(&mut self) {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let mut cursor = self.cursor.min(graphemes.len());
-        while cursor < graphemes.len() && prompt_grapheme_is_word(graphemes[cursor]) {
-            cursor += 1;
-        }
-        while cursor < graphemes.len() && !prompt_grapheme_is_word(graphemes[cursor]) {
-            cursor += 1;
-        }
-        self.cursor = cursor;
+        let cursor = self.cursor.min(graphemes.len());
+        let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
+        self.cursor = if cursor == line_end && line_end < graphemes.len() {
+            line_end + 1
+        } else {
+            prompt_word_cursor_right(&graphemes, cursor, line_end)
+        };
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+        self.last_prompt_action = PromptAction::Other;
     }
 
     fn delete_prompt_word_before_cursor(&mut self) {
         self.exit_prompt_history_browsing();
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
-        let mut start = cursor;
-        while start > 0 && !prompt_grapheme_is_word(graphemes[start - 1]) {
-            start -= 1;
-        }
-        while start > 0 && prompt_grapheme_is_word(graphemes[start - 1]) {
-            start -= 1;
-        }
-        if start == cursor {
+        let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
+        if cursor == line_start {
+            if cursor > 0 {
+                self.kill_prompt_range(cursor - 1, cursor, true);
+            }
             return;
         }
-        let byte_start = graphemes
-            .get(start)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
-        let byte_end = graphemes
-            .get(cursor)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
-        self.record_prompt_atomic_edit();
-        self.prompt.replace_range(byte_start..byte_end, "");
-        self.cursor = start;
+        let start = prompt_word_cursor_left(&graphemes[..line_end], cursor, line_start);
+        self.kill_prompt_range(start, cursor, true);
     }
 
     fn delete_prompt_word_after_cursor(&mut self) {
         self.exit_prompt_history_browsing();
-        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
-        let start = self.cursor.min(graphemes.len());
-        let mut end = start;
-        while end < graphemes.len() && !prompt_grapheme_is_word(graphemes[end].1) {
-            end += 1;
-        }
-        while end < graphemes.len() && prompt_grapheme_is_word(graphemes[end].1) {
-            end += 1;
-        }
-        if start == end {
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
+        if cursor == line_end {
+            if line_end < graphemes.len() {
+                self.kill_prompt_range(cursor, cursor + 1, false);
+            }
             return;
         }
-        let byte_start = graphemes
-            .get(start)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
-        let byte_end = graphemes
-            .get(end)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        let end = prompt_word_cursor_right(&graphemes, cursor, line_end);
+        self.kill_prompt_range(cursor, end, false);
+    }
+
+    fn delete_prompt_to_line_start(&mut self) {
+        self.exit_prompt_history_browsing();
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let (line_start, _) = prompt_line_bounds(&graphemes, cursor);
+        if cursor > line_start {
+            self.kill_prompt_range(line_start, cursor, true);
+        } else if cursor > 0 {
+            self.kill_prompt_range(cursor - 1, cursor, true);
+        }
+    }
+
+    fn delete_prompt_to_line_end(&mut self) {
+        self.exit_prompt_history_browsing();
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
+        if cursor < line_end {
+            self.kill_prompt_range(cursor, line_end, false);
+        } else if line_end < graphemes.len() {
+            self.kill_prompt_range(cursor, cursor + 1, false);
+        }
+    }
+
+    fn kill_prompt_range(&mut self, start: usize, end: usize, prepend: bool) {
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let start = start.min(graphemes.len());
+        let end = end.min(graphemes.len());
+        if start >= end {
+            return;
+        }
+        let byte_start = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(start)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        let byte_end = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(end)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        if byte_start >= byte_end {
+            return;
+        }
+
+        self.exit_prompt_history_browsing();
+        let killed = self.prompt[byte_start..byte_end].to_owned();
+        let accumulate = self.last_prompt_action == PromptAction::Kill;
         self.record_prompt_atomic_edit();
+        if accumulate {
+            if let Some(last) = self.prompt_kill_ring.back_mut() {
+                if prepend {
+                    last.insert_str(0, &killed);
+                } else {
+                    last.push_str(&killed);
+                }
+            } else {
+                self.prompt_kill_ring.push_back(killed.clone());
+            }
+        } else {
+            self.prompt_kill_ring.push_back(killed.clone());
+        }
         self.prompt.replace_range(byte_start..byte_end, "");
         self.cursor = start;
+        self.last_prompt_action = PromptAction::Kill;
+    }
+
+    fn yank_prompt_kill(&mut self) {
+        let Some(killed) = self.prompt_kill_ring.back().cloned() else {
+            return;
+        };
+        self.exit_prompt_history_browsing();
+        self.record_prompt_atomic_edit();
+        let byte = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(self.cursor)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        self.prompt.insert_str(byte, &killed);
+        self.cursor = self.prompt[..byte + killed.len()].graphemes(true).count();
+        self.last_prompt_action = PromptAction::Yank;
+    }
+
+    fn yank_pop_prompt_kill(&mut self) {
+        if self.last_prompt_action != PromptAction::Yank || self.prompt_kill_ring.len() <= 1 {
+            return;
+        }
+        let Some(previous) = self.prompt_kill_ring.back().cloned() else {
+            return;
+        };
+        let cursor = self.cursor.min(self.prompt.graphemes(true).count());
+        let start = cursor.saturating_sub(previous.graphemes(true).count());
+        let byte_start = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(start)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        let byte_end = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(cursor)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        if self.prompt.get(byte_start..byte_end) != Some(previous.as_str()) {
+            return;
+        }
+
+        self.record_prompt_atomic_edit();
+        self.prompt.replace_range(byte_start..byte_end, "");
+        if let Some(previous) = self.prompt_kill_ring.pop_back() {
+            self.prompt_kill_ring.push_front(previous);
+        }
+        let Some(next) = self.prompt_kill_ring.back().cloned() else {
+            return;
+        };
+        self.prompt.insert_str(byte_start, &next);
+        self.cursor = self.prompt[..byte_start + next.len()]
+            .graphemes(true)
+            .count();
+        self.last_prompt_action = PromptAction::Yank;
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -4518,6 +4641,7 @@ impl App {
 
     fn delete_before_cursor(&mut self) {
         self.exit_prompt_history_browsing();
+        self.last_prompt_action = PromptAction::Other;
         if self.cursor == 0 {
             return;
         }
@@ -4536,6 +4660,7 @@ impl App {
 
     fn delete_at_cursor(&mut self) {
         self.exit_prompt_history_browsing();
+        self.last_prompt_action = PromptAction::Other;
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let Some(&(start, _)) = graphemes.get(self.cursor) else {
             return;
@@ -8653,8 +8778,112 @@ enum AccessAction {
     AcknowledgeToken,
 }
 
-fn prompt_grapheme_is_word(grapheme: &str) -> bool {
-    grapheme.chars().any(|ch| ch.is_alphanumeric() || ch == '_')
+fn prompt_segment_is_whitespace(segment: &str) -> bool {
+    segment
+        .chars()
+        .all(|character| character.is_whitespace() || character == '\u{feff}')
+}
+
+fn prompt_segment_is_word_like(segment: &str) -> bool {
+    segment.unicode_words().next().is_some()
+}
+
+fn prompt_grapheme_is_pi_punctuation(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .any(|character| "(){}[]<>.,;:'\"!?+-=*/\\|&%^$#@~`".contains(character))
+}
+
+fn prompt_line_bounds(graphemes: &[&str], cursor: usize) -> (usize, usize) {
+    let cursor = cursor.min(graphemes.len());
+    let line_start = graphemes[..cursor]
+        .iter()
+        .rposition(|grapheme| **grapheme == "\n")
+        .map_or(0, |newline| newline + 1);
+    let line_end = graphemes[cursor..]
+        .iter()
+        .position(|grapheme| **grapheme == "\n")
+        .map_or(graphemes.len(), |offset| cursor + offset);
+    (line_start, line_end)
+}
+
+fn prompt_word_cursor_left(graphemes: &[&str], cursor: usize, line_start: usize) -> usize {
+    let cursor = cursor.min(graphemes.len());
+    let line_start = line_start.min(cursor);
+    let text_before_cursor = graphemes[line_start..cursor].concat();
+    let mut segments = text_before_cursor.split_word_bounds().collect::<Vec<_>>();
+    let mut consumed = 0;
+
+    while segments
+        .last()
+        .is_some_and(|segment| prompt_segment_is_whitespace(segment))
+    {
+        consumed += segments
+            .pop()
+            .map_or(0, |segment| segment.graphemes(true).count());
+    }
+
+    if let Some(segment) = segments.pop() {
+        let segment_graphemes = segment.graphemes(true).collect::<Vec<_>>();
+        if prompt_segment_is_word_like(segment) {
+            let trailing = segment_graphemes
+                .iter()
+                .rposition(|grapheme| prompt_grapheme_is_pi_punctuation(grapheme))
+                .map_or(segment_graphemes.len(), |punctuation| {
+                    segment_graphemes.len() - punctuation - 1
+                });
+            consumed += trailing;
+        } else {
+            consumed += segment_graphemes.len();
+            while segments.last().is_some_and(|segment| {
+                !prompt_segment_is_word_like(segment) && !prompt_segment_is_whitespace(segment)
+            }) {
+                consumed += segments
+                    .pop()
+                    .map_or(0, |segment| segment.graphemes(true).count());
+            }
+        }
+    }
+
+    cursor.saturating_sub(consumed)
+}
+
+fn prompt_word_cursor_right(graphemes: &[&str], cursor: usize, line_end: usize) -> usize {
+    let cursor = cursor.min(line_end).min(graphemes.len());
+    let line_end = line_end.min(graphemes.len());
+    let text_after_cursor = graphemes[cursor..line_end].concat();
+    let mut segments = text_after_cursor.split_word_bounds().peekable();
+    let mut consumed = 0;
+
+    while segments
+        .peek()
+        .is_some_and(|segment| prompt_segment_is_whitespace(segment))
+    {
+        consumed += segments
+            .next()
+            .map_or(0, |segment| segment.graphemes(true).count());
+    }
+
+    if let Some(segment) = segments.next() {
+        let segment_graphemes = segment.graphemes(true).collect::<Vec<_>>();
+        if prompt_segment_is_word_like(segment) {
+            consumed += segment_graphemes
+                .iter()
+                .position(|grapheme| prompt_grapheme_is_pi_punctuation(grapheme))
+                .unwrap_or(segment_graphemes.len());
+        } else {
+            consumed += segment_graphemes.len();
+            while segments.peek().is_some_and(|segment| {
+                !prompt_segment_is_word_like(segment) && !prompt_segment_is_whitespace(segment)
+            }) {
+                consumed += segments
+                    .next()
+                    .map_or(0, |segment| segment.graphemes(true).count());
+            }
+        }
+    }
+
+    cursor + consumed
 }
 
 fn prompt_editor_active(app: &App) -> bool {
@@ -8966,15 +9195,47 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.exit_prompt_history_browsing();
-                if app.prompt.is_empty() {
-                    app.last_prompt_edit_was_word = false;
-                } else {
-                    app.record_prompt_atomic_edit();
-                }
-                app.prompt.clear();
-                app.cursor = 0;
+                app.delete_prompt_to_line_start();
+                Action::None
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.delete_prompt_to_line_end();
+                Action::None
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.yank_prompt_kill();
+                Action::None
+            }
+            KeyCode::Char('y')
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.yank_pop_prompt_kill();
+                Action::None
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.delete_at_cursor();
+                Action::None
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.move_prompt_cursor_to_line_start();
+                Action::None
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.move_prompt_cursor_to_line_end();
+                Action::None
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.cursor = app.cursor.saturating_sub(1);
                 app.prompt_vertical_column = None;
+                app.last_prompt_edit_was_word = false;
+                app.last_prompt_action = PromptAction::Other;
+                Action::None
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
+                app.prompt_vertical_column = None;
+                app.last_prompt_edit_was_word = false;
+                app.last_prompt_action = PromptAction::Other;
                 Action::None
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -9049,12 +9310,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 app.cursor = app.cursor.saturating_sub(1);
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
+                app.last_prompt_action = PromptAction::Other;
                 Action::None
             }
             KeyCode::Right => {
                 app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
                 app.prompt_vertical_column = None;
                 app.last_prompt_edit_was_word = false;
+                app.last_prompt_action = PromptAction::Other;
                 Action::None
             }
             KeyCode::Home => {
@@ -9081,6 +9344,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             .unwrap_or(0);
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
+                        app.last_prompt_action = PromptAction::Other;
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, -1);
@@ -9104,6 +9368,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                         }
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
+                        app.last_prompt_action = PromptAction::Other;
                     }
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, 1);
