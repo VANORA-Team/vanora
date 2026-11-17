@@ -688,6 +688,7 @@ struct ManualCompactionRequest {
 struct SessionNameRequest {
     command: String,
     name: Option<String>,
+    normalized: bool,
 }
 
 #[derive(Clone)]
@@ -1485,10 +1486,31 @@ fn parse_tui_session_name_command(prompt: &str) -> Option<SessionNameRequest> {
         return None;
     }
     let name = argument.trim();
+    let (name, normalized) = normalize_session_name(name);
     Some(SessionNameRequest {
         command: command.to_owned(),
-        name: (!name.is_empty()).then(|| name.to_owned()),
+        name: (!name.is_empty()).then_some(name),
+        normalized,
     })
+}
+
+fn normalize_session_name(name: &str) -> (String, bool) {
+    let mut normalized = String::with_capacity(name.len());
+    let mut in_newline_run = false;
+    for character in name.chars() {
+        if matches!(character, '\r' | '\n') {
+            if !in_newline_run {
+                normalized.push(' ');
+                in_newline_run = true;
+            }
+        } else {
+            normalized.push(character);
+            in_newline_run = false;
+        }
+    }
+    let normalized = normalized.trim().to_owned();
+    let changed = normalized != name;
+    (normalized, changed)
 }
 
 fn handle_tui_session_info_command(
@@ -3948,11 +3970,18 @@ impl App {
                 if let Some(name) = name {
                     self.session_name = Some(name.clone());
                     let safe_name = sanitize_terminal_text(&name);
-                    self.status = if changed {
+                    let mut status = if changed {
                         format!("Session name set: {safe_name}")
                     } else {
                         format!("Session name: {safe_name}")
                     };
+                    if changed
+                        && parse_tui_session_name_command(&command)
+                            .is_some_and(|request| request.normalized)
+                    {
+                        status.push_str(" · embedded newlines replaced with spaces");
+                    }
+                    self.status = status;
                     if self.prompt_matches(&command) {
                         self.clear_prompt_text();
                         self.cursor = 0;
