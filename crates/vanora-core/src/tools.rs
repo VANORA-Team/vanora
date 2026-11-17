@@ -34,7 +34,7 @@ use crate::{
         ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
-    tool_fs::ToolWorkspace,
+    tool_fs::{ToolWalkAction, ToolWorkspace},
 };
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -2083,43 +2083,56 @@ async fn find_files(
         .floor()
         .max(1.0)
         .min(usize::MAX as f64) as usize;
+    let mut matched_count = 0usize;
+    let walk_cancellation = cancellation.clone();
     let walk = workspace
         .file_system
-        .walk_entries(&root, MAX_SEARCH_WALK_ENTRIES)
+        .walk_entries_until(
+            &root,
+            MAX_SEARCH_WALK_ENTRIES,
+            Box::new(move |entry| {
+                if walk_cancellation.is_cancelled() {
+                    return ToolWalkAction::Stop;
+                }
+                let candidate = if match_basename {
+                    entry
+                        .relative_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&entry.relative_path)
+                } else {
+                    &entry.relative_path
+                };
+                if !matcher.is_match(candidate) {
+                    return ToolWalkAction::Skip;
+                }
+                if matched_count >= effective_limit {
+                    return ToolWalkAction::Stop;
+                }
+                matched_count += 1;
+                ToolWalkAction::Include
+            }),
+        )
         .await?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
 
-    let mut results = Vec::new();
-    let mut result_limit_reached = false;
-    let mut total_bytes = 0usize;
-    for entry in walk.entries {
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        let candidate = if match_basename {
-            entry
-                .relative_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&entry.relative_path)
-        } else {
-            &entry.relative_path
-        };
-        if !matcher.is_match(candidate) {
-            continue;
-        }
-        if results.len() == effective_limit {
-            result_limit_reached = true;
-            break;
-        }
-        total_bytes = total_bytes
-            .saturating_add(entry.relative_path.len() + if results.is_empty() { 0 } else { 1 });
-        results.push(entry.relative_path);
-    }
+    let result_limit_reached = walk.visitor_stopped;
+    let scan_truncated = walk.truncated;
+    let results = walk
+        .entries
+        .into_iter()
+        .map(|entry| entry.relative_path)
+        .collect::<Vec<_>>();
+    let total_bytes = results
+        .iter()
+        .enumerate()
+        .fold(0usize, |total, (index, path)| {
+            total.saturating_add(path.len() + if index == 0 { 0 } else { 1 })
+        });
     if results.is_empty() {
-        if walk.truncated {
+        if scan_truncated {
             return Ok(format!(
                 "No files found matching pattern\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern]"
             ));
@@ -2143,7 +2156,7 @@ async fn find_files(
             format_size(MAX_SEARCH_OUTPUT_BYTES)
         ));
     }
-    if walk.truncated {
+    if scan_truncated {
         notices.push(format!(
             "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern"
         ));

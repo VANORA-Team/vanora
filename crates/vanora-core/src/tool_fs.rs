@@ -73,6 +73,24 @@ pub struct ToolWalkResult {
     pub truncated: bool,
 }
 
+/// What a workspace search visitor wants to do with a discovered entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolWalkAction {
+    Skip,
+    Include,
+    Stop,
+}
+
+/// Entries accepted by a workspace search visitor.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ToolWalkVisitResult {
+    pub entries: Vec<ToolWalkEntry>,
+    /// The filesystem walk reached its configured entry cap.
+    pub truncated: bool,
+    /// The visitor requested an early stop.
+    pub visitor_stopped: bool,
+}
+
 /// Filesystem operations required by Vanora's built-in file and search tools.
 ///
 /// The root is the configured tool workspace. Implementations must keep all
@@ -162,6 +180,35 @@ pub trait ToolFileSystem: Send + Sync {
             let _ = root;
             let _ = max_entries;
             bail!("this tool filesystem does not support workspace search")
+        })
+    }
+
+    /// Walk entries and retain only those accepted by `visitor`. Backends may
+    /// stop traversing as soon as the visitor returns `Stop`; the default
+    /// implementation filters the bounded result of `walk_entries`.
+    fn walk_entries_until<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+        mut visitor: Box<dyn FnMut(&ToolWalkEntry) -> ToolWalkAction + Send + 'static>,
+    ) -> ToolFileSystemFuture<'a, ToolWalkVisitResult> {
+        Box::pin(async move {
+            let walk = self.walk_entries(root, max_entries).await?;
+            let mut result = ToolWalkVisitResult {
+                truncated: walk.truncated,
+                ..ToolWalkVisitResult::default()
+            };
+            for entry in walk.entries {
+                match visitor(&entry) {
+                    ToolWalkAction::Skip => {}
+                    ToolWalkAction::Include => result.entries.push(entry),
+                    ToolWalkAction::Stop => {
+                        result.visitor_stopped = true;
+                        break;
+                    }
+                }
+            }
+            Ok(result)
         })
     }
 
@@ -410,9 +457,26 @@ impl ToolFileSystem for LocalToolFileSystem {
         max_entries: usize,
     ) -> ToolFileSystemFuture<'a, ToolWalkResult> {
         Box::pin(async move {
+            let visited = self
+                .walk_entries_until(root, max_entries, Box::new(|_| ToolWalkAction::Include))
+                .await?;
+            Ok(ToolWalkResult {
+                entries: visited.entries,
+                truncated: visited.truncated,
+            })
+        })
+    }
+
+    fn walk_entries_until<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+        mut visitor: Box<dyn FnMut(&ToolWalkEntry) -> ToolWalkAction + Send + 'static>,
+    ) -> ToolFileSystemFuture<'a, ToolWalkVisitResult> {
+        Box::pin(async move {
             let root = local_path(root);
             let walk_root = root.clone();
-            tokio::task::spawn_blocking(move || -> Result<ToolWalkResult> {
+            tokio::task::spawn_blocking(move || -> Result<ToolWalkVisitResult> {
                 let walker = ignore::WalkBuilder::new(&walk_root)
                     .hidden(false)
                     .git_ignore(true)
@@ -422,7 +486,8 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .parents(true)
                     .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
                     .build();
-                let mut result = ToolWalkResult::default();
+                let mut result = ToolWalkVisitResult::default();
+                let mut scanned_entries = 0usize;
                 for entry in walker {
                     let entry = entry.with_context(|| {
                         format!("walk workspace search root {}", walk_root.display())
@@ -438,10 +503,11 @@ impl ToolFileSystem for LocalToolFileSystem {
                     if !file_type.is_file() && !file_type.is_dir() {
                         continue;
                     }
-                    if result.entries.len() >= max_entries {
+                    if scanned_entries >= max_entries {
                         result.truncated = true;
                         break;
                     }
+                    scanned_entries = scanned_entries.saturating_add(1);
                     let is_directory = file_type.is_dir();
                     let relative_path = entry
                         .path()
@@ -449,11 +515,19 @@ impl ToolFileSystem for LocalToolFileSystem {
                         .unwrap_or(entry.path())
                         .to_string_lossy()
                         .replace('\\', "/");
-                    result.entries.push(ToolWalkEntry {
+                    let walk_entry = ToolWalkEntry {
                         path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
                         relative_path,
                         is_directory,
-                    });
+                    };
+                    match visitor(&walk_entry) {
+                        ToolWalkAction::Skip => {}
+                        ToolWalkAction::Include => result.entries.push(walk_entry),
+                        ToolWalkAction::Stop => {
+                            result.visitor_stopped = true;
+                            break;
+                        }
+                    }
                 }
                 Ok(result)
             })
