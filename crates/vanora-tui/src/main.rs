@@ -355,6 +355,8 @@ enum UiEvent {
         error: Option<String>,
         uncertain: bool,
     },
+    QueueDraftRestored(QueueDraftRestore),
+    QueueClearUncertain,
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     Interrupted,
@@ -560,6 +562,14 @@ struct QueuedInputRequest {
     message: String,
     images: Vec<RawImageContent>,
     image_source_bytes: usize,
+}
+
+struct QueueDraftRestore {
+    messages: Vec<String>,
+    matched_requests: Vec<QueuedInputRequest>,
+    images: Vec<RawImageContent>,
+    image_source_bytes: usize,
+    unmatched_messages: usize,
 }
 
 #[derive(Clone)]
@@ -2358,6 +2368,7 @@ struct App {
     manual_compaction_pending: bool,
     manual_compaction_uncertain: bool,
     pending_queue_input: Option<QueuedInputRequest>,
+    uncertain_queue_drafts: Vec<QueuedInputRequest>,
     queue_input_uncertain: bool,
     prompt: String,
     cursor: usize,
@@ -2772,6 +2783,7 @@ impl App {
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
             pending_queue_input: None,
+            uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
@@ -3888,13 +3900,17 @@ impl App {
                     self.queue_input_uncertain = true;
                 }
                 if let Some(error) = error {
-                    let prompt_restored = self.prompt.is_empty();
+                    let prompt_restored = self.prompt.is_empty()
+                        && (!uncertain || self.state != RunState::Cancelling);
                     if prompt_restored {
                         self.prompt = request.command.clone();
                         self.cursor = self.prompt.graphemes(true).count();
                         if self.pending_images.is_empty() {
                             self.pending_images = request.images.clone();
                             self.pending_image_source_bytes = request.image_source_bytes;
+                        }
+                        if uncertain {
+                            self.uncertain_queue_drafts.push(request.clone());
                         }
                     }
                     self.status = format!(
@@ -3923,6 +3939,59 @@ impl App {
                     };
                     self.status = self.with_uncertain_session_status(status);
                 }
+            }
+            UiEvent::QueueDraftRestored(restore) => {
+                let queued_text = restore.messages.join("\n\n");
+                let mut current_text = std::mem::take(&mut self.prompt);
+                for request in &restore.matched_requests {
+                    let Some(index) = self.uncertain_queue_drafts.iter().position(|uncertain| {
+                        uncertain.mode == request.mode
+                            && uncertain.message == request.message
+                            && uncertain.images == request.images
+                    }) else {
+                        continue;
+                    };
+                    let uncertain = self.uncertain_queue_drafts.remove(index);
+                    if current_text == uncertain.command {
+                        current_text.clear();
+                    } else if let Some(rest) = current_text
+                        .strip_prefix(&uncertain.command)
+                        .and_then(|rest| rest.strip_prefix("\n\n"))
+                    {
+                        current_text = rest.to_owned();
+                    }
+                    if self.pending_images.starts_with(&uncertain.images) {
+                        self.pending_images.drain(..uncertain.images.len());
+                        self.pending_image_source_bytes = self
+                            .pending_image_source_bytes
+                            .saturating_sub(uncertain.image_source_bytes);
+                    }
+                }
+                self.prompt = [queued_text, current_text]
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                self.cursor = self.prompt.graphemes(true).count();
+                let mut images = restore.images;
+                images.append(&mut self.pending_images);
+                self.pending_images = images;
+                self.pending_image_source_bytes = self
+                    .pending_image_source_bytes
+                    .saturating_add(restore.image_source_bytes);
+                self.pending_queue_input = None;
+                self.status = if restore.unmatched_messages == 0 {
+                    "Interrupted · queued input restored to prompt".to_owned()
+                } else {
+                    format!(
+                        "Interrupted · queued text restored; attachments for {} unmatched item(s) may be unavailable",
+                        restore.unmatched_messages
+                    )
+                };
+                self.reset_prompt_undo_after_submit();
+            }
+            UiEvent::QueueClearUncertain => {
+                self.status = "Interrupted · queue clear is unconfirmed; check the remote queue before resubmitting".to_owned();
             }
             UiEvent::SessionStats(stats) => {
                 self.session_usage = stats.as_ref().map(session_usage_summary);
@@ -3995,7 +4064,10 @@ impl App {
             UiEvent::Interrupted => {
                 self.abandon_interactions();
                 self.state = RunState::Editing;
-                self.status = "Interrupted · enter another prompt".to_owned();
+                if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
+                {
+                    self.status = "Interrupted · enter another prompt".to_owned();
+                }
             }
             UiEvent::SessionUnavailable {
                 message,
@@ -4165,7 +4237,10 @@ impl App {
                 self.remote_turn_uncertain = false;
                 self.manual_compaction_uncertain = false;
                 self.state = RunState::Editing;
-                self.status = "Interrupted · enter another prompt".to_owned();
+                if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
+                {
+                    self.status = "Interrupted · enter another prompt".to_owned();
+                }
             }
             UiEvent::RemotePromptFailed(message) => {
                 self.abandon_interactions();
@@ -5785,6 +5860,7 @@ async fn main() -> Result<()> {
                                     images: pending_images.clone(),
                                 };
                                 if tabs[active_tab].prompt_tx.send(prompt_request).is_ok() {
+                                    tabs[active_tab].app.uncertain_queue_drafts.clear();
                                     if !prompt.is_empty() {
                                         tabs[active_tab].app.add_prompt_history(&prompt);
                                     }
@@ -6700,11 +6776,15 @@ async fn run_remote_session_worker(
     let mut history_loaded_once = false;
     let mut abort_pending = false;
     let mut pending_abort_id: Option<String> = None;
+    let mut clear_queue_pending = false;
+    let mut pending_queue_clear_id: Option<String> = None;
+    let mut queue_clear_uncertain = false;
     let mut cancel_event_reported = false;
     let mut ignored_prompt_settlements = HashSet::new();
     let mut pending_settlements = HashMap::<String, PendingRemoteSettlement>::new();
     let mut event_cursors = HashMap::<String, u64>::new();
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
+    let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut pending_agent_settings_refreshes = HashSet::<u64>::new();
     let mut setting_channel_open = true;
     let mut queue_channel_open = true;
@@ -6736,6 +6816,7 @@ async fn run_remote_session_worker(
                                 if active_prompt.id.is_some() {
                                     active_prompt.cancelled = true;
                                 }
+                                clear_queue_pending = true;
                                 abort_pending = true;
                                 cancel_event_reported = false;
                             }
@@ -6764,6 +6845,7 @@ async fn run_remote_session_worker(
                                 if active_prompt.id.is_some() {
                                     active_prompt.cancelled = true;
                                 }
+                                clear_queue_pending = true;
                                 abort_pending = true;
                                 cancel_event_reported = false;
                             }
@@ -6850,11 +6932,15 @@ async fn run_remote_session_worker(
             &mut history_loaded_once,
             &mut abort_pending,
             &mut pending_abort_id,
+            &mut clear_queue_pending,
+            &mut pending_queue_clear_id,
+            &mut queue_clear_uncertain,
             &mut cancel_event_reported,
             &mut ignored_prompt_settlements,
             &mut pending_settlements,
             &mut event_cursors,
             &mut pending_settings,
+            &mut tracked_queue_inputs,
             &mut pending_agent_settings_refreshes,
             &mut queue_rx,
             &mut queue_channel_open,
@@ -6868,6 +6954,10 @@ async fn run_remote_session_worker(
                 reconnecting = true;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
                 abort_pending |= pending_abort_id.is_some();
+                if pending_queue_clear_id.take().is_some() {
+                    queue_clear_uncertain = true;
+                    clear_queue_pending = false;
+                }
                 for (_, request) in pending_settings.drain() {
                     match request {
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
@@ -6933,6 +7023,7 @@ async fn run_remote_session_worker(
                             }));
                         }
                         SessionSettingRequest::QueueInput(request) => {
+                            tracked_queue_inputs.push(request.clone());
                             let _ = event_tx.send((tab_id, UiEvent::QueueInputFinished {
                                 request,
                                 error: Some(
@@ -7052,6 +7143,33 @@ async fn request_remote_session_stats(
     Ok(())
 }
 
+async fn send_remote_queue_input(
+    tab_id: usize,
+    writer: &mut RemoteSessionWriter,
+    next_command_id: &mut u64,
+    pending_settings: &mut HashMap<String, SessionSettingRequest>,
+    request: QueuedInputRequest,
+) -> Result<()> {
+    let id = format!("t{tab_id}-queue-{}", *next_command_id);
+    *next_command_id += 1;
+    let images = rpc_image_values(&request.images);
+    let command = match request.mode {
+        QueueInputMode::Steer => RpcCommand::Steer {
+            id: Some(id.clone()),
+            message: request.message.clone(),
+            images,
+        },
+        QueueInputMode::FollowUp => RpcCommand::FollowUp {
+            id: Some(id.clone()),
+            message: request.message.clone(),
+            images,
+        },
+    };
+    pending_settings.insert(id, SessionSettingRequest::QueueInput(request));
+    writer.send_record(RpcInputRecord::Command(command)).await?;
+    Ok(())
+}
+
 async fn request_agent_settings_refresh(
     tab_id: usize,
     writer: &mut RemoteSessionWriter,
@@ -7093,11 +7211,15 @@ async fn run_remote_session_connection(
     history_loaded_once: &mut bool,
     abort_pending: &mut bool,
     pending_abort_id: &mut Option<String>,
+    clear_queue_pending: &mut bool,
+    pending_queue_clear_id: &mut Option<String>,
+    queue_clear_uncertain: &mut bool,
     cancel_event_reported: &mut bool,
     ignored_prompt_settlements: &mut HashSet<String>,
     pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
     event_cursors: &mut HashMap<String, u64>,
     pending_settings: &mut HashMap<String, SessionSettingRequest>,
+    tracked_queue_inputs: &mut Vec<QueuedInputRequest>,
     pending_agent_settings_refreshes: &mut HashSet<u64>,
     queue_rx: &mut mpsc::UnboundedReceiver<QueuedInputRequest>,
     queue_channel_open: &mut bool,
@@ -7116,6 +7238,27 @@ async fn run_remote_session_connection(
     let mut resync_in_progress = false;
     let mut latest_stats_id: Option<String> = None;
     let mut refresh_state_ids = HashMap::<String, u64>::new();
+    if *clear_queue_pending {
+        while let Ok(request) = queue_rx.try_recv() {
+            send_remote_queue_input(
+                tab_id,
+                &mut writer,
+                next_command_id,
+                pending_settings,
+                request,
+            )
+            .await?;
+        }
+        let id = format!("t{tab_id}-clear-{}", *next_command_id);
+        *next_command_id += 1;
+        *pending_queue_clear_id = Some(id.clone());
+        *clear_queue_pending = false;
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ClearQueue {
+                id: Some(id.clone()),
+            }))
+            .await?;
+    }
     if *abort_pending {
         if pending_abort_id.is_none() {
             *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
@@ -7177,6 +7320,25 @@ async fn run_remote_session_connection(
                             active_prompt.cancelled = true;
                         }
                         *cancel_event_reported = false;
+                        while let Ok(request) = queue_rx.try_recv() {
+                            send_remote_queue_input(
+                                tab_id,
+                                &mut writer,
+                                next_command_id,
+                                pending_settings,
+                                request,
+                            )
+                            .await?;
+                        }
+                        let clear_id = format!("t{tab_id}-clear-{}", *next_command_id);
+                        *next_command_id += 1;
+                        *pending_queue_clear_id = Some(clear_id.clone());
+                        writer
+                            .send_record(RpcInputRecord::Command(RpcCommand::ClearQueue {
+                                id: Some(clear_id.clone()),
+                            }))
+                            .await?;
+                        *clear_queue_pending = false;
                         *abort_pending = true;
                         if pending_abort_id.is_none() {
                             *pending_abort_id = Some(format!("t{tab_id}-{}", *next_command_id));
@@ -7326,28 +7488,14 @@ async fn run_remote_session_connection(
             }
             request = queue_rx.recv(), if *queue_channel_open && history_loaded => {
                 if let Some(request) = request {
-                    let id = format!("t{tab_id}-queue-{}", *next_command_id);
-                    *next_command_id += 1;
-                    let images = rpc_image_values(&request.images);
-                    let command = match request.mode {
-                        QueueInputMode::Steer => RpcCommand::Steer {
-                            id: Some(id.clone()),
-                            message: request.message.clone(),
-                            images,
-                        },
-                        QueueInputMode::FollowUp => RpcCommand::FollowUp {
-                            id: Some(id.clone()),
-                            message: request.message.clone(),
-                            images,
-                        },
-                    };
-                    pending_settings.insert(
-                        id,
-                        SessionSettingRequest::QueueInput(request),
-                    );
-                    writer
-                        .send_record(RpcInputRecord::Command(command))
-                        .await?;
+                    send_remote_queue_input(
+                        tab_id,
+                        &mut writer,
+                        next_command_id,
+                        pending_settings,
+                        request,
+                    )
+                    .await?;
                 } else {
                     *queue_channel_open = false;
                 }
@@ -7588,6 +7736,13 @@ async fn run_remote_session_connection(
                             let data = response.data.as_ref().context(
                                 "server returned get_state without session state",
                             )?;
+                            if data
+                                .get("pendingMessageCount")
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(0)
+                            {
+                                tracked_queue_inputs.clear();
+                            }
                             let session_name = data
                                 .get("sessionName")
                                 .and_then(serde_json::Value::as_str)
@@ -7875,12 +8030,57 @@ async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if response.command == "clear_queue"
+                            && pending_queue_clear_id.as_deref() == response.id.as_deref() =>
+                    {
+                        *pending_queue_clear_id = None;
+                        if !response.success {
+                            *queue_clear_uncertain = true;
+                        } else if let Some(data) = response.data {
+                            let read_messages = |key: &str| {
+                                data.get(key)
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect::<Vec<_>>()
+                                    })
+                            };
+                            let steering = read_messages("steering");
+                            let follow_up = read_messages("followUp")
+                                .or_else(|| read_messages("follow_up"));
+                            if let (Some(steering), Some(follow_up)) = (steering, follow_up) {
+                                let restore = restore_queue_draft(
+                                    tracked_queue_inputs,
+                                    &steering,
+                                    &follow_up,
+                                );
+                                *queue_clear_uncertain = false;
+                                tracked_queue_inputs.clear();
+                                if !restore.messages.is_empty() || !restore.images.is_empty() {
+                                    event_tx
+                                        .send((tab_id, UiEvent::QueueDraftRestored(restore)))
+                                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                }
+                            } else {
+                                *queue_clear_uncertain = true;
+                            }
+                        } else {
+                            *queue_clear_uncertain = true;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if matches!(response.command.as_str(), "steer" | "follow_up") =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::QueueInput(request)) =
                                 pending_settings.remove(id)
                         {
+                            if response.success {
+                                tracked_queue_inputs.push(request.clone());
+                            }
                             let expected_command = match request.mode {
                                 QueueInputMode::Steer => "steer",
                                 QueueInputMode::FollowUp => "follow_up",
@@ -7990,6 +8190,12 @@ async fn run_remote_session_connection(
                                             )),
                                         ))
                                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                }
+                                if *queue_clear_uncertain {
+                                    event_tx
+                                        .send((tab_id, UiEvent::QueueClearUncertain))
+                                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                    *queue_clear_uncertain = false;
                                 }
                                 *pending_abort_id = None;
                                 *abort_pending = false;
@@ -8789,6 +8995,7 @@ async fn run_session_worker(
             &mut sink,
         ));
         let mut queue_admissions = tokio::task::JoinSet::new();
+        let mut user_cancelled = false;
         let result = loop {
             tokio::select! {
                 result = &mut prompt_future => break Some(result),
@@ -8819,6 +9026,7 @@ async fn run_session_worker(
                     };
                     match command {
                         CancelCommand::User => {
+                            user_cancelled = true;
                             cancellation.cancel();
                             break None;
                         }
@@ -8842,6 +9050,15 @@ async fn run_session_worker(
                 .send((admission_tab_id, event))
                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
         }
+        if user_cancelled {
+            while let Ok(request) = queue_rx.try_recv() {
+                let event = queue_local_input(&prompt_queue, request).await;
+                track_successful_queue_input(&mut tracked_queue_inputs, &event);
+                event_tx
+                    .send((tab_id, event))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+            }
+        }
         let outcome = match result {
             Some(result) => PromptOutcome::Finished(result),
             None => {
@@ -8852,6 +9069,16 @@ async fn run_session_worker(
         drop(prompt_future);
         drop(sink);
 
+        let queue_restore = if user_cancelled {
+            let cleared = prompt_queue.clear_queue();
+            Some(restore_queue_draft(
+                &tracked_queue_inputs,
+                &cleared.steering,
+                &cleared.follow_up,
+            ))
+        } else {
+            None
+        };
         if !matches!(&outcome, PromptOutcome::Finished(Err(_))) {
             let snapshot = session.queue_handle().snapshot();
             if let Some(remaining) = retain_queue_inputs_for_snapshot(
@@ -8980,6 +9207,13 @@ async fn run_session_worker(
                 event_tx
                     .send((tab_id, UiEvent::Interrupted))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                if let Some(restore) = queue_restore
+                    && (!restore.messages.is_empty() || !restore.images.is_empty())
+                {
+                    event_tx
+                        .send((tab_id, UiEvent::QueueDraftRestored(restore)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
             }
         }
         send_agent_state(tab_id, &session, &event_tx)?;
@@ -9051,6 +9285,64 @@ fn retain_queue_inputs_for_snapshot(
     let mut retained = retain_mode(tracked, QueueInputMode::Steer, steering)?;
     retained.extend(retain_mode(tracked, QueueInputMode::FollowUp, follow_up)?);
     Some(retained)
+}
+
+fn restore_queue_draft(
+    tracked: &[QueuedInputRequest],
+    steering: &[String],
+    follow_up: &[String],
+) -> QueueDraftRestore {
+    fn match_mode(
+        tracked: &[QueuedInputRequest],
+        mode: QueueInputMode,
+        messages: &[String],
+    ) -> Vec<Option<QueuedInputRequest>> {
+        let inputs = tracked
+            .iter()
+            .filter(|request| request.mode == mode)
+            .collect::<Vec<_>>();
+        let start = inputs.len().saturating_sub(messages.len());
+        let suffix = &inputs[start..];
+        if messages.len() > inputs.len()
+            || suffix
+                .iter()
+                .zip(messages)
+                .any(|(request, message)| request.message.as_str() != message.as_str())
+        {
+            return vec![None; messages.len()];
+        }
+        suffix
+            .iter()
+            .map(|request| Some((**request).clone()))
+            .collect()
+    }
+
+    let steering_inputs = match_mode(tracked, QueueInputMode::Steer, steering);
+    let follow_up_inputs = match_mode(tracked, QueueInputMode::FollowUp, follow_up);
+    let unmatched_messages = steering_inputs
+        .iter()
+        .chain(&follow_up_inputs)
+        .filter(|input| input.is_none())
+        .count();
+    let matched_requests = steering_inputs
+        .iter()
+        .chain(&follow_up_inputs)
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut images = Vec::new();
+    let mut image_source_bytes = 0usize;
+    for request in &matched_requests {
+        images.extend(request.images.clone());
+        image_source_bytes = image_source_bytes.saturating_add(request.image_source_bytes);
+    }
+    QueueDraftRestore {
+        messages: steering.iter().chain(follow_up).cloned().collect(),
+        matched_requests,
+        images,
+        image_source_bytes,
+        unmatched_messages,
+    }
 }
 
 fn send_agent_state(
