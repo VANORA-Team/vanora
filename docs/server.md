@@ -190,10 +190,22 @@ abort, delivering a signal, and reading transcript entries. Its
 `RemoteDurableTask` and `RemoteDurableEntry` types use JSON values for task
 input/state and entry payloads; the client crate does not depend on the Durable
 runtime or claim support for workflows that the connected server has not
-registered. HTTP status is retained in the returned `anyhow` error chain
-(including 409 request-ID conflict, 400 invalid signal, and 404 missing
-task/conversation), but the current generic HTTP transport does not decode the
-server's error body or expose a structured status type.
+registered. Non-success HTTP responses expose `RemoteServerHttpError` as an
+error source, so an App can match the status without parsing display text:
+
+```rust,no_run
+use anyhow::Error;
+use vanora_client::RemoteServerHttpError;
+
+fn server_status(error: &Error) -> Option<u16> {
+    error
+        .downcast_ref::<RemoteServerHttpError>()
+        .map(RemoteServerHttpError::status)
+}
+```
+
+The server currently returns status codes without a structured HTTP error
+body. WebSocket RPC failures use the versioned protocol response instead.
 
 The first registered workflow is `server.wait_for_signal` (version 1). Submit
 one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.

@@ -3,7 +3,7 @@
 //! The transport carries the shared `vanora-protocol` records without coupling
 //! this client to the TUI's local session worker or presentation state.
 
-use std::{str::FromStr, sync::Arc};
+use std::{error::Error, fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -37,6 +37,31 @@ pub use durable::{
     RemoteDurableSignalResult, RemoteDurableTask, RemoteDurableTaskKind,
     RemoteDurableTaskSubmission,
 };
+
+/// An HTTP error returned by the Vanora server.
+///
+/// Client methods include this as an error source, so callers can inspect the
+/// status code with `anyhow::Error::downcast_ref` without parsing its display
+/// text. WebSocket RPC failures remain protocol responses instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemoteServerHttpError {
+    status: u16,
+}
+
+impl RemoteServerHttpError {
+    /// Return the HTTP status returned by the server.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+}
+
+impl fmt::Display for RemoteServerHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Vanora server returned HTTP {}", self.status)
+    }
+}
+
+impl Error for RemoteServerHttpError {}
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 
@@ -398,7 +423,10 @@ impl RemoteServerClient {
             .context("send authenticated request to Vanora server")?;
         let status = response.status();
         if !status.is_success() {
-            bail!("Vanora server returned HTTP {status}");
+            return Err(RemoteServerHttpError {
+                status: status.as_u16(),
+            }
+            .into());
         }
         response
             .json()
