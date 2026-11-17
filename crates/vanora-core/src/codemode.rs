@@ -14,7 +14,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use rquickjs::{Async, AsyncContext, AsyncRuntime, CatchResultExt, Function};
+use rquickjs::function::Async;
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
@@ -508,6 +509,16 @@ pub(crate) async fn execute(
                         ok: false,
                         value: None,
                         error: Some(result.content),
+                    }
+                } else if let Some(resource_result) = result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("mcpResourceResult"))
+                {
+                    BridgeReply {
+                        ok: true,
+                        value: Some(resource_result.clone()),
+                        error: None,
                     }
                 } else if let Some(image) = image {
                     let image_bytes = image.data.len();

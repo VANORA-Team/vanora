@@ -437,7 +437,7 @@ impl McpClientManager {
                     .push(format!("MCP server {server_name:?} skipped: {error:#}"));
                 continue;
             }
-            let (client, capabilities) =
+            let (mut client, capabilities) =
                 match McpClient::connect(server_name, config, &self.working_directory)
                     .await
                     .with_context(|| format!("connect MCP server {server_name:?}"))
@@ -457,9 +457,14 @@ impl McpClientManager {
                 {
                     Ok(tools) => tools,
                     Err(error) => {
-                        self.diagnostics
-                            .push(format!("MCP server {server_name:?} skipped: {error:#}"));
-                        continue;
+                        self.diagnostics.push(format!(
+                            "MCP tools from server {server_name:?} unavailable: {error:#}"
+                        ));
+                        if capabilities.resources {
+                            Vec::new()
+                        } else {
+                            continue;
+                        }
                     }
                 }
             } else {
@@ -470,11 +475,6 @@ impl McpClientManager {
             }
             let client_index = clients.len();
             let server_exposure = config.exposure.unwrap_or_default();
-            let server_is_visible = server_exposure != McpToolExposure::Hidden
-                || config
-                    .tool_exposure
-                    .values()
-                    .any(|exposure| *exposure != McpToolExposure::Hidden);
 
             let malformed_tool = tools.iter().find_map(|tool| {
                 if !tool.is_object() {
@@ -494,39 +494,43 @@ impl McpClientManager {
             });
             if let Some(reason) = malformed_tool {
                 self.diagnostics.push(format!(
-                    "MCP server {server_name:?} skipped: tools/list {reason}"
+                    "MCP tools from server {server_name:?} unavailable: tools/list {reason}"
                 ));
-                continue;
-            }
-
-            for tool in tools {
-                let server_tool_name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-                let exposure = config
-                    .tool_exposure
-                    .get(server_tool_name)
-                    .copied()
-                    .unwrap_or(server_exposure);
-                if exposure == McpToolExposure::Hidden {
+                if !capabilities.resources {
                     continue;
                 }
-                let exposed_name = unique_tool_name(server_name, server_tool_name, &mut used_names);
-                let description = tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("MCP tool")
-                    .to_owned();
-                let input_schema = tool["inputSchema"].clone();
-                definitions.push(ToolSpec {
-                    name: exposed_name.clone(),
-                    description,
-                    input_schema,
-                    constrained_sampling: None::<ConstrainedSampling>,
-                    execution_mode: None,
-                });
-                exposures.insert(exposed_name.clone(), exposure);
-                routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
+            } else {
+                for tool in tools {
+                    let server_tool_name =
+                        tool.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let exposure = config
+                        .tool_exposure
+                        .get(server_tool_name)
+                        .copied()
+                        .unwrap_or(server_exposure);
+                    if exposure == McpToolExposure::Hidden {
+                        continue;
+                    }
+                    let exposed_name =
+                        unique_tool_name(server_name, server_tool_name, &mut used_names);
+                    let description = tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP tool")
+                        .to_owned();
+                    let input_schema = tool["inputSchema"].clone();
+                    definitions.push(ToolSpec {
+                        name: exposed_name.clone(),
+                        description,
+                        input_schema,
+                        constrained_sampling: None::<ConstrainedSampling>,
+                        execution_mode: None,
+                    });
+                    exposures.insert(exposed_name.clone(), exposure);
+                    routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
+                }
             }
-            if capabilities.resources && server_is_visible {
+            if capabilities.resources && server_exposure != McpToolExposure::Hidden {
                 resource_servers.push(client_index);
             }
             clients.push(Arc::new(Mutex::new(client)));
@@ -539,10 +543,14 @@ impl McpClientManager {
         self.exposures = exposures;
         self.routes = routes;
         self.resource_servers = resource_servers;
-        if !self.resource_servers.is_empty() {
+        let resource_exposure = self
+            .resource_servers
+            .iter()
+            .map(|index| self.client_configs[*index].1.exposure.unwrap_or_default())
+            .reduce(wider_resource_exposure);
+        if let Some(resource_exposure) = resource_exposure {
             for tool in mcp_resource_tool_definitions() {
-                self.exposures
-                    .insert(tool.name.clone(), McpToolExposure::Direct);
+                self.exposures.insert(tool.name.clone(), resource_exposure);
                 self.definitions.push(tool);
             }
         }
@@ -669,10 +677,6 @@ impl McpClientManager {
 
     pub(crate) fn definitions(&self) -> &[ToolSpec] {
         &self.definitions
-    }
-
-    pub(crate) fn resource_tools_available(&self) -> bool {
-        !self.resource_servers.is_empty()
     }
 
     /// List resources from one MCP server, or every resource from every
@@ -2303,7 +2307,7 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_mcp_resource".to_owned(),
-            description: "Read a resource by its URI from the MCP server that listed it. Text and image contents are returned to the model; unsupported binary content is handled by the caller.".to_owned(),
+            description: "Read a resource by its URI from the MCP server that listed it. Text is returned as text, images as image attachments, and other binary contents as temporary file paths.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2317,6 +2321,26 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
             execution_mode: None,
         },
     ]
+}
+
+fn wider_resource_exposure(
+    current: McpToolExposure,
+    candidate: McpToolExposure,
+) -> McpToolExposure {
+    fn rank(exposure: McpToolExposure) -> u8 {
+        match exposure {
+            McpToolExposure::Direct => 3,
+            McpToolExposure::Codemode => 2,
+            McpToolExposure::Deferred => 1,
+            McpToolExposure::Hidden => 0,
+        }
+    }
+
+    if rank(candidate) > rank(current) {
+        candidate
+    } else {
+        current
+    }
 }
 
 fn annotate_resource_server(item: &mut Value, server_name: &str) -> Result<()> {
@@ -2536,7 +2560,7 @@ fn push_mcp_text(parts: &mut Vec<String>, text: &str) {
     }
 }
 
-fn mcp_is_text_mime_type(mime_type: &str) -> bool {
+pub(crate) fn mcp_is_text_mime_type(mime_type: &str) -> bool {
     let mime_type = mime_type
         .split(';')
         .next()

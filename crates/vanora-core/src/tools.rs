@@ -532,6 +532,19 @@ pub(crate) async fn execute(
     }
     *execution_started_at = Some(Instant::now());
 
+    if is_mcp_resource_tool(&call.name) {
+        return finalize_tool_result(
+            execute_mcp_resource_tool(
+                &call.name,
+                &call.input,
+                mcp,
+                cancellation,
+                call.id.starts_with("codemode-"),
+            )
+            .await,
+        );
+    }
+
     if call.name == "read" {
         return match read_file(&call.input, workspace, model_image_resize, cancellation).await {
             Ok(output) => finalize_tool_result(ToolResult {
@@ -680,6 +693,12 @@ pub(crate) async fn execute_parallel_tool(
 ) -> ToolResult {
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
+    }
+
+    if is_mcp_resource_tool(&call.name) {
+        return finalize_tool_result(
+            execute_mcp_resource_tool(&call.name, &call.input, mcp, cancellation, false).await,
+        );
     }
 
     match call.name.as_str() {
@@ -843,6 +862,190 @@ fn is_side_effecting(call: &ToolCall) -> bool {
             Some("list" | "workspaces" | "status" | "wait" | "result")
         ),
         _ => false,
+    }
+}
+
+fn is_mcp_resource_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+    )
+}
+
+async fn execute_mcp_resource_tool(
+    name: &str,
+    input: &Value,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    include_structured_result: bool,
+) -> ToolResult {
+    let result = match name {
+        "list_mcp_resources" => {
+            let server = match optional_string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let cursor = match optional_string_arg(input, "cursor") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            mcp.list_resources(server, cursor, cancellation).await
+        }
+        "list_mcp_resource_templates" => {
+            let server = match optional_string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let cursor = match optional_string_arg(input, "cursor") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            mcp.list_resource_templates(server, cursor, cancellation)
+                .await
+        }
+        "read_mcp_resource" => {
+            let server = match string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let uri = match string_arg(input, "uri") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            match mcp.read_resource(server, uri, cancellation).await {
+                Ok(result) => {
+                    return mcp_resource_read_result(
+                        server,
+                        uri,
+                        result,
+                        include_structured_result,
+                    )
+                    .await;
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ => return error_result(format!("tool error: unknown MCP resource tool {name:?}")),
+    };
+
+    match result {
+        Ok(value) => {
+            let content =
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            ToolResult {
+                content,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: include_structured_result.then(|| json!({"mcpResourceResult": value})),
+            }
+        }
+        Err(error) => error_result(format!("MCP resource request failed: {error:#}")),
+    }
+}
+
+async fn mcp_resource_read_result(
+    server: &str,
+    uri: &str,
+    result: Value,
+    include_structured_result: bool,
+) -> ToolResult {
+    let Some(contents) = result.get("contents").and_then(Value::as_array) else {
+        return error_result("MCP resources/read result has no contents array".to_owned());
+    };
+
+    let mut blocks = Vec::with_capacity(contents.len());
+    for resource in contents {
+        if resource.get("text").is_some() {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        }
+        let mime_type = resource
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        if mime_type.starts_with("image/") || crate::mcp::mcp_is_text_mime_type(mime_type) {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        }
+
+        let Some(encoded) = resource.get("blob").and_then(Value::as_str) else {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let bytes = match STANDARD.decode(encoded) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_result(format!(
+                    "MCP resource {uri:?} from server {server:?} contains invalid base64 data: {error}"
+                ));
+            }
+        };
+        let mut file = match TempFileBuilder::new()
+            .prefix("vanora-mcp-resource-")
+            .tempfile()
+        {
+            Ok(file) => file,
+            Err(error) => {
+                return error_result(format!("could not save MCP binary resource: {error}"));
+            }
+        };
+        if let Err(error) = file.as_file_mut().write_all(&bytes) {
+            return error_result(format!("could not save MCP binary resource: {error}"));
+        }
+        let path = match file.keep() {
+            Ok((file, path)) => {
+                drop(file);
+                path
+            }
+            Err(error) => {
+                return error_result(format!(
+                    "could not retain MCP binary resource: {}",
+                    error.error
+                ));
+            }
+        };
+        let resource_uri = resource.get("uri").and_then(Value::as_str).unwrap_or(uri);
+        blocks.push(json!({
+            "type": "text",
+            "text": format!(
+                "[binary resource {resource_uri} ({mime_type}) saved to {}]",
+                path.display()
+            )
+        }));
+    }
+
+    let converted = crate::mcp::mcp_result_content(&json!({"content": blocks})).await;
+    let content =
+        if converted.content.is_empty() || converted.content == "MCP tool returned no content" {
+            format!("Read resource {uri:?} from MCP server {server:?}.")
+        } else {
+            format!(
+                "Read resource {uri:?} from MCP server {server:?}:\n{}",
+                converted.content
+            )
+        };
+    ToolResult {
+        content,
+        is_error: converted.is_error,
+        content_blocks: converted.content_blocks,
+        details: include_structured_result.then(|| {
+            json!({
+                "mcpResourceResult": {
+                    "server": server,
+                    "uri": uri,
+                    "contents": contents
+                }
+            })
+        }),
+    }
+}
+
+fn optional_string_arg<'a>(input: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    match input.get(name) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => bail!("tool field {name:?} must be a string"),
     }
 }
 

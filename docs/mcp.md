@@ -108,6 +108,27 @@ branch. A tool loaded during a response cannot be called in that same
 tool-call batch; it is available starting with the next model request.
 Exposure changes are made by editing `mcp.json` and restarting the session.
 
+## Resources
+
+When an enabled, non-hidden MCP server advertises resource support, Vanora
+registers these read-only tools:
+
+- `list_mcp_resources` returns resource metadata as JSON. With `server`, it
+  returns one page and its optional `nextCursor`; without `server`, it follows
+  all pages from every visible resource server.
+- `list_mcp_resource_templates` lists URI templates with the same server and
+  pagination behavior.
+- `read_mcp_resource` reads by the exact MCP server name and URI. Text is
+  returned as text, images as image attachments, and other binary contents are
+  saved to a temporary file whose path is returned to the model.
+
+The three tools use the widest server-level exposure among visible resource
+servers: `direct` takes precedence over `codemode`, which takes precedence over
+`deferred`. CodeMode scripts receive the raw structured result for resource
+calls. Resource icons and MCP App resources (`ui://` or
+`text/html;profile=mcp-app`) are omitted. A resource list/read request retries
+once after HTTP 408, 429, or 5xx responses; MCP tool calls are not retried.
+
 Current boundaries:
 
 - Only user-level configuration is loaded; project MCP files and trust
