@@ -194,9 +194,12 @@ pub(crate) fn estimate_context_tokens(
     tools: &[ToolSpec],
 ) -> u64 {
     if let Some((index, tokens)) = last_assistant_usage(messages) {
-        return messages[index + 1..].iter().fold(tokens, |total, message| {
-            total.saturating_add(estimate_message_tokens(message))
-        });
+        return messages
+            .iter()
+            .skip(index + 1)
+            .fold(tokens, |total, message| {
+                total.saturating_add(estimate_message_tokens(message))
+            });
     }
 
     let message_tokens = messages.iter().fold(0_u64, |total, message| {
