@@ -141,9 +141,25 @@ impl RemoteSessionCoordinator {
     }
 
     /// Close the active socket and stop reconnecting.
-    pub async fn close(&self) -> Result<()> {
-        self.send_command(|response| ActorCommand::Close { response })
+    ///
+    /// Closing the update receiver first wakes the actor if it is backpressured
+    /// by a full update queue. Updates already buffered can still be drained
+    /// with [`Self::next_update`].
+    pub async fn close(&mut self) -> Result<()> {
+        self.updates.close();
+        let (response, receiver) = oneshot::channel();
+        if self
+            .commands
+            .send(ActorCommand::Close { response })
             .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        match receiver.await {
+            Ok(result) => result.map_err(anyhow::Error::msg),
+            Err(_) => Ok(()),
+        }
     }
 
     async fn send_command(
@@ -270,6 +286,7 @@ struct SnapshotAssembly {
 
 enum ActorExit {
     Closed,
+    Stopped,
     Disconnected { error: String, stable: bool },
 }
 
@@ -377,7 +394,11 @@ async fn run_actor(
         )
         .await
         {
-            ActorExit::Closed => return,
+            ActorExit::Closed => {
+                let _ = writer.close().await;
+                return;
+            }
+            ActorExit::Stopped => return,
             ActorExit::Disconnected { error, stable } => {
                 if !report_outstanding_unknown(&mut outstanding, &updates).await {
                     return;
@@ -426,12 +447,19 @@ async fn run_connected(
                 };
                 match command {
                     ActorCommand::Close { response } => {
-                        if !report_outstanding_unknown(outstanding, updates).await {
-                            return ActorExit::Closed;
+                        if !updates.is_closed()
+                            && !report_outstanding_unknown(outstanding, updates).await
+                        {
+                            let result = writer
+                                .close()
+                                .await
+                                .map_err(|error| format!("close remote WebSocket: {error:#}"));
+                            let _ = response.send(result);
+                            return ActorExit::Stopped;
                         }
                         let result = writer.close().await.map_err(|error| format!("close remote WebSocket: {error:#}"));
                         let _ = response.send(result);
-                        return ActorExit::Closed;
+                        return ActorExit::Stopped;
                     }
                     ActorCommand::SendRecord { record, response } => {
                         if !stream_ready {
