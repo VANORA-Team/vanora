@@ -4652,7 +4652,6 @@ impl TerminalSession {
             // Keep Shift modifiers intact for existing TUI key bindings while
             // requesting unambiguous keys and press/repeat/release event kinds.
             // Kitty terminals ignore unsupported progressive-enhancement flags.
-            keyboard_enhancement_pushed = true;
             if let Err(error) = execute!(
                 stdout,
                 PushKeyboardEnhancementFlags(
@@ -4660,9 +4659,10 @@ impl TerminalSession {
                         | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
                 )
             ) {
-                restore_terminal(keyboard_enhancement_pushed);
+                restore_terminal(false);
                 return Err(error).context("enable enhanced terminal keyboard input");
             }
+            keyboard_enhancement_pushed = true;
         }
         #[cfg(unix)]
         if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
@@ -4688,14 +4688,14 @@ impl Drop for TerminalSession {
     }
 }
 
-fn restore_terminal(keyboard_enhancement_pushed: bool) {
+fn restore_terminal(_keyboard_enhancement_pushed: bool) {
     let mut stdout = io::stdout();
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
     let _ = execute!(stdout, DisableBracketedPaste);
     let _ = execute!(stdout, DisableMouseCapture);
     #[cfg(unix)]
-    if keyboard_enhancement_pushed {
+    if _keyboard_enhancement_pushed {
         // Pop before leaving the alternate screen; Kitty stores these flags
         // per screen and this preserves the terminal's previous state.
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
