@@ -5,6 +5,11 @@ and writes newline-delimited JSON records to stdout. Diagnostics remain on
 stderr. This is a one-shot event stream; use `--mode rpc` for a long-lived,
 bidirectional JSONL process.
 
+In text mode, `vanora -p` prints the final assistant's text after the prompt
+settles. The default text mode streams output. Both text modes exit with
+status `1` on failure, cancellation, or truncation. A truncated response keeps
+its available text and reports truncation on stderr.
+
 ```sh
 cargo run -p vanora-cli -- \
   --mode json \
@@ -69,6 +74,14 @@ Incremental usage is reported as zero.
 JSONL RPC emits those same event records alongside command responses and
 interaction records.
 
+The `prompt` response reports acceptance. Read through `agent_settled` to
+observe completion. The final assistant message's `stopReason` reports a
+provider failure or truncation. An `agent_error` record reports a runtime
+failure. To cancel the active prompt, send `abort`. It also applies while image
+attachments are being prepared. The abort response follows settlement of that
+prompt. Pending steering and follow-up input stay queued until processed or
+removed with `clear_queue`.
+
 In `--mode rpc`, answer `interaction_request` with `reply_interaction` to
 receive the same `accepted`, `not_pending`, or `wrong_kind` result as the
 [server protocol](server.md#websocket-protocol). Use `interactionId` for the
@@ -79,8 +92,10 @@ command acknowledgement.
 ## Additional Vanora records
 
 `agent_error` reports runtime errors. `agent_settled` marks the end of the
-prompt invocation and includes its `aborted` flag. `session_info_changed`
-reports changes to the session's display name.
+prompt invocation and includes its `aborted` flag. In JSON mode, use those
+records and the final assistant's `stopReason` to determine the model outcome.
+The exit status reports whether the runtime returned an error.
+`session_info_changed` reports changes to the session's display name.
 
 Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
 and `todos` state snapshots. JSON mode and RPC both deliver this event as soon

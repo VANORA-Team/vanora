@@ -456,6 +456,9 @@ and interleave with events. Clients should read continuously and give each
 outstanding command a distinct `id` to correlate its response.
 A successful `prompt` response reports that the prompt was accepted; it does
 not indicate that the run has completed.
+An `abort` command can cancel the active prompt from attachment preparation
+through generation. The worker records the terminal run outcome before
+completing the abort command.
 
 The command records are:
 
