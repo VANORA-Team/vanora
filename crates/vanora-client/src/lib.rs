@@ -26,10 +26,16 @@ use vanora_protocol::{
 };
 
 mod coordinator;
+mod durable;
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionSnapshot, RemoteSessionUpdate,
+};
+pub use durable::{
+    RemoteDurableAbortResult, RemoteDurableEntry, RemoteDurableSignalDelivery,
+    RemoteDurableSignalResult, RemoteDurableTask, RemoteDurableTaskKind,
+    RemoteDurableTaskSubmission,
 };
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";

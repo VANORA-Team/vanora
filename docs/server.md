@@ -184,6 +184,17 @@ by route.
 | `POST` | `/v2/durable/tasks/{task_id}/signals` | Owner | Persist a versioned signal and wake a waiting task. |
 | `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
 
+`vanora-client::RemoteServerClient` wraps these owner-only routes with methods
+for listing registered kinds/tasks, submitting or reading a task, requesting
+abort, delivering a signal, and reading transcript entries. Its
+`RemoteDurableTask` and `RemoteDurableEntry` types use JSON values for task
+input/state and entry payloads; the client crate does not depend on the Durable
+runtime or claim support for workflows that the connected server has not
+registered. HTTP status is retained in the returned `anyhow` error chain
+(including 409 request-ID conflict, 400 invalid signal, and 404 missing
+task/conversation), but the current generic HTTP transport does not decode the
+server's error body or expose a structured status type.
+
 The first registered workflow is `server.wait_for_signal` (version 1). Submit
 one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.
 The response returns its numeric `task.id`. Repeating the request with the
