@@ -46,11 +46,11 @@ use vanora_client::{
     serialized_record_size,
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
-    GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
-    ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore,
-    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
-    ToolFileSystem, ToolPath,
+    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, EntryId,
+    GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi,
+    ProviderKind, ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionReadHandle,
+    SessionStore, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
+    ToolExecutionMode, ToolFileSystem, ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -336,6 +336,44 @@ impl SessionMode {
                 Ok(tab)
             }
             Self::Remote(_) => bail!("resume is not available for remote tabs"),
+        }
+    }
+
+    async fn create_branched_tab(
+        &self,
+        id: usize,
+        source_id: SessionId,
+        point: BranchPoint,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local(local) => {
+                let at = match point {
+                    BranchPoint::Current => local.settings.store.load(source_id)?.active_leaf,
+                    BranchPoint::At(entry) => entry,
+                };
+                let branch = local.settings.store.create_branch(source_id, at)?;
+                let session = AgentSession::resume(
+                    local.settings.run_config(),
+                    local.settings.store.clone(),
+                    branch.id,
+                )?;
+                let transcript = transcript_from_session(&local.settings.store, branch.id)?;
+                let mut tab = Tab::new(NewTabParams {
+                    id,
+                    session,
+                    settings: local.settings.clone(),
+                    provider: local.provider.clone(),
+                    api: local.api,
+                    model: local.model.clone(),
+                    model_autocomplete_items: local.model_autocomplete_items.clone(),
+                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    event_tx,
+                });
+                tab.app.transcript.merge_history_after_header(transcript);
+                Ok(tab)
+            }
+            Self::Remote(_) => bail!("branch selection is not available for remote tabs"),
         }
     }
 }
@@ -780,6 +818,31 @@ struct SessionPickerItem {
     id: SessionId,
     name: String,
     entries: usize,
+}
+
+#[derive(Clone, Copy)]
+enum BranchPoint {
+    Current,
+    At(Option<EntryId>),
+}
+
+#[derive(Clone, Copy)]
+enum BranchPickerKind {
+    Fork,
+    Tree,
+}
+
+struct BranchPicker {
+    session_id: SessionId,
+    kind: BranchPickerKind,
+    items: Vec<BranchPickerItem>,
+    selected: usize,
+}
+
+struct BranchPickerItem {
+    point: BranchPoint,
+    label: String,
+    prompt: Option<String>,
 }
 
 #[derive(Default)]
@@ -1515,6 +1578,175 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
             app.status = format!("Could not list sessions: {error:#}");
         }
     }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_clone_command(app: &mut App, session_id: Option<SessionId>, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/clone") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    if !argument.trim().is_empty() {
+        app.status = "Use /clone without arguments".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let Some(session_id) = session_id else {
+        app.status = "Clone is available for local tabs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    app.pending_branch = Some((session_id, BranchPoint::Current, None));
+    app.status = "Cloning session…".to_owned();
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_fork_command(
+    app: &mut App,
+    store: Option<&SessionStore>,
+    session_id: Option<SessionId>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/fork") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let (Some(store), Some(session_id)) = (store, session_id) else {
+        app.status = "Fork is available for local tabs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    let snapshot = match store.load(session_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            app.status = format!("Could not load session: {error:#}");
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    let branch = match snapshot.active_branch() {
+        Ok(branch) => branch,
+        Err(error) => {
+            app.status = format!("Could not read session branch: {error:#}");
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    let mut items = Vec::new();
+    for entry in branch {
+        if entry.kind != "message" {
+            continue;
+        }
+        let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
+        if !matches!(message_type, Some("user" | "user_with_images")) {
+            continue;
+        }
+        let payload = entry.data.get("payload");
+        let text = payload
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                payload
+                    .and_then(|payload| payload.get("text"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("(image message)");
+        items.push(BranchPickerItem {
+            point: BranchPoint::At(entry.parent_id),
+            label: sanitize_single_line(text).chars().take(80).collect(),
+            prompt: Some(text.to_owned()),
+        });
+    }
+    if items.is_empty() {
+        app.status = "No user messages to fork from".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    app.branch_picker = Some(BranchPicker {
+        session_id,
+        kind: BranchPickerKind::Fork,
+        items,
+        selected: 0,
+    });
+    app.status = "Fork session · ↑/↓ select · Enter open · Esc cancel".to_owned();
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_tree_command(
+    app: &mut App,
+    store: Option<&SessionStore>,
+    session_id: Option<SessionId>,
+    prompt: &str,
+) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/tree") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let (Some(store), Some(session_id)) = (store, session_id) else {
+        app.status = "Session tree is available for local tabs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    let snapshot = match store.load(session_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            app.status = format!("Could not load session: {error:#}");
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    let mut items = Vec::new();
+    for leaf in snapshot.branch_leaves() {
+        let preview = snapshot
+            .branch_to(leaf)
+            .ok()
+            .and_then(|branch| {
+                branch.iter().rev().find_map(|entry| {
+                    if entry.kind != "message" {
+                        return None;
+                    }
+                    let payload = entry.data.get("payload")?;
+                    let text = payload
+                        .as_str()
+                        .or_else(|| payload.get("text").and_then(serde_json::Value::as_str))?;
+                    Some(
+                        sanitize_single_line(text)
+                            .chars()
+                            .take(80)
+                            .collect::<String>(),
+                    )
+                })
+            })
+            .unwrap_or_else(|| "(empty branch)".to_owned());
+        items.push(BranchPickerItem {
+            point: BranchPoint::At(Some(leaf)),
+            label: format!("{preview} · {leaf}"),
+            prompt: None,
+        });
+    }
+    if items.is_empty() {
+        app.status = "No session branches to show".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    app.branch_picker = Some(BranchPicker {
+        session_id,
+        kind: BranchPickerKind::Tree,
+        items,
+        selected: 0,
+    });
+    app.status = "Session tree · ↑/↓ select · Enter open · Esc cancel".to_owned();
     clear_submitted_command(app, prompt);
     true
 }
@@ -2899,6 +3131,8 @@ struct App {
     theme_picker: Option<ThemePicker>,
     session_picker: Option<SessionPicker>,
     pending_resume_session: Option<SessionId>,
+    branch_picker: Option<BranchPicker>,
+    pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
 }
 
 struct AccessPanel {
@@ -2918,6 +3152,7 @@ struct Tab {
     autocomplete_root: Option<PathBuf>,
     git_branch: Option<String>,
     session_reader: Option<SessionReadHandle>,
+    session_id: Option<SessionId>,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
@@ -2956,7 +3191,8 @@ impl Tab {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let git_branch = read_git_branch(&settings.tool_dir);
         let session_reader = session.session_read_handle();
-        let session_id = session.session_id().map(|id| id.to_string());
+        let session_id_value = session.session_id();
+        let session_id = session_id_value.map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
         let session_name = session.session_name();
@@ -3005,6 +3241,7 @@ impl Tab {
             autocomplete_root,
             git_branch,
             session_reader,
+            session_id: session_id_value,
             remote_session_id: None,
             prompt_tx,
             queue_tx,
@@ -3063,6 +3300,7 @@ impl Tab {
             autocomplete_root: None,
             git_branch: None,
             session_reader: None,
+            session_id: None,
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
@@ -3360,6 +3598,8 @@ impl App {
             theme_picker: None,
             session_picker: None,
             pending_resume_session: None,
+            branch_picker: None,
+            pending_branch: None,
         }
     }
 
@@ -6642,6 +6882,7 @@ async fn main() -> Result<()> {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
+                            let session_id = tabs[active_tab].session_id;
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
@@ -6664,6 +6905,29 @@ async fn main() -> Result<()> {
                                         SessionMode::Local(local) => Some(&local.settings.store),
                                         SessionMode::Remote(_) => None,
                                     },
+                                    &prompt,
+                                )
+                                || handle_tui_clone_command(
+                                    &mut tabs[active_tab].app,
+                                    session_id,
+                                    &prompt,
+                                )
+                                || handle_tui_fork_command(
+                                    &mut tabs[active_tab].app,
+                                    match &mode {
+                                        SessionMode::Local(local) => Some(&local.settings.store),
+                                        SessionMode::Remote(_) => None,
+                                    },
+                                    session_id,
+                                    &prompt,
+                                )
+                                || handle_tui_tree_command(
+                                    &mut tabs[active_tab].app,
+                                    match &mode {
+                                        SessionMode::Local(local) => Some(&local.settings.store),
+                                        SessionMode::Remote(_) => None,
+                                    },
+                                    session_id,
                                     &prompt,
                                 )
                             {
@@ -7060,6 +7324,27 @@ async fn main() -> Result<()> {
                             },
                         },
                         Action::None => {}
+                    }
+                    if let Some((source_id, point, prompt)) =
+                        tabs[active_tab].app.pending_branch.take()
+                    {
+                        match mode
+                            .create_branched_tab(next_tab_id, source_id, point, event_tx.clone())
+                            .await
+                        {
+                            Ok(mut tab) => {
+                                if let Some(prompt) = prompt {
+                                    tab.app.set_prompt(prompt);
+                                }
+                                tabs.push(tab);
+                                active_tab = tabs.len() - 1;
+                                next_tab_id += 1;
+                            }
+                            Err(error) => {
+                                tabs[active_tab].app.status =
+                                    format!("Could not open branch: {error:#}");
+                            }
+                        }
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -11337,6 +11622,12 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
             false,
         ),
         (
+            "clone",
+            "Duplicate the current session in a new tab",
+            "",
+            false,
+        ),
+        (
             "export",
             "Export the session as standalone HTML",
             "[path]",
@@ -11349,6 +11640,7 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
             true,
         ),
         ("followup", "Alias for /follow-up", "<message>", true),
+        ("fork", "Fork from a previous user message", "", false),
         ("hotkeys", "Show keyboard shortcuts", "", false),
         (
             "image",
@@ -11370,6 +11662,7 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
         ("todos", "Show the session TODO list", "", false),
+        ("tree", "Open a session branch", "", false),
         (
             "thinking",
             "Show or set the thinking level",
@@ -11918,6 +12211,38 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
         }
         app.session_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.branch_picker.take() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = picker.items.get(picker.selected) {
+                    app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
+                    app.status = "Opening branch…".to_owned();
+                    return Action::None;
+                }
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Branch selection cancelled".to_owned();
+                return Action::None;
+            }
+            _ => {
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+        }
+        app.branch_picker = Some(picker);
         return Action::None;
     }
 
@@ -13010,6 +13335,7 @@ fn draw(
         && app.access_panel.is_none()
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
+        && app.branch_picker.is_none()
         && !app.show_todos
         && !app.is_view_only()
         && !app.has_pending_session_operation();
@@ -13261,6 +13587,28 @@ fn draw(
             display_text.push('\n');
         }
     }
+    if let Some(picker) = &app.branch_picker {
+        let title = match picker.kind {
+            BranchPickerKind::Fork => "Fork session",
+            BranchPickerKind::Tree => "Session tree",
+        };
+        display_text.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
+        for (index, item) in picker.items.iter().enumerate() {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let line = format!("{marker} {}", item.label);
+            if index == picker.selected {
+                let padding = safe_width.saturating_sub(display_width(&line));
+                let line = format!("{line}{}", " ".repeat(padding));
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &line),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &line));
+            }
+            display_text.push('\n');
+        }
+    }
     if app.show_todos {
         display_text = render_todos_panel(app);
         focused_detail_offset = None;
@@ -13338,6 +13686,8 @@ fn draw(
     let editor_hint = if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
     } else if app.session_picker.is_some() {
+        " · ↑/↓ select · Enter open · Esc cancel"
+    } else if app.branch_picker.is_some() {
         " · ↑/↓ select · Enter open · Esc cancel"
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
@@ -13486,6 +13836,15 @@ fn draw(
             ))
         )?;
     } else if app.session_picker.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " ↑/↓ select · Enter open · Esc cancel "
+            ))
+        )?;
+    } else if app.branch_picker.is_some() {
         queue!(
             stdout,
             MoveTo(0, input_row),
