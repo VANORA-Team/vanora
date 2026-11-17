@@ -2913,28 +2913,35 @@ impl AgentSession {
             (_, None) => 0,
         };
         let (provider_id, next_model) = models[next_index];
+        let inherited_level = match self.thinking_selection {
+            ThinkingSelection::Off => "off",
+            ThinkingSelection::Level(level) => thinking_level_name(level),
+            ThinkingSelection::Unspecified => self
+                .configured_reasoning
+                .or(self.request_options.reasoning)
+                .map(thinking_level_name)
+                .unwrap_or("medium"),
+        };
         let model = self.set_model(provider_id, &next_model.id).await?;
 
         let levels = self.available_thinking_levels()?;
-        let requested_level = self
+        let available: Vec<_> = levels.iter().map(String::as_str).collect();
+        let thinking_level = clamp_thinking_level(inherited_level, &available);
+        self.set_thinking_selection(match thinking_level {
+            "off" => ThinkingSelection::Off,
+            "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+            "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+            "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+            "high" => ThinkingSelection::Level(ThinkingLevel::High),
+            "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+            "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+            _ => unreachable!("Pi thinking level helper returned a known level"),
+        })?;
+        let thinking_level = self
             .request_options
             .reasoning
             .map(thinking_level_name)
             .unwrap_or("off");
-        let available: Vec<_> = levels.iter().map(String::as_str).collect();
-        let thinking_level = clamp_thinking_level(requested_level, &available);
-        if thinking_level != requested_level {
-            self.set_thinking_selection(match thinking_level {
-                "off" => ThinkingSelection::Off,
-                "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
-                "low" => ThinkingSelection::Level(ThinkingLevel::Low),
-                "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
-                "high" => ThinkingSelection::Level(ThinkingLevel::High),
-                "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
-                "max" => ThinkingSelection::Level(ThinkingLevel::Max),
-                _ => unreachable!("Pi thinking level helper returned a known level"),
-            })?;
-        }
         Ok(Some(serde_json::json!({
             "model": model,
             "thinkingLevel": thinking_level,
