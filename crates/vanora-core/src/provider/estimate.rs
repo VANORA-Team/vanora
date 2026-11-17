@@ -206,3 +206,66 @@ pub(crate) fn estimate_context_tokens(
         .saturating_add(estimate_tools_tokens(tools))
         .saturating_add(message_tokens)
 }
+
+/// Pi's `CONTEXT_SAFETY_TOKENS`, the fixed room kept free below the context window.
+const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+/// Pi's `CONTEXT_SAFETY_RATIO` (0.15) as a percentage.
+const CONTEXT_SAFETY_RATIO_PERCENT: u64 = 15;
+/// Pi's `MIN_OUTPUT_WITH_RATIO_MARGIN`.
+const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
+/// Pi's `MIN_MAX_TOKENS`.
+const MIN_MAX_TOKENS: u64 = 1;
+
+/// Pi `clampMaxTokensToContext`: fit `max_tokens` into the context window while
+/// leaving margin for an input the provider counts higher than estimated.
+pub(crate) fn clamp_max_tokens_to_context(
+    context_window: u64,
+    context_tokens: u64,
+    max_tokens: u64,
+) -> u64 {
+    if context_window == 0 {
+        return max_tokens.max(MIN_MAX_TOKENS);
+    }
+
+    // Pi clamps the ratio margin with Math.ceil(input * 0.15).
+    let ratio_margin = context_tokens
+        .saturating_mul(CONTEXT_SAFETY_RATIO_PERCENT)
+        .saturating_add(99)
+        / 100;
+    let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
+    let mut room = context_window
+        .saturating_sub(context_tokens)
+        .saturating_sub(margin);
+    if room < MIN_OUTPUT_WITH_RATIO_MARGIN {
+        room = MIN_OUTPUT_WITH_RATIO_MARGIN.min(
+            context_window
+                .saturating_sub(context_tokens)
+                .saturating_sub(CONTEXT_SAFETY_TOKENS),
+        );
+    }
+    max_tokens.min(room.max(MIN_MAX_TOKENS))
+}
+
+/// Pi `buildBaseOptions` max-token resolution:
+/// `clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens)`.
+///
+/// `model_max_output_tokens == 0` means the catalog has no record for the model.
+/// Pi's `model.maxTokens` is always known, so an unknown ceiling returns `None`
+/// and leaves the adapter's own default in place.
+pub(crate) fn resolve_base_max_tokens(
+    context_window: u64,
+    context_tokens: u64,
+    model_max_output_tokens: u64,
+    requested_max_tokens: Option<u64>,
+) -> Option<u64> {
+    let max_tokens = match requested_max_tokens {
+        Some(requested) => requested,
+        None if model_max_output_tokens > 0 => model_max_output_tokens,
+        None => return None,
+    };
+    Some(clamp_max_tokens_to_context(
+        context_window,
+        context_tokens,
+        max_tokens,
+    ))
+}

@@ -188,6 +188,10 @@ pub(crate) struct ProviderClient {
     model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
     model_sampling_params: Option<SamplingParams>,
     model_sampling_params_by_thinking_level: Option<BTreeMap<String, SamplingParams>>,
+    /// Catalog context window of the request model; 0 means unknown.
+    model_context_window: u64,
+    /// Catalog output ceiling of the request model; 0 means unknown.
+    model_max_output_tokens: u64,
     provider_id: String,
     api: ChatApi,
     model: String,
@@ -329,6 +333,14 @@ impl ProviderClient {
                         .collect()
                 })
         });
+        let model_context_window = model_record
+            .as_ref()
+            .map(|record| record.context_window)
+            .unwrap_or_default();
+        let model_max_output_tokens = model_record
+            .as_ref()
+            .map(|record| record.max_output_tokens)
+            .unwrap_or_default();
         let provider: ProviderAdapter = match api {
             ChatApi::OpenAiResponses => {
                 let compat = model_record
@@ -515,6 +527,8 @@ impl ProviderClient {
             model_image_resize,
             model_sampling_params,
             model_sampling_params_by_thinking_level,
+            model_context_window,
+            model_max_output_tokens,
             provider_id: kind.id().to_owned(),
             api,
             model: model.to_owned(),
@@ -677,6 +691,29 @@ impl ProviderClient {
             }
             effective_options.sampling_params =
                 (!sampling_params.is_empty()).then_some(sampling_params);
+        }
+        // Pi's `buildBaseOptions` defaults `maxTokens` to the model's ceiling and
+        // fits it into the context window. Pi Messages passes `maxTokens` through
+        // untouched, and the Codex Responses request body carries no max-output
+        // field, so both keep the caller's value.
+        if !matches!(
+            self.api,
+            ChatApi::PiMessages | ChatApi::OpenAiCodexResponses
+        ) && (effective_options.max_tokens.is_some() || self.model_max_output_tokens > 0)
+        {
+            let context_tokens = if self.model_context_window > 0 {
+                estimate::estimate_context_tokens(model, system, tools)
+            } else {
+                0
+            };
+            if let Some(max_tokens) = estimate::resolve_base_max_tokens(
+                self.model_context_window,
+                context_tokens,
+                self.model_max_output_tokens,
+                effective_options.max_tokens.map(u64::from),
+            ) {
+                effective_options.max_tokens = Some(u32::try_from(max_tokens).unwrap_or(u32::MAX));
+            }
         }
         let options = &effective_options;
         let supported_options: &[&str] = match &self.adapter {
