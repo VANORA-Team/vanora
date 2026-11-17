@@ -108,6 +108,7 @@ struct SessionWorker {
     pending: PendingInteractionRouter,
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
+    session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -505,12 +506,16 @@ impl SessionSupervisor {
             Some(factory) => RpcRequestLedger::persistent(session_id, factory.open()?),
             None => RpcRequestLedger::default(),
         };
+        let queue = agent.queue_handle();
+        let session_reader = agent.session_read_handle();
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
             events: event_tx.clone(),
             pending: Arc::clone(&pending),
             rpc_requests: rpc_requests.clone(),
+            queue: queue.clone(),
+            session_reader: session_reader.clone(),
         };
 
         let mut sessions = write_lock(&self.sessions);
@@ -520,7 +525,6 @@ impl SessionSupervisor {
         if sessions.contains_key(&session_id) {
             bail!("session {session_id} already has a server worker");
         }
-        let queue = agent.queue_handle();
         let bash_control = agent.bash_control_handle();
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let task = tokio::runtime::Handle::try_current()
@@ -540,6 +544,7 @@ impl SessionSupervisor {
                 pending,
                 rpc_requests,
                 queue,
+                session_reader,
                 bash_control,
                 shutdown,
                 task,
@@ -557,6 +562,8 @@ impl SessionSupervisor {
             events: worker.events.clone(),
             pending: Arc::clone(&worker.pending),
             rpc_requests: worker.rpc_requests.clone(),
+            queue: worker.queue.clone(),
+            session_reader: worker.session_reader.clone(),
         })
     }
 
@@ -1138,6 +1145,8 @@ pub struct SessionHandle {
     events: SessionEventHub,
     pending: PendingInteractionRouter,
     rpc_requests: RpcRequestLedger,
+    queue: AgentQueueHandle,
+    session_reader: SessionReadHandle,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
@@ -1242,6 +1251,10 @@ impl SessionHandle {
     /// Return the persistent ID of the attached session.
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    fn is_busy(&self) -> bool {
+        self.queue.snapshot().running || self.session_reader.is_compacting()
     }
 
     /// Set the persistent session name through its worker command queue.
@@ -2945,6 +2958,22 @@ async fn dispatch_requests(
             ),
             RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
         };
+        if session.is_busy()
+            && matches!(
+                &record,
+                RpcInputRecord::Command(RpcCommand::Fork { .. } | RpcCommand::Clone { .. })
+            )
+        {
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command.clone(),
+                format!("{command} requires an idle agent session"),
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let fork_result = match &record {
             RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
                 let result = match entry_id.parse::<EntryId>() {
