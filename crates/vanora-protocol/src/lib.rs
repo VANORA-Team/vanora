@@ -77,6 +77,8 @@ pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
 /// Cancel a pending automatic retry without aborting the current prompt.
 pub const COMMAND_ABORT_RETRY: &str = "abort_retry";
+/// Answer a pending question or tool permission request and confirm delivery.
+pub const COMMAND_REPLY_INTERACTION: &str = "reply_interaction";
 /// Execute a user-requested shell command and stream its output.
 pub const COMMAND_BASH: &str = "bash";
 /// Abort a running direct bash command.
@@ -206,6 +208,13 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    ReplyInteraction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "interactionId")]
+        interaction_id: u64,
+        response: InteractionResponse,
+    },
     Bash {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -330,6 +339,7 @@ impl RpcCommand {
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
             | Self::AbortRetry { id }
+            | Self::ReplyInteraction { id, .. }
             | Self::Bash { id, .. }
             | Self::AbortBash { id }
             | Self::ExportHtml { id, .. }
@@ -368,6 +378,7 @@ impl RpcCommand {
             Self::SetAutoCompaction { .. } => COMMAND_SET_AUTO_COMPACTION,
             Self::SetAutoRetry { .. } => COMMAND_SET_AUTO_RETRY,
             Self::AbortRetry { .. } => COMMAND_ABORT_RETRY,
+            Self::ReplyInteraction { .. } => COMMAND_REPLY_INTERACTION,
             Self::Bash { .. } => COMMAND_BASH,
             Self::AbortBash { .. } => COMMAND_ABORT_BASH,
             Self::ExportHtml { .. } => COMMAND_EXPORT_HTML,
@@ -736,6 +747,32 @@ impl RpcResponse {
             error: Some(error.into()),
         }
     }
+
+    /// Return the delivery outcome for a `reply_interaction` command.
+    pub fn interaction_reply(
+        id: Option<String>,
+        interaction_id: u64,
+        status: InteractionReplyStatus,
+    ) -> Self {
+        let mut response = match status {
+            InteractionReplyStatus::Accepted => Self::success(id, COMMAND_REPLY_INTERACTION, None),
+            InteractionReplyStatus::NotPending => Self::failure(
+                id,
+                COMMAND_REPLY_INTERACTION,
+                format!("interaction {interaction_id} is no longer pending"),
+            ),
+            InteractionReplyStatus::WrongKind => Self::failure(
+                id,
+                COMMAND_REPLY_INTERACTION,
+                format!("interaction {interaction_id} received a response of the wrong kind"),
+            ),
+        };
+        response.data = Some(serde_json::json!(ReplyInteractionResult {
+            interaction_id,
+            status
+        }));
+        response
+    }
 }
 
 /// A parsed input record. Interaction responses are independent of the
@@ -827,6 +864,26 @@ pub enum InteractionKind {
 pub enum InteractionResponse {
     Answer(String),
     Permission(PermissionDecision),
+}
+
+/// Result data for `reply_interaction`, including rejected replies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyInteractionResult {
+    pub interaction_id: u64,
+    pub status: InteractionReplyStatus,
+}
+
+/// Delivery outcome reported to the client that submitted the reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionReplyStatus {
+    /// The waiting agent received the reply.
+    Accepted,
+    /// The interaction is unknown, already answered, or closed.
+    NotPending,
+    /// The reply type differs from the request type. The request remains pending.
+    WrongKind,
 }
 
 /// Outcome of a tool permission interaction.
