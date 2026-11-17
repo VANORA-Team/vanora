@@ -35,11 +35,12 @@ use crate::{
 };
 
 use super::google_genai::{
-    GoogleRequestAuth, GoogleResponse, GoogleSseReader, append_google_function_response_part,
-    append_google_text_content, check_google_response, check_google_stream_error,
-    google_assistant_parts, google_params_to_rest_body, google_tool_result_content,
-    google_tool_schema, response_metadata, send_google_request,
-    supports_google_strict_tool_sampling, supports_multimodal_function_response,
+    GoogleAssistantPartsParams, GoogleRequestAuth, GoogleResponse, GoogleSseReader,
+    SendGoogleRequestParams, append_google_function_response_part, append_google_text_content,
+    check_google_response, check_google_stream_error, google_assistant_parts,
+    google_params_to_rest_body, google_tool_result_content, google_tool_schema, response_metadata,
+    send_google_request, supports_google_strict_tool_sampling,
+    supports_multimodal_function_response,
 };
 use super::request::apply_on_payload_hook;
 
@@ -66,17 +67,29 @@ pub(crate) struct GoogleVertexProvider {
     adc: Arc<Mutex<HashMap<Option<String>, AccessTokenCredentials>>>,
 }
 
+pub(crate) struct GoogleVertexProviderParams {
+    pub(crate) client: Client,
+    pub(crate) model_headers: reqwest::header::HeaderMap,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) api_key: String,
+    pub(crate) base_url: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) location: Option<String>,
+}
+
 impl GoogleVertexProvider {
-    pub(crate) fn new(
-        client: Client,
-        model_headers: reqwest::header::HeaderMap,
-        provider: String,
-        model: String,
-        api_key: String,
-        base_url: Option<String>,
-        project: Option<String>,
-        location: Option<String>,
-    ) -> Result<Self> {
+    pub(crate) fn new(params: GoogleVertexProviderParams) -> Result<Self> {
+        let GoogleVertexProviderParams {
+            client,
+            model_headers,
+            provider,
+            model,
+            api_key,
+            base_url,
+            project,
+            location,
+        } = params;
         let api_key = resolve_api_key(&api_key);
         let base_url = base_url
             .map(|value| value.trim().to_owned())
@@ -489,15 +502,17 @@ impl GoogleVertexProvider {
                 .as_ref()
                 .is_some_and(|signal| signal.is_cancelled());
             return Ok(google_vertex_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                error,
-                aborted,
+                GoogleVertexStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error,
+                    aborted,
+                },
             ));
         }
 
@@ -514,29 +529,33 @@ impl GoogleVertexProvider {
             .is_some_and(|signal| signal.is_cancelled())
         {
             return Ok(google_vertex_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                anyhow::anyhow!("Request was aborted"),
-                true,
+                GoogleVertexStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error: anyhow::anyhow!("Request was aborted"),
+                    aborted: true,
+                },
             ));
         }
 
         let Some(reason) = finish_reason.as_deref() else {
             return Ok(google_vertex_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                anyhow::anyhow!("Google Vertex AI stream ended without a finish reason"),
-                false,
+                GoogleVertexStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error: anyhow::anyhow!("Google Vertex AI stream ended without a finish reason"),
+                    aborted: false,
+                },
             ));
         };
         let (stop_reason, error_message) = match reason {
@@ -564,15 +583,17 @@ impl GoogleVertexProvider {
             | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
             other => {
                 return Ok(google_vertex_stream_error_completion(
-                    text,
-                    calls,
-                    usage,
-                    response_id,
-                    content,
-                    response_model,
-                    finish_reason.clone(),
-                    anyhow::anyhow!("Unhandled stop reason: {other}"),
-                    false,
+                    GoogleVertexStreamErrorCompletionParams {
+                        text,
+                        tool_calls: calls,
+                        usage,
+                        response_id,
+                        content,
+                        response_model,
+                        raw_stop_reason: finish_reason.clone(),
+                        error: anyhow::anyhow!("Unhandled stop reason: {other}"),
+                        aborted: false,
+                    },
                 ));
             }
         };
@@ -738,7 +759,7 @@ where
     }
 }
 
-fn google_vertex_stream_error_completion(
+struct GoogleVertexStreamErrorCompletionParams {
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<crate::ProviderUsage>,
@@ -748,7 +769,22 @@ fn google_vertex_stream_error_completion(
     raw_stop_reason: Option<String>,
     error: anyhow::Error,
     aborted: bool,
+}
+
+fn google_vertex_stream_error_completion(
+    params: GoogleVertexStreamErrorCompletionParams,
 ) -> Completion {
+    let GoogleVertexStreamErrorCompletionParams {
+        text,
+        tool_calls,
+        usage,
+        response_id,
+        content,
+        response_model,
+        raw_stop_reason,
+        error,
+        aborted,
+    } = params;
     Completion {
         text,
         tool_calls,
@@ -1082,10 +1118,10 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
     });
     let gemini_four_or_later = id.match_indices("gemini-").any(|(start, _)| {
         let mut version = id[start + "gemini-".len()..].chars();
-        match (version.next(), version.next()) {
-            (Some('4'..='9'), _) | (Some('1'..='9'), Some('0'..='9')) => true,
-            _ => false,
-        }
+        matches!(
+            (version.next(), version.next()),
+            (Some('4'..='9'), _) | (Some('1'..='9'), Some('0'..='9'))
+        )
     });
     gemini_three
         || gemini_four_or_later
@@ -1113,16 +1149,16 @@ async fn send_vertex_request(
     let mut retries = 0;
 
     loop {
-        let response = send_google_request(
+        let response = send_google_request(SendGoogleRequestParams {
             client,
-            endpoint.clone(),
+            endpoint: endpoint.clone(),
             auth,
             body,
-            &attempt_options,
+            options: &attempt_options,
             base_url,
             model_headers,
-            "Google Vertex AI",
-        )
+            provider_label: "Google Vertex AI",
+        })
         .await?;
         let metadata = response.metadata();
         if retries >= max_retries
@@ -1360,18 +1396,18 @@ fn google_contents(
                     continue;
                 }
 
-                let parts = google_assistant_parts(
-                    replay.as_ref(),
+                let parts = google_assistant_parts(GoogleAssistantPartsParams {
+                    replay: replay.as_ref(),
                     text,
                     tool_calls,
                     provider,
                     api,
                     model,
                     include_tool_ids,
-                    &mut normalized_ids,
-                    &mut tool_names,
-                    &mut pending_tool_calls,
-                );
+                    normalized_ids: &mut normalized_ids,
+                    tool_names: &mut tool_names,
+                    pending_tool_calls: &mut pending_tool_calls,
+                });
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }

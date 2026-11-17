@@ -153,16 +153,16 @@ impl GoogleGenAiProvider {
         apply_on_payload_hook(options.on_payload.as_ref(), &mut payload, &call_context).await?;
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Generative AI")?;
         let endpoint = stream_endpoint(&self.base_url, &request_model)?;
-        let response = send_google_request(
-            &self.client,
+        let response = send_google_request(SendGoogleRequestParams {
+            client: &self.client,
             endpoint,
-            GoogleRequestAuth::ApiKey(api_key),
-            &body,
+            auth: GoogleRequestAuth::ApiKey(api_key),
+            body: &body,
             options,
-            &self.base_url,
-            &self.model_headers,
-            "Google Generative AI",
-        )
+            base_url: &self.base_url,
+            model_headers: &self.model_headers,
+            provider_label: "Google Generative AI",
+        })
         .await?;
         if let Some(hook) = options.on_response.as_ref() {
             let metadata = response_metadata(&response);
@@ -357,15 +357,17 @@ impl GoogleGenAiProvider {
                 .as_ref()
                 .is_some_and(|signal| signal.is_cancelled());
             return Ok(google_genai_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                error,
-                aborted,
+                GoogleGenaiStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error,
+                    aborted,
+                },
             ));
         }
 
@@ -382,42 +384,50 @@ impl GoogleGenAiProvider {
             .is_some_and(|signal| signal.is_cancelled())
         {
             return Ok(google_genai_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                anyhow::anyhow!("Request was aborted"),
-                true,
+                GoogleGenaiStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error: anyhow::anyhow!("Request was aborted"),
+                    aborted: true,
+                },
             ));
         }
 
         let Some(reason) = finish_reason.as_deref() else {
             return Ok(google_genai_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason,
-                anyhow::anyhow!("Google Generative AI stream ended without a finish reason"),
-                false,
+                GoogleGenaiStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason,
+                    error: anyhow::anyhow!(
+                        "Google Generative AI stream ended without a finish reason"
+                    ),
+                    aborted: false,
+                },
             ));
         };
         if let Err(error) = validate_google_finish_reason(reason) {
             return Ok(google_genai_stream_error_completion(
-                text,
-                calls,
-                usage,
-                response_id,
-                content,
-                response_model,
-                finish_reason.clone(),
-                error,
-                false,
+                GoogleGenaiStreamErrorCompletionParams {
+                    text,
+                    tool_calls: calls,
+                    usage,
+                    response_id,
+                    content,
+                    response_model,
+                    raw_stop_reason: finish_reason.clone(),
+                    error,
+                    aborted: false,
+                },
             ));
         }
         let (stop_reason, error_message) = match reason {
@@ -467,7 +477,7 @@ impl GoogleGenAiProvider {
     }
 }
 
-fn google_genai_stream_error_completion(
+struct GoogleGenaiStreamErrorCompletionParams {
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<ProviderUsage>,
@@ -477,7 +487,22 @@ fn google_genai_stream_error_completion(
     raw_stop_reason: Option<String>,
     error: anyhow::Error,
     aborted: bool,
+}
+
+fn google_genai_stream_error_completion(
+    params: GoogleGenaiStreamErrorCompletionParams,
 ) -> Completion {
+    let GoogleGenaiStreamErrorCompletionParams {
+        text,
+        tool_calls,
+        usage,
+        response_id,
+        content,
+        response_model,
+        raw_stop_reason,
+        error,
+        aborted,
+    } = params;
     Completion {
         text,
         tool_calls,
@@ -741,16 +766,30 @@ pub(super) fn google_params_to_rest_body(
     Ok((request_model, Value::Object(body)))
 }
 
+pub(super) struct SendGoogleRequestParams<'a> {
+    pub(super) client: &'a Client,
+    pub(super) endpoint: Url,
+    pub(super) auth: GoogleRequestAuth<'a>,
+    pub(super) body: &'a Value,
+    pub(super) options: &'a ProviderRequestOptions,
+    pub(super) base_url: &'a str,
+    pub(super) model_headers: &'a HeaderMap,
+    pub(super) provider_label: &'a str,
+}
+
 pub(super) async fn send_google_request(
-    client: &Client,
-    endpoint: Url,
-    auth: GoogleRequestAuth<'_>,
-    body: &Value,
-    options: &ProviderRequestOptions,
-    base_url: &str,
-    model_headers: &HeaderMap,
-    provider_label: &str,
+    params: SendGoogleRequestParams<'_>,
 ) -> Result<GoogleResponse> {
+    let SendGoogleRequestParams {
+        client,
+        endpoint,
+        auth,
+        body,
+        options,
+        base_url,
+        model_headers,
+        provider_label,
+    } = params;
     let max_retries = options.max_retries.unwrap_or_default();
     let mut retries = 0_u32;
     let body = serde_json::to_vec(body).context("encode Google request payload")?;
@@ -1974,18 +2013,18 @@ fn google_contents(
                     continue;
                 }
 
-                let parts = google_assistant_parts(
-                    replay.as_ref(),
+                let parts = google_assistant_parts(GoogleAssistantPartsParams {
+                    replay: replay.as_ref(),
                     text,
                     tool_calls,
                     provider,
                     api,
                     model,
                     include_tool_ids,
-                    &mut normalized_ids,
-                    &mut tool_names,
-                    &mut pending_tool_calls,
-                );
+                    normalized_ids: &mut normalized_ids,
+                    tool_names: &mut tool_names,
+                    pending_tool_calls: &mut pending_tool_calls,
+                });
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
@@ -2057,18 +2096,32 @@ fn google_contents(
 
 /// Convert rich assistant history to Gemini parts while applying Pi's
 /// provider/API/model signature boundary and retaining legacy session support.
-pub(super) fn google_assistant_parts(
-    replay: Option<&PiAssistantMessage>,
-    text: &str,
-    tool_calls: &[ToolCall],
-    provider: &str,
-    api: &str,
-    model: &str,
-    include_tool_ids: bool,
-    normalized_ids: &mut HashMap<String, String>,
-    tool_names: &mut HashMap<String, String>,
-    pending_tool_calls: &mut Vec<(String, String)>,
-) -> Vec<Value> {
+pub(super) struct GoogleAssistantPartsParams<'a> {
+    pub(super) replay: Option<&'a PiAssistantMessage>,
+    pub(super) text: &'a str,
+    pub(super) tool_calls: &'a [ToolCall],
+    pub(super) provider: &'a str,
+    pub(super) api: &'a str,
+    pub(super) model: &'a str,
+    pub(super) include_tool_ids: bool,
+    pub(super) normalized_ids: &'a mut HashMap<String, String>,
+    pub(super) tool_names: &'a mut HashMap<String, String>,
+    pub(super) pending_tool_calls: &'a mut Vec<(String, String)>,
+}
+
+pub(super) fn google_assistant_parts(params: GoogleAssistantPartsParams<'_>) -> Vec<Value> {
+    let GoogleAssistantPartsParams {
+        replay,
+        text,
+        tool_calls,
+        provider,
+        api,
+        model,
+        include_tool_ids,
+        normalized_ids,
+        tool_names,
+        pending_tool_calls,
+    } = params;
     let content = google_replay_content(replay, text, tool_calls, provider, api, model);
     let same_source = replay.is_some_and(|replay| {
         replay.provider == provider && replay.api == api && replay.model == model

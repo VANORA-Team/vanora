@@ -45,7 +45,7 @@ use crate::{
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
         google_genai::GoogleGenAiProvider,
-        google_vertex::GoogleVertexProvider,
+        google_vertex::{GoogleVertexProvider, GoogleVertexProviderParams},
         mistral::MistralProvider,
         openai::OpenAiProvider,
         openai_codex::{CodexServerCompaction, OpenAiCodexResponsesProvider},
@@ -484,14 +484,16 @@ impl ProviderClient {
                     .build()
                     .context("create Google Vertex client")?;
                 ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
-                    client,
-                    model_headers.clone(),
-                    kind.id().to_owned(),
-                    model.to_owned(),
-                    api_key,
-                    base_url,
-                    google_cloud_project,
-                    google_cloud_location,
+                    GoogleVertexProviderParams {
+                        client,
+                        model_headers: model_headers.clone(),
+                        provider: kind.id().to_owned(),
+                        model: model.to_owned(),
+                        api_key,
+                        base_url,
+                        project: google_cloud_project,
+                        location: google_cloud_location,
+                    },
                 )?)
             }
             ChatApi::MistralConversations => {

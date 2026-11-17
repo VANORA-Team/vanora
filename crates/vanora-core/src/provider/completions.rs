@@ -676,17 +676,17 @@ impl OpenAiCompletionsProvider {
             clamp_completions_reasoning(requested, supports_reasoning, thinking_level_map)
         });
         let max_output_tokens = model_record.as_ref().map(|record| record.max_output_tokens);
-        apply_completions_reasoning_options(
-            &mut request_body,
-            &self.provider,
-            &request_base_url,
-            self.compat.as_ref(),
+        apply_completions_reasoning_options(ApplyCompletionsReasoningOptionsParams {
+            request_body: &mut request_body,
+            provider: &self.provider,
+            base_url: &request_base_url,
+            compat: self.compat.as_ref(),
             supports_reasoning,
             thinking_level_map,
             reasoning_level,
             options,
-            max_output_tokens,
-        );
+            model_max_output_tokens: max_output_tokens,
+        });
 
         if let Some(routing) = self
             .compat
@@ -733,17 +733,17 @@ impl OpenAiCompletionsProvider {
         )
         .await?;
 
-        let headers = completions_headers(
-            &self.provider,
-            &request_base_url,
-            &self.model_headers,
-            options.identity.as_ref(),
+        let headers = completions_headers(CompletionsHeadersParams {
+            provider: &self.provider,
+            base_url: &request_base_url,
+            model_headers: &self.model_headers,
+            identity: options.identity.as_ref(),
             options,
             cache_retention,
-            self.compat.as_ref(),
+            compat: self.compat.as_ref(),
             api_key,
             messages,
-        )?;
+        })?;
         let body =
             serde_json::to_vec(&request_body).context("encode OpenAI Chat Completions request")?;
         let response = send_completions_request(
@@ -1700,17 +1700,30 @@ fn completions_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-fn apply_completions_reasoning_options(
-    request_body: &mut Value,
-    provider: &str,
-    base_url: &str,
-    compat: Option<&Value>,
+struct ApplyCompletionsReasoningOptionsParams<'a> {
+    request_body: &'a mut Value,
+    provider: &'a str,
+    base_url: &'a str,
+    compat: Option<&'a Value>,
     supports_reasoning: bool,
-    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
     reasoning_level: Option<&'static str>,
-    options: &ProviderRequestOptions,
+    options: &'a ProviderRequestOptions,
     model_max_output_tokens: Option<u64>,
-) {
+}
+
+fn apply_completions_reasoning_options(params: ApplyCompletionsReasoningOptionsParams<'_>) {
+    let ApplyCompletionsReasoningOptionsParams {
+        request_body,
+        provider,
+        base_url,
+        compat,
+        supports_reasoning,
+        thinking_level_map,
+        reasoning_level,
+        options,
+        model_max_output_tokens,
+    } = params;
     let thinking_format = compat
         .and_then(|compat| compat.get("thinkingFormat"))
         .and_then(Value::as_str)
@@ -2218,17 +2231,30 @@ fn resolve_azure_completions_deployment(model: &str, options: &ProviderRequestOp
     deployment.unwrap_or_else(|| model.to_owned())
 }
 
-fn completions_headers(
-    provider: &str,
-    base_url: &str,
-    model_headers: &HeaderMap,
-    identity: Option<&ClientIdentity>,
-    options: &ProviderRequestOptions,
+struct CompletionsHeadersParams<'a> {
+    provider: &'a str,
+    base_url: &'a str,
+    model_headers: &'a HeaderMap,
+    identity: Option<&'a ClientIdentity>,
+    options: &'a ProviderRequestOptions,
     cache_retention: CacheRetention,
-    compat: Option<&Value>,
-    api_key: &str,
-    messages: &[Message],
-) -> Result<HeaderMap> {
+    compat: Option<&'a Value>,
+    api_key: &'a str,
+    messages: &'a [Message],
+}
+
+fn completions_headers(params: CompletionsHeadersParams<'_>) -> Result<HeaderMap> {
+    let CompletionsHeadersParams {
+        provider,
+        base_url,
+        model_headers,
+        identity,
+        options,
+        cache_retention,
+        compat,
+        api_key,
+        messages,
+    } = params;
     let mut headers = HeaderMap::new();
     let host = reqwest::Url::parse(base_url)
         .ok()

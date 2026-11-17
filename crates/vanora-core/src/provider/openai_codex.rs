@@ -155,6 +155,58 @@ pub(crate) struct OpenAiCodexResponsesProvider {
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
 }
 
+struct CompleteWebsocketOrSseParams<'a> {
+    endpoint: Url,
+    request_body: Value,
+    api_key: &'a str,
+    account_id: &'a str,
+    grammar_tool_input_properties: &'a BTreeMap<String, String>,
+    session_id: Option<&'a str>,
+    allow_continuation: bool,
+    assistant_message_index: usize,
+    model_headers: &'a HeaderMap,
+    options: &'a ProviderRequestOptions,
+    call_context: &'a ProviderCallContext,
+}
+
+struct CompleteWebsocketParams<'a> {
+    endpoint: &'a Url,
+    full_body: &'a Value,
+    api_key: &'a str,
+    account_id: &'a str,
+    grammar_tool_input_properties: &'a BTreeMap<String, String>,
+    session_id: Option<&'a str>,
+    allow_continuation: bool,
+    assistant_message_index: usize,
+    model_headers: &'a HeaderMap,
+    options: &'a ProviderRequestOptions,
+    call_context: &'a ProviderCallContext,
+}
+
+struct CompleteSseParams<'a> {
+    endpoint: &'a Url,
+    request_body: &'a Value,
+    api_key: &'a str,
+    account_id: &'a str,
+    grammar_tool_input_properties: &'a BTreeMap<String, String>,
+    session_id: Option<&'a str>,
+    model_headers: &'a HeaderMap,
+    options: &'a ProviderRequestOptions,
+    call_context: &'a ProviderCallContext,
+}
+
+struct RequestSseParams<'a> {
+    endpoint: &'a Url,
+    request_body: &'a Value,
+    api_key: &'a str,
+    account_id: &'a str,
+    grammar_tool_input_properties: &'a BTreeMap<String, String>,
+    session_id: Option<&'a str>,
+    model_headers: &'a HeaderMap,
+    options: &'a ProviderRequestOptions,
+    call_context: &'a ProviderCallContext,
+}
+
 impl OpenAiCodexResponsesProvider {
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
@@ -285,17 +337,19 @@ impl OpenAiCodexResponsesProvider {
             Some(super::PreferredTransport::Websocket)
         );
         self.complete_websocket_or_sse(
-            endpoint,
-            request_body,
-            api_key,
-            &account_id,
-            &grammar_tool_input_properties,
-            prompt_cache_key.as_deref(),
-            prompt_cache_key.is_some() && transport_uses_cached_context,
-            messages.len(),
-            &self.model_headers,
-            options,
-            &call_context,
+            CompleteWebsocketOrSseParams {
+                endpoint,
+                request_body,
+                api_key,
+                account_id: &account_id,
+                grammar_tool_input_properties: &grammar_tool_input_properties,
+                session_id: prompt_cache_key.as_deref(),
+                allow_continuation: prompt_cache_key.is_some() && transport_uses_cached_context,
+                assistant_message_index: messages.len(),
+                model_headers: &self.model_headers,
+                options,
+                call_context: &call_context,
+            },
             on_text,
             on_stream_event,
         )
@@ -443,15 +497,17 @@ impl OpenAiCodexResponsesProvider {
         // generation WebSocket continuation.
         let stream = self
             .request_sse(
-                &endpoint,
-                &request_body,
-                api_key,
-                &account_id,
-                &grammar_tool_input_properties,
-                prompt_cache_key.as_deref(),
-                &self.model_headers,
-                options,
-                &call_context,
+                RequestSseParams {
+                    endpoint: &endpoint,
+                    request_body: &request_body,
+                    api_key,
+                    account_id: &account_id,
+                    grammar_tool_input_properties: &grammar_tool_input_properties,
+                    session_id: prompt_cache_key.as_deref(),
+                    model_headers: &self.model_headers,
+                    options,
+                    call_context: &call_context,
+                },
                 on_event_text,
                 &mut |_| Ok(()),
             )
@@ -486,35 +542,40 @@ impl OpenAiCodexResponsesProvider {
 
     async fn complete_websocket_or_sse<F>(
         &self,
-        endpoint: Url,
-        request_body: Value,
-        api_key: &str,
-        account_id: &str,
-        grammar_tool_input_properties: &BTreeMap<String, String>,
-        session_id: Option<&str>,
-        allow_continuation: bool,
-        assistant_message_index: usize,
-        model_headers: &HeaderMap,
-        options: &ProviderRequestOptions,
-        call_context: &ProviderCallContext,
+        params: CompleteWebsocketOrSseParams<'_>,
         on_text: &mut F,
         on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let CompleteWebsocketOrSseParams {
+            endpoint,
+            request_body,
+            api_key,
+            account_id,
+            grammar_tool_input_properties,
+            session_id,
+            allow_continuation,
+            assistant_message_index,
+            model_headers,
+            options,
+            call_context,
+        } = params;
         if options.transport == Some(super::PreferredTransport::Sse) {
             return self
                 .complete_sse(
-                    &endpoint,
-                    &request_body,
-                    api_key,
-                    account_id,
-                    grammar_tool_input_properties,
-                    session_id,
-                    model_headers,
-                    options,
-                    call_context,
+                    CompleteSseParams {
+                        endpoint: &endpoint,
+                        request_body: &request_body,
+                        api_key,
+                        account_id,
+                        grammar_tool_input_properties,
+                        session_id,
+                        model_headers,
+                        options,
+                        call_context,
+                    },
                     on_text,
                     on_stream_event,
                 )
@@ -523,15 +584,17 @@ impl OpenAiCodexResponsesProvider {
         if codex_sse_fallback_active(session_id) {
             return self
                 .complete_sse(
-                    &endpoint,
-                    &request_body,
-                    api_key,
-                    account_id,
-                    grammar_tool_input_properties,
-                    session_id,
-                    model_headers,
-                    options,
-                    call_context,
+                    CompleteSseParams {
+                        endpoint: &endpoint,
+                        request_body: &request_body,
+                        api_key,
+                        account_id,
+                        grammar_tool_input_properties,
+                        session_id,
+                        model_headers,
+                        options,
+                        call_context,
+                    },
                     on_text,
                     on_stream_event,
                 )
@@ -540,17 +603,19 @@ impl OpenAiCodexResponsesProvider {
         for attempt in 0..2 {
             match self
                 .complete_websocket(
-                    &endpoint,
-                    &request_body,
-                    api_key,
-                    account_id,
-                    grammar_tool_input_properties,
-                    session_id,
-                    allow_continuation,
-                    assistant_message_index,
-                    model_headers,
-                    options,
-                    call_context,
+                    CompleteWebsocketParams {
+                        endpoint: &endpoint,
+                        full_body: &request_body,
+                        api_key,
+                        account_id,
+                        grammar_tool_input_properties,
+                        session_id,
+                        allow_continuation,
+                        assistant_message_index,
+                        model_headers,
+                        options,
+                        call_context,
+                    },
                     on_text,
                     on_stream_event,
                 )
@@ -569,15 +634,17 @@ impl OpenAiCodexResponsesProvider {
                     record_codex_sse_fallback(session_id);
                     return self
                         .complete_sse(
-                            &endpoint,
-                            &request_body,
-                            api_key,
-                            account_id,
-                            grammar_tool_input_properties,
-                            session_id,
-                            model_headers,
-                            options,
-                            call_context,
+                            CompleteSseParams {
+                                endpoint: &endpoint,
+                                request_body: &request_body,
+                                api_key,
+                                account_id,
+                                grammar_tool_input_properties,
+                                session_id,
+                                model_headers,
+                                options,
+                                call_context,
+                            },
                             on_text,
                             on_stream_event,
                         )
@@ -592,15 +659,17 @@ impl OpenAiCodexResponsesProvider {
             }
         }
         self.complete_sse(
-            &endpoint,
-            &request_body,
-            api_key,
-            account_id,
-            grammar_tool_input_properties,
-            session_id,
-            model_headers,
-            options,
-            call_context,
+            CompleteSseParams {
+                endpoint: &endpoint,
+                request_body: &request_body,
+                api_key,
+                account_id,
+                grammar_tool_input_properties,
+                session_id,
+                model_headers,
+                options,
+                call_context,
+            },
             on_text,
             on_stream_event,
         )
@@ -609,23 +678,26 @@ impl OpenAiCodexResponsesProvider {
 
     async fn complete_websocket<F>(
         &self,
-        endpoint: &Url,
-        full_body: &Value,
-        api_key: &str,
-        account_id: &str,
-        grammar_tool_input_properties: &BTreeMap<String, String>,
-        session_id: Option<&str>,
-        allow_continuation: bool,
-        assistant_message_index: usize,
-        model_headers: &HeaderMap,
-        options: &ProviderRequestOptions,
-        call_context: &ProviderCallContext,
+        params: CompleteWebsocketParams<'_>,
         on_text: &mut F,
         on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> std::result::Result<Completion, WebSocketFailure>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let CompleteWebsocketParams {
+            endpoint,
+            full_body,
+            api_key,
+            account_id,
+            grammar_tool_input_properties,
+            session_id,
+            allow_continuation,
+            assistant_message_index,
+            model_headers,
+            options,
+            call_context,
+        } = params;
         let shared_state = self.shared_websocket_state(api_key, account_id, session_id);
         if codex_request_cancelled(options) {
             return Err(WebSocketFailure {
@@ -967,22 +1039,14 @@ impl OpenAiCodexResponsesProvider {
 
     async fn complete_sse<F>(
         &self,
-        endpoint: &Url,
-        request_body: &Value,
-        api_key: &str,
-        account_id: &str,
-        grammar_tool_input_properties: &BTreeMap<String, String>,
-        session_id: Option<&str>,
-        model_headers: &HeaderMap,
-        options: &ProviderRequestOptions,
-        call_context: &ProviderCallContext,
+        params: CompleteSseParams<'_>,
         on_text: &mut F,
         on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        self.request_sse(
+        let CompleteSseParams {
             endpoint,
             request_body,
             api_key,
@@ -992,6 +1056,19 @@ impl OpenAiCodexResponsesProvider {
             model_headers,
             options,
             call_context,
+        } = params;
+        self.request_sse(
+            RequestSseParams {
+                endpoint,
+                request_body,
+                api_key,
+                account_id,
+                grammar_tool_input_properties,
+                session_id,
+                model_headers,
+                options,
+                call_context,
+            },
             on_text,
             on_stream_event,
         )
@@ -1001,21 +1078,24 @@ impl OpenAiCodexResponsesProvider {
 
     async fn request_sse<F>(
         &self,
-        endpoint: &Url,
-        request_body: &Value,
-        api_key: &str,
-        account_id: &str,
-        grammar_tool_input_properties: &BTreeMap<String, String>,
-        session_id: Option<&str>,
-        model_headers: &HeaderMap,
-        options: &ProviderRequestOptions,
-        call_context: &ProviderCallContext,
+        params: RequestSseParams<'_>,
         on_text: &mut F,
         on_stream_event: &mut impl FnMut(AssistantStreamEvent) -> Result<()>,
     ) -> Result<CodexSseResult>
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let RequestSseParams {
+            endpoint,
+            request_body,
+            api_key,
+            account_id,
+            grammar_tool_input_properties,
+            session_id,
+            model_headers,
+            options,
+            call_context,
+        } = params;
         let mut headers = codex_request_headers(
             model_headers,
             options,
@@ -3139,14 +3219,16 @@ fn codex_input_message(
             replay,
             ..
         } => input.extend(super::openai::response_assistant_input_items(
-            message_index,
-            text,
-            tool_calls,
-            replay.as_ref(),
-            "openai-codex",
-            "openai-codex-responses",
-            model,
-            grammar_tool_input_properties,
+            super::openai::ResponseAssistantInputItemsParams {
+                message_index,
+                text,
+                tool_calls,
+                replay: replay.as_ref(),
+                provider: "openai-codex",
+                api: "openai-codex-responses",
+                model,
+                grammar_tool_input_properties,
+            },
         )?),
         Message::ToolResult {
             id,

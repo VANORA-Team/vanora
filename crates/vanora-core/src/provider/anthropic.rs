@@ -370,16 +370,28 @@ fn anthropic_reply_message(
     .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
 }
 
-fn record_anthropic_thread_reply(
-    session_id: &str,
-    provider: &str,
-    model: &str,
-    endpoint: &str,
-    prepared: &PreparedAnthropicThread,
-    completion: &Completion,
+struct RecordAnthropicThreadReplyParams<'a> {
+    session_id: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    endpoint: &'a str,
+    prepared: &'a PreparedAnthropicThread,
+    completion: &'a Completion,
     is_oauth_token: bool,
     allow_empty_signature: bool,
-) -> Result<()> {
+}
+
+fn record_anthropic_thread_reply(params: RecordAnthropicThreadReplyParams<'_>) -> Result<()> {
+    let RecordAnthropicThreadReplyParams {
+        session_id,
+        provider,
+        model,
+        endpoint,
+        prepared,
+        completion,
+        is_oauth_token,
+        allow_empty_signature,
+    } = params;
     let Some(reply_id) = completion.response_id.as_deref() else {
         return Ok(());
     };
@@ -826,16 +838,16 @@ impl AnthropicProvider {
         } else {
             0
         };
-        apply_generation_options(
-            &mut request_body,
+        apply_generation_options(ApplyGenerationOptionsParams {
+            request_body: &mut request_body,
             model_max_tokens,
             model_context_window,
             context_tokens,
-            self.compat.as_ref(),
-            self.thinking_level_map.as_ref(),
+            compat: self.compat.as_ref(),
+            thinking_level_map: self.thinking_level_map.as_ref(),
             model_supports_reasoning,
             options,
-        )?;
+        })?;
         if is_oauth_token || !system.is_empty() {
             let mut system_blocks = Vec::new();
             if is_oauth_token {
@@ -1617,16 +1629,16 @@ impl AnthropicProvider {
             && options.disable_continuation != Some(true)
             && let Some(prepared) = prepared_thread.as_ref()
         {
-            record_anthropic_thread_reply(
-                &prepared.session_id,
-                &self.provider,
-                &self.model,
-                &endpoint,
+            record_anthropic_thread_reply(RecordAnthropicThreadReplyParams {
+                session_id: &prepared.session_id,
+                provider: &self.provider,
+                model: &self.model,
+                endpoint: &endpoint,
                 prepared,
-                &completion,
+                completion: &completion,
                 is_oauth_token,
                 allow_empty_signature,
-            )?;
+            })?;
         }
         Ok(completion)
     }
@@ -2293,16 +2305,28 @@ fn anthropic_federation_config(
     })
 }
 
-fn apply_generation_options(
-    request_body: &mut Value,
+struct ApplyGenerationOptionsParams<'a> {
+    request_body: &'a mut Value,
     model_max_tokens: u64,
     model_context_window: u64,
     context_tokens: u64,
-    compat: Option<&Value>,
-    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    compat: Option<&'a Value>,
+    thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
     model_supports_reasoning: bool,
-    options: &ProviderRequestOptions,
-) -> Result<()> {
+    options: &'a ProviderRequestOptions,
+}
+
+fn apply_generation_options(params: ApplyGenerationOptionsParams<'_>) -> Result<()> {
+    let ApplyGenerationOptionsParams {
+        request_body,
+        model_max_tokens,
+        model_context_window,
+        context_tokens,
+        compat,
+        thinking_level_map,
+        model_supports_reasoning,
+        options,
+    } = params;
     let supports_temperature = compat
         .and_then(|compat| compat.get("supportsTemperature"))
         .and_then(Value::as_bool)

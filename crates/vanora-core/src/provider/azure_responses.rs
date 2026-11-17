@@ -139,14 +139,16 @@ impl AzureOpenAiResponsesProvider {
                     replay,
                     ..
                 } => input.extend(super::openai::response_assistant_input_items(
-                    message_index,
-                    text,
-                    tool_calls,
-                    replay.as_ref(),
-                    "azure",
-                    "azure-openai-responses",
-                    &self.model,
-                    &grammar_tool_input_properties,
+                    super::openai::ResponseAssistantInputItemsParams {
+                        message_index,
+                        text,
+                        tool_calls,
+                        replay: replay.as_ref(),
+                        provider: "azure",
+                        api: "azure-openai-responses",
+                        model: &self.model,
+                        grammar_tool_input_properties: &grammar_tool_input_properties,
+                    },
                 )?),
                 Message::ToolResult {
                     id,

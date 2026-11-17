@@ -84,10 +84,7 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
             .as_ref()
             .map(Value::to_string)
             .unwrap_or_else(|| "null".to_owned());
-        bail!(
-            "Kimi Code token refresh failed with status {status}{}",
-            format!(": {text}")
-        );
+        bail!("Kimi Code token refresh failed with status {status}: {text}");
     }
     bail!(
         "{}",

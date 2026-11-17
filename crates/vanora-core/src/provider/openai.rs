@@ -195,16 +195,17 @@ impl OpenAiProvider {
                     replay,
                     ..
                 } => {
-                    let assistant_items = response_assistant_input_items(
-                        message_index,
-                        text,
-                        tool_calls,
-                        replay.as_ref(),
-                        &self.provider,
-                        "openai-responses",
-                        &self.model,
-                        &grammar_tool_input_properties,
-                    )?;
+                    let assistant_items =
+                        response_assistant_input_items(ResponseAssistantInputItemsParams {
+                            message_index,
+                            text,
+                            tool_calls,
+                            replay: replay.as_ref(),
+                            provider: &self.provider,
+                            api: "openai-responses",
+                            model: &self.model,
+                            grammar_tool_input_properties: &grammar_tool_input_properties,
+                        })?;
                     // convertResponsesMessages skips empty assistant projections before
                     // incrementing its fallback message ID index.
                     if assistant_items.is_empty() {
@@ -326,16 +327,16 @@ impl OpenAiProvider {
         if let Some(tool_choice) = &options.tool_choice {
             request_body["tool_choice"] = responses_tool_choice(tool_choice);
         }
-        apply_responses_options(
-            &mut request_body,
-            self.provider.as_str(),
-            self.supports_reasoning,
-            self.thinking_level_map.as_ref(),
-            self.compat.as_ref(),
+        apply_responses_options(ApplyResponsesOptionsParams {
+            request_body: &mut request_body,
+            provider: self.provider.as_str(),
+            supports_reasoning: self.supports_reasoning,
+            thinking_level_map: self.thinking_level_map.as_ref(),
+            compat: self.compat.as_ref(),
             options,
             is_chatgpt_sign_in,
-            configuration_update_effort.as_deref(),
-        )?;
+            configuration_update_effort: configuration_update_effort.as_deref(),
+        })?;
 
         let endpoint = format!(
             "{}/responses",
@@ -352,16 +353,16 @@ impl OpenAiProvider {
             &call_context,
         )
         .await?;
-        let headers = responses_headers(
-            &self.provider,
-            &self.base_url,
-            &self.model_headers,
-            self.compat.as_ref(),
-            options.identity.as_ref(),
+        let headers = responses_headers(ResponsesHeadersParams {
+            provider: &self.provider,
+            base_url: &self.base_url,
+            model_headers: &self.model_headers,
+            compat: self.compat.as_ref(),
+            identity: options.identity.as_ref(),
             options,
             api_key,
             messages,
-        )?;
+        })?;
         let body = serde_json::to_vec(&request_body).context("encode OpenAI Responses request")?;
         if options
             .signal
@@ -1894,32 +1895,46 @@ pub(super) fn response_tool_result_output(
 /// ordered Pi content and replay data only when it belongs to this exact model.
 /// The legacy projections remain the fallback for sessions written before the
 /// structured replay record was added.
+pub(super) struct ResponseAssistantInputItemsParams<'a> {
+    pub(super) message_index: usize,
+    pub(super) text: &'a str,
+    pub(super) tool_calls: &'a [ToolCall],
+    pub(super) replay: Option<&'a crate::model::PiAssistantMessage>,
+    pub(super) provider: &'a str,
+    pub(super) api: &'a str,
+    pub(super) model: &'a str,
+    pub(super) grammar_tool_input_properties: &'a BTreeMap<String, String>,
+}
+
 pub(super) fn response_assistant_input_items(
-    message_index: usize,
-    text: &str,
-    tool_calls: &[ToolCall],
-    replay: Option<&crate::model::PiAssistantMessage>,
-    provider: &str,
-    api: &str,
-    model: &str,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
+    params: ResponseAssistantInputItemsParams<'_>,
 ) -> Result<Vec<Value>> {
+    let ResponseAssistantInputItemsParams {
+        message_index,
+        text,
+        tool_calls,
+        replay,
+        provider,
+        api,
+        model,
+        grammar_tool_input_properties,
+    } = params;
     let mut output = Vec::new();
     let Some(replay) = replay else {
         if !text.is_empty() {
             output.push(response_text_input_item(message_index, 0, text, None));
         }
         for call in tool_calls {
-            output.push(response_tool_input_item(
-                &call.id,
-                &call.name,
-                &call.input,
-                None,
-                true,
-                false,
+            output.push(response_tool_input_item(ResponseToolInputItemParams {
+                id: &call.id,
+                name: &call.name,
+                input: &call.input,
+                namespace: None,
+                same_model: true,
+                foreign_source: false,
                 provider,
                 grammar_tool_input_properties,
-            )?);
+            })?);
         }
         return Ok(output);
     };
@@ -1956,16 +1971,16 @@ pub(super) fn response_assistant_input_items(
             }
             PiAssistantContent::ToolCall(call) => {
                 let input = Value::Object(call.arguments.clone());
-                output.push(response_tool_input_item(
-                    &call.id,
-                    &call.name,
-                    &input,
-                    call.namespace.as_deref().filter(|_| same_model),
+                output.push(response_tool_input_item(ResponseToolInputItemParams {
+                    id: &call.id,
+                    name: &call.name,
+                    input: &input,
+                    namespace: call.namespace.as_deref().filter(|_| same_model),
                     same_model,
-                    !same_provider_and_api,
+                    foreign_source: !same_provider_and_api,
                     provider,
                     grammar_tool_input_properties,
-                )?);
+                })?);
             }
         }
     }
@@ -2027,16 +2042,28 @@ fn parse_response_text_signature(signature: Option<&str>) -> Option<(String, Opt
     Some((signature.to_owned(), None))
 }
 
-fn response_tool_input_item(
-    id: &str,
-    name: &str,
-    input: &Value,
-    namespace: Option<&str>,
+struct ResponseToolInputItemParams<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: &'a Value,
+    namespace: Option<&'a str>,
     same_model: bool,
     foreign_source: bool,
-    provider: &str,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<Value> {
+    provider: &'a str,
+    grammar_tool_input_properties: &'a BTreeMap<String, String>,
+}
+
+fn response_tool_input_item(params: ResponseToolInputItemParams<'_>) -> Result<Value> {
+    let ResponseToolInputItemParams {
+        id,
+        name,
+        input,
+        namespace,
+        same_model,
+        foreign_source,
+        provider,
+        grammar_tool_input_properties,
+    } = params;
     let (call_id, source_item_id) = split_response_replay_tool_call_id(provider, id);
     let input_property = grammar_tool_input_properties.get(name);
     let mut item_id = match source_item_id {
@@ -2479,16 +2506,28 @@ pub(super) fn resolve_json_schema_tool_sampling(
     }
 }
 
-fn apply_responses_options(
-    request_body: &mut Value,
-    provider: &str,
+struct ApplyResponsesOptionsParams<'a> {
+    request_body: &'a mut Value,
+    provider: &'a str,
     supports_reasoning: bool,
-    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
-    compat: Option<&Value>,
-    options: &ProviderRequestOptions,
+    thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
+    compat: Option<&'a Value>,
+    options: &'a ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
-    configuration_update_effort: Option<&str>,
-) -> Result<()> {
+    configuration_update_effort: Option<&'a str>,
+}
+
+fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()> {
+    let ApplyResponsesOptionsParams {
+        request_body,
+        provider,
+        supports_reasoning,
+        thinking_level_map,
+        compat,
+        options,
+        is_chatgpt_sign_in,
+        configuration_update_effort,
+    } = params;
     if let Some(service_tier) = options.service_tier.as_deref() {
         request_body["service_tier"] = json!(service_tier);
     }
@@ -2702,16 +2741,28 @@ fn responses_thinking_level_key(level: ThinkingLevel) -> &'static str {
     }
 }
 
-fn responses_headers(
-    provider: &str,
-    base_url: &str,
-    model_headers: &HeaderMap,
-    compat: Option<&Value>,
-    identity: Option<&ClientIdentity>,
-    options: &ProviderRequestOptions,
-    api_key: &str,
-    messages: &[Message],
-) -> Result<HeaderMap> {
+struct ResponsesHeadersParams<'a> {
+    provider: &'a str,
+    base_url: &'a str,
+    model_headers: &'a HeaderMap,
+    compat: Option<&'a Value>,
+    identity: Option<&'a ClientIdentity>,
+    options: &'a ProviderRequestOptions,
+    api_key: &'a str,
+    messages: &'a [Message],
+}
+
+fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
+    let ResponsesHeadersParams {
+        provider,
+        base_url,
+        model_headers,
+        compat,
+        identity,
+        options,
+        api_key,
+        messages,
+    } = params;
     let mut headers = HeaderMap::new();
     let host = reqwest::Url::parse(base_url)
         .ok()
