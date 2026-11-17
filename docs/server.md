@@ -406,6 +406,35 @@ requests and responses on their connection; use `runId` for attribution across
 clients. The `agent_end` event marks the end of one agent pass; use
 `session_settled` to detect that the queue is idle.
 
+A successful `set_model` that changes the provider, model ID, or API also
+publishes a cursor-bearing `session_model_changed` event to every client on
+that session. A no-op selection and a failed selection do not emit it. The
+event is replayed with the session cursor after reconnect when retained:
+
+```json
+{
+  "type": "session_model_changed",
+  "model": {
+    "provider": "anthropic",
+    "id": "claude-sonnet-example",
+    "name": "Claude Sonnet Example",
+    "api": "anthropic-messages",
+    "reasoning": true,
+    "thinkingLevelMap": {"high": "high"},
+    "input": ["text", "image"],
+    "contextWindow": 200000,
+    "maxTokens": 8192
+  }
+}
+```
+
+`set_model` response data and `get_state.model` use the same credential-free
+model projection. It may include `provider`, `id`, `name`, `api`, `reasoning`,
+`thinkingLevelMap`, `input`, `contextWindow`, `maxTokens`, `cost`,
+`promptCache`, and `inputLimits`; absent fields are omitted. The server never
+sends `baseUrl`, `headers`, `compat`, unknown model fields, or provider request
+options through these session records.
+
 Clients that may retry a command after reconnecting can send an optional
 idempotent envelope instead of the raw command:
 

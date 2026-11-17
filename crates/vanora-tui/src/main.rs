@@ -8956,6 +8956,34 @@ fn handle_remote_record(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
+            if event_type == "session_model_changed" {
+                let model_info = event.get("model").filter(|model| {
+                    model
+                        .get("provider")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                        && model
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                });
+                if let Some(model_info) = model_info {
+                    event_tx
+                        .send((tab_id, UiEvent::ModelInfo(model_info.clone())))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteProtocolError(
+                                "session_model_changed event is missing a model provider or id"
+                                    .to_owned(),
+                            ),
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                return Ok(());
+            }
             if event_type == "session_settled" {
                 if event
                     .get("promptId")

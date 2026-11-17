@@ -3019,6 +3019,42 @@ fn emit_prompt_event<T: Serialize>(
     events.publish(RpcOutputRecord::Event(value))
 }
 
+/// Remove server-side provider configuration from model data sent to remote
+/// clients. These fields are enough for session display and model controls.
+fn public_model_info(model: serde_json::Value) -> serde_json::Value {
+    const PUBLIC_FIELDS: &[&str] = &[
+        "provider",
+        "id",
+        "name",
+        "api",
+        "reasoning",
+        "thinkingLevelMap",
+        "input",
+        "contextWindow",
+        "maxTokens",
+        "cost",
+        "promptCache",
+        "inputLimits",
+    ];
+
+    let Some(object) = model.as_object() else {
+        return serde_json::Value::Null;
+    };
+    let mut public = serde_json::Map::new();
+    for field in PUBLIC_FIELDS {
+        if let Some(value) = object.get(*field) {
+            public.insert((*field).to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(public)
+}
+
+fn model_identity_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
+    ["provider", "id", "api"]
+        .into_iter()
+        .any(|field| previous.get(field) != current.get(field))
+}
+
 fn emit_interaction(
     events: &SessionEventHub,
     pending: &PendingInteractions,
@@ -3254,9 +3290,14 @@ async fn run_worker(
                     )
                     .await;
                 } else {
-                    let response =
-                        handle_idle_command(command, &mut agent, &queue, session_reader.as_ref())
-                            .await;
+                    let response = handle_idle_command(
+                        command,
+                        &mut agent,
+                        &queue,
+                        session_reader.as_ref(),
+                        &events,
+                    )
+                    .await;
                     let _ = request.response.send(response);
                 }
             }
@@ -3617,6 +3658,7 @@ async fn handle_idle_command(
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     session_reader: Option<&SessionReadHandle>,
+    events: &SessionEventHub,
 ) -> Result<Option<RpcOutputRecord>, String> {
     match command {
         RpcCommand::Steer {
@@ -3697,10 +3739,25 @@ async fn handle_idle_command(
             id,
             provider,
             model_id,
-        } => match agent.set_model(&provider, &model_id).await {
-            Ok(model) => Ok(Some(success(id, "set_model", Some(model)))),
-            Err(error) => Ok(Some(failure(id, "set_model", format!("{error:#}")))),
-        },
+        } => {
+            let previous = agent.model_info().ok().map(public_model_info);
+            match agent.set_model(&provider, &model_id).await {
+                Ok(model) => {
+                    let model = public_model_info(model);
+                    if previous
+                        .as_ref()
+                        .is_some_and(|previous| model_identity_changed(previous, &model))
+                    {
+                        let _ = events.publish(RpcOutputRecord::Event(json!({
+                            "type": "session_model_changed",
+                            "model": model,
+                        })));
+                    }
+                    Ok(Some(success(id, "set_model", Some(model))))
+                }
+                Err(error) => Ok(Some(failure(id, "set_model", format!("{error:#}")))),
+            }
+        }
         RpcCommand::SetAutoCompaction { id, enabled } => {
             match agent.set_auto_compaction_enabled(enabled) {
                 Ok(()) => Ok(Some(success(id, "set_auto_compaction", None))),
@@ -3752,7 +3809,9 @@ async fn handle_idle_command(
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 session_name: agent.session_name(),
-                model: Some(agent.model_info().map_err(|error| format!("{error:#}"))?),
+                model: Some(public_model_info(
+                    agent.model_info().map_err(|error| format!("{error:#}"))?,
+                )),
                 message_count: agent.message_count(),
                 is_busy: Some(
                     queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
