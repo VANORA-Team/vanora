@@ -4763,7 +4763,11 @@ async fn run_shell_with_session(
 
     let mut snapshot = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        _ = cancellation.cancelled() => {
+            // The model never received a session ID, so report the same abort
+            // result as the running path instead of a permission-style error.
+            return Ok(tool_error_result("Command aborted".to_owned(), None));
+        }
         result = executor.start_session(ToolCommandSessionStart {
             command: command_text.to_owned(),
             working_directory,
