@@ -14,8 +14,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use tokio::sync::watch;
+
 use crate::{
-    DurableTaskId, EntryDraft, EntryHead, EntryRecord, JoinPolicy, SubmissionId,
+    ConversationId, DurableTaskId, EntryDraft, EntryHead, EntryRecord, JoinPolicy, SubmissionId,
     SubmissionSettlement, TaskDefinition, TaskFuture, TaskOptions, TaskOutcome, TaskOutcomeError,
     TaskRecord, TaskRuntime, TaskState,
 };
@@ -37,6 +39,13 @@ pub enum GenerationStep {
         entry: EntryDraft,
         calls: Vec<DurableToolCall>,
     },
+    /// The backend stopped because the Harness aborted this invocation. The
+    /// task settles as aborted instead of faulted, and the submission is left
+    /// unanswered with the abort reason.
+    Aborted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// One call emitted by a generation pass.
@@ -46,6 +55,10 @@ pub struct DurableToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
+    /// Provider-supplied arguments failed to parse. The call is recorded but
+    /// must not be executed, matching the ordinary agent loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_error: Option<String>,
 }
 
 /// Inputs supplied to one model/generation pass.
@@ -59,6 +72,8 @@ pub struct GenerationRequest {
     pub prior_tool_outcomes: Vec<TaskOutcome>,
     /// Stable across restart replay of this generation step.
     pub replay_key: String,
+    /// Set when the Harness aborts this invocation, including after a restart.
+    pub cancellation: watch::Receiver<bool>,
 }
 
 /// Future returned by a generation backend.
@@ -92,19 +107,37 @@ pub enum ToolReplayPolicy {
 pub struct DurableToolResult {
     pub output: Value,
     pub is_error: bool,
+    /// Model-facing transcript values committed with the tool result entry.
+    /// An adapter that reuses Vanora's provider messages stores the exact
+    /// message here so a later generation step replays it unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model: Vec<Value>,
 }
 
 /// Future returned by a Durable tool adapter.
 pub type DurableToolFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DurableToolResult>> + Send + 'a>>;
 
+/// Identity and cancellation scope of one persisted tool task invocation.
+#[derive(Clone, Debug)]
+pub struct DurableToolContext {
+    pub task_id: DurableTaskId,
+    pub conversation_id: ConversationId,
+    /// Stable for this persisted tool task. Idempotent executors must use it at
+    /// the external side-effect boundary.
+    pub replay_key: String,
+    pub cancellation: watch::Receiver<bool>,
+}
+
 /// Adapter seam for a native Rust tool runner.
 pub trait DurableToolExecutor: Send + Sync + 'static {
     fn replay_policy(&self, tool_name: &str) -> ToolReplayPolicy;
 
-    /// `replay_key` is stable for this persisted tool task. Idempotent
-    /// executors must use it at the external side-effect boundary.
-    fn execute<'a>(&'a self, call: DurableToolCall, replay_key: String) -> DurableToolFuture<'a>;
+    fn execute<'a>(
+        &'a self,
+        call: DurableToolCall,
+        context: DurableToolContext,
+    ) -> DurableToolFuture<'a>;
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -204,6 +237,7 @@ impl TaskDefinition for GenerationTask {
                     step,
                     prior_tool_outcomes,
                     replay_key: format!("vanora-generation-{}-{step}", task.id),
+                    cancellation: runtime.cancellation(),
                 };
                 let generated = match self.engine.generate(request).await {
                     Ok(generated) => generated,
@@ -227,6 +261,12 @@ impl TaskDefinition for GenerationTask {
             };
 
             match generated {
+                GenerationStep::Aborted { reason } => Ok(TaskState::Terminal {
+                    outcome: TaskOutcome::Aborted {
+                        reason: Some(reason.unwrap_or_else(|| "generation aborted".to_owned())),
+                        result: None,
+                    },
+                }),
                 GenerationStep::Answer { entry, result } => {
                     let answer = runtime.append_entry(entry)?;
                     runtime.settle_submission(
@@ -354,12 +394,18 @@ impl TaskDefinition for ToolTask {
                             .memo_or_store("tool.replay_policy", serde_json::to_value(policy)?)?,
                     )?
                 };
-                let replay_key = format!("vanora-tool-{}", task.id);
-                let result = match self.executor.execute(call.clone(), replay_key).await {
+                let context = DurableToolContext {
+                    task_id: task.id,
+                    conversation_id: task.conversation_id,
+                    replay_key: format!("vanora-tool-{}", task.id),
+                    cancellation: runtime.cancellation(),
+                };
+                let result = match self.executor.execute(call.clone(), context).await {
                     Ok(result) => result,
                     Err(error) => DurableToolResult {
                         output: json!({ "error": format!("{error:#}") }),
                         is_error: true,
+                        model: Vec::new(),
                     },
                 };
                 let candidate = serde_json::to_value(ToolMemo {
@@ -380,7 +426,7 @@ impl TaskDefinition for ToolTask {
             });
             runtime.append_entry(EntryDraft {
                 kind: "tool_result".to_owned(),
-                model: None,
+                model: (!memo.result.model.is_empty()).then(|| memo.result.model.clone()),
                 data: Some(tool_result.clone()),
                 head: Some(EntryHead::Entry(assistant_entry_id)),
                 edits: Vec::new(),

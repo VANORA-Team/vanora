@@ -304,6 +304,7 @@ impl DurableStore {
         create: SubmissionCreate,
         placement: Option<EntryDraft>,
         task_definition: Option<(String, u32)>,
+        abandon_on_restart: bool,
         initial_checkpoint: F,
     ) -> Result<SubmissionDispatch>
     where
@@ -335,9 +336,10 @@ impl DurableStore {
                         if let (Some(entry_id), Some(draft)) = (record.entry, placement.as_ref()) {
                             let entry = load_entry(transaction, entry_id)?;
                             if !entry_matches_draft(&entry, draft) {
-                                bail!(
-                                    "submission request ID was already used with different input"
-                                );
+                                return Err(TaskRequestConflict {
+                                    request_id: request_id.to_owned(),
+                                }
+                                .into());
                             }
                         }
                         (record, true)
@@ -402,7 +404,7 @@ impl DurableStore {
                         background: false,
                         abort_requested: false,
                         abort_reason: None,
-                        abandon_on_restart: Some(false),
+                        abandon_on_restart: Some(abandon_on_restart),
                         started_at_ms: None,
                         ended_at_ms: None,
                         restarts: 0,
@@ -1344,13 +1346,15 @@ fn ensure_submission_request_matches(
     existing: &SubmissionRecord,
     create: &SubmissionCreate,
 ) -> Result<()> {
-    if existing.kind != create.kind {
-        bail!("submission request ID was already used with another kind");
+    if existing.kind == create.kind && existing.payload == create.payload {
+        return Ok(());
     }
-    if existing.payload != create.payload {
-        bail!("submission request ID was already used with a different payload");
+    // Reusing a request ID with different content is the same conflict the
+    // task-level request IDs report, so callers can map one error type.
+    Err(TaskRequestConflict {
+        request_id: create.request_id.clone().unwrap_or_default(),
     }
-    Ok(())
+    .into())
 }
 
 fn entry_matches_draft(entry: &EntryRecord, draft: &EntryDraft) -> bool {

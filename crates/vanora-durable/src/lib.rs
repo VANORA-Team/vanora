@@ -10,7 +10,7 @@ mod store;
 mod types;
 
 pub use execution::{
-    DurableToolCall, DurableToolExecutor, DurableToolFuture, DurableToolResult,
+    DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     GENERATION_TASK_KIND, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
     GenerationTask, TOOL_TASK_KIND, ToolReplayPolicy, ToolTask, submission_task_definitions,
 };

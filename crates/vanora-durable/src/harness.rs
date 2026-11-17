@@ -187,6 +187,12 @@ impl TaskRuntime {
         *self.cancellation.borrow()
     }
 
+    /// Clone the abort signal for this invocation so a backend can stop
+    /// long-running work when the Harness requests cancellation.
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancellation.clone()
+    }
+
     /// Wait until the Harness requests cancellation for this invocation.
     pub async fn cancelled(&self) -> bool {
         if !self.active.load(Ordering::Acquire) {
@@ -505,10 +511,14 @@ impl Harness {
     /// and schedule the built-in GenerationTask in one SQLite transaction.
     /// Input and continue submissions are associated with a generation task;
     /// writes are placed without scheduling generation.
+    ///
+    /// `abandon_on_restart` aborts the scheduled task with reason `restart`
+    /// instead of resuming it from its last committed checkpoint.
     pub fn submit(
         &self,
         create: SubmissionCreate,
         placement: Option<EntryDraft>,
+        abandon_on_restart: bool,
     ) -> Result<SubmissionDispatch> {
         let definition = match create.kind {
             crate::SubmissionKind::Input | crate::SubmissionKind::Continue => {
@@ -535,6 +545,7 @@ impl Harness {
             create,
             placement,
             task_definition,
+            abandon_on_restart,
             initial_checkpoint,
         )
     }
