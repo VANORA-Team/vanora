@@ -69,13 +69,13 @@ pub use radius_config::{
 pub use request::{
     AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
     ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
-    GoogleThinkingOptions, MidConvoUpdate, MistralPromptMode, MistralReasoningEffort,
-    OnPayloadHook, OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook,
-    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
-    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
-    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
-    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
+    OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
+    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
+    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
+    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {

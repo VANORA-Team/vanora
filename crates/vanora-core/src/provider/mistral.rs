@@ -14,10 +14,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    AssistantStreamEvent, CacheRetention, ClientAttribution, ClientIdentity, MistralPromptMode,
-    MistralReasoningEffort, ProviderCallContext, ProviderHeaders, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderResponseBody, ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientAttribution, ClientIdentity, ProviderCallContext,
+    ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel,
+    UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
         ToolCall, ToolSpec, parse_tool_call_arguments,
@@ -332,7 +332,7 @@ impl MistralProvider {
                 .headers(headers)
                 .body(body)
                 .send();
-            let response = await_mistral_headers(send, options, timeout_ms).await??;
+            let response = await_mistral_headers(send, options, timeout_ms).await?;
             MistralResponse::Reqwest(response)
         };
         let metadata = response.metadata();
@@ -621,11 +621,13 @@ impl MistralResponse {
 
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Reqwest(response) => response
-                .chunk()
+            Self::Reqwest(response) => Ok(response.chunk().await?.map(|chunk| chunk.to_vec())),
+            Self::Injected(response) => response
+                .body
+                .next_chunk()
                 .await
-                .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-            Self::Injected(response) => response.body.next_chunk().await.transpose(),
+                .transpose()
+                .map_err(anyhow::Error::new),
         }
     }
 
@@ -1776,6 +1778,9 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         _ => "{}".to_owned(),
     };
 
+    // Resolve the index before taking the mutable borrow so the length read
+    // does not overlap it.
+    let call_index = position.unwrap_or(calls.len());
     let call = if let Some(position) = position {
         &mut calls[position]
     } else {
@@ -1787,7 +1792,6 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         });
         calls.last_mut().expect("just pushed tool call")
     };
-    let call_index = position.unwrap_or(calls.len() - 1);
     call.arguments.push_str(&argument_fragment);
     Ok((call_index, argument_fragment))
 }

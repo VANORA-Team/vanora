@@ -176,7 +176,7 @@ impl PiMessagesProvider {
             api_key,
         )?;
         let body = serde_json::to_vec(&request_body).context("encode Pi Messages request")?;
-        let response = if let Some(transport) = request_options.http_transport.as_ref() {
+        let mut response = if let Some(transport) = request_options.http_transport.as_ref() {
             let mut wire_headers = BTreeMap::new();
             for (name, value) in &headers {
                 wire_headers.insert(
@@ -736,7 +736,7 @@ impl PiMessagesResponse {
         match self {
             Self::Injected { response, .. } => response.metadata.clone(),
             Self::Reqwest(response) => {
-                let mut headers = BTreeMap::new();
+                let mut headers: BTreeMap<String, String> = BTreeMap::new();
                 for (name, value) in response.headers() {
                     let Ok(value) = value.to_str() else {
                         continue;

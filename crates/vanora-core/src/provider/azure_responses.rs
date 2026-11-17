@@ -1274,7 +1274,7 @@ fn format_azure_responses_http_error(status: u16, body: &str) -> String {
         .as_ref()
         .filter(|error| matches!(error, Value::Object(object) if !object.is_empty()))
         .map(Value::to_string)
-        .map(truncate_azure_error_body);
+        .map(|body| truncate_azure_error_body(&body));
     let detail = match extracted_body.as_deref() {
         Some(extracted_body) if !sdk_message.contains(extracted_body) => extracted_body,
         _ => &sdk_message,

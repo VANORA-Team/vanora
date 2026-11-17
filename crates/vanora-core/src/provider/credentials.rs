@@ -764,12 +764,14 @@ async fn resolve_vertex_auth(
         .get("GOOGLE_APPLICATION_CREDENTIALS")
         .cloned()
         .or_else(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok());
-    let credentials_path = credentials_path.map(expand_home).unwrap_or_else(|| {
-        home_directory()
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".config/gcloud/application_default_credentials.json")
-    });
+    let credentials_path = credentials_path
+        .map(|path| expand_home(PathBuf::from(path)))
+        .unwrap_or_else(|| {
+            home_directory()
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".config/gcloud/application_default_credentials.json")
+        });
     let project = env
         .get("GOOGLE_CLOUD_PROJECT")
         .cloned()
@@ -1040,8 +1042,14 @@ async fn request_provider_refresh(
         "openai-codex" => {
             let refreshed = request_codex_token_refresh(refresh_token).await?;
             let account_id = super::openai_codex::extract_account_id(&refreshed.access)?;
-            let mut token =
-                RefreshedToken::new(refreshed.access, refreshed.refresh, refreshed.expires);
+            // A refresh response that omits a new refresh token keeps the one used for the request.
+            let mut token = RefreshedToken::new(
+                refreshed.access,
+                refreshed
+                    .refresh
+                    .unwrap_or_else(|| refresh_token.to_owned()),
+                refreshed.expires,
+            );
             token
                 .fields
                 .insert("accountId".to_owned(), Value::String(account_id));
