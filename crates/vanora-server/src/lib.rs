@@ -519,7 +519,9 @@ impl SessionSupervisor {
             None => RpcRequestLedger::default(),
         };
         let queue = agent.queue_handle();
-        let session_reader = agent.session_read_handle();
+        let session_reader = agent
+            .session_read_handle()
+            .context("server sessions must be persisted")?;
         let operation_gate = self.operation_gate(session_id);
         let handle = SessionHandle {
             session_id,
