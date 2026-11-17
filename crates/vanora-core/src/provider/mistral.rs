@@ -490,6 +490,7 @@ impl MistralProvider {
                     let (call_index, argument_fragment) =
                         merge_tool_delta(&mut tool_calls, tool_delta)?;
                     if call_index == call_count {
+                        finish_mistral_block(&content_order, on_stream_event)?;
                         content_order.push(MistralContentBlock::ToolCall(call_index));
                         let content_index = content_order.len() - 1;
                         tool_block_indexes.push(content_index);
@@ -539,24 +540,7 @@ impl MistralProvider {
             .map(StreamedToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
         // Pi closes the trailing text or thinking block, then ends every open tool call.
-        if let Some(block) = content_order.last() {
-            let content_index = content_order.len() - 1;
-            match block {
-                MistralContentBlock::Text(text) => {
-                    on_stream_event(AssistantStreamEvent::TextEnd {
-                        content_index,
-                        content: text.clone(),
-                    })?;
-                }
-                MistralContentBlock::Thinking(thinking) => {
-                    on_stream_event(AssistantStreamEvent::ThinkingEnd {
-                        content_index,
-                        content: thinking.clone(),
-                    })?;
-                }
-                MistralContentBlock::ToolCall(_) => {}
-            }
-        }
+        finish_mistral_block(&content_order, on_stream_event)?;
         for (call, content_index) in tool_calls.iter().zip(&tool_block_indexes) {
             on_stream_event(AssistantStreamEvent::ToolCallEnd {
                 content_index: *content_index,
@@ -1478,6 +1462,33 @@ enum MistralContentBlock {
     ToolCall(usize),
 }
 
+/// Closes the trailing text or thinking block, mirroring Pi's `finishCurrentBlock`.
+fn finish_mistral_block<E>(content: &[MistralContentBlock], on_stream_event: &mut E) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    let Some(block) = content.last() else {
+        return Ok(());
+    };
+    let content_index = content.len() - 1;
+    match block {
+        MistralContentBlock::Text(text) => {
+            on_stream_event(AssistantStreamEvent::TextEnd {
+                content_index,
+                content: text.clone(),
+            })?;
+        }
+        MistralContentBlock::Thinking(thinking) => {
+            on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                content_index,
+                content: thinking.clone(),
+            })?;
+        }
+        MistralContentBlock::ToolCall(_) => {}
+    }
+    Ok(())
+}
+
 fn append_mistral_text<F, E>(
     fragment: &str,
     text: &mut String,
@@ -1493,6 +1504,9 @@ where
         return Ok(());
     }
     let starts_block = !matches!(content.last(), Some(MistralContentBlock::Text(_)));
+    if starts_block {
+        finish_mistral_block(content, on_stream_event)?;
+    }
     push_text(fragment, text, on_text)?;
     match content.last_mut() {
         Some(MistralContentBlock::Text(current)) => current.push_str(fragment),
@@ -1520,6 +1534,9 @@ where
         return Ok(());
     }
     let starts_block = !matches!(content.last(), Some(MistralContentBlock::Thinking(_)));
+    if starts_block {
+        finish_mistral_block(content, on_stream_event)?;
+    }
     match content.last_mut() {
         Some(MistralContentBlock::Thinking(current)) => current.push_str(fragment),
         _ => content.push(MistralContentBlock::Thinking(fragment.to_owned())),
