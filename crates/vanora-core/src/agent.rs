@@ -414,6 +414,7 @@ fn contains_context_overflow_code(value: &Value) -> bool {
 
 fn is_recoverable_length(
     provider: &ProviderClient,
+    request_options: &ProviderRequestOptions,
     stop_reason: Option<&str>,
     usage: Option<&ProviderUsage>,
 ) -> bool {
@@ -424,15 +425,26 @@ fn is_recoverable_length(
         return false;
     };
     let (provider_id, _, model_id) = provider.history_identity();
-    crate::model_catalog::find_model(provider_id, model_id)
-        .is_some_and(|model| model.max_output_tokens > usage.output_tokens)
+    crate::model_catalog::find_model(provider_id, model_id).is_some_and(|model| {
+        let output_limit = request_options
+            .max_tokens
+            .map(u64::from)
+            .map_or(model.max_output_tokens, |requested| {
+                requested.min(model.max_output_tokens)
+            });
+        usage.output_tokens < output_limit
+    })
 }
 
 fn reported_context_usage_exceeds_window(provider: &ProviderClient, usage: &ProviderUsage) -> bool {
     let (provider_id, _, model_id) = provider.history_identity();
     crate::model_catalog::find_model(provider_id, model_id).is_some_and(|model| {
         model.context_window > 0
-            && usage.input_tokens.saturating_add(usage.cache_read_tokens) > model.context_window
+            && usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens)
+                > model.context_window
     })
 }
 
@@ -965,8 +977,12 @@ where
         let text = replay.text_projection();
         let tool_calls = replay.tool_call_projection();
         let call_count = tool_calls.len();
-        let recoverable_length =
-            is_recoverable_length(provider, stop_reason.as_deref(), usage.as_ref());
+        let recoverable_length = is_recoverable_length(
+            provider,
+            request_options,
+            stop_reason.as_deref(),
+            usage.as_ref(),
+        );
         let assistant_message_index = messages.len();
         let assistant_message = Message::Assistant {
             text,
