@@ -90,6 +90,10 @@ const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
+type AbortResponses = Vec<(
+    Option<String>,
+    oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+)>;
 
 #[derive(Default)]
 struct PendingInteractionState {
@@ -3694,7 +3698,7 @@ async fn run_compact(
     let _operation_guard = operation_gate.lock().await;
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
-    let mut abort_responses = Vec::new();
+    let mut abort_responses = AbortResponses::new();
     let mut commands_open = true;
     let mut shutdown_open = true;
     let result = loop {
@@ -4197,7 +4201,7 @@ async fn run_prompt(
     }
 
     let mut response = Some(response);
-    let mut abort_responses = Vec::new();
+    let mut abort_responses = AbortResponses::new();
     let prompt_id = id.clone();
     let run_id = Uuid::new_v4().to_string();
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -4311,10 +4315,7 @@ async fn handle_running_command(
     session_reader: Option<&SessionReadHandle>,
     retry_control: &RetryControlHandle,
     session_name: &SessionNameHandle,
-    abort_responses: &mut Vec<(
-        Option<String>,
-        oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    )>,
+    abort_responses: &mut AbortResponses,
     model_snapshot: &RpcModelSnapshot,
 ) {
     match command {
