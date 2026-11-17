@@ -96,6 +96,15 @@ pub async fn configured_chat_models_with_config(
         if let Some(api) = api_filter {
             models.retain(|model| model.api == api.as_str());
         }
+        // Pi's github-copilot `filterModels` keeps only the models the OAuth plan
+        // reports as available; every other credential sees the full catalog
+        // (providers/github-copilot.ts:34-42).
+        if provider.id() == "github-copilot"
+            && auth.credential_type.as_deref() == Some("oauth")
+            && let Some(available) = auth.available_model_ids.as_ref()
+        {
+            models.retain(|model| available.iter().any(|id| id == &model.id));
+        }
         if models.is_empty() {
             continue;
         }

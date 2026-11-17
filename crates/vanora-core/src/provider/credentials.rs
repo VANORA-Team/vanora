@@ -59,6 +59,10 @@ static COMMAND_CONFIG_VALUE_CACHE: OnceLock<AsyncMutex<HashMap<String, Option<St
 #[derive(Clone, Default)]
 pub struct PiCredentialAuth {
     pub api_key: Option<String>,
+    /// Credential kind from `auth.json`, used to filter provider model lists.
+    pub credential_type: Option<String>,
+    /// Model ids the credential's plan enables, when the provider reports them.
+    pub available_model_ids: Option<Vec<String>>,
     /// Provider-specific endpoint derived from the credential, such as the
     /// GitHub Copilot proxy endpoint encoded in its OAuth access token.
     pub base_url: Option<String>,
@@ -70,6 +74,10 @@ pub struct PiCredentialAuth {
 #[derive(Clone, Default)]
 pub struct ResolvedProviderAuth {
     pub api_key: String,
+    /// Credential kind from `auth.json`, used to filter provider model lists.
+    pub credential_type: Option<String>,
+    /// Model ids the credential's plan enables, when the provider reports them.
+    pub available_model_ids: Option<Vec<String>>,
     /// Auth-derived endpoint. Explicit caller configuration takes precedence.
     pub base_url: Option<String>,
     pub request_options: ProviderRequestOptions,
@@ -215,6 +223,7 @@ async fn resolve_provider_auth_without_model_config(
             base_url: None,
             request_options: ProviderRequestOptions::default(),
             configured,
+            ..ResolvedProviderAuth::default()
         });
     }
 
@@ -232,6 +241,7 @@ async fn resolve_provider_auth_without_model_config(
                 base_url: auth.base_url,
                 request_options,
                 configured: true,
+                ..ResolvedProviderAuth::default()
             });
         }
         PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
@@ -240,6 +250,7 @@ async fn resolve_provider_auth_without_model_config(
                 base_url: None,
                 request_options,
                 configured: false,
+                ..ResolvedProviderAuth::default()
             });
         }
         PiCredentialAuthResolution::Unconfigured => {}
@@ -259,6 +270,7 @@ async fn resolve_provider_auth_without_model_config(
             base_url: None,
             request_options,
             configured: true,
+            ..ResolvedProviderAuth::default()
         });
     }
 
@@ -282,6 +294,7 @@ async fn resolve_provider_auth_without_model_config(
                 base_url: None,
                 request_options,
                 configured: true,
+                ..ResolvedProviderAuth::default()
             });
         }
     }
@@ -298,6 +311,7 @@ async fn resolve_provider_auth_without_model_config(
             base_url: None,
             request_options,
             configured: true,
+            ..ResolvedProviderAuth::default()
         });
     }
 
@@ -311,6 +325,7 @@ async fn resolve_provider_auth_without_model_config(
             base_url: None,
             request_options,
             configured: true,
+            ..ResolvedProviderAuth::default()
         });
     }
 
@@ -319,6 +334,7 @@ async fn resolve_provider_auth_without_model_config(
         base_url: None,
         api_key: String::new(),
         request_options,
+        ..ResolvedProviderAuth::default()
     })
 }
 
@@ -392,6 +408,8 @@ fn resolved_auth_from_pi_credential(auth: PiCredentialAuth) -> ResolvedProviderA
     }
     ResolvedProviderAuth {
         api_key: auth.api_key.unwrap_or_default(),
+        credential_type: auth.credential_type,
+        available_model_ids: auth.available_model_ids,
         base_url: auth.base_url,
         request_options,
         configured: true,
@@ -533,6 +551,8 @@ async fn resolve_pi_credential_auth_resolution(
             if let Some(api_key) = key {
                 return Ok(PiCredentialAuthResolution::Resolved(PiCredentialAuth {
                     api_key: Some(api_key),
+                    credential_type: Some(credential_type.to_owned()),
+                    available_model_ids: None,
                     base_url: None,
                     env: provider_env_from_credential(credential.get("env")),
                     headers: ProviderHeaders::new(),
@@ -553,6 +573,16 @@ async fn resolve_pi_credential_auth_resolution(
                         .then(|| github_copilot::resolve_auth_base_url(&api_key, credential));
                     PiCredentialAuthResolution::Resolved(PiCredentialAuth {
                         api_key: Some(api_key),
+                        credential_type: Some(credential_type.to_owned()),
+                        available_model_ids: credential
+                            .get("availableModelIds")
+                            .and_then(Value::as_array)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            }),
                         base_url,
                         ..PiCredentialAuth::default()
                     })
@@ -652,6 +682,8 @@ async fn resolve_cloudflare_auth(
         // Keep the key available to legacy/token-only callers. Header
         // overrides select the correct Cloudflare AI Gateway auth on requests.
         api_key: Some(api_key),
+        credential_type: Some("api_key".to_owned()),
+        available_model_ids: None,
         base_url: None,
         env,
         headers,
