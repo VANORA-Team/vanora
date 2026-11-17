@@ -136,3 +136,33 @@ Read stdout continuously and split records on LF. With no positional prompt,
 Vanora reads the prompt from stdin before starting the session. JSON mode does
 not accept RPC commands on stdin; use `--mode rpc` for prompt, steering,
 follow-up, abort, session, and history commands.
+
+## Prompt templates
+
+Save a Markdown file in `<tool-dir>/.vanora/prompts/` or
+`~/.vanora/prompts/`. A file named `review.md` becomes the `/review`
+command. An optional YAML `description` describes it in `get_commands`.
+Otherwise, Vanora uses the first nonempty line of the body.
+
+```markdown
+---
+description: Review staged changes
+---
+Review the staged changes. Focus on ${1:-correctness and error handling}.
+```
+
+Run `vanora '/review "API compatibility"'`, or send the same text in the
+`message` field of a JSONL RPC `prompt`, `steer`, or `follow_up` command.
+Vanora expands the template before adding the user message to the conversation.
+Quoted strings form single arguments. Use `$1`, `$2`, and so on for
+individual arguments, `$@` or `$ARGUMENTS` for all arguments,
+`${1:-default}` for defaults, and `${@:2:3}` to take three arguments starting
+at the second. Inserted text is kept verbatim. An unknown slash command is
+submitted as ordinary text.
+
+Vanora reads direct `.md` children of each prompt directory at startup. Use
+`--prompt-template PATH` repeatedly to include individual files or directories.
+Explicit paths take precedence over project templates, which take precedence
+over user templates. `--no-prompt-templates` skips both default directories.
+Restart the CLI or RPC process to load file changes. Template files may be
+up to 1 MiB, and expanded text may be up to 24 MiB.

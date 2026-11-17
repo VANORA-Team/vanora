@@ -627,9 +627,34 @@ and returns the written path in `data.path`. Without a path it writes
 is written on the CLI/server host; a remote client receives the server-side
 path. Parent directories must already exist. Session grants cannot export files;
 the owner token is required.
-`get_commands` returns `{ "commands": [] }`: Vanora does not load Pi extensions,
-prompt templates, or skills, so it has no prompt-invokable command sources to
-list.
+
+`get_commands` lists the server's Markdown prompt templates.
+The server loads `<tool-dir>/.vanora/prompts/` and any paths specified on
+`vanora serve` with `--prompt-template`. Start with `--no-prompt-templates`
+to skip the project directory. Templates are loaded at startup, and every
+session worker uses that catalog. Both grant types may list command metadata.
+The `sourceInfo.path` field carries the file name. The command can be
+invoked in the `message` field of `prompt`, `steer`, or `follow_up` with the
+usual write permissions. Expanded text is stored in the session transcript.
+See [Prompt templates](json-mode.md#prompt-templates) for file syntax.
+
+```json
+{
+  "commands": [
+    {
+      "name": "review",
+      "description": "Review staged changes",
+      "source": "prompt",
+      "sourceInfo": {
+        "path": "review.md",
+        "source": "auto",
+        "scope": "project",
+        "origin": "top-level"
+      }
+    }
+  ]
+}
+```
 
 The TUI displays events from every client on the shared session. It uses
 `runId` to update a local prompt's lifecycle state; if a runtime event arrives
