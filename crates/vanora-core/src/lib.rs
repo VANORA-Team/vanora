@@ -270,13 +270,27 @@ pub struct ClearedQueue {
 #[derive(Default)]
 struct PendingQueue {
     run: QueueRunState,
-    steering: VecDeque<model::UserInput>,
-    follow_up: VecDeque<model::UserInput>,
+    steering: VecDeque<Arc<QueuedInput>>,
+    follow_up: VecDeque<Arc<QueuedInput>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
-    image_resize: Option<ModelImageResizeOptions>,
-    image_resize_revision: u64,
+}
+
+impl PendingQueue {
+    fn inputs(&self, behavior: PromptBehavior) -> &VecDeque<Arc<QueuedInput>> {
+        match behavior {
+            PromptBehavior::Steer => &self.steering,
+            PromptBehavior::FollowUp => &self.follow_up,
+        }
+    }
+
+    fn inputs_mut(&mut self, behavior: PromptBehavior) -> &mut VecDeque<Arc<QueuedInput>> {
+        match behavior {
+            PromptBehavior::Steer => &mut self.steering,
+            PromptBehavior::FollowUp => &mut self.follow_up,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -308,11 +322,38 @@ struct QueueController {
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>);
 
-#[derive(Clone, Copy)]
-enum RawQueueTarget {
-    Prompt(PromptBehavior),
-    Steering,
-    FollowUp,
+enum QueuedInput {
+    Prepared(model::UserInput),
+    Raw {
+        text: String,
+        images: Vec<RawImageContent>,
+    },
+}
+
+impl QueuedInput {
+    fn raw(text: String, images: Vec<RawImageContent>) -> Self {
+        if images.is_empty() {
+            Self::Prepared(model::UserInput::text(text))
+        } else {
+            Self::Raw { text, images }
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Prepared(input) => &input.text,
+            Self::Raw { text, .. } => text,
+        }
+    }
+
+    fn prepare(&self, image_resize: Option<&ModelImageResizeOptions>) -> model::UserInput {
+        match self {
+            Self::Prepared(input) => input.clone(),
+            Self::Raw { text, images } => {
+                model::prepare_queued_input(text.clone(), images, image_resize)
+            }
+        }
+    }
 }
 
 fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
@@ -331,24 +372,25 @@ fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
         steering: state
             .steering
             .iter()
-            .map(|input| input.text.clone())
+            .map(|input| input.text().to_owned())
             .collect(),
         follow_up: state
             .follow_up
             .iter()
-            .map(|input| input.text.clone())
+            .map(|input| input.text().to_owned())
             .collect(),
         steering_mode: state.steering_mode,
         follow_up_mode: state.follow_up_mode,
     }
 }
 
+fn queue_has_prefix(pending: &VecDeque<Arc<QueuedInput>>, selected: &[Arc<QueuedInput>]) -> bool {
+    selected.len() <= pending.len() && selected.iter().zip(pending).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
 impl AgentQueueHandle {
-    fn new(image_resize: Option<ModelImageResizeOptions>) -> Self {
-        let state = PendingQueue {
-            image_resize,
-            ..PendingQueue::default()
-        };
+    fn new() -> Self {
+        let state = PendingQueue::default();
         let (updates, _) = watch::channel(queue_snapshot(&state));
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
@@ -360,59 +402,11 @@ impl AgentQueueHandle {
         self.0.updates.send_replace(queue_snapshot(state));
     }
 
-    async fn enqueue_raw_images(
-        &self,
-        text: String,
-        raw_images: Vec<RawImageContent>,
-        target: RawQueueTarget,
-    ) -> Result<()> {
-        if let RawQueueTarget::Prompt(_) = target {
-            let state = queue_lock(&self.0.state);
-            if !state.run.accepts_queued_prompt() {
-                anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
-            }
-        }
-
-        loop {
-            let (image_resize, revision) = {
-                let state = queue_lock(&self.0.state);
-                (state.image_resize.clone(), state.image_resize_revision)
-            };
-            let prepared_images =
-                normalize_raw_images_for_model(raw_images.clone(), image_resize).await;
-
-            let mut state = queue_lock(&self.0.state);
-            if revision != state.image_resize_revision {
-                continue;
-            }
-            let input = model::UserInput {
-                text: text.clone(),
-                images: prepared_images?,
-            };
-            match target {
-                RawQueueTarget::Prompt(behavior) => {
-                    if !state.run.accepts_queued_prompt() {
-                        anyhow::bail!(
-                            "agent is not running; start an idle prompt through AgentSession"
-                        );
-                    }
-                    match behavior {
-                        PromptBehavior::Steer => state.steering.push_back(input),
-                        PromptBehavior::FollowUp => state.follow_up.push_back(input),
-                    }
-                }
-                RawQueueTarget::Steering => state.steering.push_back(input),
-                RawQueueTarget::FollowUp => state.follow_up.push_back(input),
-            }
-            self.publish(&state);
-            return Ok(());
-        }
-    }
-
-    fn set_image_resize(&self, image_resize: Option<ModelImageResizeOptions>) {
+    fn enqueue(&self, behavior: PromptBehavior, input: QueuedInput) -> QueuedInputDisposition {
         let mut state = queue_lock(&self.0.state);
-        state.image_resize = image_resize;
-        state.image_resize_revision = state.image_resize_revision.wrapping_add(1);
+        state.inputs_mut(behavior).push_back(Arc::new(input));
+        self.publish(&state);
+        QueuedInputDisposition::Queued
     }
 
     /// Submit a prompt while a run is active. Pi-style prompt submission needs
@@ -433,6 +427,20 @@ impl AgentQueueHandle {
         images: Vec<ImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
+        self.enqueue_prompt(
+            QueuedInput::Prepared(model::UserInput {
+                text: prompt.into(),
+                images,
+            }),
+            streaming_behavior,
+        )
+    }
+
+    fn enqueue_prompt(
+        &self,
+        input: QueuedInput,
+        streaming_behavior: Option<PromptBehavior>,
+    ) -> Result<PromptDisposition> {
         let mut state = queue_lock(&self.0.state);
         if !state.run.accepts_queued_prompt() {
             anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
@@ -440,35 +448,19 @@ impl AgentQueueHandle {
         let behavior = streaming_behavior.ok_or_else(|| {
             anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
         })?;
-        let input = model::UserInput {
-            text: prompt.into(),
-            images,
-        };
-        match behavior {
-            PromptBehavior::Steer => state.steering.push_back(input),
-            PromptBehavior::FollowUp => state.follow_up.push_back(input),
-        }
+        state.inputs_mut(behavior).push_back(Arc::new(input));
         self.publish(&state);
         Ok(PromptDisposition::Queued)
     }
 
-    /// Submit a raw text-and-image prompt while a run is active. Images are
-    /// normalized asynchronously using the model selected by the session.
+    /// Queue a prompt whose attachments will be normalized when delivered.
     pub async fn prompt_with_raw_images(
         &self,
         prompt: impl Into<String>,
         images: Vec<RawImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        if !queue_lock(&self.0.state).run.accepts_queued_prompt() {
-            anyhow::bail!("agent is not running; start an idle prompt through AgentSession");
-        }
-        let behavior = streaming_behavior.ok_or_else(|| {
-            anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
-        })?;
-        self.enqueue_raw_images(prompt.into(), images, RawQueueTarget::Prompt(behavior))
-            .await?;
-        Ok(PromptDisposition::Queued)
+        self.enqueue_prompt(QueuedInput::raw(prompt.into(), images), streaming_behavior)
     }
 
     /// Queue steering input, delivered after the current assistant/tool turn
@@ -483,24 +475,25 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        let mut state = queue_lock(&self.0.state);
-        state.steering.push_back(model::UserInput {
-            text: message.into(),
-            images,
-        });
-        self.publish(&state);
-        QueuedInputDisposition::Queued
+        self.enqueue(
+            PromptBehavior::Steer,
+            QueuedInput::Prepared(model::UserInput {
+                text: message.into(),
+                images,
+            }),
+        )
     }
 
-    /// Queue steering input with raw images, normalized for the active model.
+    /// Queue steering input with attachments normalized at delivery.
     pub async fn steer_with_raw_images(
         &self,
         message: impl Into<String>,
         images: Vec<RawImageContent>,
     ) -> Result<QueuedInputDisposition> {
-        self.enqueue_raw_images(message.into(), images, RawQueueTarget::Steering)
-            .await?;
-        Ok(QueuedInputDisposition::Queued)
+        Ok(self.enqueue(
+            PromptBehavior::Steer,
+            QueuedInput::raw(message.into(), images),
+        ))
     }
 
     /// Queue input to run after the current work and any steering messages.
@@ -514,24 +507,25 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        let mut state = queue_lock(&self.0.state);
-        state.follow_up.push_back(model::UserInput {
-            text: message.into(),
-            images,
-        });
-        self.publish(&state);
-        QueuedInputDisposition::Queued
+        self.enqueue(
+            PromptBehavior::FollowUp,
+            QueuedInput::Prepared(model::UserInput {
+                text: message.into(),
+                images,
+            }),
+        )
     }
 
-    /// Queue follow-up input with raw images, normalized for the active model.
+    /// Queue follow-up input with attachments normalized at delivery.
     pub async fn follow_up_with_raw_images(
         &self,
         message: impl Into<String>,
         images: Vec<RawImageContent>,
     ) -> Result<QueuedInputDisposition> {
-        self.enqueue_raw_images(message.into(), images, RawQueueTarget::FollowUp)
-            .await?;
-        Ok(QueuedInputDisposition::Queued)
+        Ok(self.enqueue(
+            PromptBehavior::FollowUp,
+            QueuedInput::raw(message.into(), images),
+        ))
     }
 
     /// Request cancellation of the active provider/tool operation.
@@ -546,8 +540,16 @@ impl AgentQueueHandle {
     pub fn clear_queue(&self) -> ClearedQueue {
         let mut state = queue_lock(&self.0.state);
         let cleared = ClearedQueue {
-            steering: state.steering.drain(..).map(|input| input.text).collect(),
-            follow_up: state.follow_up.drain(..).map(|input| input.text).collect(),
+            steering: state
+                .steering
+                .drain(..)
+                .map(|input| input.text().to_owned())
+                .collect(),
+            follow_up: state
+                .follow_up
+                .drain(..)
+                .map(|input| input.text().to_owned())
+                .collect(),
         };
         self.publish(&state);
         cleared
@@ -612,38 +614,85 @@ impl AgentQueueHandle {
         self.publish(&state);
     }
 
-    pub(crate) fn take_steering(&self) -> Vec<model::UserInput> {
-        let mut state = queue_lock(&self.0.state);
-        let count = match state.steering_mode {
-            QueueMode::All => state.steering.len(),
-            QueueMode::OneAtATime => {
-                if state.steering.is_empty() {
-                    0
+    pub(crate) async fn take_inputs_for_turn(
+        &self,
+        allow_follow_up: bool,
+        image_resize: Option<&ModelImageResizeOptions>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<model::UserInput>> {
+        let mut updates = self.subscribe();
+        'select_inputs: loop {
+            let (behavior, selected) = {
+                let state = queue_lock(&self.0.state);
+                let (behavior, mode) = if allow_follow_up && state.steering.is_empty() {
+                    (PromptBehavior::FollowUp, state.follow_up_mode)
                 } else {
-                    1
-                }
+                    (PromptBehavior::Steer, state.steering_mode)
+                };
+                let inputs = state.inputs(behavior);
+                let count = match mode {
+                    QueueMode::All => inputs.len(),
+                    QueueMode::OneAtATime => 1,
+                };
+                (
+                    behavior,
+                    inputs.iter().take(count).cloned().collect::<Vec<_>>(),
+                )
+            };
+            if selected.is_empty() || cancellation.is_cancelled() {
+                return Ok(Vec::new());
             }
-        };
-        let messages = state.steering.drain(..count).collect();
-        self.publish(&state);
-        messages
-    }
 
-    pub(crate) fn take_follow_up(&self) -> Vec<model::UserInput> {
-        let mut state = queue_lock(&self.0.state);
-        let count = match state.follow_up_mode {
-            QueueMode::All => state.follow_up.len(),
-            QueueMode::OneAtATime => {
-                if state.follow_up.is_empty() {
-                    0
-                } else {
-                    1
+            let prepared = if selected
+                .iter()
+                .any(|input| matches!(**input, QueuedInput::Raw { .. }))
+            {
+                let inputs = selected.clone();
+                let image_resize = image_resize.cloned();
+                let mut task = tokio::task::spawn_blocking(move || {
+                    inputs
+                        .iter()
+                        .map(|input| input.prepare(image_resize.as_ref()))
+                        .collect()
+                });
+                // The selected inputs stay pending during preparation, so clearing
+                // the queue or cancelling a run can leave them out of the transcript.
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            task.abort();
+                            return Ok(Vec::new());
+                        }
+                        result = &mut task => break result.context("queued attachment preparation failed")?,
+                        changed = updates.changed() => {
+                            changed.context("input queue closed during preparation")?;
+                            if !queue_has_prefix(queue_lock(&self.0.state).inputs(behavior), &selected) {
+                                task.abort();
+                                continue 'select_inputs;
+                            }
+                        }
+                    }
                 }
+            } else {
+                selected
+                    .iter()
+                    .map(|input| input.prepare(image_resize))
+                    .collect()
+            };
+
+            let mut state = queue_lock(&self.0.state);
+            if cancellation.is_cancelled() {
+                return Ok(Vec::new());
             }
-        };
-        let messages = state.follow_up.drain(..count).collect();
-        self.publish(&state);
-        messages
+            let pending = state.inputs_mut(behavior);
+            if !queue_has_prefix(pending, &selected) {
+                continue;
+            }
+            pending.drain(..selected.len());
+            self.publish(&state);
+            return Ok(prepared);
+        }
     }
 
     fn settle_if_empty(&self) -> bool {
@@ -2789,7 +2838,6 @@ impl AgentSession {
         let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
         let provider = subagent_config.provider_client(None)?;
-        let image_resize = provider.model_image_resize().cloned();
         let (provider_id, api, model_id) = provider.history_identity();
         let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(serde_json::json!({
             "provider": provider_id,
@@ -2836,7 +2884,7 @@ impl AgentSession {
             auto_retry_enabled: true,
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
-            queue: AgentQueueHandle::new(image_resize),
+            queue: AgentQueueHandle::new(),
             mcp,
         };
         session.persist_current_thinking_selection()?;
@@ -3242,9 +3290,7 @@ impl AgentSession {
         subagent_config.google_cloud_location = google_cloud_location;
         subagent_config.request_options = request_options.clone();
 
-        let image_resize = provider_client.model_image_resize().cloned();
         self.provider = provider_client;
-        self.queue.set_image_resize(image_resize);
         self.subagent_config = subagent_config;
         self.configured_reasoning = configured_reasoning;
         self.request_options = request_options;
@@ -4274,10 +4320,11 @@ where
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn closing_an_empty_run_keeps_it_active_through_settlement() {
-        let queue = AgentQueueHandle::new(None);
+        let queue = AgentQueueHandle::new();
         let run = queue
             .start(QueueRunState::Prompt, CancellationToken::new())
             .unwrap();
@@ -4293,6 +4340,66 @@ mod queue_tests {
         drop(run);
         assert!(!queue.snapshot().running);
         assert!(!queue.snapshot().streaming);
+    }
+
+    #[test]
+    fn attachment_preparation_obeys_clear_and_abort() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (started, blocking_started) = tokio::sync::oneshot::channel();
+                let (release, blocked) = tokio::sync::oneshot::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = blocked.blocking_recv();
+                });
+                blocking_started.await.unwrap();
+
+                let queue = AgentQueueHandle::new();
+                let cancellation = CancellationToken::new();
+                let _run = queue
+                    .start(QueueRunState::Prompt, cancellation.clone())
+                    .unwrap();
+                let image = RawImageContent::from_image_bytes(b"\xff\xd8\xff\xe0").unwrap();
+
+                queue
+                    .follow_up_with_raw_images("Clear this", vec![image.clone()])
+                    .await
+                    .unwrap();
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                tokio::pin!(prepare);
+                assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+                assert_eq!(queue.clear_queue().follow_up, ["Clear this"]);
+                queue.follow_up("Replacement");
+                let ready = tokio::time::timeout(Duration::from_secs(2), prepare)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].text, "Replacement");
+                assert!(queue.snapshot().follow_up.is_empty());
+
+                queue
+                    .follow_up_with_raw_images("Keep this", vec![image])
+                    .await
+                    .unwrap();
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                tokio::pin!(prepare);
+                assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+                cancellation.cancel();
+                let ready = tokio::time::timeout(Duration::from_secs(2), prepare)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(ready.is_empty());
+                assert_eq!(queue.snapshot().follow_up, ["Keep this"]);
+
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+            });
     }
 }
 

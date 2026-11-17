@@ -879,6 +879,7 @@ where
                 && !compaction::is_checkpoint_message(message)
         });
     let mut pending_wire_messages = Vec::new();
+    let mut queued_for_turn = Vec::new();
     let mut retry_attempt = 0_u32;
     let mut overflow_recovery_attempted = false;
     if let Some(prompt) = prompt {
@@ -896,18 +897,27 @@ where
         // completed assistant/tool turn, but never aborts the in-flight model
         // request merely because new steering arrived.
         if let Some(queue) = queue {
-            let mut steering = queue.take_steering();
-            if turn == 1 && continuing_assistant_tail && steering.is_empty() {
-                steering = queue.take_follow_up();
+            if queued_for_turn.is_empty() {
+                queued_for_turn = queue
+                    .take_inputs_for_turn(
+                        turn == 1 && continuing_assistant_tail,
+                        provider.model_image_resize(),
+                        cancellation,
+                    )
+                    .await?;
             }
             if turn == 1
                 && starting_from_queue
-                && steering.is_empty()
+                && queued_for_turn.is_empty()
                 && pending_wire_messages.is_empty()
             {
+                if cancellation.is_cancelled() {
+                    sink(AgentEvent::AgentCancelled)?;
+                    return Ok(true);
+                }
                 return Ok(false);
             }
-            for message in steering {
+            for message in queued_for_turn.drain(..) {
                 let message = message.into_message();
                 append_message(messages, message.clone(), persist)?;
                 pending_wire_messages.push(message);
@@ -1477,26 +1487,17 @@ where
                 }
             }
             if let Some(queue) = queue {
-                let steering = queue.take_steering();
-                if !steering.is_empty() {
-                    for message in steering {
-                        let message = message.into_message();
-                        append_message(messages, message.clone(), persist)?;
-                        pending_wire_messages.push(message);
-                    }
+                // Select once for this turn, including in OneAtATime mode.
+                queued_for_turn = queue
+                    .take_inputs_for_turn(true, provider.model_image_resize(), cancellation)
+                    .await?;
+                if !queued_for_turn.is_empty() {
                     turn = turn.saturating_add(1);
                     continue;
                 }
-
-                let follow_up = queue.take_follow_up();
-                if !follow_up.is_empty() {
-                    for message in follow_up {
-                        let message = message.into_message();
-                        append_message(messages, message.clone(), persist)?;
-                        pending_wire_messages.push(message);
-                    }
-                    turn = turn.saturating_add(1);
-                    continue;
+                if cancellation.is_cancelled() {
+                    sink(AgentEvent::AgentCancelled)?;
+                    return Ok(true);
                 }
             }
             return Ok(false);

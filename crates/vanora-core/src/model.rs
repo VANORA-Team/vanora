@@ -102,24 +102,9 @@ pub(crate) fn normalize_raw_images(
 ) -> anyhow::Result<Vec<ImageContent>> {
     let normalized = images
         .iter()
-        .map(|image| {
-            let processed = crate::tool_image::process_image_with_options(
-                &image.bytes,
-                &image.mime_type,
-                model_options,
-            )?;
-            Ok(ImageContent {
-                kind: "image".to_owned(),
-                data: processed.data,
-                mime_type: processed.mime_type,
-            })
-        })
+        .map(|image| normalize_raw_image(image, model_options))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if let Some(limit) = images
-        .iter()
-        .filter_map(|image| image.normalized_base64_group_limit)
-        .min()
-    {
+    if let Some(limit) = normalized_base64_group_limit(images) {
         let total_base64_bytes = normalized
             .iter()
             .map(|image| image.data.len())
@@ -129,6 +114,66 @@ pub(crate) fn normalize_raw_images(
         }
     }
     Ok(normalized)
+}
+
+/// Normalize accepted queued attachments for the model that will receive them.
+/// Preserve the input text and attachments that fit, with hints for omissions.
+pub(crate) fn prepare_queued_input(
+    mut text: String,
+    images: &[RawImageContent],
+    model_options: Option<&crate::ModelImageResizeOptions>,
+) -> UserInput {
+    let mut remaining_base64_bytes = normalized_base64_group_limit(images).unwrap_or(usize::MAX);
+    let mut normalized = Vec::with_capacity(images.len());
+    let mut hints = Vec::new();
+    for (index, raw_image) in images.iter().enumerate() {
+        let reason = match normalize_raw_image(raw_image, model_options) {
+            Ok(image) if image.data.len() <= remaining_base64_bytes => {
+                remaining_base64_bytes -= image.data.len();
+                normalized.push(image);
+                continue;
+            }
+            Ok(_) => "the normalized images would exceed the combined base64 size limit".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        hints.push(format!(
+            "[Image attachment {} omitted: {reason}]",
+            index + 1
+        ));
+    }
+    if !hints.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&hints.join("\n"));
+    }
+    UserInput {
+        text,
+        images: normalized,
+    }
+}
+
+fn normalize_raw_image(
+    image: &RawImageContent,
+    model_options: Option<&crate::ModelImageResizeOptions>,
+) -> anyhow::Result<ImageContent> {
+    let processed = crate::tool_image::process_image_with_options(
+        &image.bytes,
+        &image.mime_type,
+        model_options,
+    )?;
+    Ok(ImageContent {
+        kind: "image".to_owned(),
+        data: processed.data,
+        mime_type: processed.mime_type,
+    })
+}
+
+fn normalized_base64_group_limit(images: &[RawImageContent]) -> Option<usize> {
+    images
+        .iter()
+        .filter_map(|image| image.normalized_base64_group_limit)
+        .min()
 }
 
 #[derive(Clone, Debug)]
@@ -1479,4 +1524,37 @@ fn pi_tool_call_content(call: &ToolCall) -> PiAssistantContent {
         namespace: None,
         arguments_error: call.arguments_error.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    use super::{RawImageContent, normalize_raw_images, prepare_queued_input};
+
+    #[test]
+    fn queued_input_keeps_valid_images_within_the_strictest_group_limit() {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[0, 64, 128], 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let valid = RawImageContent::from_image_bytes(&png).unwrap();
+        let expected = normalize_raw_images(std::slice::from_ref(&valid), None).unwrap();
+        let encoded_len = expected[0].data.len();
+        let mut invalid = RawImageContent::from_image_bytes(b"\xff\xd8\xff").unwrap();
+        invalid.limit_normalized_base64_group(encoded_len);
+        let mut over_budget = valid.clone();
+        over_budget.limit_normalized_base64_group(encoded_len * 2);
+        let images = [invalid, valid, over_budget];
+
+        let delivered = prepare_queued_input("Inspect the attachments.".to_owned(), &images, None);
+
+        assert_eq!(delivered.images, expected);
+        assert!(delivered.text.starts_with("Inspect the attachments.\n\n"));
+        assert!(delivered.text.contains("[Image attachment 1 omitted:"));
+        assert!(delivered.text.ends_with(
+            "[Image attachment 3 omitted: the normalized images would exceed the combined base64 size limit]"
+        ));
+        assert!(normalize_raw_images(&images, None).is_err());
+    }
 }
