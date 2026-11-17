@@ -102,6 +102,18 @@ struct PendingInteraction {
     record: InteractionRequestMessage,
 }
 
+fn ordered_pending_interaction_records(
+    pending: &PendingInteractionState,
+) -> Vec<InteractionRequestMessage> {
+    let mut requests = pending
+        .requests
+        .values()
+        .map(|pending| pending.record.clone())
+        .collect::<Vec<_>>();
+    requests.sort_by_key(|request| request.id);
+    requests
+}
+
 struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
     events: SessionEventHub,
@@ -1255,16 +1267,11 @@ impl SessionSubscription {
         // makes the set below a replacement snapshot between the resync
         // control and later interaction changes, including oversized-event
         // controls that are not created by cursor replay.
-        let mut requests = {
+        let requests = {
             let router = read_lock(&self.pending_router);
             let pending = mutex_lock(&router);
-            pending
-                .requests
-                .values()
-                .map(|pending| pending.record.clone())
-                .collect::<Vec<_>>()
+            ordered_pending_interaction_records(&pending)
         };
-        requests.sort_by_key(|request| request.id);
         self.pending_interaction_snapshot_ids = requests.iter().map(|request| request.id).collect();
         self.pending
             .extend(requests.into_iter().map(|record| PublishedSessionEvent {
@@ -1342,13 +1349,12 @@ impl SessionHandle {
         let pending_records = if include_cursor_controls && replay.gap {
             Vec::new()
         } else {
-            pending
-                .requests
-                .values()
-                .map(|pending| PublishedSessionEvent {
+            ordered_pending_interaction_records(&pending)
+                .into_iter()
+                .map(|request| PublishedSessionEvent {
                     cursor: None,
                     replayed: false,
-                    record: RpcOutputRecord::InteractionRequest(pending.record.clone()),
+                    record: RpcOutputRecord::InteractionRequest(request),
                 })
                 .collect()
         };
