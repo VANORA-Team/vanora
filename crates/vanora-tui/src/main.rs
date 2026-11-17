@@ -484,6 +484,21 @@ const MAX_PROMPT_UNDO_STEPS: usize = 100;
 struct PromptSnapshot {
     prompt: String,
     cursor: usize,
+    prompt_pastes: BTreeMap<u64, Arc<str>>,
+    prompt_paste_counter: u64,
+}
+
+struct PromptHistoryDraft {
+    prompt: String,
+    cursor: usize,
+    prompt_pastes: BTreeMap<u64, Arc<str>>,
+    prompt_paste_counter: u64,
+}
+
+struct PromptPasteMarker {
+    id: u64,
+    byte_start: usize,
+    byte_end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1220,7 +1235,7 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
             }
         }
     }
-    app.prompt.clear();
+    app.clear_prompt_text();
     app.cursor = 0;
     app.reset_prompt_undo_after_submit();
     true
@@ -1259,8 +1274,8 @@ fn parse_tui_theme_command(prompt: &str) -> Option<std::result::Result<ThemeComm
 }
 
 fn clear_submitted_command(app: &mut App, command: &str) {
-    if app.prompt.trim() == command.trim() {
-        app.prompt.clear();
+    if app.prompt_matches(command) {
+        app.clear_prompt_text();
         app.cursor = 0;
         app.exit_prompt_history_browsing();
         app.reset_prompt_undo_after_submit();
@@ -1555,8 +1570,8 @@ fn handle_tui_thinking_command(
                 "Thinking level: {} · use /think <off|minimal|low|medium|high|xhigh|max> to change",
                 thinking_selection_label(app.thinking_selection)
             );
-            if app.prompt.trim() == raw_command {
-                app.prompt.clear();
+            if app.prompt_matches(&raw_command) {
+                app.clear_prompt_text();
                 app.cursor = 0;
                 app.exit_prompt_history_browsing();
                 app.reset_prompt_undo_after_submit();
@@ -1668,8 +1683,8 @@ fn handle_tui_agent_setting_command(
                     AutoAgentSetting::Retry => "auto-retry",
                 }
             );
-            if app.prompt.trim() == raw_command {
-                app.prompt.clear();
+            if app.prompt_matches(&raw_command) {
+                app.clear_prompt_text();
                 app.cursor = 0;
                 app.exit_prompt_history_browsing();
                 app.reset_prompt_undo_after_submit();
@@ -1861,7 +1876,7 @@ fn handle_tui_queue_input_command(
         Ok(()) => {
             app.pending_queue_input = Some(request);
             app.add_prompt_history(&command);
-            app.prompt.clear();
+            app.clear_prompt_text();
             app.cursor = 0;
             app.pending_images.clear();
             app.pending_image_source_bytes = 0;
@@ -2304,13 +2319,15 @@ struct App {
     prompt_vertical_column: Option<usize>,
     prompt_undo: Vec<PromptSnapshot>,
     prompt_redo: Vec<PromptSnapshot>,
+    prompt_pastes: BTreeMap<u64, Arc<str>>,
+    prompt_paste_counter: u64,
     last_prompt_edit_was_word: bool,
     prompt_kill_ring: VecDeque<String>,
     last_prompt_action: PromptAction,
     prompt_yank_byte_range: Option<(usize, usize)>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
-    prompt_history_draft: Option<(String, usize)>,
+    prompt_history_draft: Option<PromptHistoryDraft>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -2714,6 +2731,8 @@ impl App {
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
             prompt_redo: Vec::new(),
+            prompt_pastes: BTreeMap::new(),
+            prompt_paste_counter: 0,
             last_prompt_edit_was_word: false,
             prompt_kill_ring: VecDeque::new(),
             last_prompt_action: PromptAction::Other,
@@ -2908,6 +2927,8 @@ impl App {
     }
 
     fn set_prompt(&mut self, prompt: String) {
+        self.prompt_pastes.clear();
+        self.prompt_paste_counter = 0;
         self.prompt = normalize_prompt_newlines(prompt);
         self.cursor = self.prompt.graphemes(true).count();
         self.prompt_vertical_column = None;
@@ -2918,18 +2939,82 @@ impl App {
         self.exit_prompt_history_browsing();
     }
 
-    fn push_prompt_snapshot(stack: &mut Vec<PromptSnapshot>, prompt: &str, cursor: usize) {
+    fn push_prompt_snapshot(
+        stack: &mut Vec<PromptSnapshot>,
+        prompt: &str,
+        cursor: usize,
+        prompt_pastes: &BTreeMap<u64, Arc<str>>,
+        prompt_paste_counter: u64,
+    ) {
         if stack.len() == MAX_PROMPT_UNDO_STEPS {
             stack.remove(0);
         }
         stack.push(PromptSnapshot {
             prompt: prompt.to_owned(),
             cursor,
+            prompt_pastes: prompt_pastes.clone(),
+            prompt_paste_counter,
         });
     }
 
+    fn clear_prompt_text(&mut self) {
+        self.prompt.clear();
+        self.cursor = 0;
+        self.prompt_pastes.clear();
+        self.prompt_paste_counter = 0;
+        self.exit_prompt_history_browsing();
+    }
+
+    fn expanded_prompt(&self) -> String {
+        let mut expanded = self.prompt.clone();
+        for (id, contents) in &self.prompt_pastes {
+            expanded = replace_paste_marker_id(&expanded, *id, contents);
+        }
+        expanded
+    }
+
+    fn prompt_matches(&self, value: &str) -> bool {
+        self.expanded_prompt().trim() == value.trim()
+    }
+
+    fn prompt_cursor_byte(&self) -> usize {
+        self.prompt
+            .grapheme_indices(true)
+            .nth(self.cursor)
+            .map_or(self.prompt.len(), |(byte, _)| byte)
+    }
+
+    fn prompt_cursor_at_byte(&self, byte: usize) -> usize {
+        self.prompt[..byte].graphemes(true).count()
+    }
+
+    fn snap_prompt_cursor_to_paste_marker(&self, cursor: usize, direction: i8) -> usize {
+        let cursor = cursor.min(self.prompt.graphemes(true).count());
+        let byte = self
+            .prompt
+            .grapheme_indices(true)
+            .nth(cursor)
+            .map_or(self.prompt.len(), |(byte, _)| byte);
+        for marker in prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes) {
+            if marker.byte_start < byte && byte < marker.byte_end {
+                return self.prompt_cursor_at_byte(if direction < 0 {
+                    marker.byte_start
+                } else {
+                    marker.byte_end
+                });
+            }
+        }
+        cursor
+    }
+
     fn record_prompt_atomic_edit(&mut self) {
-        Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+        Self::push_prompt_snapshot(
+            &mut self.prompt_undo,
+            &self.prompt,
+            self.cursor,
+            &self.prompt_pastes,
+            self.prompt_paste_counter,
+        );
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -2938,7 +3023,13 @@ impl App {
 
     fn record_prompt_character_edit(&mut self, ch: char) {
         if ch == '\n' || ch.is_whitespace() || !self.last_prompt_edit_was_word {
-            Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+            Self::push_prompt_snapshot(
+                &mut self.prompt_undo,
+                &self.prompt,
+                self.cursor,
+                &self.prompt_pastes,
+                self.prompt_paste_counter,
+            );
         }
         self.prompt_redo.clear();
         self.last_prompt_edit_was_word = ch != '\n';
@@ -2951,9 +3042,17 @@ impl App {
             return;
         };
         self.exit_prompt_history_browsing();
-        Self::push_prompt_snapshot(&mut self.prompt_redo, &self.prompt, self.cursor);
+        Self::push_prompt_snapshot(
+            &mut self.prompt_redo,
+            &self.prompt,
+            self.cursor,
+            &self.prompt_pastes,
+            self.prompt_paste_counter,
+        );
         self.prompt = snapshot.prompt;
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
+        self.prompt_pastes = snapshot.prompt_pastes;
+        self.prompt_paste_counter = snapshot.prompt_paste_counter;
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -2964,9 +3063,17 @@ impl App {
             return;
         };
         self.exit_prompt_history_browsing();
-        Self::push_prompt_snapshot(&mut self.prompt_undo, &self.prompt, self.cursor);
+        Self::push_prompt_snapshot(
+            &mut self.prompt_undo,
+            &self.prompt,
+            self.cursor,
+            &self.prompt_pastes,
+            self.prompt_paste_counter,
+        );
         self.prompt = snapshot.prompt;
         self.cursor = snapshot.cursor.min(self.prompt.graphemes(true).count());
+        self.prompt_pastes = snapshot.prompt_pastes;
+        self.prompt_paste_counter = snapshot.prompt_paste_counter;
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -3460,8 +3567,8 @@ impl App {
                     } else {
                         format!("Session name: {safe_name}")
                     };
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
                         self.cursor = 0;
                         self.exit_prompt_history_browsing();
                         self.reset_prompt_undo_after_submit();
@@ -3469,8 +3576,8 @@ impl App {
                 } else if error.is_none() {
                     self.session_name = None;
                     self.status = "Usage: /name <name>".to_owned();
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
                         self.cursor = 0;
                         self.exit_prompt_history_browsing();
                         self.reset_prompt_undo_after_submit();
@@ -3521,8 +3628,8 @@ impl App {
                     } else {
                         format!("Selected {}", sanitize_terminal_text(model))
                     };
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
                         self.cursor = 0;
                         self.exit_prompt_history_browsing();
                         self.reset_prompt_undo_after_submit();
@@ -3573,8 +3680,8 @@ impl App {
                             thinking_selection_label(selection)
                         )
                     };
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
                         self.cursor = 0;
                         self.exit_prompt_history_browsing();
                         self.reset_prompt_undo_after_submit();
@@ -3640,8 +3747,8 @@ impl App {
                             self.status
                                 .push_str(" · shared with other tabs on this remote session");
                         }
-                        if self.prompt.trim() == command {
-                            self.prompt.clear();
+                        if self.prompt_matches(&command) {
+                            self.clear_prompt_text();
                             self.cursor = 0;
                             self.exit_prompt_history_browsing();
                             self.reset_prompt_undo_after_submit();
@@ -3687,8 +3794,8 @@ impl App {
                         self.transcript.push('\n');
                         self.follow_output();
                     }
-                    if self.prompt.trim() == command {
-                        self.prompt.clear();
+                    if self.prompt_matches(&command) {
+                        self.clear_prompt_text();
                         self.cursor = 0;
                         self.exit_prompt_history_browsing();
                         self.reset_prompt_undo_after_submit();
@@ -3804,7 +3911,7 @@ impl App {
                 session_id,
             } => {
                 self.abandon_interactions();
-                self.prompt.clear();
+                self.clear_prompt_text();
                 self.cursor = 0;
                 self.state = RunState::Editing;
                 if error.is_some() {
@@ -3982,7 +4089,7 @@ impl App {
                 self.abandon_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
-                self.prompt.clear();
+                self.clear_prompt_text();
                 self.cursor = 0;
                 self.state = RunState::Editing;
                 self.status = self.with_uncertain_session_status(Self::completed_status());
@@ -4369,17 +4476,23 @@ impl App {
             (-1, Some(_)) => return,
             (-1, None) => {
                 self.record_prompt_atomic_edit();
-                self.prompt_history_draft = Some((self.prompt.clone(), self.cursor));
+                self.prompt_history_draft = Some(PromptHistoryDraft {
+                    prompt: self.prompt.clone(),
+                    cursor: self.cursor,
+                    prompt_pastes: self.prompt_pastes.clone(),
+                    prompt_paste_counter: self.prompt_paste_counter,
+                });
                 Some(0)
             }
             (1, Some(0)) => {
                 self.prompt_history_index = None;
-                if let Some((draft, cursor)) = self.prompt_history_draft.take() {
-                    self.prompt = draft;
-                    self.cursor = cursor.min(self.prompt.graphemes(true).count());
+                if let Some(draft) = self.prompt_history_draft.take() {
+                    self.prompt = draft.prompt;
+                    self.cursor = draft.cursor.min(self.prompt.graphemes(true).count());
+                    self.prompt_pastes = draft.prompt_pastes;
+                    self.prompt_paste_counter = draft.prompt_paste_counter;
                 } else {
-                    self.prompt.clear();
-                    self.cursor = 0;
+                    self.clear_prompt_text();
                 }
                 self.prompt_vertical_column = None;
                 return;
@@ -4392,6 +4505,8 @@ impl App {
         if let Some(index) = next_index {
             if let Some(prompt) = self.prompt_history.get(index) {
                 self.prompt.clone_from(prompt);
+                self.prompt_pastes.clear();
+                self.prompt_paste_counter = 0;
                 self.cursor = if direction < 0 {
                     0
                 } else {
@@ -4423,7 +4538,7 @@ impl App {
             .min_by_key(|(_, column)| column.abs_diff(target_column))
             .map(|(index, _)| index);
         if let Some(index) = target_cursor {
-            self.cursor = index;
+            self.cursor = self.snap_prompt_cursor_to_paste_marker(index, direction);
             self.prompt_vertical_column = Some(target_column);
             self.last_prompt_edit_was_word = false;
             self.reset_prompt_action();
@@ -4458,11 +4573,12 @@ impl App {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
         let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
-        self.cursor = if cursor == line_start && line_start > 0 {
+        let target = if cursor == line_start && line_start > 0 {
             line_start - 1
         } else {
             prompt_word_cursor_left(&graphemes[..line_end], cursor, line_start)
         };
+        self.cursor = self.snap_prompt_cursor_to_paste_marker(target, -1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -4472,11 +4588,28 @@ impl App {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
         let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
-        self.cursor = if cursor == line_end && line_end < graphemes.len() {
+        let target = if cursor == line_end && line_end < graphemes.len() {
             line_end + 1
         } else {
             prompt_word_cursor_right(&graphemes, cursor, line_end)
         };
+        self.cursor = self.snap_prompt_cursor_to_paste_marker(target, 1);
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.reset_prompt_action();
+    }
+
+    fn move_prompt_cursor_left(&mut self) {
+        let target = self.cursor.saturating_sub(1);
+        self.cursor = self.snap_prompt_cursor_to_paste_marker(target, -1);
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.reset_prompt_action();
+    }
+
+    fn move_prompt_cursor_right(&mut self) {
+        let target = (self.cursor + 1).min(self.prompt.graphemes(true).count());
+        self.cursor = self.snap_prompt_cursor_to_paste_marker(target, 1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -4485,7 +4618,8 @@ impl App {
     fn delete_prompt_word_before_cursor(&mut self) {
         self.exit_prompt_history_browsing();
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let cursor = self.cursor.min(graphemes.len());
+        let cursor = self.snap_prompt_cursor_to_paste_marker(self.cursor, -1);
+        self.cursor = cursor;
         let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
         if cursor == line_start {
             if cursor > 0 {
@@ -4500,7 +4634,8 @@ impl App {
     fn delete_prompt_word_after_cursor(&mut self) {
         self.exit_prompt_history_browsing();
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let cursor = self.cursor.min(graphemes.len());
+        let cursor = self.snap_prompt_cursor_to_paste_marker(self.cursor, 1);
+        self.cursor = cursor;
         let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
         if cursor == line_end {
             if line_end < graphemes.len() {
@@ -4543,16 +4678,22 @@ impl App {
         if start >= end {
             return;
         }
-        let byte_start = self
+        let mut byte_start = self
             .prompt
             .grapheme_indices(true)
             .nth(start)
             .map_or(self.prompt.len(), |(byte, _)| byte);
-        let byte_end = self
+        let mut byte_end = self
             .prompt
             .grapheme_indices(true)
             .nth(end)
             .map_or(self.prompt.len(), |(byte, _)| byte);
+        for marker in prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes) {
+            if marker.byte_start < byte_end && marker.byte_end > byte_start {
+                byte_start = byte_start.min(marker.byte_start);
+                byte_end = byte_end.max(marker.byte_end);
+            }
+        }
         if byte_start >= byte_end {
             return;
         }
@@ -4574,8 +4715,9 @@ impl App {
         } else {
             self.prompt_kill_ring.push_back(killed.clone());
         }
+        let cursor = self.prompt[..byte_start].graphemes(true).count();
         self.prompt.replace_range(byte_start..byte_end, "");
-        self.cursor = start;
+        self.cursor = cursor;
         self.last_prompt_action = PromptAction::Kill;
     }
 
@@ -4645,6 +4787,14 @@ impl App {
         if self.cursor == 0 {
             return;
         }
+        let byte_cursor = self.prompt_cursor_byte();
+        if let Some(marker) = prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes)
+            .into_iter()
+            .find(|marker| marker.byte_start < byte_cursor && byte_cursor <= marker.byte_end)
+        {
+            self.delete_prompt_paste_marker_backward(marker);
+            return;
+        }
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
         let Some(&(start, _)) = cursor.checked_sub(1).and_then(|index| graphemes.get(index)) else {
@@ -4661,6 +4811,17 @@ impl App {
     fn delete_at_cursor(&mut self) {
         self.exit_prompt_history_browsing();
         self.reset_prompt_action();
+        let byte_cursor = self.prompt_cursor_byte();
+        if let Some(marker) = prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes)
+            .into_iter()
+            .find(|marker| marker.byte_start <= byte_cursor && byte_cursor < marker.byte_end)
+        {
+            self.record_prompt_atomic_edit();
+            self.prompt
+                .replace_range(marker.byte_start..marker.byte_end, "");
+            self.cursor = self.prompt_cursor_at_byte(marker.byte_start);
+            return;
+        }
         let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
         let Some(&(start, _)) = graphemes.get(self.cursor) else {
             return;
@@ -4670,6 +4831,26 @@ impl App {
             .get(self.cursor + 1)
             .map_or(self.prompt.len(), |(byte, _)| *byte);
         self.prompt.replace_range(start..end, "");
+    }
+
+    fn delete_prompt_paste_marker_backward(&mut self, marker: PromptPasteMarker) {
+        self.record_prompt_atomic_edit();
+        let prefix = self.prompt[..marker.byte_start].to_owned();
+        let suffix = self.prompt[marker.byte_end..].to_owned();
+
+        self.prompt_pastes.remove(&marker.id);
+        let mut renumbered_pastes = BTreeMap::new();
+        for (id, contents) in std::mem::take(&mut self.prompt_pastes) {
+            let shifted_id = if id > marker.id { id - 1 } else { id };
+            renumbered_pastes.insert(shifted_id, contents);
+        }
+        self.prompt_pastes = renumbered_pastes;
+        self.prompt_paste_counter = self.prompt_paste_counter.saturating_sub(1);
+
+        let prefix = renumber_prompt_paste_markers(&prefix, marker.id);
+        let suffix = renumber_prompt_paste_markers(&suffix, marker.id);
+        self.prompt = format!("{prefix}{suffix}");
+        self.cursor = prefix.graphemes(true).count();
     }
 
     fn insert_interaction_char(&mut self, ch: char) {
@@ -4707,6 +4888,19 @@ impl App {
             if previous_char_is_word {
                 pasted.insert(0, ' ');
             }
+        }
+
+        let line_count = pasted.split('\n').count();
+        let char_count = pasted.encode_utf16().count();
+        if line_count > 10 || char_count > 1000 {
+            let id = self.prompt_paste_counter.saturating_add(1);
+            self.prompt_paste_counter = id;
+            self.prompt_pastes.insert(id, Arc::from(pasted));
+            pasted = if line_count > 10 {
+                format!("[paste #{id} +{line_count} lines]")
+            } else {
+                format!("[paste #{id} {char_count} chars]")
+            };
         }
 
         self.prompt.insert_str(byte, &pasted);
@@ -5484,7 +5678,7 @@ async fn main() -> Result<()> {
                                         )
                                     };
                                     tabs[active_tab].app.follow_output();
-                                    tabs[active_tab].app.prompt.clear();
+                                    tabs[active_tab].app.clear_prompt_text();
                                     tabs[active_tab].app.cursor = 0;
                                     tabs[active_tab].app.reset_prompt_undo_after_submit();
                                 } else {
@@ -9144,7 +9338,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
-                let prompt = app.prompt.trim().to_owned();
+                let prompt = app.expanded_prompt().trim().to_owned();
                 if parse_tui_session_name_command(&prompt).is_some()
                     || parse_tui_model_command(&prompt).is_some()
                     || parse_tui_theme_command(&prompt).is_some()
@@ -9197,7 +9391,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 if replace_backslash_enter_with_newline(app) {
                     Action::None
                 } else {
-                    let prompt = app.prompt.trim().to_owned();
+                    let prompt = app.expanded_prompt().trim().to_owned();
                     if app.state == RunState::Running {
                         Action::Submit(prompt)
                     } else if prompt.is_empty() && app.pending_images.is_empty() {
@@ -9251,17 +9445,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.cursor = app.cursor.saturating_sub(1);
-                app.prompt_vertical_column = None;
-                app.last_prompt_edit_was_word = false;
-                app.reset_prompt_action();
+                app.move_prompt_cursor_left();
                 Action::None
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
-                app.prompt_vertical_column = None;
-                app.last_prompt_edit_was_word = false;
-                app.reset_prompt_action();
+                app.move_prompt_cursor_right();
                 Action::None
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -9333,17 +9521,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Left => {
-                app.cursor = app.cursor.saturating_sub(1);
-                app.prompt_vertical_column = None;
-                app.last_prompt_edit_was_word = false;
-                app.reset_prompt_action();
+                app.move_prompt_cursor_left();
                 Action::None
             }
             KeyCode::Right => {
-                app.cursor = (app.cursor + 1).min(app.prompt.graphemes(true).count());
-                app.prompt_vertical_column = None;
-                app.last_prompt_edit_was_word = false;
-                app.reset_prompt_action();
+                app.move_prompt_cursor_right();
                 Action::None
             }
             KeyCode::Home => {
@@ -9363,11 +9545,12 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     {
                         app.navigate_prompt_history(-1);
                     } else {
-                        app.cursor = layout
+                        let cursor = layout
                             .cursor_positions
                             .iter()
                             .position(|(row, _)| *row == 0)
                             .unwrap_or(0);
+                        app.cursor = app.snap_prompt_cursor_to_paste_marker(cursor, -1);
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
                         app.reset_prompt_action();
@@ -9390,7 +9573,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             .filter(|(_, (row, _))| *row == layout.cursor_row)
                             .last()
                         {
-                            app.cursor = index;
+                            app.cursor = app.snap_prompt_cursor_to_paste_marker(index, 1);
                         }
                         app.prompt_vertical_column = None;
                         app.last_prompt_edit_was_word = false;
@@ -11635,6 +11818,125 @@ fn normalize_bracketed_paste(text: &str) -> String {
         .chars()
         .filter(|ch| *ch == '\n' || *ch as u32 >= 32)
         .collect()
+}
+
+fn parse_prompt_paste_marker(text: &str, start: usize) -> Option<(u64, usize, usize)> {
+    const PREFIX: &str = "[paste #";
+    if !text.get(start..)?.starts_with(PREFIX) {
+        return None;
+    }
+
+    let bytes = text.as_bytes();
+    let id_start = start + PREFIX.len();
+    let mut id_end = id_start;
+    while bytes.get(id_end).is_some_and(u8::is_ascii_digit) {
+        id_end += 1;
+    }
+    if id_end == id_start {
+        return None;
+    }
+    let id = text.get(id_start..id_end)?.parse::<u64>().ok()?;
+
+    let mut end = id_end;
+    match *bytes.get(end)? {
+        b']' => end += 1,
+        b' ' => {
+            end += 1;
+            let has_line_prefix = bytes.get(end) == Some(&b'+');
+            if has_line_prefix {
+                end += 1;
+            }
+            let count_start = end;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if end == count_start {
+                return None;
+            }
+            let suffix: &[u8] = if has_line_prefix {
+                b" lines]"
+            } else {
+                b" chars]"
+            };
+            if bytes.get(end..end + suffix.len())? != suffix {
+                return None;
+            }
+            end += suffix.len();
+        }
+        _ => return None,
+    }
+
+    Some((id, id_end, end))
+}
+
+fn prompt_paste_marker_spans(
+    text: &str,
+    pastes: &BTreeMap<u64, Arc<str>>,
+) -> Vec<PromptPasteMarker> {
+    const PREFIX: &str = "[paste #";
+    let mut markers = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = text.get(search_from..).and_then(|tail| tail.find(PREFIX)) {
+        let start = search_from + offset;
+        if let Some((id, _, end)) = parse_prompt_paste_marker(text, start) {
+            if pastes.contains_key(&id) {
+                markers.push(PromptPasteMarker {
+                    id,
+                    byte_start: start,
+                    byte_end: end,
+                });
+                search_from = end;
+                continue;
+            }
+        }
+        search_from = start + PREFIX.len();
+    }
+    markers
+}
+
+fn replace_paste_marker_id(text: &str, target_id: u64, contents: &str) -> String {
+    const PREFIX: &str = "[paste #";
+    let mut output = String::with_capacity(text.len());
+    let mut copied_through = 0;
+    let mut search_from = 0;
+    while let Some(offset) = text.get(search_from..).and_then(|tail| tail.find(PREFIX)) {
+        let start = search_from + offset;
+        if let Some((id, _, end)) = parse_prompt_paste_marker(text, start) {
+            if id == target_id {
+                output.push_str(&text[copied_through..start]);
+                output.push_str(contents);
+                copied_through = end;
+            }
+            search_from = end;
+            continue;
+        }
+        search_from = start + PREFIX.len();
+    }
+    output.push_str(&text[copied_through..]);
+    output
+}
+
+fn renumber_prompt_paste_markers(text: &str, removed_id: u64) -> String {
+    const PREFIX: &str = "[paste #";
+    let mut output = String::with_capacity(text.len());
+    let mut copied_through = 0;
+    let mut search_from = 0;
+    while let Some(offset) = text.get(search_from..).and_then(|tail| tail.find(PREFIX)) {
+        let start = search_from + offset;
+        if let Some((id, id_end, end)) = parse_prompt_paste_marker(text, start) {
+            if id > removed_id {
+                output.push_str(&text[copied_through..start]);
+                output.push_str(&format!("[paste #{}", id - 1));
+                output.push_str(&text[id_end..end]);
+                copied_through = end;
+            }
+            search_from = end;
+            continue;
+        }
+        search_from = start + PREFIX.len();
+    }
+    output.push_str(&text[copied_through..]);
+    output
 }
 
 fn decode_tmux_csi_u_control_keys(text: &str) -> String {
