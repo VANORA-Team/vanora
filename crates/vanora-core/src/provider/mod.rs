@@ -1024,12 +1024,26 @@ impl ProviderClient {
             }
             ProviderAdapter::GoogleGenAi(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::GoogleVertex(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::Mistral(provider) => {
