@@ -157,6 +157,7 @@ impl BedrockProvider {
             && supports_prompt_caching(&self.model, model_record.as_ref(), options);
         let long_cache_ttl = cache_retention == CacheRetention::Long;
         let context_tokens = estimate::estimate_context_tokens(messages, system, tools);
+        let is_claude_model = is_anthropic_claude_model(&self.model, model_record.as_ref());
         let base_max_tokens = model_record
             .as_ref()
             .map(|model| {
@@ -178,7 +179,16 @@ impl BedrockProvider {
             .as_ref()
             .map(|adjustment| adjustment.max_tokens)
             .or(base_max_tokens);
-        let inference_config = inference_configuration(options, effective_max_tokens)?;
+        // Pi's inferenceMaxTokens is the caller's maxTokens, else the catalog
+        // ceiling for Claude models only
+        // (packages/ai/src/api/bedrock-converse-stream.ts); other Converse
+        // schemas reject a maxTokens the caller never requested.
+        let inference_max_tokens = if options.max_tokens.is_some() || is_claude_model {
+            effective_max_tokens
+        } else {
+            None
+        };
+        let inference_config = inference_configuration(options, inference_max_tokens)?;
         let additional_model_request_fields = additional_model_request_fields(
             &self.model,
             model_record.as_ref(),
@@ -186,7 +196,6 @@ impl BedrockProvider {
             thinking_adjustment.as_ref(),
         )?;
         let request_metadata = bedrock_request_metadata(options);
-        let is_claude_model = is_anthropic_claude_model(&self.model, model_record.as_ref());
         let request_messages = bedrock_messages(
             messages,
             cache_prompt,
