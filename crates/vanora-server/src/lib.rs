@@ -16,7 +16,7 @@ use rpc_request_store::{
 };
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -66,13 +66,13 @@ use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestC
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
-    InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
-    InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
-    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
-    SessionListItem, SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior,
-    serialized_json_size,
+    InteractionKind as ProtocolInteractionKind, InteractionReplyStatus, InteractionRequestMessage,
+    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
+    InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
+    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    RpcWebSocketInput, SessionEventEnvelope, SessionEventType, SessionListItem,
+    SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -2579,6 +2579,7 @@ fn authorize_rpc_input(
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
             | RpcCommand::AbortRetry { .. }
+            | RpcCommand::ReplyInteraction { .. }
             | RpcCommand::Bash { .. }
             | RpcCommand::AbortBash { .. }
             | RpcCommand::ExportHtml { .. }
@@ -3546,22 +3547,14 @@ fn emit_interaction(
 }
 
 fn resolve_interaction(
-    message: InteractionResponseMessage,
+    interaction_id: u64,
+    response: ProtocolInteractionResponse,
     pending: &PendingInteractions,
     events: &SessionEventHub,
-) {
-    let Some(request) = mutex_lock(pending)
-        .requests
-        .remove(&message.id)
-        .map(|pending| pending.request)
-    else {
-        return;
-    };
-    let response = match message.response {
-        vanora_protocol::InteractionResponse::Answer(answer) => {
-            CoreInteractionResponse::Answer(answer)
-        }
-        vanora_protocol::InteractionResponse::Permission(decision) => {
+) -> InteractionReplyStatus {
+    let response = match response {
+        ProtocolInteractionResponse::Answer(answer) => CoreInteractionResponse::Answer(answer),
+        ProtocolInteractionResponse::Permission(decision) => {
             CoreInteractionResponse::Permission(match decision {
                 vanora_protocol::PermissionDecision::AllowOnce => {
                     vanora_core::PermissionDecision::AllowOnce
@@ -3573,13 +3566,25 @@ fn resolve_interaction(
             })
         }
     };
-    let _ = request.respond(response);
+    let mut pending = mutex_lock(pending);
+    let Entry::Occupied(entry) = pending.requests.entry(interaction_id) else {
+        return InteractionReplyStatus::NotPending;
+    };
+    if entry.get().request.validate_response(&response).is_err() {
+        return InteractionReplyStatus::WrongKind;
+    }
+    let status = if entry.remove().request.respond(response).is_ok() {
+        InteractionReplyStatus::Accepted
+    } else {
+        InteractionReplyStatus::NotPending
+    };
     let _ = events.publish(RpcOutputRecord::InteractionResolved(
         InteractionResolvedMessage {
             message_type: InteractionResolvedType::Resolved,
-            id: message.id,
+            id: interaction_id,
         },
     ));
+    status
 }
 
 async fn forward_interactions(
@@ -3653,7 +3658,7 @@ async fn run_worker(
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
-    let interaction_ids = InteractionIdAllocator::new();
+    let interaction_ids = InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64);
     loop {
         let request = tokio::select! {
             biased;
@@ -3897,6 +3902,10 @@ async fn run_bash(params: RunBashParams<'_>) {
                             bash_control.abort_bash();
                             send_response(request.response, RpcResponse::success(id, "abort_bash", None));
                         }
+                        RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }) => send_response(
+                            request.response,
+                            RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+                        ),
                         RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                             match session_name.set(&name) {
                                 Ok(()) => {
@@ -4043,6 +4052,10 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     RpcInputRecord::Command(RpcCommand::AbortBash { id }) => send_response(
                         request.response,
                         RpcResponse::success(id, "abort_bash", None),
+                    ),
+                    RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }) => send_response(
+                        request.response,
+                        RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
                     ),
                     RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                         match session_name.set(&name) {
@@ -4420,6 +4433,11 @@ async fn handle_idle_command(
             agent.bash_control_handle().abort_bash();
             Ok(Some(success(id, "abort_bash", None)))
         }
+        RpcCommand::ReplyInteraction {
+            id, interaction_id, ..
+        } => Ok(Some(RpcOutputRecord::Response(
+            RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+        ))),
         RpcCommand::SetSessionName { id, name } => match agent.set_session_name(&name) {
             Ok(()) => {
                 emit_session_info_changed(events, agent.session_name());
@@ -4609,7 +4627,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                         };
                     match record {
                         RpcInputRecord::InteractionResponse(message) => {
-                            resolve_interaction(message, &pending, events);
+                            resolve_interaction(message.id, message.response, &pending, events);
                             let _ = response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
@@ -4799,6 +4817,17 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         }
         RpcCommand::AbortBash { id } => {
             send_response(response, RpcResponse::success(id, "abort_bash", None));
+        }
+        RpcCommand::ReplyInteraction {
+            id,
+            interaction_id,
+            response: decision,
+        } => {
+            let status = resolve_interaction(interaction_id, decision, pending, events);
+            send_response(
+                response,
+                RpcResponse::interaction_reply(id, interaction_id, status),
+            );
         }
         RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
             Ok(()) => {

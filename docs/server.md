@@ -401,6 +401,8 @@ The command records are:
 - `fork` and `clone` for creating a separate branch session;
 - `get_state`, `get_messages`, `get_fork_messages`, `get_entries`, `get_tree`,
   `get_last_assistant_text`, and `get_session_stats` for reading session state;
+- `reply_interaction` to answer a pending question or permission request and
+  receive confirmation;
 - `get_commands` for listing commands available for invocation via prompts.
 
 `new_session` first aborts current work and clears queued input, then creates a
@@ -540,11 +542,29 @@ and evicts an unmatched entry if it fills. Foreign `agent_error` events remain
 visible as shared session output and are not attached to a local prompt.
 
 Core `ask` and tool permission requests arrive as `interaction_request` records
-with a numeric ID and either `question` or `permission` kind. Reply with an
-`interaction_response` input record using that ID and the corresponding
-`answer` or `permission` response. The server emits `interaction_resolved`
-when the request is answered or closed. A `view` grant receives request
-notifications but cannot send interaction responses; a `full` grant can.
+with a numeric ID and either `question` or `permission` kind. Send a
+`reply_interaction` command with the number in `interactionId` and a matching
+`answer` or `permission` response. The command's `id` correlates its RPC reply.
+For example, a client can approve one tool invocation with this command.
+
+```json
+{"type":"reply_interaction","id":"approval-42","interactionId":123456789,"response":{"type":"permission","value":"allow_once"}}
+```
+
+The RPC response carries `data.interactionId` and `data.status`.
+`accepted` means the decision was delivered to the waiting agent.
+`not_pending` means the interaction has already been answered, expired, or
+closed. `wrong_kind` leaves the interaction pending so the client can correct
+the reply. Only `accepted` sets `success` to `true`. Use the `rpc_request`
+envelope with a stable request ID to retrieve the first outcome again while
+it remains in the server replay cache. A corrected reply uses its own request ID.
+
+The legacy `interaction_response` record still delivers replies without an
+RPC acknowledgment. Everyone on the session receives `interaction_resolved`
+when the request is answered or closed. View grants can observe interactions,
+and the owner and matching full grants can answer. A new worker starts from a
+random interaction ID while keeping IDs in the JavaScript safe integer range.
+
 Disconnecting every WebSocket client does not cancel an accepted run or its
 pending `ask`/permission request. The worker keeps waiting without a timeout;
 an owner or a matching `full` grant can reconnect and resolve the pending
