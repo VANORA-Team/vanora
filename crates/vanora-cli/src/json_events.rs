@@ -158,6 +158,9 @@ impl PiJsonEventMapper {
             }
             // Edit previews are a TUI/server presentation event, not a Pi JSONL event.
             AgentEvent::ToolCallPreview { .. } => {}
+            // These are Vanora runtime diagnostics, not Pi AgentSessionEvents.
+            // Cancellation state is already represented by agent_settled.aborted.
+            AgentEvent::Warning { .. } | AgentEvent::AgentCancelled => {}
             AgentEvent::ToolCallOutput {
                 id,
                 delta,
@@ -421,4 +424,30 @@ fn empty_usage() -> Value {
             "total": 0.0,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_json_stream_omits_runtime_diagnostics_but_keeps_settlement() {
+        let mut mapper = PiJsonEventMapper::default();
+
+        assert!(
+            mapper
+                .map(AgentEvent::Warning {
+                    message: "internal warning".to_owned(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(mapper.map(AgentEvent::AgentCancelled).unwrap().is_empty());
+        assert_eq!(
+            mapper
+                .map(AgentEvent::AgentSettled { aborted: true })
+                .unwrap(),
+            vec![json!({"type": "agent_settled", "aborted": true})],
+        );
+    }
 }
