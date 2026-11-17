@@ -137,7 +137,9 @@ unknown/completed status without restoring the body. Inspect session history
 before submitting replacement work under a new request ID.
 
 To switch sessions in an App, create or fork the session through HTTP and open
-a coordinator for the returned ID. Each coordinator tracks a single session.
+a coordinator for the returned ID. Use a stable request ID when the App needs
+to retry the operation after losing its response. Each coordinator tracks a
+single session.
 
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
@@ -177,7 +179,8 @@ Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
 are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
 hashes rather than bearer tokens. The SQLite database
 `<tool-dir>/.vanora/rpc-requests.sqlite` stores RPC idempotency metadata,
-prompt run state, and archive timestamps for project sessions. Server-owned
+HTTP session request reservations, prompt run state, and archive timestamps
+for project sessions. Server-owned
 Durable tasks use the separate SQLite database
 `<tool-dir>/.vanora/durable.sqlite`. On server startup
 Vanora opens these databases, takes their exclusive process locks, applies
@@ -197,6 +200,7 @@ by route.
 | `GET` | `/v2/sessions` | Owner or grant | List active sessions. A grant sees only its granted session. |
 | `GET` | `/v2/sessions?archived=true` | Owner | List archived sessions. |
 | `POST` | `/v2/sessions` | Owner | Create a persisted session using server startup configuration. |
+| `POST` | `/v2/session-requests` | Owner | Create or fork a session using a durable request ID. |
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
@@ -331,6 +335,41 @@ expiry time is reached; idle connections recheck the stored grant once per
 second and close no later than one second after expiry. Work already accepted
 by a session worker may finish, but the expired or revoked token cannot submit
 another RPC or reconnect.
+
+## Retrying session creation and forks
+
+Send one owner-authenticated `POST /v2/session-requests` for each create or fork
+operation that needs a repeatable result. The App assigns a `requestId` of up to
+256 UTF-8 bytes with at least one non-whitespace character. The key is shared
+across create and fork operations in the server's data directory.
+
+A create request uses the server's startup configuration.
+
+```json
+{"type":"create","requestId":"app-operation-1"}
+```
+
+A fork uses the ordinary session fork rules. With `entryId`, the default
+`position` is `before`. Without `entryId`, the fork copies through the active
+leaf.
+
+```json
+{"type":"fork","requestId":"app-operation-2","sourceSessionId":"<session-id>","entryId":"<entry-id>","position":"before"}
+```
+
+Keep the same ID and operation parameters across retries. The server reserves a
+target session ID in SQLite before writing the session file. A concurrent retry
+or retry after restart returns the same ID once the file exists. A request that
+was interrupted before the file was committed can finish at its reserved ID.
+For forks, the response includes the source and target IDs and any selected
+prompt text and images. A replay can read that prefill after the source is
+archived. Reusing the key with different parameters returns HTTP
+`409 request_id_conflict`.
+
+Rust clients can use `create_session_with_request_id` and
+`fork_session_with_request_id` on `RemoteServerClient`. These methods always use
+the keyed route. Older servers that lack the route return HTTP `404`. The
+ordinary create and fork methods continue to support requests without a key.
 
 ## Archiving sessions
 
