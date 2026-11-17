@@ -35,8 +35,8 @@ use axum::{
         Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header},
-    response::Response,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -513,6 +513,7 @@ async fn request_with_idempotency(
 pub struct SessionSupervisor {
     sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
     operation_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
+    attach_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
     finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
@@ -537,6 +538,18 @@ impl SessionSupervisor {
         let mut operation_gates = mutex_lock(&self.operation_gates);
         Arc::clone(
             operation_gates
+                .entry(session_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Serialize opening a persisted session so concurrent clients cannot
+    /// construct competing workers for it. This is separate from the
+    /// operation gate, which a running worker may hold for a whole turn.
+    fn attach_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
+        let mut attach_gates = mutex_lock(&self.attach_gates);
+        Arc::clone(
+            attach_gates
                 .entry(session_id)
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
@@ -1093,6 +1106,15 @@ impl SessionManager {
             return Ok(session);
         }
 
+        // Serialize opening one persisted session. Concurrent clients must
+        // share the first worker instead of each constructing an AgentSession
+        // and racing to register it.
+        let attach_gate = self.supervisor.attach_gate(session_id);
+        let _attach = attach_gate.lock().await;
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+
         let snapshot = match self.store.load(session_id) {
             Ok(snapshot) => snapshot,
             Err(SessionError::SessionNotFound(_)) => {
@@ -1103,9 +1125,16 @@ impl SessionManager {
 
         let config = match config_override {
             Some(config) => config,
-            None => vanora_core::restore_session_run_config(self.config.as_ref(), &snapshot)
-                .await
-                .map_err(SessionAccessError::Failed)?,
+            None => {
+                // Startup thinking selection configures new sessions. An
+                // existing branch restores its persisted selection instead of
+                // appending an override entry when a client reopens it.
+                let mut base = self.config.as_ref().clone();
+                base.thinking_selection = ThinkingSelection::Unspecified;
+                vanora_core::restore_session_run_config(&base, &snapshot)
+                    .await
+                    .map_err(SessionAccessError::Failed)?
+            }
         };
         let agent = AgentSession::resume(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
@@ -1235,6 +1264,36 @@ impl std::error::Error for SessionAccessError {
             Self::Failed(error) => Some(error.as_ref()),
         }
     }
+}
+
+/// Reject a session WebSocket with a body a client can display and a status
+/// that distinguishes a missing session from a restore that may succeed later.
+fn session_access_error_response(error: SessionAccessError) -> Response {
+    let (status, code, retryable) = match &error {
+        SessionAccessError::NotFound(_) => (StatusCode::NOT_FOUND, "session_not_found", false),
+        SessionAccessError::Failed(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_restore_failed",
+            true,
+        ),
+    };
+    let mut response = (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": error.to_string(),
+                "retryable": retryable,
+            }
+        })),
+    )
+        .into_response();
+    if retryable {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// A client attachment to one server-owned session worker.
@@ -2240,14 +2299,10 @@ async fn session_websocket(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let session = state
-        .sessions
-        .attach_session(session_id)
-        .await
-        .map_err(|error| match error {
-            SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
-            SessionAccessError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        })?;
+    let session = match state.sessions.attach_session(session_id).await {
+        Ok(session) => session,
+        Err(error) => return Ok(session_access_error_response(error)),
+    };
     if matches!(&principal, AuthenticatedPrincipal::Grant { .. })
         && active_grant_for_connection(&principal, session_id, &state.grants)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -4813,4 +4868,44 @@ fn session_read_value(
     let reader =
         reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
     build(reader.load()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_access_errors_are_structured_and_retryable() {
+        let response = session_access_error_response(SessionAccessError::Failed(anyhow::anyhow!(
+            "model is temporarily unavailable"
+        )));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[header::RETRY_AFTER].to_str().unwrap(),
+            "1"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode error body");
+        assert_eq!(body["error"]["code"], "session_restore_failed");
+        assert_eq!(body["error"]["retryable"], true);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("model is temporarily unavailable")
+        );
+
+        let response =
+            session_access_error_response(SessionAccessError::NotFound(SessionId::new()));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode error body");
+        assert_eq!(body["error"]["code"], "session_not_found");
+        assert_eq!(body["error"]["retryable"], false);
+    }
 }

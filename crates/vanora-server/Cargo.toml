@@ -19,3 +19,6 @@ uuid.workspace = true
 vanora-core = { path = "../vanora-core" }
 vanora-durable = { path = "../vanora-durable" }
 vanora-protocol = { path = "../vanora-protocol" }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
