@@ -801,6 +801,8 @@ export class InteractiveMode {
 	/** Which task notices already reached the user, so each fires once per appearance. */
 	private readonly attentionTracker = new AttentionTracker();
 	private orchestratorPanelUnsubscribes: Array<() => void> = [];
+	private orchestratorPanelRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	private pendingViewRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	/** The panel's session-host subscription, which outlives a bind while the same host stays current. */
 	private orchestratorPanelHostUnsubscribe: (() => void) | undefined;
 	/** Set once a conversation message is rendered; the landing page is shown until then. */
@@ -816,6 +818,8 @@ export class InteractiveMode {
 	// rate and recompute only when the branch version changes (any append or leaf switch).
 	private _cacheHitRateVersion = "";
 	private _cacheHitRate: number | undefined;
+	/** Todo lists only change when a session branch changes; avoid rescanning unchanged branches. */
+	private readonly todoSnapshotCache = new WeakMap<SessionManager, { version: string; todos: TodoItem[] }>();
 
 	// Built-in header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
@@ -3842,7 +3846,7 @@ export class InteractiveMode {
 		this.orchestratorPanelHostUnsubscribe?.();
 		this.orchestratorPanelHostUnsubscribe = undefined;
 		const orchestrator = this.runtimeHost.orchestrator;
-		const refresh = () => this.orchestratorPanel?.refresh();
+		const refresh = () => this.scheduleOrchestratorPanelRefresh();
 		// The plain host emits the same session events as the orchestrator's; one mapping serves both.
 		const subscribeHost = (host: SessionHost): (() => void) =>
 			host.subscribe((event) => {
@@ -3859,6 +3863,16 @@ export class InteractiveMode {
 				}
 				if (event.type !== "session_event") return;
 				const type = event.event.type;
+				if (type === "entry_appended") {
+					const entry = event.event.entry;
+					if (
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolName.startsWith("orchestrator_")
+					) {
+						this.schedulePendingViewRefresh();
+					}
+				}
 				if (
 					type === "agent_start" ||
 					type === "message_end" ||
@@ -3887,13 +3901,39 @@ export class InteractiveMode {
 		if (worktrees) void this.refreshWorktreeStatusesOnce(worktrees);
 		// The watchdog's tier-3 item is a pending item like any other: the attention rule notifies it
 		// once and retracts it; a change only needs the window redrawn.
-		const unsubscribePending = orchestrator.subscribePendingChanges?.(refresh);
+		const unsubscribePending = orchestrator.subscribePendingChanges?.(() => {
+			this.schedulePendingViewRefresh();
+			refresh();
+		});
 		if (unsubscribePending) this.orchestratorPanelUnsubscribes.push(unsubscribePending);
 		this.orchestratorPanelUnsubscribes.push(
 			orchestrator.scheduler.subscribe((event) => {
-				if (event.type === "task") refresh();
+				if (event.type === "task") {
+					this.schedulePendingViewRefresh();
+					refresh();
+				}
 			}),
 		);
+	}
+
+	/** Coalesce bursts of host events before the sidebar rescans task and session state. */
+	private scheduleOrchestratorPanelRefresh(): void {
+		if (this.orchestratorPanelRefreshTimer) return;
+		this.orchestratorPanelRefreshTimer = setTimeout(() => {
+			this.orchestratorPanelRefreshTimer = undefined;
+			this.orchestratorPanel?.refresh();
+		}, 30);
+		this.orchestratorPanelRefreshTimer.unref();
+	}
+
+	/** Coalesce pending-item changes before regrouping the conversation history. */
+	private schedulePendingViewRefresh(): void {
+		if (!this.pendingView || this.pendingViewRefreshTimer) return;
+		this.pendingViewRefreshTimer = setTimeout(() => {
+			this.pendingViewRefreshTimer = undefined;
+			this.pendingView?.refresh();
+		}, 30);
+		this.pendingViewRefreshTimer.unref();
 	}
 
 	private orchestratorWorktreeControls(): OrchestratorPanelWorktreeControls | undefined {
@@ -4054,7 +4094,7 @@ export class InteractiveMode {
 				task: task.request.task,
 				status: task.status,
 				reviewOutcome: task.reviewOutcome,
-				todos: session ? latestTodos(session.sessionManager.getBranch()) : [],
+				todos: session ? this.todosForSession(session.sessionManager) : [],
 			};
 		});
 	}
@@ -4066,7 +4106,7 @@ export class InteractiveMode {
 		try {
 			const manager = host.session(child.id).sessionManager;
 			label = sessionLabel(manager, child.id);
-			todos = latestTodos(manager.getBranch());
+			todos = this.todosForSession(manager);
 		} catch {
 			// A child that closed between list() and here keeps its row under its session id.
 			label = child.id;
@@ -4079,6 +4119,16 @@ export class InteractiveMode {
 			status: plainChildStatus(child),
 			todos,
 		};
+	}
+
+	/** Reuse the last todo projection until this session appends or switches a branch. */
+	private todosForSession(manager: SessionManager): TodoItem[] {
+		const version = manager.getBranchVersion();
+		const cached = this.todoSnapshotCache.get(manager);
+		if (cached?.version === version) return cached.todos;
+		const todos = latestTodos(manager.getBranch());
+		this.todoSnapshotCache.set(manager, { version, todos });
+		return todos;
 	}
 
 	/** Delete the selected node; the orchestrator enforces the completion and worktree guards. */
@@ -4094,7 +4144,7 @@ export class InteractiveMode {
 			if (!host || !id) return;
 			try {
 				await host.delete(id);
-				this.orchestratorPanel?.refresh();
+				this.scheduleOrchestratorPanelRefresh();
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));
 			}
@@ -4180,7 +4230,6 @@ export class InteractiveMode {
 				? { kind: "question", message: t("orchestrator.attention.status", { count: notices.length }) }
 				: undefined,
 		);
-		this.pendingView?.refresh();
 		const now = Date.now();
 		const health: OrchestratorPanelHealth[] = [];
 		for (const fact of orchestrator.healthFacts?.() ?? []) {
@@ -4907,7 +4956,7 @@ export class InteractiveMode {
 					this.retryEscapeHandler = undefined;
 				}
 				// The orchestrator row reads the root's own running state.
-				this.orchestratorPanel?.refresh();
+				this.scheduleOrchestratorPanelRefresh();
 				break;
 
 			case "turn_start":
@@ -5036,7 +5085,7 @@ export class InteractiveMode {
 
 			case "message_end":
 				// Public message_end listeners run just before the session manager persists the message.
-				queueMicrotask(() => this.orchestratorPanel?.refresh());
+				queueMicrotask(() => this.scheduleOrchestratorPanelRefresh());
 				if (event.message.role === "user") break;
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
@@ -5150,7 +5199,7 @@ export class InteractiveMode {
 				this.activeAssistantBlock = undefined;
 				this.pendingTools.clear();
 				this.toolUpdateAccumulator.clear();
-				this.orchestratorPanel?.refresh();
+				this.scheduleOrchestratorPanelRefresh();
 
 				this.ui.requestRender();
 				break;
@@ -5167,7 +5216,7 @@ export class InteractiveMode {
 					);
 				}
 				// The orchestrator row reads the root's own running state.
-				this.orchestratorPanel?.refresh();
+				this.scheduleOrchestratorPanelRefresh();
 				await this.checkShutdownRequested();
 				break;
 
@@ -9079,6 +9128,10 @@ ${tableHeader}
 		for (const unsubscribe of this.orchestratorPanelUnsubscribes.splice(0)) unsubscribe();
 		this.orchestratorPanelHostUnsubscribe?.();
 		this.orchestratorPanelHostUnsubscribe = undefined;
+		if (this.orchestratorPanelRefreshTimer) clearTimeout(this.orchestratorPanelRefreshTimer);
+		this.orchestratorPanelRefreshTimer = undefined;
+		if (this.pendingViewRefreshTimer) clearTimeout(this.pendingViewRefreshTimer);
+		this.pendingViewRefreshTimer = undefined;
 		if (this.isInitialized) {
 			this.stopInteractiveTui();
 			this.isInitialized = false;
