@@ -111,6 +111,10 @@ struct RuntimeArgs {
     /// Working directory exposed to file tools and used for shell commands.
     #[arg(long, default_value = ".")]
     tool_dir: PathBuf,
+
+    /// Disable AGENTS.md and CLAUDE.md instruction discovery.
+    #[arg(long)]
+    no_context_files: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -646,6 +650,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         google_cloud_project,
         google_cloud_location,
         tool_dir: args.tool_dir.clone(),
+        no_context_files: args.no_context_files,
         agent_user_dir: user_agent_dir()?,
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,

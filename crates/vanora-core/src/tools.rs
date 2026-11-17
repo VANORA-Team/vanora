@@ -1367,7 +1367,7 @@ async fn run_one_subagent(
     let provider = config.provider_client(definition.model.as_deref())?;
     let system_prompt = format!(
         "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
-        crate::agent::SYSTEM_PROMPT,
+        config.system_prompt.as_str(),
         definition.name,
         definition.description,
         worktree_root.display(),

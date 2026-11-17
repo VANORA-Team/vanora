@@ -8,6 +8,7 @@ mod classifier_openai_decisions;
 mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
+mod context_files;
 mod export_html;
 pub mod goal;
 pub mod images;
@@ -896,6 +897,8 @@ pub struct RunConfig {
     /// Google Cloud location used by Google Vertex when using ADC.
     pub google_cloud_location: Option<String>,
     pub tool_dir: PathBuf,
+    /// Skip automatic AGENTS.md/CLAUDE.md instruction discovery.
+    pub no_context_files: bool,
     /// User-wide Markdown subagent definitions (typically `~/.vanora/agents`).
     pub agent_user_dir: PathBuf,
     /// Project Markdown subagent definitions (typically `<tool_dir>/.vanora/agents`).
@@ -1217,6 +1220,7 @@ pub(crate) struct SubagentConfig {
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
     pub request_options: ProviderRequestOptions,
+    pub system_prompt: String,
 }
 
 impl SubagentConfig {
@@ -1234,6 +1238,7 @@ impl SubagentConfig {
             agent_user_dir: config.agent_user_dir.clone(),
             agent_project_dir: config.agent_project_dir.clone(),
             request_options: config.request_options.clone(),
+            system_prompt: agent::SYSTEM_PROMPT.to_owned(),
         }
     }
 
@@ -1537,6 +1542,7 @@ pub struct BashExecutionResult {
 pub struct AgentSession {
     provider: provider::ProviderClient,
     tool_dir: PathBuf,
+    system_prompt: String,
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
@@ -2285,7 +2291,18 @@ impl AgentSession {
         })?;
         let tool_workspace = ToolWorkspace::local(&tool_dir)?;
         let command_executor = Arc::new(LocalToolCommandExecutor::default());
-        let subagent_config = SubagentConfig::from_run_config(&config);
+        let context_files = if config.no_context_files {
+            Vec::new()
+        } else {
+            let agent_dir = config
+                .agent_user_dir
+                .parent()
+                .unwrap_or(&config.agent_user_dir);
+            context_files::load_project_context_files(&tool_dir, agent_dir)
+        };
+        let system_prompt = agent::build_system_prompt(&context_files);
+        let mut subagent_config = SubagentConfig::from_run_config(&config);
+        subagent_config.system_prompt = system_prompt.clone();
         let provider = subagent_config.provider_client(None)?;
         let image_resize = provider.model_image_resize().cloned();
         let (provider_id, api, model_id) = provider.history_identity();
@@ -2298,6 +2315,7 @@ impl AgentSession {
         let mut session = Self {
             provider,
             tool_dir,
+            system_prompt,
             tool_workspace,
             command_executor,
             messages: Vec::new(),
@@ -3226,7 +3244,7 @@ impl AgentSession {
                     Some(&*background_subagents),
                     next_prompt.take(),
                     cancellation,
-                    agent::SYSTEM_PROMPT,
+                    &self.system_prompt,
                     None,
                     &mut persist,
                     &mut persist_goal,
@@ -3406,6 +3424,7 @@ impl AgentSession {
             &self.provider,
             &mut self.messages,
             &self.mcp,
+            &self.system_prompt,
             &cancellation,
             &self.request_options,
             &self.retry_excluded_messages,

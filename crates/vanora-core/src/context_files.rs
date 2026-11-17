@@ -1,0 +1,94 @@
+//! Pi-compatible project instruction discovery for headless sessions.
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContextFile {
+    pub path: PathBuf,
+    pub content: String,
+}
+
+const CONTEXT_FILE_NAMES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+];
+
+/// Load the global instruction file followed by the closest applicable file
+/// from each directory between the filesystem root and the working directory.
+pub(crate) fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(file) = load_context_file(agent_dir) {
+        seen.insert(context_file_identity(&file.path));
+        files.push(file);
+    }
+
+    let mut directories = cwd.ancestors().collect::<Vec<_>>();
+    directories.reverse();
+    for directory in directories {
+        let Some(file) = load_context_file(directory) else {
+            continue;
+        };
+        if seen.insert(context_file_identity(&file.path)) {
+            files.push(file);
+        }
+    }
+
+    files
+}
+
+fn load_context_file(directory: &Path) -> Option<ContextFile> {
+    for name in CONTEXT_FILE_NAMES {
+        let path = directory.join(name);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                eprintln!(
+                    "vanora: could not inspect context file {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                return Some(ContextFile {
+                    path: canonical_or_original(&path),
+                    content: content
+                        .strip_prefix('\u{feff}')
+                        .unwrap_or(&content)
+                        .to_owned(),
+                });
+            }
+            Err(error) => {
+                eprintln!(
+                    "vanora: could not read context file {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+    None
+}
+
+fn context_file_identity(path: &Path) -> PathBuf {
+    canonical_or_original(path)
+}
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}

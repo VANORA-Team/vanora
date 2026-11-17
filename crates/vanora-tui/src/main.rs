@@ -219,6 +219,7 @@ impl SessionSettings {
             google_cloud_project: self.google_cloud_project.clone(),
             google_cloud_location: self.google_cloud_location.clone(),
             tool_dir: self.tool_dir.clone(),
+            no_context_files: false,
             agent_user_dir: self.agent_user_dir.clone(),
             agent_project_dir: self.agent_project_dir.clone(),
             request_options: self.request_options.clone(),
