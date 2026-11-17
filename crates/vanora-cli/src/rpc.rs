@@ -12,11 +12,12 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
-    BashExecutionResult, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    BashExecutionResult, CancellationToken, InteractionIdAllocator,
+    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
+    QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
+    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -1254,6 +1255,8 @@ async fn run_prompt(
         input,
         model_snapshot,
     } = params;
+    let cancellation = CancellationToken::new();
+    let mut abort_ids = Vec::new();
     let (result, accepted, eof, new_session, manual_compaction) = {
         let mut accepted = false;
         let mut eof = false;
@@ -1284,7 +1287,8 @@ async fn run_prompt(
         };
 
         let result = {
-            let prompt_future = agent.prompt_with_raw_images(prompt, images, &mut sink);
+            let prompt_future =
+                agent.prompt_with_raw_images_with_cancel(prompt, images, &cancellation, &mut sink);
             tokio::pin!(prompt_future);
             let mut input_closed = false;
             loop {
@@ -1312,10 +1316,12 @@ async fn run_prompt(
                                     input_sender: &input_sender,
                                     pending_new_session: &mut new_session,
                                     pending_manual_compaction: &mut manual_compaction,
+                                    cancellation: &cancellation,
+                                    abort_ids: &mut abort_ids,
                                     model_snapshot,
                                 }).await?;
                                 if is_new_session && new_session.is_some() {
-                                    queue.abort();
+                                    cancellation.cancel();
                                     close_pending_interactions(&pending, &output)?;
                                     input_closed = true;
                                 }
@@ -1327,14 +1333,14 @@ async fn run_prompt(
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
                             }
                             Some(InputRecord::ReadError(error)) => {
-                                queue.abort();
+                                cancellation.cancel();
                                 close_pending_interactions(&pending, &output)?;
                                 write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
                                 eof = true;
                                 input_closed = true;
                             }
                             Some(InputRecord::Eof) | None => {
-                                queue.abort();
+                                cancellation.cancel();
                                 close_pending_interactions(&pending, &output)?;
                                 eof = true;
                                 input_closed = true;
@@ -1358,6 +1364,10 @@ async fn run_prompt(
             Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
         }
     }
+    // Reply for this run before the input loop can start another prompt.
+    for id in abort_ids {
+        write_response(&output, RpcResponse::success(id, "abort", None))?;
+    }
     Ok((eof, new_session, manual_compaction))
 }
 
@@ -1375,6 +1385,8 @@ struct CliHandleRunningCommandParams<'a> {
     input_sender: &'a mpsc::UnboundedSender<InputRecord>,
     pending_new_session: &'a mut Option<PendingNewSession>,
     pending_manual_compaction: &'a mut Option<PendingManualCompaction>,
+    cancellation: &'a CancellationToken,
+    abort_ids: &'a mut Vec<Option<String>>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -1393,6 +1405,8 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         input_sender,
         pending_new_session,
         pending_manual_compaction,
+        cancellation,
+        abort_ids,
         model_snapshot,
     } = params;
     match command {
@@ -1482,17 +1496,9 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             )
         }
         RpcCommand::Abort { id } => {
-            queue.abort();
+            cancellation.cancel();
             close_pending_interactions(pending, output)?;
-            let queue = queue.clone();
-            let output = Arc::clone(output);
-            tokio::spawn(async move {
-                queue.wait_for_idle().await;
-                if let Err(error) = write_response(&output, RpcResponse::success(id, "abort", None))
-                {
-                    eprintln!("vanora: could not write abort response: {error:#}");
-                }
-            });
+            abort_ids.push(id);
             Ok(())
         }
         RpcCommand::AbortRetry { id } => {
@@ -1613,7 +1619,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 id,
                 custom_instructions,
             });
-            queue.abort();
+            cancellation.cancel();
             close_pending_interactions(pending, output)
         }
         RpcCommand::NewSession { id, parent_session } => {
