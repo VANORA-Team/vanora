@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::ToolChoice;
+use super::estimate;
 use super::request::apply_on_payload_hook;
 
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
@@ -34,7 +35,6 @@ const MISTRAL_CONTEXT_SAFETY_TOKENS: u64 = 4096;
 const MISTRAL_CONTEXT_SAFETY_PERCENT: u64 = 15;
 const MISTRAL_CONTEXT_SAFETY_DENOMINATOR: u64 = 100;
 const MISTRAL_MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32768;
-const MISTRAL_ESTIMATED_IMAGE_CHARS: u64 = 4800;
 
 pub(crate) struct MistralProvider {
     pub client: Client,
@@ -83,8 +83,8 @@ impl MistralProvider {
             .max_tokens
             .map(u64::from)
             .or_else(|| model_record.as_ref().map(|model| model.max_output_tokens));
-        let context_tokens = request_max_tokens
-            .map(|_| estimate_mistral_context_tokens(messages, system, tools, &self.model));
+        let context_tokens =
+            request_max_tokens.map(|_| estimate::estimate_context_tokens(messages, system, tools));
         let messages = transform_mistral_transcript(messages, &self.model);
         let mut chat_messages = Vec::with_capacity(messages.len() + 1);
         let mut tool_names = HashMap::<String, String>::new();
@@ -1331,150 +1331,6 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
                 .saturating_add(cache_read_tokens)
         },
     })
-}
-
-fn estimate_mistral_context_tokens(
-    messages: &[Message],
-    system: &str,
-    tools: &[ToolSpec],
-    model: &str,
-) -> u64 {
-    let last_usage = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| match message {
-            Message::Assistant {
-                usage: Some(usage),
-                stop_reason,
-                replay,
-                ..
-            } if !assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) => {
-                let tokens = if usage.total_tokens > 0 {
-                    usage.total_tokens
-                } else {
-                    usage
-                        .input_tokens
-                        .saturating_add(usage.output_tokens)
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_write_tokens)
-                };
-                (tokens > 0).then_some((index, tokens))
-            }
-            _ => None,
-        });
-
-    if let Some((index, tokens)) = last_usage {
-        return messages[index + 1..].iter().fold(tokens, |total, message| {
-            total.saturating_add(estimate_mistral_message_tokens(message, model))
-        });
-    }
-
-    messages.iter().fold(
-        estimate_mistral_text_tokens(system).saturating_add(estimate_mistral_tools_tokens(tools)),
-        |total, message| total.saturating_add(estimate_mistral_message_tokens(message, model)),
-    )
-}
-
-fn estimate_mistral_tools_tokens(tools: &[ToolSpec]) -> u64 {
-    if tools.is_empty() {
-        return 0;
-    }
-    let declarations = tools
-        .iter()
-        .map(|tool| {
-            let mut declaration = json!({
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema
-            });
-            if let Some(sampling) = tool.constrained_sampling.as_ref() {
-                declaration["constrainedSampling"] = match sampling {
-                    crate::tool_sampling::ConstrainedSampling::JsonSchema { strict } => json!({
-                        "type": "json_schema",
-                        "strict": match strict {
-                            crate::tool_sampling::StrictSampling::Prefer => "prefer",
-                            crate::tool_sampling::StrictSampling::Require => "require",
-                        }
-                    }),
-                    crate::tool_sampling::ConstrainedSampling::Grammar {
-                        openai_lark,
-                        openai_regex,
-                    } => {
-                        let mut variants = serde_json::Map::new();
-                        if let Some(definition) = openai_lark {
-                            variants.insert("openai_lark".to_owned(), json!(definition));
-                        }
-                        if let Some(definition) = openai_regex {
-                            variants.insert("openai_regex".to_owned(), json!(definition));
-                        }
-                        json!({"type": "grammar", "variants": variants})
-                    }
-                };
-            }
-            declaration
-        })
-        .collect::<Vec<_>>();
-    estimate_mistral_text_tokens(&Value::Array(declarations).to_string())
-}
-
-fn estimate_mistral_message_tokens(message: &Message, model: &str) -> u64 {
-    let chars = match message {
-        Message::User(content) => ecmascript_string_length(content),
-        Message::UserWithImages { text, images } => ecmascript_string_length(text)
-            .saturating_add((images.len() as u64).saturating_mul(MISTRAL_ESTIMATED_IMAGE_CHARS)),
-        Message::Assistant {
-            text,
-            tool_calls,
-            replay,
-            ..
-        } => replay_mistral_assistant_content(text, tool_calls, replay.as_ref(), model)
-            .iter()
-            .fold(0_u64, |total, block| {
-                total.saturating_add(match block {
-                    PiAssistantContent::Text(text) => ecmascript_string_length(&text.text),
-                    PiAssistantContent::Thinking(thinking) => {
-                        ecmascript_string_length(&thinking.thinking)
-                    }
-                    PiAssistantContent::ToolCall(call) => total_mistral_tool_call_chars(call),
-                })
-            }),
-        Message::ToolResult {
-            content, replay, ..
-        } => replay.as_ref().map_or_else(
-            || ecmascript_string_length(content),
-            |result| {
-                result.content.iter().fold(0_u64, |total, part| {
-                    total.saturating_add(match part {
-                        crate::model::PiInputContent::Text(text) => {
-                            ecmascript_string_length(&text.text)
-                        }
-                        crate::model::PiInputContent::Image(_) => MISTRAL_ESTIMATED_IMAGE_CHARS,
-                    })
-                })
-            },
-        ),
-    };
-    estimate_mistral_text_tokens_from_chars(chars)
-}
-
-fn total_mistral_tool_call_chars(call: &PiToolCall) -> u64 {
-    ecmascript_string_length(&call.name).saturating_add(ecmascript_string_length(
-        &mistral_tool_arguments(&Value::Object(call.arguments.clone())),
-    ))
-}
-
-fn estimate_mistral_text_tokens(text: &str) -> u64 {
-    estimate_mistral_text_tokens_from_chars(ecmascript_string_length(text))
-}
-
-fn estimate_mistral_text_tokens_from_chars(chars: u64) -> u64 {
-    // Pi estimates ceil(chars / 3.5) tokens.
-    chars.saturating_mul(2).saturating_add(6) / 7
-}
-
-fn ecmascript_string_length(text: &str) -> u64 {
-    text.encode_utf16().count() as u64
 }
 
 fn clamp_mistral_max_tokens(max_tokens: u64, context_tokens: u64, context_window: u64) -> u64 {

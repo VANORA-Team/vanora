@@ -47,6 +47,7 @@ use crate::{
     model_catalog::{ModelRecord, find_model},
 };
 
+use super::estimate;
 use super::strict_tool_limits::{
     has_exceeded as has_exceeded_strict_tool_limits,
     mark_exceeded as mark_strict_tool_limits_exceeded,
@@ -60,7 +61,6 @@ const MAX_BEDROCK_ERROR_BODY_CHARS: usize = 4_000;
 const BEDROCK_CONTEXT_SAFETY_TOKENS: u64 = 4_096;
 const BEDROCK_CONTEXT_SAFETY_RATIO_PERCENT: u64 = 15;
 const BEDROCK_MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
-const BEDROCK_ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 const STRICT_TOOL_LIMIT_ERROR_MESSAGES: &[&str] = &[
     "The compiled grammar is too large",
@@ -156,7 +156,7 @@ impl BedrockProvider {
         let cache_prompt = cache_retention != CacheRetention::None
             && supports_prompt_caching(&self.model, model_record.as_ref(), options);
         let long_cache_ttl = cache_retention == CacheRetention::Long;
-        let context_tokens = estimate_bedrock_context_tokens(messages, system, tools);
+        let context_tokens = estimate::estimate_context_tokens(messages, system, tools);
         let base_max_tokens = model_record
             .as_ref()
             .map(|model| {
@@ -2030,171 +2030,6 @@ fn inference_configuration(
         .set_max_tokens(max_tokens)
         .set_temperature(temperature)
         .build())
-}
-
-fn estimate_bedrock_context_tokens(messages: &[Message], system: &str, tools: &[ToolSpec]) -> u64 {
-    let last_usage = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| match message {
-            Message::Assistant {
-                usage,
-                stop_reason,
-                replay,
-                ..
-            } if !assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) => {
-                let replay_tokens = replay.as_ref().and_then(|message| {
-                    let tokens = if message.usage.total_tokens > 0 {
-                        message.usage.total_tokens
-                    } else {
-                        message
-                            .usage
-                            .input
-                            .saturating_add(message.usage.output)
-                            .saturating_add(message.usage.cache_read)
-                            .saturating_add(message.usage.cache_write)
-                    };
-                    (tokens > 0).then_some(tokens)
-                });
-                let provider_tokens = usage.as_ref().and_then(provider_usage_context_tokens);
-                replay_tokens
-                    .or(provider_tokens)
-                    .map(|tokens| (index, tokens))
-            }
-            _ => None,
-        });
-
-    if let Some((index, tokens)) = last_usage {
-        return messages[index + 1..].iter().fold(tokens, |total, message| {
-            total.saturating_add(estimate_bedrock_message_tokens(message))
-        });
-    }
-
-    let message_tokens = messages.iter().fold(0_u64, |total, message| {
-        total.saturating_add(estimate_bedrock_message_tokens(message))
-    });
-    estimate_bedrock_text_tokens(system)
-        .saturating_add(estimate_bedrock_tools_tokens(tools))
-        .saturating_add(message_tokens)
-}
-
-fn provider_usage_context_tokens(usage: &ProviderUsage) -> Option<u64> {
-    let tokens = if usage.total_tokens > 0 {
-        usage.total_tokens
-    } else {
-        usage
-            .input_tokens
-            .saturating_add(usage.output_tokens)
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_write_tokens)
-    };
-    (tokens > 0).then_some(tokens)
-}
-
-fn assistant_turn_is_incomplete(
-    stop_reason: Option<&str>,
-    replay: Option<&crate::model::PiAssistantMessage>,
-) -> bool {
-    matches!(stop_reason, Some("error" | "aborted"))
-        || replay.is_some_and(|replay| {
-            matches!(
-                replay.stop_reason,
-                crate::model::PiStopReason::Error | crate::model::PiStopReason::Aborted
-            )
-        })
-}
-
-fn estimate_bedrock_message_tokens(message: &Message) -> u64 {
-    let chars = match message {
-        Message::User(content) => ecmascript_string_length(content),
-        Message::UserWithImages { text, images } => ecmascript_string_length(text)
-            .saturating_add((images.len() as u64).saturating_mul(BEDROCK_ESTIMATED_IMAGE_CHARS)),
-        Message::Assistant {
-            text,
-            tool_calls,
-            replay,
-            ..
-        } => replay
-            .as_ref()
-            .filter(|replay| !replay.content.is_empty())
-            .map_or_else(
-                || {
-                    tool_calls
-                        .iter()
-                        .fold(ecmascript_string_length(text), |total, call| {
-                            total.saturating_add(estimate_bedrock_tool_call_chars(
-                                &call.name,
-                                &call.input,
-                            ))
-                        })
-                },
-                |replay| {
-                    replay.content.iter().fold(0_u64, |total, block| {
-                        total.saturating_add(match block {
-                            PiAssistantContent::Text(text) => ecmascript_string_length(&text.text),
-                            PiAssistantContent::Thinking(thinking) => {
-                                ecmascript_string_length(&thinking.thinking)
-                            }
-                            PiAssistantContent::ToolCall(call) => {
-                                let arguments = Value::Object(call.arguments.clone());
-                                estimate_bedrock_tool_call_chars(&call.name, &arguments)
-                            }
-                        })
-                    })
-                },
-            ),
-        Message::ToolResult {
-            content, replay, ..
-        } => replay.as_ref().map_or_else(
-            || ecmascript_string_length(content),
-            |result| {
-                result.content.iter().fold(0_u64, |total, part| {
-                    total.saturating_add(match part {
-                        PiInputContent::Text(text) => ecmascript_string_length(&text.text),
-                        PiInputContent::Image(_) => BEDROCK_ESTIMATED_IMAGE_CHARS,
-                    })
-                })
-            },
-        ),
-    };
-    estimate_bedrock_tokens_from_chars(chars)
-}
-
-fn estimate_bedrock_tools_tokens(tools: &[ToolSpec]) -> u64 {
-    if tools.is_empty() {
-        return 0;
-    }
-    let declarations = tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema,
-            })
-        })
-        .collect::<Vec<_>>();
-    let serialized = Value::Array(declarations).to_string();
-    estimate_bedrock_text_tokens(&serialized)
-}
-
-fn estimate_bedrock_tool_call_chars(name: &str, arguments: &Value) -> u64 {
-    let arguments = serde_json::to_string(arguments).unwrap_or_else(|_| "undefined".to_owned());
-    ecmascript_string_length(name).saturating_add(ecmascript_string_length(&arguments))
-}
-
-fn estimate_bedrock_text_tokens(text: &str) -> u64 {
-    estimate_bedrock_tokens_from_chars(ecmascript_string_length(text))
-}
-
-fn estimate_bedrock_tokens_from_chars(chars: u64) -> u64 {
-    // Pi estimates ceil(chars / 3.5) tokens.
-    chars.saturating_mul(2).saturating_add(6) / 7
-}
-
-fn ecmascript_string_length(text: &str) -> u64 {
-    text.encode_utf16().count() as u64
 }
 
 fn clamp_bedrock_max_tokens(max_tokens: u64, context_tokens: u64, context_window: u64) -> u64 {

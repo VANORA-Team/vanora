@@ -7,6 +7,7 @@ mod catalog;
 mod completions;
 mod credentials;
 mod default_model;
+mod estimate;
 mod google_genai;
 mod google_vertex;
 mod mistral;
