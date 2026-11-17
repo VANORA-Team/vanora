@@ -254,14 +254,16 @@ clients. The `agent_end` event marks the end of one agent pass; use
 
 The `bash` command accepts `command` and optional `excludeFromContext` fields.
 It emits `bash_execution_update` records as stdout and stderr arrive, then
-returns `output`, `exitCode`, `cancelled`, and `truncated`. Its result is added
-to the session conversation; set `excludeFromContext` to `true` to keep that
-result in history while excluding it from the next model request. Vanora keeps
-a bounded output tail in the result and context, while the event stream carries
-the complete output; it does not create a temporary full-output file. A
-read-only history or state command can run while Bash is active. Other session
-mutations must wait until Bash settles. `abort_bash` is a no-op when no direct
-Bash command is running.
+returns `output`, `exitCode`, `cancelled`, `truncated`, and `fullOutputPath`
+when the output exceeds the display limits and a complete-output file was
+saved. The result is added to the session conversation; set
+`excludeFromContext` to `true` to keep that result in history while excluding
+it from the next model request. Vanora keeps a bounded output tail in the
+result and context, streams observed chunks to the client, and writes the full
+output to a securely created file in the OS temporary directory when needed.
+A read-only history or state command can run while Bash is active. Other
+session mutations must wait until Bash settles. `abort_bash` is a no-op when
+no direct Bash command is running.
 
 `set_session_name` accepts a `name` string, trims surrounding whitespace, and
 rejects an empty result. It updates the persisted session metadata and is

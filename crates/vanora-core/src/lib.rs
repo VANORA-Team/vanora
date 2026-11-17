@@ -1810,6 +1810,11 @@ where
     } else {
         &completed.result.output
     };
+    let context_output = if let Some(path) = completed.result.full_output_path.as_deref() {
+        format!("{context_output}\n\n[Full output: {path}]")
+    } else {
+        context_output.to_owned()
+    };
     let message = model::Message::User(format!(
         "Ran `{}`\n```\n{context_output}\n```",
         completed.command

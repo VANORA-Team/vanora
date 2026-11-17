@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use unicode_normalization::UnicodeNormalization;
 
@@ -194,7 +196,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: "Run a shell command with the working directory as its current directory.".to_owned(),
+            description: "Run a shell command with the working directory as its current directory. Output is limited to the last 2000 lines or 50KB; when truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -3557,14 +3559,27 @@ async fn run_shell(
     output.push(&final_output);
     output_events.push(&final_output, emit_event)?;
     output_events.finish(emit_event)?;
-    let (mut combined, truncation) = output.finish();
+    let (mut combined, truncation, full_output_path, full_output_error) = output.finish();
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
+    if truncation.truncated {
+        let full_output_notice = match (full_output_path.as_deref(), full_output_error.as_deref()) {
+            (Some(path), _) => format!("[Full output: {path}]"),
+            (None, Some(error)) => format!("[Full output unavailable: {error}]"),
+            (None, None) => "[Full output unavailable]".to_owned(),
+        };
+        combined.push_str(&format!("\n\n{full_output_notice}"));
+    }
+    let unavailable_reason = full_output_error
+        .as_deref()
+        .map(|error| format!("Full output could not be saved: {error}"))
+        .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
     let details = bash_output_truncation_details(
         &truncation,
-        "Bash output is retained as a bounded tail; the complete output was not saved.",
+        full_output_path.as_deref(),
+        &unavailable_reason,
     );
 
     let exit_code = match execution {
@@ -3612,8 +3627,12 @@ fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
     }
 }
 
-fn bash_output_truncation_details(truncation: &BashTruncation, reason: &str) -> Option<Value> {
-    truncation_details(
+fn bash_output_truncation_details(
+    truncation: &BashTruncation,
+    full_output_path: Option<&str>,
+    reason: &str,
+) -> Option<Value> {
+    let mut details = truncation_details(
         usize::try_from(truncation.total_bytes)
             .unwrap_or(usize::MAX)
             .saturating_sub(truncation.output_bytes),
@@ -3623,7 +3642,11 @@ fn bash_output_truncation_details(truncation: &BashTruncation, reason: &str) -> 
                 .saturating_sub(truncation.output_lines),
         ),
         reason,
-    )
+    )?;
+    if let Some(path) = full_output_path {
+        details["truncation"]["fullOutput"] = json!({"available": true, "path": path});
+    }
+    Some(details)
 }
 
 pub(crate) struct ToolOutputEventEmitter {
@@ -3760,21 +3783,22 @@ where
         Some(Ok(exit_code)) => (exit_code, false),
         Some(Err(error)) => return Err(error),
     };
-    let (output, truncation) = output.finish();
+    let (output, truncation, full_output_path, _) = output.finish();
     Ok(BashExecutionResult {
         output,
         exit_code,
         cancelled,
         truncated: truncation.truncated,
-        // All output chunks are delivered over the RPC stream, so Vanora does
-        // not create a temporary full-output file.
-        full_output_path: None,
+        full_output_path,
     })
 }
 
 #[derive(Default)]
 struct BashOutputAccumulator {
     tail: String,
+    full_output_prefix: String,
+    full_output_file: Option<NamedTempFile>,
+    full_output_error: Option<String>,
     total_bytes: u64,
     newlines: u64,
     ends_with_newline: bool,
@@ -3804,6 +3828,7 @@ impl BashOutputAccumulator {
             self.current_line_bytes = self.current_line_bytes.saturating_add(text.len() as u64);
         }
         self.ends_with_newline = text.ends_with('\n');
+        self.append_full_output(text);
         self.tail.push_str(text);
         if self.tail.len() > MAX_BASH_OUTPUT_BYTES {
             let mut remove = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
@@ -3815,14 +3840,86 @@ impl BashOutputAccumulator {
         }
     }
 
-    fn finish(self) -> (String, BashTruncation) {
-        let total_lines = if self.total_bytes == 0 {
+    fn total_lines(&self) -> u64 {
+        if self.total_bytes == 0 {
             0
         } else if self.ends_with_newline {
             self.newlines
         } else {
             self.newlines.saturating_add(1)
-        };
+        }
+    }
+
+    fn append_full_output(&mut self, text: &str) {
+        if self.full_output_error.is_some() {
+            return;
+        }
+        if self.full_output_file.is_some() {
+            let result = self
+                .full_output_file
+                .as_mut()
+                .expect("full-output file was checked")
+                .as_file_mut()
+                .write_all(text.as_bytes());
+            if let Err(error) = result {
+                self.full_output_file = None;
+                self.full_output_error = Some(error.to_string());
+            }
+            return;
+        }
+
+        if self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
+            || self.total_lines() > MAX_BASH_OUTPUT_LINES as u64
+        {
+            let mut file = match TempFileBuilder::new()
+                .prefix("vanora-bash-")
+                .suffix(".log")
+                .tempfile()
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    self.full_output_prefix.clear();
+                    self.full_output_error = Some(error.to_string());
+                    return;
+                }
+            };
+            let write_result = file
+                .as_file_mut()
+                .write_all(self.full_output_prefix.as_bytes());
+            let write_result =
+                write_result.and_then(|()| file.as_file_mut().write_all(text.as_bytes()));
+            self.full_output_prefix.clear();
+            match write_result {
+                Ok(()) => self.full_output_file = Some(file),
+                Err(error) => self.full_output_error = Some(error.to_string()),
+            }
+        } else {
+            self.full_output_prefix.push_str(text);
+        }
+    }
+
+    fn keep_full_output_file(&mut self) -> Option<String> {
+        let mut file = self.full_output_file.take()?;
+        if let Err(error) = file.as_file_mut().flush() {
+            self.full_output_error = Some(error.to_string());
+            return None;
+        }
+        match file.keep() {
+            Ok((file, path)) => {
+                drop(file);
+                Some(path.to_string_lossy().into_owned())
+            }
+            Err(error) => {
+                self.full_output_error = Some(error.error.to_string());
+                None
+            }
+        }
+    }
+
+    fn finish(mut self) -> (String, BashTruncation, Option<String>, Option<String>) {
+        let total_lines = self.total_lines();
+        let full_output_path = self.keep_full_output_file();
+        let full_output_error = self.full_output_error.clone();
         let was_truncated = self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
             || total_lines > MAX_BASH_OUTPUT_LINES as u64;
         let mut tail = self.tail;
@@ -3869,7 +3966,7 @@ impl BashOutputAccumulator {
         truncation.output_bytes = output_bytes;
         truncation.last_line_partial = last_line_partial;
         truncation.last_line_bytes = last_line_bytes.min(usize::MAX as u64) as usize;
-        (output, truncation)
+        (output, truncation, full_output_path, full_output_error)
     }
 }
 

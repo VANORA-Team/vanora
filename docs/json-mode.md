@@ -94,7 +94,9 @@ remain serialized JSON text in the Vanora event; Pi events use
   `tool_call_output` delta event. Snapshots keep at most 50 KiB and 2,000 lines;
   dropped bytes/lines are indicated by `partialResult.details.truncated`. This
   cannot recover bytes the core omitted before emitting a delta and does not
-  include a complete-output path.
+  include a complete-output path while the command is running. When model Bash
+  output is truncated, its final result details include the saved full-output
+  path when available.
 - Only OpenAI Responses and Codex Responses provide typed thinking and tool
   argument deltas. Other providers do not emit Pi `thinking_*` or `toolcall_*`
   message updates; completed tool calls still produce the real
