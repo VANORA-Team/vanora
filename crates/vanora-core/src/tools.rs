@@ -140,7 +140,87 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "edit".to_owned(),
             description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}},"oldText":{"type":"string"},"newText":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"],"oneOf":[{"required":["edits"],"not":{"anyOf":[{"required":["oldText"]},{"required":["newText"]},{"required":["old_text"]},{"required":["new_text"]}]}},{"required":["oldText","newText"],"not":{"required":["edits"]}},{"required":["old_text","new_text"],"not":{"required":["edits"]}}],"additionalProperties":false}),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {
+                        "anyOf": [
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "oldText": {"type": "string"},
+                                        "newText": {"type": "string"}
+                                    },
+                                    "required": ["oldText", "newText"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "oldText": {"type": "string"},
+                                    "newText": {"type": "string"}
+                                },
+                                "required": ["oldText", "newText"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "JSON string containing an edit object or an array of edit objects"
+                            }
+                        ]
+                    },
+                    "oldText": {"type": "string"},
+                    "newText": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"}
+                },
+                "required": ["path"],
+                "anyOf": [
+                    {"required": ["edits"]},
+                    {"required": ["oldText", "newText"]},
+                    {"required": ["old_text", "new_text"]}
+                ],
+                "allOf": [
+                    {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["oldText"], "not": {"required": ["newText"]}},
+                                {"required": ["newText"], "not": {"required": ["oldText"]}},
+                                {"required": ["old_text"], "not": {"required": ["new_text"]}},
+                                {"required": ["new_text"], "not": {"required": ["old_text"]}}
+                            ]
+                        }
+                    },
+                    {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["oldText", "old_text"]},
+                                {"required": ["oldText", "new_text"]},
+                                {"required": ["newText", "old_text"]},
+                                {"required": ["newText", "new_text"]}
+                            ]
+                        }
+                    },
+                    {
+                        "not": {
+                            "required": ["edits"],
+                            "properties": {"edits": {"type": "array", "maxItems": 0}},
+                            "not": {
+                                "anyOf": [
+                                    {"required": ["oldText", "newText"]},
+                                    {"required": ["old_text", "new_text"]}
+                                ]
+                            }
+                        }
+                    }
+                ],
+                "additionalProperties": false
+            }),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -2944,14 +3024,58 @@ fn edit_line_ending_at(content: &str, offset: usize) -> &str {
 }
 
 fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
-    let has_legacy_fields = ["oldText", "newText", "old_text", "new_text"]
-        .iter()
-        .any(|name| input.get(name).is_some());
-
-    if let Some(raw_edits) = input.get("edits") {
-        if has_legacy_fields {
-            bail!("provide `edits` or a single oldText/newText pair, not both");
+    let input = input
+        .as_object()
+        .context("edit tool input must be an object")?;
+    if !input.get("path").is_some_and(Value::is_string) {
+        bail!("edit input requires string field \"path\"");
+    }
+    for name in input.keys() {
+        if !matches!(
+            name.as_str(),
+            "path" | "edits" | "oldText" | "newText" | "old_text" | "new_text"
+        ) {
+            bail!("edit tool input contains unknown field {name:?}");
         }
+    }
+
+    let has_camel_legacy = input.get("oldText").is_some() || input.get("newText").is_some();
+    let has_snake_legacy = input.get("old_text").is_some() || input.get("new_text").is_some();
+    if has_camel_legacy && has_snake_legacy {
+        bail!("provide either camelCase or snake_case legacy edit fields, not both");
+    }
+
+    let legacy_replacement = if has_camel_legacy {
+        Some((
+            input
+                .get("oldText")
+                .and_then(Value::as_str)
+                .context("edit input requires string field \"oldText\"")?
+                .to_owned(),
+            input
+                .get("newText")
+                .and_then(Value::as_str)
+                .context("edit input requires string field \"newText\"")?
+                .to_owned(),
+        ))
+    } else if has_snake_legacy {
+        Some((
+            input
+                .get("old_text")
+                .and_then(Value::as_str)
+                .context("edit input requires string field \"old_text\"")?
+                .to_owned(),
+            input
+                .get("new_text")
+                .and_then(Value::as_str)
+                .context("edit input requires string field \"new_text\"")?
+                .to_owned(),
+        ))
+    } else {
+        None
+    };
+
+    let mut replacements = if let Some(raw_edits) = input.get("edits") {
         let parsed;
         let edits = match raw_edits {
             Value::Array(edits) => edits.as_slice(),
@@ -2967,13 +3091,18 @@ fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
             Value::Object(_) => std::slice::from_ref(raw_edits),
             _ => bail!("`edits` must be an array of edit objects"),
         };
-        if edits.is_empty() {
-            bail!("Edit tool input is invalid. edits must contain at least one replacement.");
-        }
-        return edits
+        edits
             .iter()
             .enumerate()
             .map(|(index, edit)| {
+                let edit = edit
+                    .as_object()
+                    .with_context(|| format!("edits[{index}] must be an object"))?;
+                for name in edit.keys() {
+                    if !matches!(name.as_str(), "oldText" | "newText") {
+                        bail!("edits[{index}] contains unknown field {name:?}");
+                    }
+                }
                 let old_text = edit
                     .get("oldText")
                     .and_then(Value::as_str)
@@ -2984,20 +3113,18 @@ fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
                     .with_context(|| format!("edits[{index}] requires string field \"newText\""))?;
                 Ok((old_text.to_owned(), new_text.to_owned()))
             })
-            .collect();
-    }
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
 
-    let old_text = input
-        .get("oldText")
-        .or_else(|| input.get("old_text"))
-        .and_then(Value::as_str)
-        .context("edit input requires string field \"oldText\" (or legacy \"old_text\")")?;
-    let new_text = input
-        .get("newText")
-        .or_else(|| input.get("new_text"))
-        .and_then(Value::as_str)
-        .context("edit input requires string field \"newText\" (or legacy \"new_text\")")?;
-    Ok(vec![(old_text.to_owned(), new_text.to_owned())])
+    if let Some(legacy_replacement) = legacy_replacement {
+        replacements.push(legacy_replacement);
+    }
+    if replacements.is_empty() {
+        bail!("Edit tool input is invalid. edits must contain at least one replacement.");
+    }
+    Ok(replacements)
 }
 
 async fn run_shell(
