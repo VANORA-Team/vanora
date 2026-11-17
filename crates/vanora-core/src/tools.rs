@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    AgentScope, BashExecutionResult, CancellationToken, ConstrainedSampling, GoalState,
+    AgentEvent, AgentScope, BashExecutionResult, CancellationToken, ConstrainedSampling, GoalState,
     InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
     StrictSampling, SubagentConfig, TodoState,
     mcp::McpClientManager,
@@ -40,6 +40,8 @@ const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_READ_IMAGE_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
+const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
+const TOOL_OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
@@ -382,7 +384,7 @@ pub(crate) async fn execute(
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
-    on_goal_todo_change: &mut impl FnMut(&GoalState, &TodoState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
     codemode_store: &mut crate::codemode::CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&crate::codemode::StoreWrites) -> Result<()>,
     subagent_config: &SubagentConfig,
@@ -446,8 +448,27 @@ pub(crate) async fn execute(
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace).await,
         "edit" => edit_file(&call.input, workspace).await,
-        "bash" => run_shell(&call.input, root, command_executor.as_ref(), cancellation).await,
-        "process" => run_process(&call.input, root, command_executor.as_ref()).await,
+        "bash" => {
+            run_shell(
+                &call.input,
+                root,
+                command_executor.as_ref(),
+                cancellation,
+                &call.id,
+                emit_event,
+            )
+            .await
+        }
+        "process" => {
+            run_process(
+                &call.input,
+                root,
+                command_executor.as_ref(),
+                &call.id,
+                emit_event,
+            )
+            .await
+        }
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
         "todo" => todos.execute(&call.input),
@@ -465,7 +486,7 @@ pub(crate) async fn execute(
                 todos,
                 persist_goal,
                 persist_todos,
-                on_goal_todo_change,
+                emit_event,
                 codemode_store,
                 persist_codemode_store,
                 subagent_config,
@@ -3132,6 +3153,8 @@ async fn run_shell(
     root: &Path,
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<String> {
     let command_text = string_arg(input, "command")?;
     let working_directory = tokio::select! {
@@ -3141,10 +3164,12 @@ async fn run_shell(
     };
     let mut output = BashOutputAccumulator::default();
     let mut decoder = LossyUtf8Stream::default();
+    let mut output_events = ToolOutputEventEmitter::new(call_id);
     let execution = {
         let mut on_output = |bytes: &[u8]| -> Result<()> {
-            output.push(&decoder.push(bytes));
-            Ok(())
+            let decoded = decoder.push(bytes);
+            output.push(&decoded);
+            output_events.push(&decoded, emit_event)
         };
         tokio::select! {
             biased;
@@ -3159,7 +3184,10 @@ async fn run_shell(
             ) => Some(result),
         }
     };
-    output.push(&decoder.finish());
+    let final_output = decoder.finish();
+    output.push(&final_output);
+    output_events.push(&final_output, emit_event)?;
+    output_events.finish(emit_event)?;
     let (mut combined, truncation) = output.finish();
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
@@ -3195,6 +3223,89 @@ async fn run_shell(
         combined.push_str("(no output)");
     }
     Ok(combined)
+}
+
+struct ToolOutputEventEmitter {
+    id: String,
+    pending: String,
+    pending_truncated: bool,
+    last_emitted_at: Option<Instant>,
+}
+
+impl ToolOutputEventEmitter {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            pending: String::new(),
+            pending_truncated: false,
+            last_emitted_at: None,
+        }
+    }
+
+    fn push(
+        &mut self,
+        text: &str,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.append_bounded(text);
+        let now = Instant::now();
+        if self
+            .last_emitted_at
+            .is_none_or(|last| now.duration_since(last) >= TOOL_OUTPUT_EVENT_INTERVAL)
+        {
+            self.flush(now, emit_event)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, emit_event: &mut impl FnMut(AgentEvent) -> Result<()>) -> Result<()> {
+        self.flush(Instant::now(), emit_event)
+    }
+
+    fn append_bounded(&mut self, text: &str) {
+        if text.len() > TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES {
+            let mut start = text.len() - TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            self.pending_truncated = true;
+            self.pending.clear();
+            self.pending.push_str(&text[start..]);
+            return;
+        }
+
+        self.pending.push_str(text);
+        if self.pending.len() > TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES {
+            let mut remove = self.pending.len() - TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES;
+            while !self.pending.is_char_boundary(remove) {
+                remove += 1;
+            }
+            self.pending.drain(..remove);
+            self.pending_truncated = true;
+        }
+    }
+
+    fn flush(
+        &mut self,
+        now: Instant,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let delta = std::mem::take(&mut self.pending);
+        let truncated = std::mem::take(&mut self.pending_truncated);
+        emit_event(AgentEvent::ToolCallOutput {
+            id: self.id.clone(),
+            delta,
+            truncated,
+        })?;
+        self.last_emitted_at = Some(now);
+        Ok(())
+    }
 }
 
 /// Run a user-requested RPC bash command, streaming every observed output
@@ -3415,6 +3526,8 @@ async fn run_process(
     input: &Value,
     root: &Path,
     executor: &dyn ToolCommandExecutor,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<String> {
     let action = string_arg(input, "action")?;
     let wait = process_wait(input)?;
@@ -3430,13 +3543,13 @@ async fn run_process(
                     initial_wait: wait,
                 })
                 .await?;
-            Ok(format_process_snapshot(snapshot))
+            process_snapshot_result(snapshot, call_id, emit_event)
         }
         "read" => {
             validate_process_fields(input, &["action", "sessionId", "waitMs"])?;
             let session_id = string_arg(input, "sessionId")?;
             let snapshot = executor.read_session(session_id, wait).await?;
-            Ok(format_process_snapshot(snapshot))
+            process_snapshot_result(snapshot, call_id, emit_event)
         }
         "write" => {
             validate_process_fields(input, &["action", "sessionId", "input"])?;
@@ -3445,13 +3558,13 @@ async fn run_process(
             let snapshot = executor
                 .write_session(session_id, text.as_bytes().to_vec())
                 .await?;
-            Ok(format_process_snapshot(snapshot))
+            process_snapshot_result(snapshot, call_id, emit_event)
         }
         "terminate" => {
             validate_process_fields(input, &["action", "sessionId"])?;
             let session_id = string_arg(input, "sessionId")?;
             let snapshot = executor.terminate_session(session_id).await?;
-            Ok(format_process_snapshot(snapshot))
+            process_snapshot_result(snapshot, call_id, emit_event)
         }
         _ => bail!("process action must be `start`, `read`, `write`, or `terminate`"),
     }
@@ -3485,7 +3598,21 @@ fn validate_process_fields(input: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> String {
+fn process_snapshot_result(
+    snapshot: ToolCommandSessionSnapshot,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<String> {
+    let (content, output) = format_process_snapshot(snapshot);
+    if let Some(output) = output {
+        let mut output_events = ToolOutputEventEmitter::new(call_id);
+        output_events.push(&output, emit_event)?;
+        output_events.finish(emit_event)?;
+    }
+    Ok(content)
+}
+
+fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> (String, Option<String>) {
     let bytes = snapshot.combined_output.unwrap_or_else(|| {
         let mut bytes = snapshot.stdout;
         bytes.extend_from_slice(&snapshot.stderr);
@@ -3503,6 +3630,11 @@ fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> String {
     if truncated > 0 {
         output.push_str(&format!("\n[{truncated} earlier output bytes discarded]"));
     }
+    let output_for_event = if output.is_empty() {
+        None
+    } else {
+        Some(output.clone())
+    };
     if output.is_empty() {
         output.push_str("(no new output)");
     }
@@ -3521,7 +3653,7 @@ fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> String {
             snapshot.id
         )),
     }
-    output
+    (output, output_for_event)
 }
 
 fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {

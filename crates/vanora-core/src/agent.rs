@@ -1118,50 +1118,45 @@ where
             let previous_goal = goal.clone();
             let previous_todos = todos.clone();
             let mut tool_execution_started_at = None;
-            let mut on_goal_todo_change = |goal: &GoalState, todos: &TodoState| {
-                sink(AgentEvent::GoalTodoStateChanged {
-                    goal: goal.clone(),
-                    todos: todos.clone(),
-                })
-            };
             let is_bash = call.name == "bash";
-            let tool_execution = tools::execute(
-                call,
-                tool_dir,
-                tool_workspace,
-                command_executor,
-                permission_mode,
-                interaction,
-                session_allowed_tools,
-                mcp,
-                goal,
-                todos,
-                persist_goal,
-                persist_todos,
-                &mut on_goal_todo_change,
-                codemode_store,
-                persist_codemode_store,
-                subagent_config,
-                background_subagents,
-                cancellation,
-                allowed_tools,
-                provider.model_image_resize(),
-                &mut tool_execution_started_at,
-            );
-            tokio::pin!(tool_execution);
-            let result = if is_bash {
-                // The Bash tool owns its cancellation boundary so it can return
-                // the bounded output collected before Abort. Other tools keep
-                // the agent-loop cancellation race, including permission waits.
-                Some(tool_execution.await)
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => None,
-                    result = &mut tool_execution => Some(result),
+            let result = {
+                let tool_execution = tools::execute(
+                    call,
+                    tool_dir,
+                    tool_workspace,
+                    command_executor,
+                    permission_mode,
+                    interaction,
+                    session_allowed_tools,
+                    mcp,
+                    goal,
+                    todos,
+                    persist_goal,
+                    persist_todos,
+                    sink,
+                    codemode_store,
+                    persist_codemode_store,
+                    subagent_config,
+                    background_subagents,
+                    cancellation,
+                    allowed_tools,
+                    provider.model_image_resize(),
+                    &mut tool_execution_started_at,
+                );
+                tokio::pin!(tool_execution);
+                if is_bash {
+                    // The Bash tool owns its cancellation boundary so it can return
+                    // the bounded output collected before Abort. Other tools keep
+                    // the agent-loop cancellation race, including permission waits.
+                    Some(tool_execution.await)
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => None,
+                        result = &mut tool_execution => Some(result),
+                    }
                 }
             };
-            drop(on_goal_todo_change);
             let Some(mut result) = result else {
                 let duration_ms = tool_execution_started_at.map(|started_at| {
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64

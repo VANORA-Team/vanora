@@ -103,6 +103,18 @@ impl PiJsonEventMapper {
                     arguments_error,
                 })?);
             }
+            AgentEvent::ToolCallOutput {
+                id,
+                delta,
+                truncated,
+            } => {
+                records.push(json!({
+                    "type": "tool_call_output",
+                    "id": id,
+                    "delta": delta,
+                    "truncated": truncated,
+                }));
+            }
             AgentEvent::ToolCallEnd {
                 id,
                 name,

@@ -24,9 +24,9 @@ use tokio::{
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::{
-    CancellationToken, GoalState, InteractionClient, InteractionKind, InteractionResponse,
-    PermissionDecision, PermissionMode, SubagentConfig, TodoState, ToolCommandExecutor,
-    ToolWorkspace,
+    AgentEvent, CancellationToken, GoalState, InteractionClient, InteractionKind,
+    InteractionResponse, PermissionDecision, PermissionMode, SubagentConfig, TodoState,
+    ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     subagent_runtime::BackgroundSubagentManager,
@@ -272,7 +272,7 @@ pub(crate) async fn execute(
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
-    on_goal_todo_change: &mut impl FnMut(&GoalState, &TodoState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
     codemode_store: &mut CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     subagent_config: &SubagentConfig,
@@ -431,7 +431,7 @@ pub(crate) async fn execute(
                         todos,
                         persist_goal,
                         persist_todos,
-                        on_goal_todo_change,
+                        emit_event,
                         codemode_store,
                         persist_codemode_store,
                         subagent_config,
@@ -466,7 +466,10 @@ pub(crate) async fn execute(
                     }
                 }
                 if persisted_state_changed
-                    && let Err(error) = on_goal_todo_change(goal, todos)
+                    && let Err(error) = emit_event(AgentEvent::GoalTodoStateChanged {
+                        goal: goal.clone(),
+                        todos: todos.clone(),
+                    })
                 {
                     stop_runtime(&runtime_stopped, &mut stop_sender);
                     break Err(error.context("could not emit goal/TODO state change"));

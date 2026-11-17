@@ -1413,6 +1413,14 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arguments_error: Option<String>,
     },
+    /// A bounded incremental chunk emitted while a Bash or Process tool runs.
+    ToolCallOutput {
+        id: String,
+        delta: String,
+        /// True when older bytes were omitted from this update to enforce limits.
+        #[serde(default)]
+        truncated: bool,
+    },
     ToolCallEnd {
         id: String,
         name: String,
