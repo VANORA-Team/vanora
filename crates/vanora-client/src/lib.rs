@@ -25,6 +25,13 @@ use vanora_protocol::{
     SessionListItem, serialized_json_size,
 };
 
+mod coordinator;
+
+pub use coordinator::{
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionSnapshot, RemoteSessionUpdate,
+};
+
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
