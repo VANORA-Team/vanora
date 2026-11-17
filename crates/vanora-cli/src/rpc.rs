@@ -23,7 +23,7 @@ use vanora_protocol::{
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
     InteractionResolvedType, InteractionResponseMessage, RpcBashExecutionHandle, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
     SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
@@ -35,6 +35,31 @@ const MAX_RPC_RECORD_BYTES: usize = 24 * 1024 * 1024;
 
 type Output = Arc<Mutex<io::Stdout>>;
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonlRpcSessionState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<serde_json::Value>,
+    thinking_level: RpcThinkingLevel,
+    is_streaming: bool,
+    is_compacting: bool,
+    steering_mode: RpcQueueMode,
+    follow_up_mode: RpcQueueMode,
+    /// Vanora's in-memory session has no persistent identifier; represent that
+    /// honestly while retaining Pi's required field in the JSONL response.
+    session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_name: Option<String>,
+    auto_compaction_enabled: bool,
+    message_count: usize,
+    pending_message_count: usize,
+    // Vanora-specific state extensions retained for existing clients.
+    is_busy: bool,
+    auto_retry_enabled: bool,
+    goal: serde_json::Value,
+    todos: serde_json::Value,
+}
 
 #[derive(Default)]
 struct PendingInteractionState {
@@ -659,6 +684,7 @@ async fn run_compact(
                             &command,
                             session_reader,
                             Some(&queue.snapshot()),
+                            true,
                         ).expect("matched session read command");
                         write_response(output, response)?;
                     }
@@ -898,6 +924,7 @@ async fn handle_idle_command(
                 &command,
                 agent.session_read_handle().as_ref(),
                 Some(&queue.snapshot()),
+                false,
             )
             .expect("matched session read command"),
         ),
@@ -1218,7 +1245,7 @@ async fn handle_running_command(
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, session_reader, Some(&queue.snapshot()))
+            session_read_response(&command, session_reader, Some(&queue.snapshot()), false)
                 .expect("matched session read command"),
         ),
         unsupported => write_failure(
@@ -1234,6 +1261,7 @@ fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
     queue: Option<&AgentQueueSnapshot>,
+    is_compacting: bool,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => {
@@ -1243,20 +1271,30 @@ fn session_read_response(
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
-                Ok(serde_json::to_value(RpcSessionState {
+                let is_busy = queue.is_some_and(|queue| {
+                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
+                });
+                let pending_message_count = queue.map_or(0, |queue| {
+                    queue.steering.len().saturating_add(queue.follow_up.len())
+                });
+                Ok(serde_json::to_value(JsonlRpcSessionState {
+                    model: snapshot.model,
+                    thinking_level: rpc_thinking_level(snapshot.thinking_selection)
+                        .unwrap_or(RpcThinkingLevel::Medium),
+                    is_streaming: queue.is_some_and(|queue| queue.running) && !is_compacting,
+                    is_compacting,
+                    steering_mode: queue
+                        .map(|queue| rpc_queue_mode(queue.steering_mode))
+                        .unwrap_or(RpcQueueMode::OneAtATime),
+                    follow_up_mode: queue
+                        .map(|queue| rpc_queue_mode(queue.follow_up_mode))
+                        .unwrap_or(RpcQueueMode::OneAtATime),
                     session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
                     session_name: snapshot.session_name.clone(),
-                    model: snapshot.model,
-                    message_count: snapshot.message_count,
-                    is_busy: queue.map(|queue| {
-                        queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
-                    }),
-                    pending_message_count: queue
-                        .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
-                    steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
-                    follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
-                    thinking_level: rpc_thinking_level(snapshot.thinking_selection),
                     auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                    message_count: snapshot.message_count,
+                    pending_message_count,
+                    is_busy,
                     auto_retry_enabled: snapshot.auto_retry_enabled,
                     goal: snapshot.goal,
                     todos: snapshot.todos,
