@@ -9,12 +9,13 @@ routes. A WebSocket carries `vanora-protocol` RPC records, interaction requests
 and replies, and runtime events.
 
 The local TUI can run `AgentSession` directly and does not need `vanora serve`.
-A remote TUI is a protocol client: the server process owns the session runtime,
-provider calls, and tool execution; the TUI sends commands and renders events.
-The reusable `vanora-client` crate implements the authenticated HTTP and
-WebSocket transport without depending on the TUI, so other Rust clients can use
-the same session, grant, and RPC connection code. Clients in other languages can
-implement the versioned JSON protocol described below.
+A remote desktop TUI or App can connect as a protocol client: the server process
+owns the session runtime, provider calls, and tool execution; the client sends
+commands and renders events. The mobile App uses an external Relay to reach the
+terminal server. The App and Relay are maintained outside this repository; this
+repository provides the server protocol and reusable `vanora-client` interfaces
+they can consume. Clients in other languages can implement the versioned JSON
+protocol described below.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
@@ -112,10 +113,12 @@ ask/permission prompts, then the server's current interaction records arrive
 in stream order. Commands are never replayed automatically. A write or
 disconnect without a matching RPC response produces `RequestOutcomeUnknown`;
 inspect the snapshot and session history before asking the user whether to
-submit work again. An explicit `send_request` retry is deduplicated only while
-the same session worker still has its in-memory request ledger. A recovered
-snapshot after restart does not restore that ledger or make a previous
-operation safe to replay.
+submit work again. An explicit `send_request` retry uses the same stable
+`requestId` and payload. The server persists request claims so duplicates are
+not dispatched again across worker or process restart. It keeps response bodies
+only in the worker's bounded memory cache; after restart, a duplicate reports
+unknown/completed status without restoring the body. Inspect session history
+before submitting replacement work under a new request ID.
 
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
@@ -131,7 +134,9 @@ restart, a session resumes from the entries that reached its session file, but
 the server does not replay an unfinished prompt or infer that its external tool
 side effects did not happen. A client that did not receive `session_settled`
 must reload the session history and let the user decide whether to submit work
-again; the RPC request ledger also does not survive a process restart.
+again. RPC request fingerprints and lifecycle outcomes survive restart for the
+documented retention window, while response bodies and event cursors remain
+memory-only.
 
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
 the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
@@ -514,8 +519,10 @@ transient stream and lifecycle events only while retained.
 
 Remote listeners terminate TLS directly in Vanora using the configured
 certificate and key. The owner remains a bearer token, and session grants are
-also bearer tokens. Vanora does not provide user accounts, trusted-proxy
-headers, app transport, or relay transport. Multiple sessions can run in one
-server process, but they share the server's startup configuration and owner
-credential; session grants provide per-session `view` or `full` bearer access
-without creating user accounts.
+also bearer tokens. The server protocol supports external desktop clients; the
+mobile App reaches the terminal server through an external Relay. This
+repository provides neither the App nor Relay implementation. The server does
+not provide user accounts or trusted-proxy identity headers. Multiple sessions
+can run in one server process, but they share the server's startup
+configuration and owner credential; session grants provide per-session `view`
+or `full` bearer access without creating user accounts.

@@ -6,10 +6,11 @@
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
 //! response and fetches persisted session state, messages, and tree. The
-//! server's request deduplication ledger is worker-memory scoped, so callers
-//! may use a stable `requestId` for an explicit retry only when they know the
-//! same worker is still serving the session. Persisted cursors should only be
-//! reused alongside matching local session state.
+//! server persists bounded request-ID fingerprints and outcomes, while its
+//! response replay cache remains worker-memory scoped. Callers can reuse a
+//! stable `requestId` for an explicit retry, but must inspect history after an
+//! unknown outcome before issuing a new operation ID. Persisted cursors should
+//! only be reused alongside matching local session state.
 
 use std::{
     collections::HashMap,
@@ -104,13 +105,17 @@ impl RemoteSessionCoordinator {
     /// `requestId` if it knows continuity with the same worker is intact and
     /// has not already received `RequestOutcomeUnknown` for that ID. A later
     /// `SameWorker` status after recovery only proves continuity from that
-    /// newer point; it does not restore the old worker's deduplication ledger.
+    /// newer point; it does not restore an old response body from the
+    /// worker-memory replay cache. The server's persisted claim still prevents
+    /// a duplicate request ID from dispatching the operation again.
     /// The command needs an RPC response ID so the coordinator can clear its
     /// outstanding marker. `new_session`, `fork`, and `clone` are not accepted
-    /// by the server's idempotency envelope. The server's ledger is in memory,
-    /// is lost when its worker/server restarts, and expires 15 minutes after a
-    /// completed request. Oversized cached responses may be returned as a
-    /// non-replayed failure; recover their result from session history/state.
+    /// by the server's idempotency envelope. The server retains request claims
+    /// for 15 minutes after completion; after a restart, a repeated ID returns
+    /// an unknown/completed failure without dispatching the operation again.
+    /// The response body is not persisted, so recover the result from session
+    /// history/state. Oversized cached responses may also return a
+    /// non-replayed failure.
     /// The coordinator reserves command IDs beginning with
     /// `vanora-client-internal-snapshot` for its own read requests.
     pub async fn send_request(
@@ -237,11 +242,13 @@ pub enum RemoteSessionContinuity {
     Initial,
     /// Cursor replay completed without resync; the same worker still owns the
     /// session, so the caller may explicitly retry a request created on/after
-    /// this continuity point. It does not restore the deduplication ledger for
-    /// requests already reported as outcome unknown before a prior resync.
+    /// this continuity point and receive its bounded cached response. The
+    /// persisted request claim also protects retries after recovery, but does
+    /// not restore the response body or resolve a previously unknown outcome.
     SameWorker,
-    /// A snapshot restored state, but request deduplication continuity is not
-    /// established. Inspect state/history before submitting a replacement.
+    /// A snapshot restored session state, but the same worker is not proven.
+    /// Persistent request claims still prevent duplicate execution; inspect
+    /// state/history before submitting a replacement with a new request ID.
     Recovered,
 }
 
