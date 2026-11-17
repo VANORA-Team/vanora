@@ -246,6 +246,19 @@ impl SessionSnapshot {
             None => Ok(Vec::new()),
         }
     }
+
+    fn push_entry(&mut self, kind: String, data: Value) -> &SessionEntry {
+        let entry = SessionEntry {
+            id: EntryId::new(),
+            parent_id: self.active_leaf,
+            created_at_ms: now_ms(),
+            kind,
+            data,
+        };
+        self.active_leaf = Some(entry.id);
+        self.entries.push(entry);
+        self.entries.last().expect("entry was just appended")
+    }
 }
 
 /// Store for sessions in one `.vanora` data directory.
@@ -290,29 +303,18 @@ impl SessionStore {
 
     /// Create and persist an empty session.
     pub fn create(&self, metadata: SessionMetadata) -> Result<SessionSnapshot, SessionError> {
-        fs::create_dir_all(&self.sessions_dir)
-            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        self.create_session(None, metadata, Vec::new(), None)
+    }
 
-        loop {
-            let id = SessionId::new();
-            let lock = self.lock(id, LockKind::Exclusive)?;
-            let path = self.session_path(id);
-            if path.exists() {
-                drop(lock);
-                continue;
-            }
-
-            let snapshot = SessionSnapshot {
-                id,
-                created_at_ms: now_ms(),
-                metadata,
-                entries: Vec::new(),
-                active_leaf: None,
-            };
-            self.persist(&snapshot)?;
-            drop(lock);
-            return Ok(snapshot);
-        }
+    /// Create a session at a reserved ID and commit its optional first entry
+    /// with the session header and active leaf.
+    pub fn create_with_id(
+        &self,
+        id: SessionId,
+        metadata: SessionMetadata,
+        initial_entry: Option<(String, Value)>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        self.create_session(Some(id), metadata, Vec::new(), initial_entry)
     }
 
     /// Create an independent session containing the path through `at` from an
@@ -325,54 +327,89 @@ impl SessionStore {
         source_id: SessionId,
         at: Option<EntryId>,
     ) -> Result<SessionSnapshot, SessionError> {
+        self.copy_branch(source_id, at, None, None)
+    }
+
+    /// Copy a branch to a reserved ID and commit an optional entry after the
+    /// last copied entry in the same write.
+    pub fn create_branch_with_id(
+        &self,
+        source_id: SessionId,
+        at: Option<EntryId>,
+        id: SessionId,
+        extra_entry: Option<(String, Value)>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        self.copy_branch(source_id, at, Some(id), extra_entry)
+    }
+
+    fn copy_branch(
+        &self,
+        source_id: SessionId,
+        at: Option<EntryId>,
+        reserved_id: Option<SessionId>,
+        extra_entry: Option<(String, Value)>,
+    ) -> Result<SessionSnapshot, SessionError> {
         let source = self.load(source_id)?;
         let source_path = match at {
             Some(entry_id) => source.branch_to(entry_id)?,
             None => Vec::new(),
         };
         let metadata = branch_metadata(&source.metadata, source_id, at);
+        let entry_ids = source_path
+            .iter()
+            .map(|source_entry| (source_entry.id, EntryId::new()))
+            .collect::<HashMap<_, _>>();
+        let mut entries = Vec::with_capacity(source_path.len());
+        let mut parent_id = None;
+        for source_entry in source_path {
+            let entry = SessionEntry {
+                id: entry_ids[&source_entry.id],
+                parent_id,
+                created_at_ms: source_entry.created_at_ms,
+                kind: source_entry.kind.clone(),
+                data: remap_context_edit_exclusions(
+                    &source_entry.kind,
+                    &source_entry.data,
+                    &entry_ids,
+                ),
+            };
+            parent_id = Some(entry.id);
+            entries.push(entry);
+        }
+        self.create_session(reserved_id, metadata, entries, extra_entry)
+    }
 
-        fs::create_dir_all(&self.sessions_dir)
-            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+    fn create_session(
+        &self,
+        reserved_id: Option<SessionId>,
+        metadata: SessionMetadata,
+        entries: Vec<SessionEntry>,
+        initial_entry: Option<(String, Value)>,
+    ) -> Result<SessionSnapshot, SessionError> {
         loop {
-            let id = SessionId::new();
-            let lock = self.lock(id, LockKind::Exclusive)?;
+            let id = reserved_id.unwrap_or_default();
+            let _lock = self.lock(id, LockKind::Exclusive)?;
             let path = self.session_path(id);
-            if path.exists() {
-                drop(lock);
-                continue;
+            match fs::symlink_metadata(&path) {
+                Ok(_) if reserved_id.is_some() => {
+                    return Err(SessionError::SessionAlreadyExists(id));
+                }
+                Ok(_) => continue,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(SessionError::io(path, source)),
             }
 
-            let entry_ids = source_path
-                .iter()
-                .map(|source_entry| (source_entry.id, EntryId::new()))
-                .collect::<HashMap<_, _>>();
-            let mut entries = Vec::with_capacity(source_path.len());
-            let mut parent_id = None;
-            for source_entry in source_path {
-                let entry = SessionEntry {
-                    id: entry_ids[&source_entry.id],
-                    parent_id,
-                    created_at_ms: source_entry.created_at_ms,
-                    kind: source_entry.kind.clone(),
-                    data: remap_context_edit_exclusions(
-                        &source_entry.kind,
-                        &source_entry.data,
-                        &entry_ids,
-                    ),
-                };
-                parent_id = Some(entry.id);
-                entries.push(entry);
-            }
-            let snapshot = SessionSnapshot {
+            let mut snapshot = SessionSnapshot {
                 id,
                 created_at_ms: now_ms(),
-                metadata: metadata.clone(),
+                metadata,
+                active_leaf: entries.last().map(|entry| entry.id),
                 entries,
-                active_leaf: parent_id,
             };
+            if let Some((kind, data)) = initial_entry {
+                snapshot.push_entry(kind, data);
+            }
             self.persist(&snapshot)?;
-            drop(lock);
             return Ok(snapshot);
         }
     }
@@ -508,15 +545,7 @@ impl SessionStore {
     ) -> Result<SessionEntry, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
-        let entry = SessionEntry {
-            id: EntryId::new(),
-            parent_id: snapshot.active_leaf,
-            created_at_ms: now_ms(),
-            kind: kind.into(),
-            data,
-        };
-        snapshot.active_leaf = Some(entry.id);
-        snapshot.entries.push(entry.clone());
+        let entry = snapshot.push_entry(kind.into(), data).clone();
         self.persist(&snapshot)?;
         Ok(entry)
     }
@@ -858,6 +887,8 @@ pub enum SessionError {
     },
     #[error("session {0} does not exist")]
     SessionNotFound(SessionId),
+    #[error("session {0} already exists")]
+    SessionAlreadyExists(SessionId),
     #[error("session {0} metadata is not a JSON object")]
     MetadataNotObject(SessionId),
     #[error("entry {0} does not exist in this session")]
@@ -927,4 +958,87 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reserved_session_keeps_the_first_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let id = SessionId::new();
+        let created = store
+            .create_with_id(
+                id,
+                SessionMetadata::new(json!({"name": "first"})),
+                Some((
+                    "thinking_level_change".into(),
+                    json!({"thinkingLevel": "off"}),
+                )),
+            )
+            .unwrap();
+
+        assert_eq!(created.id, id);
+        let [entry] = created.entries.as_slice() else {
+            panic!("expected one initial entry");
+        };
+        assert_eq!(entry.parent_id, None);
+        assert_eq!(created.active_leaf, Some(entry.id));
+        assert!(matches!(
+            store.create_with_id(id, SessionMetadata::empty(), None),
+            Err(SessionError::SessionAlreadyExists(existing)) if existing == id
+        ));
+        assert_eq!(store.load(id).unwrap(), created);
+    }
+
+    #[test]
+    fn reserved_fork_commits_remapped_history_and_its_new_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let source = store.create(SessionMetadata::empty()).unwrap();
+        let first = store.append(source.id, "message", json!("first")).unwrap();
+        let fork_at = store
+            .append(
+                source.id,
+                "context_edit",
+                json!({"excludeEntryIds": [first.id]}),
+            )
+            .unwrap();
+        store.append(source.id, "message", json!("later")).unwrap();
+        let original = store.load(source.id).unwrap();
+        let target = SessionId::new();
+        let forked = store
+            .create_branch_with_id(
+                source.id,
+                Some(fork_at.id),
+                target,
+                Some((
+                    "thinking_level_change".into(),
+                    json!({"thinkingLevel": "off"}),
+                )),
+            )
+            .unwrap();
+
+        let [copied, edit, leaf] = forked.entries.as_slice() else {
+            panic!("expected two copied entries and the new leaf");
+        };
+        assert_eq!(forked.id, target);
+        assert_eq!(forked.metadata.0["parentSession"], json!(source.id));
+        assert_eq!(forked.metadata.0["forkedFromEntry"], json!(fork_at.id));
+        assert_ne!(copied.id, first.id);
+        assert_eq!(copied.created_at_ms, first.created_at_ms);
+        assert_eq!(edit.parent_id, Some(copied.id));
+        assert_eq!(edit.data["excludeEntryIds"], json!([copied.id]));
+        assert_eq!(leaf.parent_id, Some(edit.id));
+        assert_eq!(forked.active_leaf, Some(leaf.id));
+        assert!(matches!(
+            store.create_branch_with_id(source.id, Some(fork_at.id), target, None),
+            Err(SessionError::SessionAlreadyExists(existing)) if existing == target
+        ));
+        assert_eq!(store.load(target).unwrap(), forked);
+        assert_eq!(store.load(source.id).unwrap(), original);
+    }
 }
