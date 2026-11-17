@@ -604,6 +604,8 @@ struct ToolCallDetails {
     name: String,
     input: Value,
     output: Option<String>,
+    finished: bool,
+    output_truncated: bool,
     image_previews: Vec<String>,
     is_error: bool,
     duration_ms: Option<u64>,
@@ -626,6 +628,8 @@ const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
+const MAX_TOOL_OUTPUT_UPDATE_BYTES: usize = 50 * 1024;
+const MAX_TOOL_OUTPUT_UPDATE_LINES: usize = 2_000;
 const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
@@ -678,6 +682,8 @@ impl Transcript {
                         name: name.clone(),
                         input: input.clone(),
                         output: None,
+                        finished: false,
+                        output_truncated: false,
                         image_previews: Vec::new(),
                         is_error: false,
                         duration_ms: None,
@@ -712,8 +718,30 @@ impl Transcript {
             return false;
         };
         detail.output = Some(output);
+        detail.finished = true;
+        detail.output_truncated = false;
         detail.is_error = is_error;
         detail.duration_ms = duration_ms;
+        true
+    }
+
+    fn record_tool_output(&mut self, call_id: &str, delta: &str, truncated: bool) -> bool {
+        if delta.is_empty() && !truncated {
+            return false;
+        }
+        let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
+            return false;
+        };
+        let Some(detail) = self.tool_details.get_mut(&detail_id) else {
+            return false;
+        };
+        if truncated {
+            detail.output = Some(String::new());
+            detail.output_truncated = true;
+        }
+        let output = detail.output.get_or_insert_with(String::new);
+        output.push_str(delta);
+        detail.output_truncated |= trim_tool_output_tail(output);
         true
     }
 
@@ -1766,6 +1794,40 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
     }
 }
 
+fn trim_tool_output_tail(output: &mut String) -> bool {
+    let mut removed_output = false;
+    if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
+        let mut start = output.len() - MAX_TOOL_OUTPUT_UPDATE_BYTES;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        if let Some(newline) = output[start..].find('\n') {
+            start += newline + 1;
+        }
+        output.drain(..start);
+        removed_output = true;
+    }
+
+    let excess_lines = output
+        .lines()
+        .count()
+        .saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
+    if excess_lines > 0 {
+        let mut start = 0;
+        for _ in 0..excess_lines {
+            let Some(newline) = output[start..].find('\n') else {
+                break;
+            };
+            start += newline + 1;
+        }
+        if start > 0 {
+            output.drain(..start);
+            removed_output = true;
+        }
+    }
+    removed_output
+}
+
 fn read_output_end_line(output: &str, offset: u64) -> Option<u64> {
     if let Some(range) = output
         .lines()
@@ -1782,10 +1844,10 @@ fn read_output_end_line(output: &str, offset: u64) -> Option<u64> {
 }
 
 fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
-    let status = match (&detail.output, detail.is_error) {
-        (None, _) => "running",
-        (Some(_), true) => "failed",
-        (Some(_), false) => "completed",
+    let status = match (detail.finished, detail.is_error) {
+        (false, _) => "running",
+        (true, true) => "failed",
+        (true, false) => "completed",
     };
     let duration = detail
         .duration_ms
@@ -1826,6 +1888,9 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                 }
             }
         }
+        if detail.output_truncated {
+            collapsed.push_str("\n… earlier live output omitted");
+        }
         return collapsed;
     }
 
@@ -1847,6 +1912,9 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
             sanitize_single_line(&detail.name),
             sanitize_terminal_text(output)
         ));
+    }
+    if detail.output_truncated {
+        expanded.push_str("[Earlier live output omitted from this preview.]\n");
     }
     for image_preview in &detail.image_previews {
         expanded.push_str(image_preview);
@@ -2643,6 +2711,15 @@ impl App {
                 self.transcript.record_tool_start(id, name.clone(), input);
                 self.status = format!("Running tool: {}", sanitize_terminal_text(&name));
                 self.follow_output();
+            }
+            AgentEvent::ToolCallOutput {
+                id,
+                delta,
+                truncated,
+            } => {
+                if self.transcript.record_tool_output(&id, &delta, truncated) {
+                    self.follow_output();
+                }
             }
             AgentEvent::ToolCallEnd {
                 id,
