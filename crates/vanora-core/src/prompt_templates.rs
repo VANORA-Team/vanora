@@ -240,18 +240,9 @@ fn read_template(
         text.len() as u64 <= MAX_TEMPLATE_BYTES,
         "template exceeds the 1 MiB file limit"
     );
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-
-    let (metadata, content) = match split_frontmatter(&text) {
-        Some((header, body)) => (
-            read_frontmatter(header)?,
-            body.trim_matches(command_whitespace),
-        ),
-        None => (Yaml::Null, text.as_str()),
-    };
+    let (metadata, content) = parse_markdown_resource(&text)?;
     let description = frontmatter_string(&metadata, "description")
-        .map_or_else(|| fallback_description(content), str::to_owned);
+        .map_or_else(|| fallback_description(&content), str::to_owned);
     let argument_hint = frontmatter_string(&metadata, "argument-hint").map(str::to_owned);
     Ok(Some(PromptTemplate {
         command: PromptTemplateCommand {
@@ -262,8 +253,21 @@ fn read_template(
             scope,
             source,
         },
-        content: content.to_owned(),
+        content,
     }))
+}
+
+/// Parse bounded YAML metadata and normalize a Markdown resource body.
+pub(crate) fn parse_markdown_resource(text: &str) -> Result<(Yaml, String)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some((header, body)) = split_frontmatter(&text) {
+        return Ok((
+            read_frontmatter(header)?,
+            body.trim_matches(command_whitespace).to_owned(),
+        ));
+    }
+    Ok((Yaml::Null, text))
 }
 
 fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
