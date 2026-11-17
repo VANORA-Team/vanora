@@ -658,16 +658,16 @@ impl SessionStore {
                             message: format!("duplicate entry ID {}", entry.id),
                         });
                     }
-                    if let Some(parent_id) = entry.parent_id {
-                        if current.entry(parent_id).is_none() {
-                            return Err(SessionError::InvalidRecordSequence {
-                                path,
-                                line: line_number,
-                                message: format!(
-                                    "parent entry {parent_id} is missing or appears later"
-                                ),
-                            });
-                        }
+                    if let Some(parent_id) = entry.parent_id
+                        && current.entry(parent_id).is_none()
+                    {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: format!(
+                                "parent entry {parent_id} is missing or appears later"
+                            ),
+                        });
                     }
                     current.entries.push(entry);
                 }
@@ -687,14 +687,14 @@ impl SessionStore {
                             message: "duplicate active-leaf record".into(),
                         });
                     }
-                    if let Some(entry_id) = entry_id {
-                        if current.entry(entry_id).is_none() {
-                            return Err(SessionError::InvalidRecordSequence {
-                                path,
-                                line: line_number,
-                                message: format!("active leaf {entry_id} does not exist"),
-                            });
-                        }
+                    if let Some(entry_id) = entry_id
+                        && current.entry(entry_id).is_none()
+                    {
+                        return Err(SessionError::InvalidRecordSequence {
+                            path,
+                            line: line_number,
+                            message: format!("active leaf {entry_id} does not exist"),
+                        });
                     }
                     current.active_leaf = entry_id;
                     saw_head = true;
@@ -733,7 +733,7 @@ impl SessionStore {
                 metadata: snapshot.metadata.clone(),
             },
         )
-        .map_err(|source| SessionError::Serialize(source))?;
+        .map_err(SessionError::Serialize)?;
         temp.write_all(b"\n")
             .map_err(|source| SessionError::io(path.clone(), source))?;
 
@@ -777,6 +777,7 @@ impl SessionStore {
         let lock_path = self.sessions_dir.join(format!("{id}.lock"));
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)

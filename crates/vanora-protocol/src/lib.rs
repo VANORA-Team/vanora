@@ -815,10 +815,6 @@ pub struct SessionEventEnvelope {
     pub event: RpcEvent,
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 /// Discriminator for replayable server WebSocket event envelopes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SessionEventType {
