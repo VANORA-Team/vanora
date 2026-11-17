@@ -4023,32 +4023,44 @@ async fn handle_idle_command(
                 ))),
             }
         }
-        RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
-            Ok(Some(level)) => {
-                emit_session_thinking_level_changed(events, &level);
-                Ok(Some(success(
+        RpcCommand::CycleThinkingLevel { id } => {
+            let previous = agent.thinking_selection();
+            match agent.cycle_thinking_level() {
+                Ok(Some(level)) => {
+                    if previous != agent.thinking_selection() {
+                        emit_session_thinking_level_changed(events, &level);
+                    }
+                    Ok(Some(success(
+                        id,
+                        "cycle_thinking_level",
+                        Some(json!({ "level": level })),
+                    )))
+                }
+                Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
+                Err(error) => Ok(Some(failure(
                     id,
                     "cycle_thinking_level",
-                    Some(json!({ "level": level })),
-                )))
+                    format!("{error:#}"),
+                ))),
             }
-            Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
-            Err(error) => Ok(Some(failure(
-                id,
-                "cycle_thinking_level",
-                format!("{error:#}"),
-            ))),
-        },
+        }
         RpcCommand::SetModel {
             id,
             provider,
             model_id,
         } => {
             let previous = agent.model_info().ok().map(public_model_info);
+            let previous_thinking_selection = agent.thinking_selection();
             match agent.set_model(&provider, &model_id).await {
                 Ok(model) => {
                     model_snapshot.refresh(agent).await;
                     let model = public_model_info(model);
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection
+                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
+                    {
+                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+                    }
                     if previous
                         .as_ref()
                         .is_some_and(|previous| model_identity_changed(previous, &model))
@@ -4069,6 +4081,12 @@ async fn handle_idle_command(
             match agent.cycle_model().await {
                 Ok(mut result) => {
                     model_snapshot.refresh(agent).await;
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection
+                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
+                    {
+                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+                    }
                     if let Some(result) = result.as_mut()
                         && let Some(model) = result.get("model").cloned()
                     {
@@ -4083,12 +4101,6 @@ async fn handle_idle_command(
                                 "model": model,
                             })));
                         }
-                    }
-                    let current_thinking_selection = agent.thinking_selection();
-                    if previous_thinking_selection != current_thinking_selection
-                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
-                    {
-                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
                     }
                     Ok(Some(success(id, "cycle_model", result)))
                 }
