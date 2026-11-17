@@ -604,6 +604,7 @@ struct ToolCallDetails {
     name: String,
     input: Value,
     output: Option<String>,
+    result_details: Option<Value>,
     finished: bool,
     output_truncated: bool,
     image_previews: Vec<String>,
@@ -682,6 +683,7 @@ impl Transcript {
                         name: name.clone(),
                         input: input.clone(),
                         output: None,
+                        result_details: None,
                         finished: false,
                         output_truncated: false,
                         image_previews: Vec::new(),
@@ -710,6 +712,7 @@ impl Transcript {
         output: String,
         is_error: bool,
         duration_ms: Option<u64>,
+        result_details: Option<Value>,
     ) -> bool {
         let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
             return false;
@@ -718,6 +721,7 @@ impl Transcript {
             return false;
         };
         detail.output = Some(output);
+        detail.result_details = result_details;
         detail.finished = true;
         detail.output_truncated = false;
         detail.is_error = is_error;
@@ -1913,6 +1917,12 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
             sanitize_terminal_text(output)
         ));
     }
+    if let Some(result_details) = detail.result_details.as_ref() {
+        for line in render_tool_result_details(result_details) {
+            expanded.push_str(&line);
+            expanded.push('\n');
+        }
+    }
     if detail.output_truncated {
         expanded.push_str("[Earlier live output omitted from this preview.]\n");
     }
@@ -1923,6 +1933,73 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         }
     }
     expanded
+}
+
+fn render_tool_result_details(details: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(truncation) = details.get("truncation")
+        && truncation
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        let omitted_bytes = truncation
+            .get("omittedBytes")
+            .and_then(Value::as_u64)
+            .map(|bytes| format!(" · {bytes} bytes omitted"))
+            .unwrap_or_default();
+        let omitted_lines = truncation
+            .get("omittedLines")
+            .and_then(Value::as_u64)
+            .map(|count| format!(" · {count} lines omitted"))
+            .unwrap_or_default();
+        lines.push(format!("[Output truncated{omitted_bytes}{omitted_lines}]"));
+        if let Some(full_output) = truncation.get("fullOutput") {
+            if full_output
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                if let Some(path) = full_output.get("path").and_then(Value::as_str) {
+                    lines.push(format!("[Full output: {}]", sanitize_single_line(path)));
+                }
+            } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
+                lines.push(format!(
+                    "[Full output unavailable: {}]",
+                    sanitize_single_line(reason)
+                ));
+            }
+        }
+    }
+
+    if let Some(edit_diff) = details.get("editDiff") {
+        let path = edit_diff.get("path").and_then(Value::as_str).unwrap_or("?");
+        let replacements = edit_diff
+            .get("replacementCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let added = edit_diff
+            .get("addedLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let removed = edit_diff
+            .get("removedLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lines.push(format!(
+            "[Edit: {} · {replacements} replacement(s) · +{added}/−{removed} lines]",
+            sanitize_single_line(path)
+        ));
+    }
+
+    if lines.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
+        let details = serde_json::to_string_pretty(details).unwrap_or_else(|_| "{}".to_owned());
+        lines.push(format!(
+            "[Tool details: {}]",
+            sanitize_terminal_text(&details)
+        ));
+    }
+    lines
 }
 
 struct App {
@@ -2727,14 +2804,18 @@ impl App {
                 content,
                 is_error,
                 duration_ms,
+                details,
                 ..
             } => {
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
-                if !self
-                    .transcript
-                    .record_tool_end(&id, content.clone(), is_error, duration_ms)
-                {
+                if !self.transcript.record_tool_end(
+                    &id,
+                    content.clone(),
+                    is_error,
+                    duration_ms,
+                    details,
+                ) {
                     let label = if is_error {
                         "tool error"
                     } else {
@@ -5600,7 +5681,18 @@ fn transcript_from_session(
                             .and_then(|replay| replay.get("duration_ms"))
                     })
                     .and_then(serde_json::Value::as_u64);
-                if !transcript.record_tool_end(id, content.to_owned(), is_error, duration_ms) {
+                let result_details = payload
+                    .get("replay")
+                    .and_then(|replay| replay.get("details"))
+                    .or_else(|| payload.get("details"))
+                    .cloned();
+                if !transcript.record_tool_end(
+                    id,
+                    content.to_owned(),
+                    is_error,
+                    duration_ms,
+                    result_details,
+                ) {
                     let label = if is_error {
                         "tool error"
                     } else {
@@ -7227,7 +7319,18 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                             .and_then(|replay| replay.get("duration_ms"))
                     })
                     .and_then(serde_json::Value::as_u64);
-                if !transcript.record_tool_end(id, content.to_owned(), is_error, duration_ms) {
+                let result_details = payload
+                    .get("replay")
+                    .and_then(|replay| replay.get("details"))
+                    .or_else(|| payload.get("details"))
+                    .cloned();
+                if !transcript.record_tool_end(
+                    id,
+                    content.to_owned(),
+                    is_error,
+                    duration_ms,
+                    result_details,
+                ) {
                     let label = if is_error {
                         "tool error"
                     } else {
