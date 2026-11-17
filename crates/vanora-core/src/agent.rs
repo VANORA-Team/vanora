@@ -7,7 +7,12 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    path::Path,
+    sync::{OnceLock, atomic::Ordering},
+};
+
+use regex::Regex;
 
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -193,22 +198,20 @@ fn retry_delay_ms(
 }
 
 fn is_permanent_provider_limit_error(error_text: &str) -> bool {
-    const PERMANENT_LIMIT_PATTERNS: &[&str] = &[
-        "gousagelimiterror",
-        "freeusagelimiterror",
-        "monthly usage limit reached",
-        "available balance",
-        "insufficient_quota",
-        "out of budget",
-        "quota exceeded",
-        "billing",
-        "subscription_sharing_usage_limit_exceeded",
-        "subscription_sharing_workplace_individual_usage_limit_exceeded",
-    ];
-    PERMANENT_LIMIT_PATTERNS
-        .iter()
-        .any(|pattern| error_text.contains(pattern))
-        || contains_numeric_provider_error_code(error_text, 1308)
+    // Mirrors pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN: subscription,
+    // quota, and billing limits reset over hours, so retrying them is pointless.
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(concat!(
+            r"gousagelimiterror|freeusagelimiterror",
+            r"|monthly usage limit reached|available balance",
+            r"|insufficient_quota|out of budget|quota exceeded|billing",
+            r"|subscription_sharing_usage_limit_exceeded",
+            r"|subscription_sharing_workplace_individual_usage_limit_exceeded",
+        ))
+        .expect("valid permanent provider limit pattern")
+    });
+    pattern.is_match(error_text) || contains_numeric_provider_error_code(error_text, 1308)
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -216,81 +219,69 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 fn is_retryable_error_text(error_text: &str) -> bool {
-    const RETRYABLE_ERROR_PATTERNS: &[&str] = &[
-        "overloaded",
-        "server_busy",
-        "servers are currently busy",
-        "currently experiencing high demand",
-        "model is at capacity",
-        "rate limit",
-        "rate-limit",
-        "rate_limit",
-        "too many requests",
-        "service unavailable",
-        "service is unavailable",
-        "temporarily unavailable",
-        "server error",
-        "internal error",
-        "provider returned error",
-        "provider returned an error",
-        "exceeded request buffer limit while retrying upstream",
-        "unable to forward upstream",
-        "upstream request failed",
-        "upstream-request-failed",
-        "upstream_stream_read_error",
-        "stream was interrupted",
-        "http/2 stream failed",
-        "http2 stream failed",
-        "network error",
-        "network-error",
-        "connection error",
-        "connection refused",
-        "connection-refused",
-        "connection lost",
-        "connection-lost",
-        "connection closed",
-        "connection-closed",
-        "other side closed",
-        "fetch failed",
-        "getaddrinfo",
-        "econnreset",
-        "econnaborted",
-        "econnrefused",
-        "etimedout",
-        "epipe",
-        "connection reset by peer",
-        "enotfound",
-        "eai_again",
-        "upstream connect",
-        "reset before headers",
-        "socket hang up",
-        "socket connection was closed",
-        "timed out",
-        "timeout",
-        "terminated",
-        "websocket closed",
-        "websocket error",
-        "ended without",
-        "stream ended before message_stop",
-        "stream ended before a terminal response event",
-        "http2 request did not get a response",
-        "stream disconnected before completion",
-        "cut short after the reply had begun",
-        "pending stream has been canceled",
-        "retry delay",
-        "you can retry your request",
-        "try your request again",
-        "please retry your request",
-        "resourceexhausted",
-        "subscription_sharing_usage_unavailable",
-        "subscription_sharing_user_unavailable",
-    ];
-    RETRYABLE_ERROR_PATTERNS
-        .iter()
-        .any(|pattern| error_text.contains(pattern))
+    // Mirrors pi-ai's RETRYABLE_PROVIDER_ERROR_PATTERN. Status codes and bare socket
+    // codes need word boundaries, which the regex crate cannot express as lookaround,
+    // so they are matched separately.
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(concat!(
+            r"overloaded|server_busy|servers are currently busy",
+            r"|currently experiencing high demand|model is at capacity",
+            r"|rate.?limit|too many requests",
+            r"|service.?(?:is.?)?(?:temporarily.?)?unavailable",
+            r"|server.?error|internal.?error",
+            r"|provider.?returned.?(?:an.?)?error",
+            r"|exceeded request buffer limit while retrying upstream",
+            r"|unable to forward upstream|upstream.?request.?failed",
+            r"|upstream_stream_read_error|stream was interrupted|http/?2 stream failed",
+            r"|network.?error|connection.?error|connection.?refused|connection.?lost",
+            r"|connection.?closed|other side closed|fetch failed",
+            r"|request to \S+ failed, reason:|getaddrinfo",
+            r"|connection reset by peer|enotfound|eai_again",
+            r"|upstream.?connect|reset before headers|socket hang up",
+            r"|socket connection was closed|timed? out|timeout|terminated",
+            r"|websocket.?closed|websocket.?error",
+            r"|ended without|stream ended before message_stop",
+            r"|stream ended before a terminal response event",
+            r"|http2 request did not get a response",
+            r"|stream disconnected before completion",
+            r"|cut short after the reply had begun|pending stream has been canceled",
+            r"|retry delay|you can retry your request|try your request again",
+            r"|please retry your request|resourceexhausted",
+            r"|subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable",
+        ))
+        .expect("valid retryable provider error pattern")
+    });
+    pattern.is_match(error_text)
         || [429, 500, 502, 503, 504, 520, 524]
             .into_iter()
             .any(|status| contains_bounded_status(error_text, status))
+        || [
+            "econnreset",
+            "econnaborted",
+            "econnrefused",
+            "etimedout",
+            "epipe",
+        ]
+        .into_iter()
+        .any(|code| contains_bounded_token(error_text, code))
+}
+
+/// Whether `token` appears in `text` without adjoining alphanumerics or underscores,
+/// standing in for the lookaround boundaries pi-ai's patterns use.
+fn contains_bounded_token(text: &str, token: &str) -> bool {
+    text.match_indices(token).any(|(start, matched)| {
+        let before_is_boundary = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        let end = start + matched.len();
+        let after_is_boundary = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        before_is_boundary && after_is_boundary
+    })
 }
 
 fn contains_bounded_status(error_text: &str, status: u16) -> bool {
