@@ -676,7 +676,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             .map(ThinkingArg::selection)
             .unwrap_or(ThinkingSelection::Unspecified),
         permission_mode: args.permission_mode,
-        mcp: vanora_core::McpConfig::load_default()?,
+        mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
     })
 }
 

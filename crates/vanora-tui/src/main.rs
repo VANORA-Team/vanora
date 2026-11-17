@@ -4722,7 +4722,7 @@ async fn main() -> Result<()> {
             agent_project_dir: project_agent_dir,
             store: store.clone(),
             permission_mode: args.permission_mode,
-            mcp: vanora_core::McpConfig::load_default()?,
+            mcp: vanora_core::McpConfig::load_for_project(&args.tool_dir)?,
         };
         let display_api = args
             .api

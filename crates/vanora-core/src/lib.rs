@@ -3407,7 +3407,7 @@ impl AgentSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {},
-                result = mcp.connect() => result?,
+                result = mcp.connect(*permission_mode, interaction.as_ref()) => result?,
             }
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
@@ -3669,7 +3669,9 @@ impl AgentSession {
                 let _ = self.mcp.take_diagnostics();
                 anyhow::bail!("Compaction cancelled");
             }
-            result = self.mcp.connect() => result?,
+            result = self
+                .mcp
+                .connect(self.permission_mode, self.interaction.as_ref()) => result?,
         }
         let _ = self.mcp.take_diagnostics();
         let persistence = self.persistence.as_ref();

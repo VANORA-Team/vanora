@@ -27,7 +27,10 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-use crate::{CancellationToken, ConstrainedSampling, model::ToolSpec, tools::ToolResult};
+use crate::{
+    CancellationToken, ConstrainedSampling, InteractionClient, InteractionKind,
+    InteractionResponse, PermissionDecision, PermissionMode, model::ToolSpec, tools::ToolResult,
+};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,11 +40,95 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
 const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// MCP stdio server definitions, loaded from `~/.vanora/mcp.json`.
+/// MCP server definitions loaded from user and trusted project configuration.
 #[derive(Clone, Debug, Default)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
     invalid_servers: Vec<(String, String)>,
+    project_config: Option<ProjectMcpConfig>,
+    diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectMcpConfig {
+    path: PathBuf,
+    servers: BTreeMap<String, ProjectMcpServerEntry>,
+    invalid_servers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+enum ProjectMcpServerEntry {
+    Defined(McpServerConfig),
+    Override(ProjectMcpServerOverride),
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectMcpServerOverride {
+    enabled: Option<bool>,
+    exposure: Option<McpToolExposure>,
+    tool_exposure: Option<BTreeMap<String, McpToolExposure>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectMcpPolicy {
+    Allow,
+    ReadOnly,
+}
+
+impl ProjectMcpServerEntry {
+    fn starts_server(&self) -> bool {
+        match self {
+            Self::Defined(server) => server.enabled != Some(false),
+            Self::Override(overrides) => overrides.enabled == Some(true),
+        }
+    }
+
+    fn permission_summary(&self, name: &str, global: Option<&McpServerConfig>) -> Value {
+        match self {
+            Self::Defined(server) => server_permission_summary(name, server),
+            Self::Override(overrides) => json!({
+                "name": name,
+                "overrides": {
+                    "enabled": overrides.enabled,
+                    "exposure": overrides.exposure,
+                    "toolExposure": overrides.tool_exposure,
+                },
+                "globalServer": global.map(|server| server_permission_summary(name, server)),
+            }),
+        }
+    }
+}
+
+fn server_permission_summary(name: &str, server: &McpServerConfig) -> Value {
+    json!({
+        "name": name,
+        "transport": if server.url.is_some() { "http" } else { "stdio" },
+        "command": &server.command,
+        "args": &server.args,
+        "cwd": &server.cwd,
+        "endpoint": server.url.as_deref().map(redacted_endpoint),
+        "environmentVariableNames": server.env.keys().collect::<Vec<_>>(),
+        "headerNames": server.headers.keys().collect::<Vec<_>>(),
+    })
+}
+
+fn redacted_endpoint(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<invalid URL>".to_owned();
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    format!("{scheme}://{authority}")
+}
+
+fn mcp_server_namespace(name: &str) -> String {
+    name.replace('-', "_")
 }
 
 /// How an MCP tool is made available to the model.
@@ -105,6 +192,132 @@ impl McpConfig {
         };
         let path = PathBuf::from(home).join(".vanora").join("mcp.json");
         Self::load_from_path(&path)
+    }
+
+    /// Load the user MCP file and record a project-local overlay for the
+    /// configured working directory. The overlay is held until the runtime
+    /// obtains permission to apply it, since a project file may start commands.
+    pub fn load_for_project(project_dir: &Path) -> Result<Self> {
+        let mut config = Self::load_default()?;
+        let path = project_dir.join(".vanora").join("mcp.json");
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(config),
+            Err(error) => {
+                config.diagnostics.push(format!(
+                    "could not read project MCP config {}: {error}",
+                    path.display()
+                ));
+                return Ok(config);
+            }
+        };
+        let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let value: Value = match serde_json::from_slice(raw) {
+            Ok(value) => value,
+            Err(error) => {
+                config.diagnostics.push(format!(
+                    "could not parse project MCP config {}: {error}",
+                    path.display()
+                ));
+                return Ok(config);
+            }
+        };
+        let Some(object) = value.as_object() else {
+            config.diagnostics.push(format!(
+                "project MCP config {} must be a JSON object",
+                path.display()
+            ));
+            return Ok(config);
+        };
+        let Some(servers) = object.get("mcpServers") else {
+            return Ok(config);
+        };
+        let Some(servers) = servers.as_object() else {
+            config.diagnostics.push(format!(
+                "project MCP config {} field `mcpServers` must be a JSON object",
+                path.display()
+            ));
+            return Ok(config);
+        };
+
+        let mut project = ProjectMcpConfig {
+            path,
+            servers: BTreeMap::new(),
+            invalid_servers: Vec::new(),
+        };
+        for (name, value) in servers {
+            let Some(server) = value.as_object() else {
+                project.invalid_servers.push((
+                    name.clone(),
+                    "configuration entry must be an object".to_owned(),
+                ));
+                continue;
+            };
+            let is_override = !server.contains_key("command")
+                && !server.contains_key("url")
+                && !server.contains_key("type");
+            if is_override {
+                match serde_json::from_value::<ProjectMcpServerOverride>(value.clone()) {
+                    Ok(overrides) => {
+                        project.servers.insert(
+                            name.clone(),
+                            ProjectMcpServerEntry::Override(overrides),
+                        );
+                    }
+                    Err(error) => project.invalid_servers.push((
+                        name.clone(),
+                        format!("project overrides may only set enabled, exposure, or toolExposure: {error}"),
+                    )),
+                }
+                continue;
+            }
+            if server.contains_key("auth") {
+                project.invalid_servers.push((
+                    name.clone(),
+                    "project MCP entries cannot configure credentials with `auth`; configure credentials in the user MCP file".to_owned(),
+                ));
+                continue;
+            }
+            match serde_json::from_value::<McpServerConfig>(value.clone()) {
+                Ok(server) => {
+                    project
+                        .servers
+                        .insert(name.clone(), ProjectMcpServerEntry::Defined(server));
+                }
+                Err(error) => project
+                    .invalid_servers
+                    .push((name.clone(), error.to_string())),
+            }
+        }
+        let mut namespace_owners = BTreeMap::new();
+        for name in config.servers.keys() {
+            namespace_owners.insert(mcp_server_namespace(name), name.clone());
+        }
+        let mut namespace_conflicts = Vec::new();
+        for (name, entry) in &project.servers {
+            if !matches!(entry, ProjectMcpServerEntry::Defined(_)) {
+                continue;
+            }
+            let namespace = mcp_server_namespace(name);
+            if let Some(other) = namespace_owners.get(&namespace)
+                && other != name
+            {
+                namespace_conflicts.push((name.clone(), other.clone()));
+            } else {
+                namespace_owners.insert(namespace, name.clone());
+            }
+        }
+        for (name, other) in namespace_conflicts {
+            project.servers.remove(&name);
+            project.invalid_servers.push((
+                name.clone(),
+                format!("server name conflicts with {other:?} after tool-name normalization"),
+            ));
+        }
+        if !project.servers.is_empty() || !project.invalid_servers.is_empty() {
+            config.project_config = Some(project);
+        }
+        Ok(config)
     }
 
     /// Load an MCP file at an explicit path.
@@ -181,9 +394,19 @@ impl McpClientManager {
         Self::new(McpConfig::default(), working_directory)
     }
 
-    pub(crate) async fn connect(&mut self) -> Result<()> {
+    pub(crate) async fn connect(
+        &mut self,
+        permission_mode: PermissionMode,
+        interaction: Option<&InteractionClient>,
+    ) -> Result<()> {
         if self.connected {
             return Ok(());
+        }
+        self.diagnostics.append(&mut self.config.diagnostics);
+        if let Some(project) = self.config.project_config.clone() {
+            self.apply_project_config(project, permission_mode, interaction)
+                .await?;
+            self.config.project_config = None;
         }
         let mut clients = Vec::new();
         let mut client_configs = Vec::new();
@@ -293,6 +516,119 @@ impl McpClientManager {
         self.routes = routes;
         self.connected = true;
         Ok(())
+    }
+
+    async fn apply_project_config(
+        &mut self,
+        project: ProjectMcpConfig,
+        permission_mode: PermissionMode,
+        interaction: Option<&InteractionClient>,
+    ) -> Result<()> {
+        if project.servers.is_empty() {
+            self.push_project_config_errors(&project);
+            return Ok(());
+        }
+
+        let policy = match permission_mode {
+            PermissionMode::Allow => ProjectMcpPolicy::Allow,
+            PermissionMode::Ask => {
+                let Some(interaction) = interaction else {
+                    bail!(
+                        "project MCP overlay {} was rejected because no interaction frontend is connected; attach an interactive frontend or use `--permission-mode allow`",
+                        project.path.display()
+                    );
+                };
+                let servers = project
+                    .servers
+                    .iter()
+                    .map(|(name, entry)| {
+                        entry.permission_summary(name, self.config.servers.get(name))
+                    })
+                    .collect::<Vec<_>>();
+                match interaction
+                    .request(InteractionKind::Permission {
+                        tool_name: "project MCP configuration".to_owned(),
+                        input: json!({
+                            "path": &project.path,
+                            "servers": servers,
+                            "message": "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?",
+                        }),
+                    })
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "project MCP overlay {} could not obtain permission: {error:#}; attach an interactive frontend or use `--permission-mode allow`",
+                            project.path.display()
+                        )
+                    })? {
+                    InteractionResponse::Permission(
+                        PermissionDecision::AllowOnce | PermissionDecision::AllowSession,
+                    ) => ProjectMcpPolicy::Allow,
+                    InteractionResponse::Permission(PermissionDecision::Deny) => {
+                        bail!(
+                            "project MCP overlay {} was denied; project-defined servers and overrides were not applied",
+                            project.path.display()
+                        );
+                    }
+                    InteractionResponse::Answer(_) => {
+                        bail!("project MCP permission request received a non-permission response");
+                    }
+                }
+            }
+            PermissionMode::ReadOnly => ProjectMcpPolicy::ReadOnly,
+        };
+
+        if policy == ProjectMcpPolicy::ReadOnly {
+            let rejected = project
+                .servers
+                .iter()
+                .filter_map(|(name, entry)| entry.starts_server().then_some(name.as_str()))
+                .collect::<Vec<_>>();
+            if !rejected.is_empty() {
+                bail!(
+                    "project MCP overlay {} was rejected in read-only mode because it would start or enable project servers: {}; use `--permission-mode ask` with an interaction frontend or `--permission-mode allow`",
+                    project.path.display(),
+                    rejected.join(", ")
+                );
+            }
+        }
+
+        self.push_project_config_errors(&project);
+        for (name, entry) in project.servers {
+            match entry {
+                ProjectMcpServerEntry::Defined(server) => {
+                    self.config.servers.insert(name, server);
+                }
+                ProjectMcpServerEntry::Override(overrides) => {
+                    let Some(server) = self.config.servers.get_mut(&name) else {
+                        self.diagnostics.push(format!(
+                            "project MCP override for {name:?} in {} was skipped: no user-level server has that name",
+                            project.path.display()
+                        ));
+                        continue;
+                    };
+                    if let Some(enabled) = overrides.enabled {
+                        server.enabled = Some(enabled);
+                    }
+                    if let Some(exposure) = overrides.exposure {
+                        server.exposure = Some(exposure);
+                    }
+                    if let Some(tool_exposure) = overrides.tool_exposure {
+                        server.tool_exposure = tool_exposure;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_project_config_errors(&mut self, project: &ProjectMcpConfig) {
+        for (name, error) in &project.invalid_servers {
+            self.diagnostics.push(format!(
+                "project MCP server {name:?} in {} was skipped: {error}",
+                project.path.display()
+            ));
+        }
     }
 
     pub(crate) fn take_diagnostics(&mut self) -> Vec<String> {
