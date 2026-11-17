@@ -1679,7 +1679,7 @@ fn session_read_response(
                 Ok(serde_json::to_value(JsonlRpcSessionState {
                     model: snapshot.model,
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),
-                    is_streaming: queue.is_some_and(|queue| queue.running),
+                    is_streaming: queue.is_some_and(|queue| queue.streaming),
                     is_compacting,
                     steering_mode: queue
                         .map(|queue| rpc_queue_mode(queue.steering_mode))
