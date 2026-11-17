@@ -148,6 +148,26 @@ impl RemoteServerClient {
         Ok(client)
     }
 
+    /// Check that the server is healthy and speaks this client's protocol.
+    pub async fn health(&self) -> Result<RemoteServerHealth> {
+        let url = self.endpoint(&["v2", "health"])?;
+        let response: HealthResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("check Vanora server health")?;
+        check_protocol_version(response.protocol_version)?;
+        if response.status != "ok" {
+            bail!(
+                "Vanora server reported unexpected health status {:?}",
+                response.status
+            );
+        }
+        Ok(RemoteServerHealth {
+            status: response.status,
+            protocol_version: response.protocol_version,
+        })
+    }
+
     /// List session IDs available to this authenticated principal.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
         let response = self.session_list_response().await?;
@@ -331,12 +351,9 @@ impl RemoteServerClient {
             bail!("Vanora session ID must not be empty");
         }
 
-        let health_url = self.endpoint(&["v2", "health"])?;
-        let health: HealthResponse = self
-            .get_json(self.http.get(health_url))
+        self.health()
             .await
             .context("check Vanora server protocol before connecting")?;
-        check_protocol_version(health.protocol_version)?;
 
         let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
         let websocket_scheme = match websocket_url.scheme() {
@@ -630,7 +647,15 @@ struct AccessResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
+    status: String,
     protocol_version: u32,
+}
+
+/// Health status returned by a Vanora server compatible with this client.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteServerHealth {
+    pub status: String,
+    pub protocol_version: u32,
 }
 
 #[derive(Deserialize)]

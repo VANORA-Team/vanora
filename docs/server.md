@@ -184,6 +184,10 @@ by route.
 | `POST` | `/v2/durable/tasks/{task_id}/signals` | Owner | Persist a versioned signal and wake a waiting task. |
 | `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
 
+`RemoteServerClient::health()` checks this public endpoint, validates the
+protocol version, and returns the server's health status for App startup and
+connection monitoring.
+
 `vanora-client::RemoteServerClient` wraps these owner-only routes with methods
 for listing registered kinds/tasks, submitting or reading a task, requesting
 abort, delivering a signal, and reading transcript entries. Its
