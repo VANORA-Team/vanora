@@ -11,13 +11,12 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
-    BashExecutionResult, CancellationToken, InteractionIdAllocator,
-    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
-    QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
+    CancellationToken, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
+    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
+    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
+    SessionReadSnapshot, SessionTreeOrder, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -894,7 +893,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                             session_read_response(
                                 &command,
                                 session_reader,
-                                Some(&queue.snapshot()),
+                                queue,
                                 true,
                             )
                         }).expect("matched session read command");
@@ -1140,10 +1139,6 @@ async fn handle_idle_command(
             let reader = agent.session_read_handle();
             write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
         }
-        RpcCommand::GetCommands { id } => write_response(
-            output,
-            RpcResponse::success(id, "get_commands", Some(json!({ "commands": [] }))),
-        ),
         RpcCommand::NewSession { id, parent_session } => {
             respond_new_session(agent, output, id, parent_session, queue_updates)
         }
@@ -1189,15 +1184,11 @@ async fn handle_idle_command(
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }
-        | RpcCommand::GetSessionStats { .. }) => write_response(
+        | RpcCommand::GetSessionStats { .. }
+        | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(
-                &command,
-                agent.session_read_handle().as_ref(),
-                Some(&queue.snapshot()),
-                false,
-            )
-            .expect("matched session read command"),
+            session_read_response(&command, agent.session_read_handle().as_ref(), queue, false)
+                .expect("matched session read command"),
         ),
         RpcCommand::Prompt { .. } => {
             unreachable!("prompt commands are handled by the session loop")
@@ -1649,7 +1640,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, session_reader, Some(&queue.snapshot()), false)
+            session_read_response(&command, session_reader, queue, false)
                 .expect("matched session read command"),
         ),
     }
@@ -1658,35 +1649,32 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
-    queue: Option<&AgentQueueSnapshot>,
+    queue: &AgentQueueHandle,
     is_compacting: bool,
 ) -> Option<RpcResponse> {
     let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
     let (id, command_name, result) = match command {
-        RpcCommand::GetCommands { id } => {
-            (id.clone(), "get_commands", Ok(json!({ "commands": [] })))
-        }
+        RpcCommand::GetCommands { id } => (
+            id.clone(),
+            "get_commands",
+            Ok(queue.prompt_command_metadata(true)),
+        ),
         RpcCommand::GetState { id } => (
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
-                let is_busy = queue.is_some_and(|queue| {
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
-                });
-                let pending_message_count = queue.map_or(0, |queue| {
-                    queue.steering.len().saturating_add(queue.follow_up.len())
-                });
+                let queue = queue.snapshot();
+                let is_busy =
+                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
+                let pending_message_count =
+                    queue.steering.len().saturating_add(queue.follow_up.len());
                 Ok(serde_json::to_value(JsonlRpcSessionState {
                     model: snapshot.model,
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection),
-                    is_streaming: queue.is_some_and(|queue| queue.streaming),
+                    is_streaming: queue.streaming,
                     is_compacting,
-                    steering_mode: queue
-                        .map(|queue| rpc_queue_mode(queue.steering_mode))
-                        .unwrap_or(RpcQueueMode::OneAtATime),
-                    follow_up_mode: queue
-                        .map(|queue| rpc_queue_mode(queue.follow_up_mode))
-                        .unwrap_or(RpcQueueMode::OneAtATime),
+                    steering_mode: rpc_queue_mode(queue.steering_mode),
+                    follow_up_mode: rpc_queue_mode(queue.follow_up_mode),
                     session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
                     session_name: snapshot.session_name.clone(),
                     auto_compaction_enabled: snapshot.auto_compaction_enabled,

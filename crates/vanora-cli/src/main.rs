@@ -6,8 +6,9 @@ use std::{
     fs::File,
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     thread,
 };
 
@@ -21,10 +22,10 @@ use vanora_core::model_catalog::{
 };
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
-    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
-    RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel, ThinkingSelection,
-    ToolExecutionMode, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
-    radius_gateway_models, radius_models_store_entry,
+    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, PromptTemplates,
+    ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
+    ThinkingSelection, ToolExecutionMode, fetch_radius_gateway_config,
+    load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
 };
 
 mod json_events;
@@ -115,6 +116,14 @@ struct RuntimeArgs {
     /// Disable AGENTS.md and CLAUDE.md instruction discovery.
     #[arg(long)]
     no_context_files: bool,
+
+    /// Load a Markdown prompt template file or directory. May be repeated.
+    #[arg(long = "prompt-template", value_name = "PATH")]
+    prompt_templates: Vec<PathBuf>,
+
+    /// Skip default prompt template directories.
+    #[arg(long)]
+    no_prompt_templates: bool,
 
     /// Replace the default system prompt with text or a file's contents.
     #[arg(long)]
@@ -235,6 +244,7 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
     let config = build_run_config(&args.runtime).await?;
+    let templates = runtime_prompt_templates(&args.runtime, Some(&config.agent_user_dir));
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config)?
     } else if let Some(id) = args.runtime.session {
@@ -242,6 +252,7 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
     } else {
         AgentSession::create(config, session_store)?
     };
+    agent.set_prompt_templates(templates);
     if let Some(name) = args.name.as_deref() {
         agent.set_session_name(name)?;
     }
@@ -538,7 +549,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
-    let sessions = vanora_server::SessionManager::new(store, config);
+    let templates = runtime_prompt_templates(&args.runtime, None);
+    let sessions = vanora_server::SessionManager::with_prompt_templates(store, config, templates);
     let session = if let Some(id) = args.runtime.session {
         match resume_config {
             Some(config) => sessions.resume_session_with_config(id, config).await?,
@@ -1104,6 +1116,22 @@ fn user_agent_dir() -> Result<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE"))
         .context("cannot locate the home directory for user subagent definitions")?;
     Ok(PathBuf::from(home).join(".vanora/agents"))
+}
+
+fn runtime_prompt_templates(
+    args: &RuntimeArgs,
+    agent_user_dir: Option<&Path>,
+) -> Arc<PromptTemplates> {
+    let defaults = !args.no_prompt_templates;
+    let user_dir = agent_user_dir
+        .filter(|_| defaults)
+        .and_then(Path::parent)
+        .map(|root| root.join("prompts"));
+    Arc::new(PromptTemplates::discover(
+        defaults.then_some(args.tool_dir.as_path()),
+        user_dir.as_deref(),
+        &args.prompt_templates,
+    ))
 }
 
 fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHandle<()> {

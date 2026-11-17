@@ -17,6 +17,7 @@ mod mcp;
 mod model;
 pub mod model_catalog;
 mod model_config;
+mod prompt_templates;
 mod provider;
 pub mod subagent_request;
 pub mod subagent_runtime;
@@ -67,6 +68,7 @@ pub use model_catalog::{
     static_models,
 };
 pub use model_config::ModelConfig;
+pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     ConfiguredProviderModels, DeferredFetchOptions, DeferredOptions, DeferredWindow,
@@ -315,6 +317,7 @@ impl QueueRunState {
 struct QueueController {
     state: Mutex<PendingQueue>,
     updates: watch::Sender<AgentQueueSnapshot>,
+    prompt_templates: Mutex<Arc<PromptTemplates>>,
 }
 
 /// Cloneable controls for steering a session while its owner is running a
@@ -395,7 +398,52 @@ impl AgentQueueHandle {
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
             updates,
+            prompt_templates: Mutex::default(),
         }))
+    }
+
+    fn prompt_templates(&self) -> Arc<PromptTemplates> {
+        self.0
+            .prompt_templates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn expand_prompt(&self, prompt: String) -> Result<String> {
+        self.prompt_templates().expand(prompt)
+    }
+
+    /// Describe the templates available to a prompt or queued input.
+    /// Remote transports use the file name as the resource path.
+    pub fn prompt_command_metadata(&self, include_host_paths: bool) -> Value {
+        let templates = self.prompt_templates();
+        let commands = templates
+            .commands()
+            .map(|command| {
+                let path = if include_host_paths {
+                    command.path.to_string_lossy()
+                } else {
+                    command
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                };
+                serde_json::json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "source": "prompt",
+                    "sourceInfo": {
+                        "path": path,
+                        "source": command.source,
+                        "scope": command.scope,
+                        "origin": "top-level",
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({ "commands": commands })
     }
 
     fn publish(&self, state: &PendingQueue) {
@@ -429,7 +477,7 @@ impl AgentQueueHandle {
     ) -> Result<PromptDisposition> {
         self.enqueue_prompt(
             QueuedInput::Prepared(model::UserInput {
-                text: prompt.into(),
+                text: self.expand_prompt(prompt.into())?,
                 images,
             }),
             streaming_behavior,
@@ -460,7 +508,10 @@ impl AgentQueueHandle {
         images: Vec<RawImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        self.enqueue_prompt(QueuedInput::raw(prompt.into(), images), streaming_behavior)
+        self.enqueue_prompt(
+            QueuedInput::raw(self.expand_prompt(prompt.into())?, images),
+            streaming_behavior,
+        )
     }
 
     /// Queue steering input, delivered after the current assistant/tool turn
@@ -469,7 +520,7 @@ impl AgentQueueHandle {
         self.steer_with_images(message, Vec::new())
     }
 
-    /// Queue steering input with optional images for the next model request.
+    /// Queue already-prepared steering input with optional images.
     pub fn steer_with_images(
         &self,
         message: impl Into<String>,
@@ -484,7 +535,7 @@ impl AgentQueueHandle {
         )
     }
 
-    /// Queue steering input with attachments normalized at delivery.
+    /// Expand a user command and queue steering with attachments normalized at delivery.
     pub async fn steer_with_raw_images(
         &self,
         message: impl Into<String>,
@@ -492,7 +543,7 @@ impl AgentQueueHandle {
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::Steer,
-            QueuedInput::raw(message.into(), images),
+            QueuedInput::raw(self.expand_prompt(message.into())?, images),
         ))
     }
 
@@ -501,7 +552,7 @@ impl AgentQueueHandle {
         self.follow_up_with_images(message, Vec::new())
     }
 
-    /// Queue follow-up input with optional images for after the current work.
+    /// Queue already-prepared follow-up input with optional images.
     pub fn follow_up_with_images(
         &self,
         message: impl Into<String>,
@@ -516,7 +567,7 @@ impl AgentQueueHandle {
         )
     }
 
-    /// Queue follow-up input with attachments normalized at delivery.
+    /// Expand a user command and queue follow-up with attachments normalized at delivery.
     pub async fn follow_up_with_raw_images(
         &self,
         message: impl Into<String>,
@@ -524,7 +575,7 @@ impl AgentQueueHandle {
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::FollowUp,
-            QueuedInput::raw(message.into(), images),
+            QueuedInput::raw(self.expand_prompt(message.into())?, images),
         ))
     }
 
@@ -3815,6 +3866,16 @@ impl AgentSession {
         self.queue.clone()
     }
 
+    /// Configure resources for future user prompts and queued commands.
+    pub fn set_prompt_templates(&mut self, templates: Arc<PromptTemplates>) {
+        *self
+            .queue
+            .0
+            .prompt_templates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = templates;
+    }
+
     /// Submit one prompt while retaining prior turns in this conversation.
     pub async fn prompt<F>(&mut self, prompt: String, sink: &mut F) -> Result<()>
     where
@@ -3901,6 +3962,7 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
+        let prompt = self.queue.expand_prompt(prompt)?;
         self.run_prepared_prompt(prompt, images, cancellation, sink)
             .await
     }
@@ -4261,6 +4323,7 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
+        let prompt = self.queue.expand_prompt(prompt)?;
         let image_resize = self.provider.model_image_resize().cloned();
         let images = normalize_raw_images_for_model(images, image_resize).await?;
         self.queue.start_prepared_prompt();

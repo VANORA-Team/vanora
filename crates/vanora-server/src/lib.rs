@@ -61,8 +61,8 @@ use vanora_core::{
     CancellationToken, EntryId, ImageContent, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
-    ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RunConfig,
-    SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
+    ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
+    RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
     SessionReadSnapshot, SessionSnapshot, SessionStore, SessionTreeOrder, ThinkingLevel,
     ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
 };
@@ -1031,11 +1031,26 @@ pub struct SessionManager {
     supervisor: SessionSupervisor,
     store: SessionStore,
     config: Arc<RunConfig>,
+    prompt_templates: Arc<PromptTemplates>,
 }
 
 impl SessionManager {
     /// Create a manager over one persistent session store and runtime config.
     pub fn new(store: SessionStore, config: RunConfig) -> Self {
+        let prompt_templates = Arc::new(PromptTemplates::discover(
+            Some(config.tool_dir.as_path()),
+            None,
+            &[],
+        ));
+        Self::with_prompt_templates(store, config, prompt_templates)
+    }
+
+    /// Start workers with the same server-selected template catalog.
+    pub fn with_prompt_templates(
+        store: SessionStore,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+    ) -> Self {
         let database_directory = store
             .sessions_dir()
             .parent()
@@ -1047,7 +1062,13 @@ impl SessionManager {
             ),
             store,
             config: Arc::new(config),
+            prompt_templates,
         }
+    }
+
+    fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
+        agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
+        self.supervisor.register(agent)
     }
 
     /// Stop all in-process session workers before shutting down the server.
@@ -1059,7 +1080,7 @@ impl SessionManager {
     pub fn create_session(&self) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create(self.config.as_ref().clone(), self.store.clone())?;
-        self.supervisor.register(agent)
+        self.register(agent)
     }
 
     /// Create a new persistent session, optionally recording its parent.
@@ -1070,7 +1091,7 @@ impl SessionManager {
             self.store.clone(),
             parent_session,
         )?;
-        self.supervisor.register(agent)
+        self.register(agent)
     }
 
     /// Create a new session containing a branch from an existing session.
@@ -1149,10 +1170,7 @@ impl SessionManager {
         let branch = branch.map_err(|error| ForkSessionError::Failed(error.into()))?;
         let agent = AgentSession::resume(config, self.store.clone(), branch.id)
             .map_err(ForkSessionError::Failed)?;
-        let session = self
-            .supervisor
-            .register(agent)
-            .map_err(ForkSessionError::Failed)?;
+        let session = self.register(agent).map_err(ForkSessionError::Failed)?;
         Ok((session, selected_text, selected_images))
     }
 
@@ -1352,7 +1370,7 @@ impl SessionManager {
         };
         let agent = AgentSession::resume(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
-        match self.supervisor.register(agent) {
+        match self.register(agent) {
             Ok(session) => Ok(session),
             Err(error) => self
                 .supervisor
@@ -4301,7 +4319,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                         )) => send_response(
                             request.response,
                             model_read_response(&command, model_snapshot)
-                                .or_else(|| session_read_response(&command, session_reader, Some(&queue.snapshot())))
+                                .or_else(|| session_read_response(&command, session_reader, queue))
                                 .expect("matched session read command"),
                         ),
                         RpcInputRecord::Command(command) => send_failure(
@@ -4452,7 +4470,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     )) => send_response(
                         request.response,
                         model_read_response(&command, model_snapshot)
-                            .or_else(|| session_read_response(&command, session_reader, Some(&queue.snapshot())))
+                            .or_else(|| session_read_response(&command, session_reader, queue))
                             .expect("matched session read command"),
                     ),
                     RpcInputRecord::Command(command) => send_failure(
@@ -4816,11 +4834,6 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "export_html", format!("{error:#}")))),
             }
         }
-        RpcCommand::GetCommands { id } => Ok(Some(success(
-            id,
-            "get_commands",
-            Some(json!({ "commands": [] })),
-        ))),
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let state = vanora_protocol::RpcSessionState {
@@ -4855,8 +4868,9 @@ async fn handle_idle_command(
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
         | RpcCommand::GetLastAssistantText { .. }
-        | RpcCommand::GetSessionStats { .. }) => Ok(Some(RpcOutputRecord::Response(
-            session_read_response(&command, session_reader, Some(&queue.snapshot()))
+        | RpcCommand::GetSessionStats { .. }
+        | RpcCommand::GetCommands { .. }) => Ok(Some(RpcOutputRecord::Response(
+            session_read_response(&command, session_reader, queue)
                 .expect("matched session read command"),
         ))),
         RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
@@ -5331,7 +5345,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => send_response(
             response,
-            session_read_response(&command, session_reader, Some(&queue.snapshot()))
+            session_read_response(&command, session_reader, queue)
                 .expect("matched session read command"),
         ),
         RpcCommand::NewSession { id, .. } => send_failure(
@@ -5402,18 +5416,21 @@ fn session_state_from_snapshot(
 fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
-    queue: Option<&AgentQueueSnapshot>,
+    queue: &AgentQueueHandle,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
-        RpcCommand::GetCommands { id } => {
-            (id.clone(), "get_commands", Ok(json!({ "commands": [] })))
-        }
+        RpcCommand::GetCommands { id } => (
+            id.clone(),
+            "get_commands",
+            Ok(queue.prompt_command_metadata(false)),
+        ),
         RpcCommand::GetState { id } => (
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(session_state_from_snapshot(
-                    &snapshot, queue,
+                    &snapshot,
+                    Some(&queue.snapshot()),
                 ))?)
             }),
         ),
