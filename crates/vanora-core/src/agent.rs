@@ -1169,7 +1169,8 @@ where
         let thinking_level = request_options
             .reasoning
             .map(|level| format!("{level:?}").to_ascii_lowercase());
-        let replay = completion.to_pi_assistant_message(
+        let (assistant_message, tool_calls) = assistant_message_from_completion(
+            &completion,
             provider_id,
             api,
             model_id,
@@ -1178,8 +1179,6 @@ where
             assistant_timestamp,
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
-        let text = replay.text_projection();
-        let tool_calls = replay.tool_call_projection();
         let call_count = tool_calls.len();
         let recoverable_length = is_recoverable_length(
             provider,
@@ -1188,14 +1187,6 @@ where
             usage.as_ref(),
         );
         let assistant_message_index = messages.len();
-        let assistant_message = Message::Assistant {
-            text,
-            tool_calls: tool_calls.clone(),
-            usage: usage.clone(),
-            stop_reason: stop_reason.clone(),
-            response_id: response_id.clone(),
-            replay: Some(replay),
-        };
         let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
         if let Err(error) = persist(&assistant_message) {
             // The streamed assistant response is complete even though the
@@ -1907,7 +1898,45 @@ where
     }
 }
 
-fn current_model_tool_specs(
+/// Build the assistant transcript message and its tool-call projection from one
+/// completed provider response. Shared by the interactive agent loop and the
+/// Durable generation phase so replay records cannot drift between them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assistant_message_from_completion(
+    completion: &Completion,
+    provider_id: &str,
+    api: &str,
+    model_id: &str,
+    thinking_level: Option<String>,
+    streamed_text: &str,
+    timestamp: u64,
+    duration_ms: Option<u64>,
+) -> (Message, Vec<ToolCall>) {
+    let replay = completion.to_pi_assistant_message(
+        provider_id,
+        api,
+        model_id,
+        thinking_level,
+        streamed_text,
+        timestamp,
+        duration_ms,
+    );
+    let text = replay.text_projection();
+    let tool_calls = replay.tool_call_projection();
+    (
+        Message::Assistant {
+            text,
+            tool_calls: tool_calls.clone(),
+            usage: completion.usage.clone(),
+            stop_reason: completion.stop_reason.clone(),
+            response_id: completion.response_id.clone(),
+            replay: Some(replay),
+        },
+        tool_calls,
+    )
+}
+
+pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,
     allowed_tools: Option<&HashSet<String>>,
@@ -2170,7 +2199,7 @@ fn tool_result_message_with_details(
     )
 }
 
-fn tool_result_message_with_blocks_and_details(
+pub(crate) fn tool_result_message_with_blocks_and_details(
     call: &ToolCall,
     content: String,
     is_error: bool,

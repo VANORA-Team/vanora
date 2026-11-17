@@ -3764,6 +3764,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "unicode-normalization",
+ "vanora-durable",
  "vanora-session",
  "yaml-rust2",
  "zstd",

@@ -9,6 +9,7 @@ mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
 mod context_files;
+pub mod durable_agent;
 mod export_html;
 pub mod goal;
 pub mod images;
