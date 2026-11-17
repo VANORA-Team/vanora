@@ -11,6 +11,10 @@ and replies, and runtime events.
 The local TUI can run `AgentSession` directly and does not need `vanora serve`.
 A remote TUI is a protocol client: the server process owns the session runtime,
 provider calls, and tool execution; the TUI sends commands and renders events.
+The reusable `vanora-client` crate implements the authenticated HTTP and
+WebSocket transport without depending on the TUI, so other Rust clients can use
+the same session, grant, and RPC connection code. Clients in other languages can
+implement the versioned JSON protocol described below.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one

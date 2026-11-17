@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora-cli", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
+members = ["crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
 default-members = ["crates/vanora-cli"]
 resolver = "3"
 

@@ -40,6 +40,11 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vanora_client::{
+    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
+    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
+    serialized_record_size,
+};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
     GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
@@ -57,11 +62,6 @@ use vanora_protocol::{
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcInputRecord,
     RpcOutputRecord, RpcThinkingLevel,
-};
-use vanora_tui::remote::{
-    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
-    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
-    serialized_record_size,
 };
 
 #[derive(Debug, Parser)]

@@ -3702,6 +3702,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "vanora-protocol",
+]
+
+[[package]]
 name = "vanora-core"
 version = "0.1.0"
 dependencies = [
@@ -3791,10 +3805,8 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crossterm",
- "futures-util",
  "image",
  "palette",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -3802,6 +3814,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
+ "vanora-client",
  "vanora-core",
  "vanora-protocol",
 ]

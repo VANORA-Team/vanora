@@ -1,3 +1,3 @@
-//! Reusable client components for the Vanora terminal application.
+//! Reusable presentation components for the Vanora terminal application.
 
-pub mod remote;
+pub use vanora_client as remote;
