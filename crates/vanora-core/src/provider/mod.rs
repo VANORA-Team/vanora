@@ -19,9 +19,12 @@ pub mod request;
 mod strict_tool_limits;
 
 use std::{
-    cell::{Cell, RefCell},
     collections::BTreeMap,
     str::FromStr,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -648,24 +651,30 @@ impl ProviderClient {
         F: FnMut(&str) -> Result<()>,
         E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
-        let stream_started = Cell::new(false);
-        let stream_terminal = Cell::new(false);
-        let stream_callback_error = RefCell::new(None::<anyhow::Error>);
+        let stream_started = AtomicBool::new(false);
+        let stream_terminal = AtomicBool::new(false);
+        let stream_callback_error = Mutex::new(None::<anyhow::Error>);
         let mut emit_stream_event = |event| {
-            if stream_callback_error.borrow().is_some() {
+            if stream_callback_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
                 return Err(anyhow::anyhow!(
                     "assistant stream event callback already failed"
                 ));
             }
             match &event {
-                AssistantStreamEvent::Start => stream_started.set(true),
+                AssistantStreamEvent::Start => stream_started.store(true, Ordering::Relaxed),
                 AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
-                    stream_terminal.set(true)
+                    stream_terminal.store(true, Ordering::Relaxed)
                 }
                 _ => {}
             }
             if let Err(error) = on_stream_event(event) {
-                stream_callback_error.replace(Some(error));
+                *stream_callback_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(error);
                 return Err(anyhow::anyhow!("assistant stream event callback failed"));
             }
             Ok(())
@@ -1104,13 +1113,18 @@ impl ProviderClient {
             }
         };
         drop(emit_stream_event);
-        if let Some(error) = stream_callback_error.into_inner() {
+        if let Some(error) = stream_callback_error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
             return Err(error.context("assistant stream event callback"));
         }
         let mut completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
-                if stream_started.get() && !stream_terminal.get() {
+                if stream_started.load(Ordering::Relaxed)
+                    && !stream_terminal.load(Ordering::Relaxed)
+                {
                     on_stream_event(AssistantStreamEvent::Error {
                         reason: "error".to_owned(),
                         message: format!("{error:#}"),
@@ -1141,7 +1155,7 @@ impl ProviderClient {
             }
             usage.cost = Some(calculated);
         }
-        if stream_started.get() && !stream_terminal.get() {
+        if stream_started.load(Ordering::Relaxed) && !stream_terminal.load(Ordering::Relaxed) {
             if completion.error_message.is_some()
                 || matches!(completion.stop_reason.as_deref(), Some("error" | "aborted"))
             {

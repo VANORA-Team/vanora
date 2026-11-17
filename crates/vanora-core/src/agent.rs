@@ -2,12 +2,12 @@
 
 mod compaction;
 
-use std::{cell::Cell, cell::RefCell, path::Path};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use std::{path::Path, sync::atomic::Ordering};
 
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -837,41 +837,64 @@ where
             )?,
         })?;
         let mut streamed_text = String::new();
-        let sink_ref = RefCell::new(&mut *sink);
-        let sink_error = RefCell::new(None::<String>);
-        let stream_started = Cell::new(false);
-        let stream_terminal = Cell::new(false);
+        let sink_ref = Mutex::new(&mut *sink);
+        let sink_error = Mutex::new(None::<String>);
+        let stream_started = AtomicBool::new(false);
+        let stream_terminal = AtomicBool::new(false);
         let retry_response = RetryResponseObserver::default();
         let observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());
         let completion = {
             let mut on_text = |text: &str| {
                 streamed_text.push_str(text);
-                if sink_error.borrow().is_some() {
+                if sink_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
                     return Err(anyhow::anyhow!("agent event sink already failed"));
                 }
-                if let Err(error) = (*sink_ref.borrow_mut())(AgentEvent::TextDelta {
-                    text: text.to_owned(),
-                }) {
-                    sink_error.replace(Some(format!("{error:#}")));
+                let result = (sink_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                    AgentEvent::TextDelta {
+                        text: text.to_owned(),
+                    },
+                );
+                if let Err(error) = result {
+                    *sink_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{error:#}"));
                     return Err(error);
                 }
                 Ok(())
             };
             let mut on_stream_event = |event| {
                 match &event {
-                    AssistantStreamEvent::Start => stream_started.set(true),
+                    AssistantStreamEvent::Start => stream_started.store(true, Ordering::Relaxed),
                     AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
-                        stream_terminal.set(true)
+                        stream_terminal.store(true, Ordering::Relaxed)
                     }
                     _ => {}
                 }
-                if sink_error.borrow().is_some() {
+                if sink_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
                     return Err(anyhow::anyhow!("agent event sink already failed"));
                 }
-                if let Err(error) = (*sink_ref.borrow_mut())(AgentEvent::AssistantStream { event })
-                {
-                    sink_error.replace(Some(format!("{error:#}")));
+                let result = (sink_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                    AgentEvent::AssistantStream { event },
+                );
+                if let Err(error) = result {
+                    *sink_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{error:#}"));
                     return Err(error);
                 }
                 Ok(())
@@ -893,11 +916,14 @@ where
             }
         };
         drop(sink_ref);
-        if let Some(error) = sink_error.into_inner() {
+        if let Some(error) = sink_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return Err(anyhow::anyhow!("agent event sink failed: {error}"));
         }
         let Some((completion, duration)) = completion else {
-            if stream_started.get() && !stream_terminal.get() {
+            if stream_started.load(Ordering::Relaxed) && !stream_terminal.load(Ordering::Relaxed) {
                 sink(AgentEvent::AssistantStream {
                     event: AssistantStreamEvent::Error {
                         reason: "aborted".to_owned(),

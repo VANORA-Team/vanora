@@ -963,13 +963,13 @@ impl McpClientManager {
             return ToolResult::text("MCP tool arguments must be a JSON object".to_owned(), true);
         };
         if cancellation.is_cancelled() {
-            return ToolResult::text("MCP tool call aborted", true);
+            return ToolResult::text("MCP tool call aborted".to_owned(), true);
         }
 
         let mut client = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                return ToolResult::text("MCP tool call aborted", true);
+                return ToolResult::text("MCP tool call aborted".to_owned(), true);
             }
             client = self.clients[client_index].lock() => client,
         };
@@ -980,7 +980,7 @@ impl McpClientManager {
             let reconnect = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    return ToolResult::text("MCP tool call aborted", true);
+                    return ToolResult::text("MCP tool call aborted".to_owned(), true);
                 }
                 result = reconnect => result.with_context(|| {
                     format!("reconnect MCP server {server_name:?}")

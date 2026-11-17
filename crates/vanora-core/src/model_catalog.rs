@@ -631,7 +631,8 @@ fn build_static_catalog() -> StaticModelCatalog {
                             panic!("invalid bundled image model for {provider}: {error}")
                         });
                     assert_eq!(
-                        model.provider, provider,
+                        model.provider.as_str(),
+                        provider.as_str(),
                         "Pi image catalog provider mismatch"
                     );
                     catalog.images.push(model);
@@ -642,7 +643,8 @@ fn build_static_catalog() -> StaticModelCatalog {
                             panic!("invalid bundled classifier model for {provider}: {error}")
                         });
                     assert_eq!(
-                        model.provider, provider,
+                        model.provider.as_str(),
+                        provider.as_str(),
                         "Pi classifier catalog provider mismatch"
                     );
                     catalog.classifiers.push(model);
@@ -653,7 +655,8 @@ fn build_static_catalog() -> StaticModelCatalog {
                             panic!("invalid bundled chat model for {provider}: {error}")
                         });
                     assert_eq!(
-                        model.provider, provider,
+                        model.provider.as_str(),
+                        provider.as_str(),
                         "Pi chat catalog provider mismatch"
                     );
                     catalog.models.push(ModelRecord {

@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use palette::{FromColorUnclamped, Okhsl, OklabHue, Oklch, Srgb};
+use palette::{Okhsl, OklabHue, Oklch, Srgb, convert::FromColorUnclamped};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -318,7 +318,8 @@ pub fn reload_custom_themes() -> Result<(usize, bool)> {
         manager.themes.remove(&name);
     }
     let before = manager.themes.len();
-    load_custom_themes(&manager.custom_dir, &mut manager.themes, true);
+    let custom_dir = manager.custom_dir.clone();
+    load_custom_themes(&custom_dir, &mut manager.themes, true);
     let loaded = manager.themes.len().saturating_sub(before);
     match resolve_setting(&manager.active_setting, &manager.themes) {
         Ok(active) => {

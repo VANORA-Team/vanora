@@ -1247,6 +1247,26 @@ impl SessionHandle {
         self.session_id
     }
 
+    /// Set the persistent session name through its worker command queue.
+    pub async fn set_session_name(&self, name: &str) -> Result<()> {
+        let response = self
+            .request(RpcInputRecord::Command(RpcCommand::SetSessionName {
+                id: None,
+                name: name.to_owned(),
+            }))
+            .await?;
+        match response {
+            Some(RpcOutputRecord::Response(response)) if response.success => Ok(()),
+            Some(RpcOutputRecord::Response(response)) => {
+                bail!(
+                    "set session name failed: {}",
+                    response.error.unwrap_or_default()
+                )
+            }
+            _ => bail!("set session name returned no command response"),
+        }
+    }
+
     /// Subscribe to live agent and interaction events for this session.
     pub fn subscribe(&self) -> SessionSubscription {
         self.subscribe_with_cursor(None, false, false)
@@ -1446,7 +1466,7 @@ async fn serve_inner(
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
-    sessions.ensure_rpc_request_store()?;
+    sessions.supervisor.ensure_rpc_request_store()?;
     let sessions_for_shutdown = sessions.clone();
     let grants = SessionGrantStore::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
@@ -1516,9 +1536,11 @@ async fn serve_inner(
         }
         None => Box::pin(async move {
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
-            let server = axum::serve(listener, app).with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            });
+            let server = std::future::IntoFuture::into_future(
+                axum::serve(listener, app).with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                }),
+            );
             tokio::pin!(server);
             tokio::select! {
                 result = &mut server => {
@@ -3930,14 +3952,15 @@ async fn run_prompt(
                         queue.abort();
                         continue;
                     };
-                    match request.record {
+                    let WorkerRequest { record, response } = request;
+                    match record {
                         RpcInputRecord::InteractionResponse(message) => {
                             resolve_interaction(message, &pending, events);
-                            let _ = request.response.send(Ok(None));
+                            let _ = response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
                             handle_running_command(
-                                request,
+                                response,
                                 command,
                                 queue,
                                 &pending,
@@ -3995,7 +4018,7 @@ async fn run_prompt(
 }
 
 async fn handle_running_command(
-    request: WorkerRequest,
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     command: RpcCommand,
     queue: &AgentQueueHandle,
     pending: &PendingInteractions,
@@ -4009,7 +4032,6 @@ async fn handle_running_command(
         oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     )>,
 ) {
-    let WorkerRequest { response, .. } = request;
     match command {
         RpcCommand::Prompt {
             id,

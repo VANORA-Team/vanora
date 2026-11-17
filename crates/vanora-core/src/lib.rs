@@ -29,10 +29,9 @@ mod tool_image;
 mod tool_sampling;
 pub mod tools;
 
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
@@ -3121,6 +3120,7 @@ impl AgentSession {
         self.session_name
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
             .clone()
     }
 
@@ -3386,49 +3386,60 @@ impl AgentSession {
         let auto_compaction_enabled = self.auto_compaction_enabled;
         let auto_retry_enabled = self.auto_retry_enabled;
         queue.start(cancellation.clone())?;
-        let sink_failed = Cell::new(false);
-        let pass_open = Cell::new(false);
-        let turn_finished = Cell::new(false);
-        let assistant_message_open = Cell::new(false);
-        let assistant_text = RefCell::new(String::new());
-        let current_turn = Cell::new(1_usize);
+        let sink_failed = AtomicBool::new(false);
+        let pass_open = AtomicBool::new(false);
+        let turn_finished = AtomicBool::new(false);
+        let assistant_message_open = AtomicBool::new(false);
+        let assistant_text = Mutex::new(String::new());
+        let current_turn = AtomicUsize::new(1);
         let mut tracked_sink = |event| {
             match &event {
                 AgentEvent::AgentStart => {
-                    if !pass_open.get() {
-                        current_turn.set(1);
+                    if !pass_open.load(Ordering::Relaxed) {
+                        current_turn.store(1, Ordering::Relaxed);
                     }
-                    pass_open.set(true);
+                    pass_open.store(true, Ordering::Relaxed);
                 }
                 AgentEvent::TurnStart { turn } => {
-                    current_turn.set(*turn);
-                    turn_finished.set(false);
+                    current_turn.store(*turn, Ordering::Relaxed);
+                    turn_finished.store(false, Ordering::Relaxed);
                 }
                 AgentEvent::TurnEnd { turn, .. } => {
-                    current_turn.set((*turn).saturating_add(1));
-                    turn_finished.set(true);
+                    current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
+                    turn_finished.store(true, Ordering::Relaxed);
                 }
                 AgentEvent::MessageStart { message }
                     if message.get("role").and_then(Value::as_str) == Some("assistant") =>
                 {
-                    assistant_message_open.set(true);
-                    assistant_text.borrow_mut().clear();
+                    assistant_message_open.store(true, Ordering::Relaxed);
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                 }
                 AgentEvent::MessageEnd { message }
                     if message.get("role").and_then(Value::as_str) == Some("assistant") =>
                 {
-                    assistant_message_open.set(false);
-                    assistant_text.borrow_mut().clear();
+                    assistant_message_open.store(false, Ordering::Relaxed);
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                 }
-                AgentEvent::TextDelta { text } if assistant_message_open.get() => {
-                    assistant_text.borrow_mut().push_str(text);
+                AgentEvent::TextDelta { text }
+                    if assistant_message_open.load(Ordering::Relaxed) =>
+                {
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_str(text);
                 }
-                AgentEvent::AgentEnd => pass_open.set(false),
+                AgentEvent::AgentEnd => pass_open.store(false, Ordering::Relaxed),
                 _ => {}
             }
             let result = sink(event);
             if result.is_err() {
-                sink_failed.set(true);
+                sink_failed.store(true, Ordering::Relaxed);
             }
             result
         };
@@ -3490,9 +3501,7 @@ impl AgentSession {
                     .map(|entry| entry.id)
                     .collect::<Vec<_>>()
             };
-            let session_message_entry_ids = RefCell::new(
-                initial_message_entry_ids,
-            );
+            let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
             let mut persist = |message: &model::Message| -> Result<()> {
                 let entry = append_session_entry(
                     persistence,
@@ -3500,13 +3509,17 @@ impl AgentSession {
                     "message",
                     serde_json::to_value(message)?,
                 )?;
-                session_message_entry_ids.borrow_mut().push(entry.id);
+                session_message_entry_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(entry.id);
                 Ok(())
             };
             let mut persist_retry_exclusion =
                 |message_index: usize, reason: &str| -> Result<()> {
                     let entry_id = session_message_entry_ids
-                        .borrow()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(message_index)
                         .copied()
                         .ok_or_else(|| {
@@ -3602,7 +3615,7 @@ impl AgentSession {
                         bash_control,
                         messages,
                         retry_excluded_messages,
-                        persistence.as_ref(),
+                        persistence,
                         read_snapshot,
                         &mut tracked_sink,
                     )?;
@@ -3614,7 +3627,7 @@ impl AgentSession {
                     bash_control,
                     messages,
                     retry_excluded_messages,
-                    persistence.as_ref(),
+                    persistence,
                     read_snapshot,
                     &mut tracked_sink,
                 )?;
@@ -3647,14 +3660,17 @@ impl AgentSession {
 
             Err(error) => {
                 let message = format!("{error:#}");
-                let partial_text = if assistant_message_open.get() {
-                    assistant_text.borrow().clone()
+                let partial_text = if assistant_message_open.load(Ordering::Relaxed) {
+                    assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
                 } else {
                     String::new()
                 };
-                if !sink_failed.get()
-                    && pass_open.get()
-                    && !turn_finished.get()
+                if !sink_failed.load(Ordering::Relaxed)
+                    && pass_open.load(Ordering::Relaxed)
+                    && !turn_finished.load(Ordering::Relaxed)
                     && let Ok((failure_message, event_value)) = terminal_failure_assistant_message(
                         &self.provider,
                         &message,
@@ -3671,21 +3687,21 @@ impl AgentSession {
                             data,
                         );
                     }
-                    if !assistant_message_open.get() {
+                    if !assistant_message_open.load(Ordering::Relaxed) {
                         let _ = tracked_sink(AgentEvent::MessageStart {
                             message: event_value.clone(),
                         });
                     }
-                    if !sink_failed.get() {
+                    if !sink_failed.load(Ordering::Relaxed) {
                         let _ = tracked_sink(AgentEvent::MessageEnd {
                             message: event_value.clone(),
                         });
                     }
-                    if !sink_failed.get() {
+                    if !sink_failed.load(Ordering::Relaxed) {
                         let aborted = cancellation.is_cancelled();
                         let stop_reason = if aborted { "aborted" } else { "error" };
                         let _ = tracked_sink(AgentEvent::TurnEnd {
-                            turn: current_turn.get(),
+                            turn: current_turn.load(Ordering::Relaxed),
                             tool_calls: 0,
                             usage: Some(ProviderUsage::default()),
                             stop_reason: Some(stop_reason.to_owned()),
@@ -3696,16 +3712,16 @@ impl AgentSession {
                         });
                     }
                 }
-                if !sink_failed.get() {
+                if !sink_failed.load(Ordering::Relaxed) {
                     let _ = tracked_sink(AgentEvent::AgentError {
                         message: message.clone(),
                     });
                 }
-                if !sink_failed.get() && pass_open.get() {
+                if !sink_failed.load(Ordering::Relaxed) && pass_open.load(Ordering::Relaxed) {
                     let _ = tracked_sink(AgentEvent::AgentEnd);
                 }
                 let _ = self.flush_rpc_bash_results(&mut tracked_sink);
-                if !sink_failed.get() {
+                if !sink_failed.load(Ordering::Relaxed) {
                     let _ = tracked_sink(AgentEvent::AgentSettled {
                         aborted: cancellation.is_cancelled(),
                     });

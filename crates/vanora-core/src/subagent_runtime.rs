@@ -115,10 +115,15 @@ impl BackgroundSubagentManager {
     }
 
     /// Start a background job on the active Tokio runtime and retain its result.
+    ///
+    /// The job future is polled on a Tokio blocking worker. This lets a
+    /// background subagent use local callback state without imposing `Send` on
+    /// the whole agent/provider future; the task entry point itself still must
+    /// be safe to transfer to that worker.
     pub(crate) fn start<F, Fut>(&self, job: F) -> Result<String>
     where
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<BackgroundSubagentResult>> + Send + 'static,
+        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
     {
         let runtime = Handle::try_current()
             .context("background subagents require an active Tokio runtime")?;
@@ -169,10 +174,10 @@ impl BackgroundSubagentManager {
         let task_state = state;
         let task_cancel = cancellation.clone();
         let task_id_for_task = task_id.clone();
-        drop(runtime.spawn(async move {
-            let execution = AssertUnwindSafe(job(task_cancel.clone()))
-                .catch_unwind()
-                .await;
+        let task_runtime = runtime.clone();
+        drop(runtime.spawn_blocking(move || {
+            let execution =
+                task_runtime.block_on(AssertUnwindSafe(job(task_cancel.clone())).catch_unwind());
             let snapshot = match execution {
                 Ok(Ok(result)) if task_cancel.is_cancelled() => BackgroundSubagentSnapshot {
                     task_id: task_id_for_task,

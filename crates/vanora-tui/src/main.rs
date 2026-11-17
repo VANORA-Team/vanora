@@ -1253,7 +1253,6 @@ fn render_image_preview(image: &Value) -> String {
     let Ok(decoded) = reader.decode() else {
         return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
     };
-    drop(reader);
     let (source_width, source_height) = decoded.dimensions();
     let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
     let mut preview =
@@ -2036,7 +2035,7 @@ fn handle_tui_queue_input_command(
     }
     let request = QueuedInputRequest {
         mode,
-        command,
+        command: command.clone(),
         message,
         images: app.pending_images.clone(),
         image_source_bytes: app.pending_image_source_bytes,
@@ -3026,14 +3025,15 @@ impl App {
             self.provider_label = sanitize_single_line(provider);
         }
         if let Some(model) = model {
-            self.model_label = sanitize_terminal_text(if self.remote_access.is_some() {
+            let model_label = if self.remote_access.is_some() {
                 match provider {
                     Some(provider) => format!("{provider}/{model}"),
                     None => model.to_owned(),
                 }
             } else {
                 model.to_owned()
-            });
+            };
+            self.model_label = sanitize_terminal_text(&model_label);
         }
         self.api_label = model_info
             .get("api")
@@ -5233,15 +5233,23 @@ impl App {
             self.delete_prompt_paste_marker_backward(marker);
             return;
         }
-        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
-        let cursor = self.cursor.min(graphemes.len());
-        let Some(&(start, _)) = cursor.checked_sub(1).and_then(|index| graphemes.get(index)) else {
+        let grapheme_starts = self
+            .prompt
+            .grapheme_indices(true)
+            .map(|(byte, _)| byte)
+            .collect::<Vec<_>>();
+        let cursor = self.cursor.min(grapheme_starts.len());
+        let Some(&start) = cursor
+            .checked_sub(1)
+            .and_then(|index| grapheme_starts.get(index))
+        else {
             return;
         };
         self.record_prompt_atomic_edit();
-        let end = graphemes
+        let end = grapheme_starts
             .get(cursor)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
+            .copied()
+            .unwrap_or(self.prompt.len());
         self.prompt.replace_range(start..end, "");
         self.cursor = self.prompt[..start].graphemes(true).count();
     }
@@ -5260,14 +5268,19 @@ impl App {
             self.cursor = self.prompt_cursor_at_byte(marker.byte_start);
             return;
         }
-        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
-        let Some(&(start, _)) = graphemes.get(self.cursor) else {
+        let grapheme_starts = self
+            .prompt
+            .grapheme_indices(true)
+            .map(|(byte, _)| byte)
+            .collect::<Vec<_>>();
+        let Some(&start) = grapheme_starts.get(self.cursor) else {
             return;
         };
         self.record_prompt_atomic_edit();
-        let end = graphemes
+        let end = grapheme_starts
             .get(self.cursor + 1)
-            .map_or(self.prompt.len(), |(byte, _)| *byte);
+            .copied()
+            .unwrap_or(self.prompt.len());
         self.prompt.replace_range(start..end, "");
     }
 
@@ -5971,9 +5984,10 @@ async fn main() -> Result<()> {
     let termination_signal = TerminationSignal::new()?;
     let terminal = TerminalSession::enter()?;
     let terminal_io = terminal.terminal_io();
+    let terminal_io_for_listener = terminal_io.clone();
     let termination_listener = tokio::spawn(async move {
         let exit_code = termination_signal.wait().await.unwrap_or(1);
-        terminal_io.restore();
+        terminal_io_for_listener.restore();
         // The main loop may be awaiting a non-cancellable async action. Exit
         // here so a consumed OS signal cannot leave the restored TUI running.
         std::process::exit(exit_code);
@@ -6918,7 +6932,7 @@ fn transcript_from_session(
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(transcript, &text, image_marker);
+                    append_user_transcript_message(&mut transcript, &text, image_marker);
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -8757,7 +8771,7 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(transcript, &text, image_marker);
+                    append_user_transcript_message(&mut transcript, &text, image_marker);
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -9982,11 +9996,11 @@ fn prompt_line_bounds(graphemes: &[&str], cursor: usize) -> (usize, usize) {
     let cursor = cursor.min(graphemes.len());
     let line_start = graphemes[..cursor]
         .iter()
-        .rposition(|grapheme| **grapheme == "\n")
+        .rposition(|grapheme| *grapheme == "\n")
         .map_or(0, |newline| newline + 1);
     let line_end = graphemes[cursor..]
         .iter()
-        .position(|grapheme| **grapheme == "\n")
+        .position(|grapheme| *grapheme == "\n")
         .map_or(graphemes.len(), |offset| cursor + offset);
     (line_start, line_end)
 }
@@ -10665,8 +10679,8 @@ async fn prompt_path_suggestions(
     let (display_base, search_base, name_query) =
         if let Some((directory, name)) = raw_query.rsplit_once('/') {
             let display_base = format!("{directory}/");
-            let search_base = display_base.trim_start_matches("./");
-            (display_base, search_base.to_owned(), name.to_owned())
+            let search_base = display_base.trim_start_matches("./").to_owned();
+            (display_base, search_base, name.to_owned())
         } else {
             (String::new(), String::new(), raw_query.to_owned())
         };
@@ -13041,21 +13055,21 @@ fn render_markdown_block_line(line: &str) -> String {
     render_inline_markdown(line)
 }
 
-const INLINE_BOLD: u8 = 1 << 0;
-const INLINE_ITALIC: u8 = 1 << 1;
-const INLINE_STRIKETHROUGH: u8 = 1 << 2;
-const INLINE_CODE: u8 = 1 << 3;
-const INLINE_LINK: u8 = 1 << 4;
-const INLINE_HEADING: u8 = 1 << 5;
-const INLINE_QUOTE: u8 = 1 << 6;
-const INLINE_LINK_URL: u8 = 1 << 7;
-const INLINE_TEXT: u8 = 1 << 8;
+const INLINE_BOLD: u16 = 1 << 0;
+const INLINE_ITALIC: u16 = 1 << 1;
+const INLINE_STRIKETHROUGH: u16 = 1 << 2;
+const INLINE_CODE: u16 = 1 << 3;
+const INLINE_LINK: u16 = 1 << 4;
+const INLINE_HEADING: u16 = 1 << 5;
+const INLINE_QUOTE: u16 = 1 << 6;
+const INLINE_LINK_URL: u16 = 1 << 7;
+const INLINE_TEXT: u16 = 1 << 8;
 
 fn render_inline_markdown(text: &str) -> String {
     render_inline_markdown_with_style(text, INLINE_TEXT)
 }
 
-fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
+fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
     let mut rendered = String::with_capacity(text.len());
     let mut cursor = 0;
 
@@ -13166,7 +13180,7 @@ fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
     rendered
 }
 
-fn append_inline_styled_text(output: &mut String, text: &str, style: u8) {
+fn append_inline_styled_text(output: &mut String, text: &str, style: u16) {
     if style == 0 {
         output.push_str(text);
         return;

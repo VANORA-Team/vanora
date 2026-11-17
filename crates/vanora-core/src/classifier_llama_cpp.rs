@@ -266,6 +266,7 @@ async fn post(
                 )
                 .await?;
                 retry_index += 1;
+                continue;
             }
             Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
             Err(error) => return Err(error.message),

@@ -567,8 +567,11 @@ impl std::fmt::Debug for ClassifierOptions {
             .field("signal", &self.signal)
             .field("identity", &self.identity)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("headers", &self.headers.as_ref().map(|_| "[configured]"))
-            .field("env", &self.env.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "headers",
+                &(!self.headers.is_empty()).then_some("[configured]"),
+            )
+            .field("env", &(!self.env.is_empty()).then_some("[REDACTED]"))
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("max_retry_delay", &self.max_retry_delay)

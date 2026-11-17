@@ -2160,11 +2160,12 @@ async fn read_image_file(
     }
 
     let mime_type = mime_type.to_owned();
+    let worker_mime_type = mime_type.clone();
     let model_image_resize = model_image_resize.cloned();
     let processed = tokio::task::spawn_blocking(move || {
         crate::tool_image::process_image_with_options(
             &bytes,
-            &mime_type,
+            &worker_mime_type,
             model_image_resize.as_ref(),
         )
     })
@@ -2183,6 +2184,7 @@ async fn read_image_file(
                     data: image.data,
                     mime_type: image.mime_type,
                 })],
+                details: None,
             })
         }
         Err(_) => Ok(omitted_image_output(
@@ -4566,23 +4568,45 @@ async fn run_shell(
     let mut decoder = LossyUtf8Stream::default();
     let mut output_events = ToolOutputEventEmitter::new(call_id);
     let execution = {
-        let mut on_output = |bytes: &[u8]| -> Result<()> {
-            let decoded = decoder.push(bytes);
-            output.push(&decoded);
-            output_events.push(&decoded, emit_event)
+        let (output_sender, mut output_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_output = move |bytes: &[u8]| -> Result<()> {
+            output_sender
+                .send(bytes.to_vec())
+                .map_err(|_| anyhow::anyhow!("command output receiver closed"))
         };
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            result = executor.execute_combined_stream(
-                ToolCommandRequest {
-                    command: command_text.to_owned(),
-                    working_directory,
-                    timeout,
-                },
-                &mut on_output as &mut ToolCommandOutputCallback<'_>,
-            ) => Some(result),
+        let command = executor.execute_combined_stream(
+            ToolCommandRequest {
+                command: command_text.to_owned(),
+                working_directory,
+                timeout,
+            },
+            &mut on_output as &mut ToolCommandOutputCallback<'_>,
+        );
+        tokio::pin!(command);
+        let mut output_open = true;
+        let execution = loop {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break None,
+                result = &mut command => break Some(result),
+                chunk = output_receiver.recv(), if output_open => {
+                    match chunk {
+                        Some(bytes) => {
+                            let decoded = decoder.push(&bytes);
+                            output.push(&decoded);
+                            output_events.push(&decoded, emit_event)?;
+                        }
+                        None => output_open = false,
+                    }
+                }
+            }
+        };
+        while let Ok(bytes) = output_receiver.try_recv() {
+            let decoded = decoder.push(&bytes);
+            output.push(&decoded);
+            output_events.push(&decoded, emit_event)?;
         }
+        execution
     };
     let final_output = decoder.finish();
     output.push(&final_output);

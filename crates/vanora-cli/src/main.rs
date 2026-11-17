@@ -445,7 +445,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         sessions.create_session()?
     };
     if let Some(name) = args.name.as_deref() {
-        session.set_session_name(name)?;
+        session.set_session_name(name).await?;
     }
     let session_id = session.session_id();
 
@@ -583,7 +583,11 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             selected_provider.auth.clone(),
         )
         .await?;
-        (selected_provider.provider, selected_model.id.clone(), auth)
+        (
+            selected_provider.provider.clone(),
+            selected_model.id.clone(),
+            auth,
+        )
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
