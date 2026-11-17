@@ -14,10 +14,11 @@ cargo run -p vanora-cli -- \
   > events.jsonl
 ```
 
-The first record remains Vanora's session header:
+The first record is the session header. `id` is `null` when session
+persistence is disabled.
 
 ```json
-{"type":"session","version":1,"sessionId":"<id-or-null>","toolDir":"/path/to/project"}
+{"type":"session","version":3,"id":"<session-id>","timestamp":"2026-11-18T00:00:00.000Z","cwd":"/path/to/project"}
 ```
 
 ## Pi event mapping
@@ -32,6 +33,7 @@ use Pi's event names and message shapes:
 - `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`
 - `compaction_start` and `compaction_end` for threshold, overflow, and manual
   context compaction
+- `auto_retry_start` and `auto_retry_end` for transient provider retries
 - `turn_end` with the final assistant `message` and its `toolResults`
 
 An assistant `message_start` is emitted when its provider request begins. The
@@ -44,29 +46,28 @@ tool-result `durationMs` are omitted when validation, permission checks, or
 unknown-tool checks stop dispatch before the tool runs.
 
 Compaction events follow Pi's JSON event shape. The end event carries a result
-on success, `aborted: true` when cancelled, or `errorMessage` when it fails;
-successful overflow recovery sets `willRetry: true`. A result includes the
+on success, `aborted: true` when cancelled, or `errorMessage` when it fails.
+Successful overflow recovery sets `willRetry: true`. A result includes the
 summary when locally generated, the first retained session entry ID when one
 exists, token estimates, and provider usage when available. Manual compaction
 events are emitted by RPC `compact` commands.
 
-Streaming `message_update` records contain `usage` and
-`assistantMessageEvent`, without a cumulative assistant snapshot. OpenAI
-Responses and Codex Responses map their typed text, thinking, and tool-call
-block events. Provider output indexes are mapped to the represented content
-block indexes; tool-call start includes the Pi-required `id` and `toolName`,
-and tool-call end includes a Pi `toolCall` object. Other providers map their
-actual text deltas to `text_start`/`text_delta` updates, then use the completed
-message to close the text block when a live text delta started it. Generic text
-deltas use content index zero because those adapters do not expose their live
-block index; the final message has the authoritative content order. No
-thinking or tool-call block updates are inferred from a completed message.
-Incremental usage is reported as zero because these adapters do not expose it
-before completion; the final assistant message carries authoritative usage.
+`agent_end.messages` is assembled from `message_end` records in that pass.
+When the runtime schedules a transient provider retry, it emits `agent_end`
+with `willRetry: true`, followed by `auto_retry_start`.
 
-RPC retains its `RpcOutputRecord::Event` envelope and uses the same event
-mapping for its event payloads. Its command, response, interaction, and session
-records remain as documented in the RPC protocol.
+Streaming `message_update` records contain `usage` and
+`assistantMessageEvent`. The mapper uses the adapter's typed text, thinking,
+and tool-call events when available. It maps provider output indexes to the
+represented content block indexes. Tool-call start includes `id` and
+`toolName`, and tool-call end includes a Pi `toolCall` object. When an adapter
+supplies only text deltas, the mapper emits `text_start` and `text_delta` at
+content index zero, then uses the completed message to close that text block.
+The completed message contains the authoritative content order and usage.
+Incremental usage is reported as zero.
+
+JSONL RPC emits those same event records alongside command responses and
+interaction records.
 
 In `--mode rpc`, answer `interaction_request` with `reply_interaction` to
 receive the same `accepted`, `not_pending`, or `wrong_kind` result as the
@@ -75,48 +76,27 @@ number from the request and `id` for command correlation. The legacy
 `interaction_response` record remains available for replies that need no
 command acknowledgement.
 
-## Vanora compatibility records
+## Additional Vanora records
 
-The mapping is additive for existing Vanora consumers. Records that have no
-Pi event equivalent keep their existing type and fields: `warning`,
-`text_delta`, `assistant_stream`, `tool_call_start`, `tool_call_end`,
-`agent_error`, `agent_cancelled`, and `agent_settled`. Tool calls therefore
-produce the Pi execution events plus Vanora's original `tool_call_*` records.
-Vanora's `turn` field remains on `turn_start` and `turn_end`; `turn_end` also
-retains its Vanora usage, stop reason, response ID, and error fields. These
-additional records and fields are Vanora extensions to the Pi-compatible
-event stream; Pi clients can ignore them. `agent_end.messages` is assembled
-from the actual `message_end` records observed in the pass; `willRetry` is
-always false because this runtime does not retry automatically.
+`agent_error` reports runtime errors. `agent_settled` marks the end of the
+prompt invocation and includes its `aborted` flag. `session_info_changed`
+reports changes to the session's display name.
 
 Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
 and `todos` state snapshots. JSON mode and RPC both deliver this event as soon
 as a tool mutation is persisted, before the current turn ends.
 
-Vanora's `assistant_stream` is emitted only by OpenAI Responses and Codex
-Responses (SSE and Codex WebSocket). It retains the provider adapter's raw
-`output_index` as `content_index`, which may have gaps for output items that
-Vanora cannot represent. The Pi `assistantMessageEvent` mapping uses compact
-indexes for the represented content blocks. Raw `tool_call_delta` arguments
-remain serialized JSON text in the Vanora event; Pi events use
-`toolcall_delta` with the same argument delta.
-
 ## Deliberate gaps
 
-- The core emits bounded output deltas rather than Pi's direct `onUpdate`
-  snapshots. For Bash/Process output, the JSON mapper reconstructs a current
-  snapshot from observed `ToolCallOutput` deltas
-  and emits `tool_execution_update`, while retaining the original
-  `tool_call_output` delta event. Snapshots keep at most 50 KiB and 2,000 lines;
-  dropped bytes/lines are indicated by `partialResult.details.truncated`. This
+- The JSON mapper builds `tool_execution_update` snapshots for Bash and
+  Process from the core's bounded output deltas. Snapshots keep at most 50 KiB
+  and 2,000 lines. `partialResult.details.truncated` indicates dropped output. This
   cannot recover bytes the core omitted before emitting a delta and does not
   include a complete-output path while the command is running. When model Bash
   output is truncated, its final result details include the saved full-output
   path when available.
-- Only OpenAI Responses and Codex Responses provide typed thinking and tool
-  argument deltas. Other providers do not emit Pi `thinking_*` or `toolcall_*`
-  message updates; completed tool calls still produce the real
-  `tool_execution_start`/`tool_execution_end` events.
+- Pi `thinking_*` and `toolcall_*` updates require typed events from the
+  adapter. Completed tool results appear in `tool_execution_end` events.
 - Local failures before an assistant response, such as session setup or
   compaction errors, remain `agent_error` events. The mapper closes the started
   agent pass with `agent_end` using only messages already observed; it does not
@@ -125,8 +105,6 @@ remain serialized JSON text in the Vanora event; Pi events use
   its tool results, then emits the aborted follow-up turn and assistant
   message. Cancellation during a provider request closes that request's
   assistant message and turn directly.
-- Provider-specific `assistant_stream` records are a Vanora extension and are
-  not Pi's assistant message event format.
 
 Read stdout continuously and split records on LF. With no positional prompt,
 Vanora reads the prompt from stdin before starting the session. JSON mode does
