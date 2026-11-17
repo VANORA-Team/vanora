@@ -34,6 +34,7 @@ const SUMMARY_PROMPT_SUFFIX: &str = "\n</conversation>";
 
 const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
+const TURN_PREFIX_SUMMARY_PROMPT: &str = "The messages below are an earlier part of the current user turn. Later messages will remain in the transcript after this checkpoint. Summarize the user's request and the progress shown in this segment so the later messages still make sense. Only state facts supported by this segment; do not infer or recreate later messages.";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -254,7 +255,7 @@ async fn compact_context(
             return Ok(CompactionOutcome::Cancelled);
         }
         let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-        let cut = compaction_cut(&context, keep_recent_tokens);
+        let cut = compaction_cut(&context, keep_recent_tokens).first_kept;
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
         } else {
@@ -315,27 +316,58 @@ async fn compact_context(
     let local_context = project_context_excluding(messages, ("", "", ""), excluded_messages);
     let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
     let cut = compaction_cut(&local_context, keep_recent_tokens);
-    let (to_summarize, retained_messages) = if cut == 0 || cut == local_context.len() {
-        (&local_context[..], 0)
-    } else {
-        (
-            &local_context[..cut],
-            retained_message_count_from(&local_context, cut),
-        )
-    };
-    let prompt = format!(
-        "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}{}",
-        serialize_transcript(to_summarize),
-        custom_instructions
-            .filter(|instructions| !instructions.trim().is_empty())
-            .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
-            .unwrap_or_default(),
-    );
-    let (summary, usage) =
+    let (history_to_summarize, turn_prefix, retained_messages) =
+        if cut.first_kept == 0 || cut.first_kept == local_context.len() {
+            (&local_context[..], &local_context[0..0], 0)
+        } else if let Some(turn_start) = cut.turn_start {
+            (
+                &local_context[..turn_start],
+                &local_context[turn_start..cut.first_kept],
+                retained_message_count_from(&local_context, cut.first_kept),
+            )
+        } else {
+            (
+                &local_context[..cut.first_kept],
+                &local_context[0..0],
+                retained_message_count_from(&local_context, cut.first_kept),
+            )
+        };
+    let (summary, usage) = if turn_prefix.is_empty() {
+        let prompt = summary_prompt(history_to_summarize, custom_instructions);
         match generate_summary(provider, prompt, cancellation, request_options).await? {
             SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
             SummaryResult::Complete { summary, usage } => (summary, usage),
+        }
+    } else {
+        let (history_summary, history_usage) = if history_to_summarize.is_empty() {
+            ("No prior history.".to_owned(), None)
+        } else {
+            let prompt = summary_prompt(history_to_summarize, custom_instructions);
+            match generate_summary(provider, prompt, cancellation, request_options).await? {
+                SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
+                SummaryResult::Complete { summary, usage } => (summary, usage),
+            }
         };
+        let turn_prefix_prompt = format!(
+            "{TURN_PREFIX_SUMMARY_PROMPT}\n\n<conversation>\n{}\n</conversation>{}",
+            serialize_transcript(turn_prefix),
+            custom_instructions
+                .filter(|instructions| !instructions.trim().is_empty())
+                .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
+                .unwrap_or_default(),
+        );
+        let (turn_summary, turn_usage) =
+            match generate_summary(provider, turn_prefix_prompt, cancellation, request_options)
+                .await?
+            {
+                SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
+                SummaryResult::Complete { summary, usage } => (summary, usage),
+            };
+        (
+            format!("{history_summary}\n\n---\n\n**Turn Context (split turn):**\n\n{turn_summary}"),
+            combine_summary_usage(history_usage, turn_usage),
+        )
+    };
     if cancellation.is_cancelled() {
         return Ok(CompactionOutcome::Cancelled);
     }
@@ -600,33 +632,158 @@ fn is_checkpoint_for_identity(message: &Message, identity: (&str, &str, &str)) -
         })
 }
 
-fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
+struct CompactionCut {
+    first_kept: usize,
+    turn_start: Option<usize>,
+}
+
+fn is_user_message(message: &Message) -> bool {
+    match message {
+        Message::User(text) => !text.starts_with(COMPACTION_SUMMARY_PREFIX),
+        Message::UserAt { .. } | Message::UserWithImages { .. } => true,
+        Message::Assistant { .. } | Message::ToolResult { .. } => false,
+    }
+}
+
+fn is_compaction_cut_point(message: &Message) -> bool {
+    !is_any_checkpoint_message(message)
+        && (is_user_message(message) || matches!(message, Message::Assistant { .. }))
+}
+
+fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> CompactionCut {
     if messages.is_empty() {
-        return 0;
+        return CompactionCut {
+            first_kept: 0,
+            turn_start: None,
+        };
     }
 
     let mut suffix_tokens = 0u64;
-    let mut cut = messages.len();
+    let mut target = None;
     for (index, message) in messages.iter().enumerate().rev() {
         suffix_tokens = suffix_tokens.saturating_add(estimate_message_tokens(message));
         if suffix_tokens >= keep_recent_tokens {
-            cut = index;
+            target = Some(index);
             break;
         }
     }
 
-    if cut == 0 || cut >= messages.len() {
-        return messages.len();
-    }
-    messages[..=cut]
+    let Some(target) = target else {
+        return CompactionCut {
+            first_kept: messages.len(),
+            turn_start: None,
+        };
+    };
+    let cut_points = messages
         .iter()
-        .rposition(|message| {
-            matches!(
-                message,
-                Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. }
-            )
-        })
-        .unwrap_or(messages.len())
+        .enumerate()
+        .filter_map(|(index, message)| is_compaction_cut_point(message).then_some(index))
+        .collect::<Vec<_>>();
+    let Some(first_kept) = cut_points
+        .iter()
+        .copied()
+        .find(|index| *index >= target)
+        .or_else(|| cut_points.last().copied())
+    else {
+        return CompactionCut {
+            first_kept: messages.len(),
+            turn_start: None,
+        };
+    };
+
+    if first_kept == 0 || first_kept >= messages.len() {
+        return CompactionCut {
+            first_kept: messages.len(),
+            turn_start: None,
+        };
+    }
+    let turn_start = (!is_user_message(&messages[first_kept]))
+        .then(|| messages[..first_kept].iter().rposition(is_user_message))
+        .flatten();
+    CompactionCut {
+        first_kept,
+        turn_start,
+    }
+}
+
+fn summary_prompt(messages: &[Message], custom_instructions: Option<&str>) -> String {
+    format!(
+        "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}{}",
+        serialize_transcript(messages),
+        custom_instructions
+            .filter(|instructions| !instructions.trim().is_empty())
+            .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
+            .unwrap_or_default(),
+    )
+}
+
+fn combine_optional_tokens(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    (left.is_some() || right.is_some()).then(|| {
+        left.unwrap_or_default()
+            .saturating_add(right.unwrap_or_default())
+    })
+}
+
+fn combine_summary_usage(
+    history: Option<crate::ProviderUsage>,
+    turn: Option<crate::ProviderUsage>,
+) -> Option<crate::ProviderUsage> {
+    use crate::ProviderUsage;
+
+    match (history, turn) {
+        (None, None) => None,
+        (Some(usage), None) | (None, Some(usage)) => Some(usage),
+        (Some(history), Some(turn)) => {
+            let usage_total = |usage: &ProviderUsage| {
+                if usage.total_tokens > 0 {
+                    usage.total_tokens
+                } else {
+                    usage
+                        .input_tokens
+                        .saturating_add(usage.output_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens)
+                }
+            };
+            let total_tokens = usage_total(&history).saturating_add(usage_total(&turn));
+            let cost = match (history.cost, turn.cost) {
+                (Some(history), Some(turn)) => Some(crate::ProviderUsageCost {
+                    input: history.input + turn.input,
+                    output: history.output + turn.output,
+                    cache_read: history.cache_read + turn.cache_read,
+                    cache_write: history.cache_write + turn.cache_write,
+                    total: history.total + turn.total,
+                    total_from_provider: match (
+                        history.total_from_provider,
+                        turn.total_from_provider,
+                    ) {
+                        (Some(history), Some(turn)) => Some(history && turn),
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        _ => None,
+                    },
+                }),
+                _ => None,
+            };
+            let cache_write_1h_tokens =
+                combine_optional_tokens(history.cache_write_1h_tokens, turn.cache_write_1h_tokens);
+            let reasoning_tokens =
+                combine_optional_tokens(history.reasoning_tokens, turn.reasoning_tokens);
+            Some(ProviderUsage {
+                input_tokens: history.input_tokens.saturating_add(turn.input_tokens),
+                output_tokens: history.output_tokens.saturating_add(turn.output_tokens),
+                cache_read_tokens: history
+                    .cache_read_tokens
+                    .saturating_add(turn.cache_read_tokens),
+                cache_write_tokens: history
+                    .cache_write_tokens
+                    .saturating_add(turn.cache_write_tokens),
+                cost,
+                cache_write_1h_tokens,
+                reasoning_tokens,
+                total_tokens,
+            })
+        }
+    }
 }
 
 fn estimate_message_tokens(message: &Message) -> u64 {
