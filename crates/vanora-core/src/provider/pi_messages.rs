@@ -996,7 +996,11 @@ fn pi_context(
                     "timestamp": timestamp
                 }));
             }
-            Message::UserWithImages { text, images, .. } => {
+            Message::UserWithImages {
+                text,
+                images,
+                timestamp,
+            } => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,
@@ -1021,7 +1025,7 @@ fn pi_context(
                 transcript.push(json!({
                     "role": "user",
                     "content": content,
-                    "timestamp": 0
+                    "timestamp": timestamp
                 }));
             }
             Message::Assistant {

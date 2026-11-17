@@ -230,7 +230,11 @@ impl Message {
                 content: PiUserContent::Text(text.clone()),
                 timestamp: *recorded,
             }),
-            Self::UserWithImages { text, images, .. } => {
+            Self::UserWithImages {
+                text,
+                images,
+                timestamp: recorded,
+            } => {
                 let text_block_count = if text.is_empty() { 0 } else { 1 };
                 let mut content = Vec::with_capacity(images.len() + text_block_count);
                 if !text.is_empty() {
@@ -247,7 +251,7 @@ impl Message {
                 }));
                 PiMessage::User(PiUserMessage {
                     content: PiUserContent::Blocks(content),
-                    timestamp,
+                    timestamp: if *recorded == 0 { timestamp } else { *recorded },
                 })
             }
             Self::Assistant {
