@@ -11,10 +11,16 @@ use reqwest::{Client as HttpClient, Url};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue, http::header},
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Message, client::IntoClientRequest, http::HeaderValue, http::header,
+        protocol::WebSocketConfig,
+    },
 };
-use vanora_protocol::{PROTOCOL_VERSION, RpcInputRecord, RpcOutputRecord};
+use vanora_protocol::{
+    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION,
+    RpcInputRecord, RpcOutputRecord, serialized_json_size,
+};
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
 
@@ -233,7 +239,11 @@ impl RemoteServerClient {
             HeaderValue::from_static(WEBSOCKET_SUBPROTOCOL),
         );
 
-        let (socket, response) = connect_async(request)
+        let websocket_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES);
+        let (socket, response) = connect_async_with_config(request, Some(websocket_config), false)
             .await
             .context("connect to Vanora session WebSocket")?;
         let selected_protocol = response
@@ -444,9 +454,21 @@ pub struct RemoteSessionWriter {
     socket: SessionSocketWriter,
 }
 
+/// Measure a protocol input record's encoded JSON size without allocating a
+/// second full-size buffer for large image prompts.
+pub fn serialized_record_size(record: &RpcInputRecord) -> Result<usize> {
+    serialized_json_size(record).context("measure Vanora RPC input record")
+}
+
 impl RemoteSessionWriter {
     /// Serialize and send one protocol command or interaction response.
     pub async fn send_record(&mut self, record: RpcInputRecord) -> Result<()> {
+        let size = serialized_record_size(&record)?;
+        if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+            bail!(
+                "Vanora WebSocket record is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+            );
+        }
         let record = serde_json::to_string(&record).context("serialize Vanora RPC input")?;
         self.socket
             .send(Message::Text(record.into()))

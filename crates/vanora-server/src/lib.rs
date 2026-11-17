@@ -59,9 +59,10 @@ use vanora_protocol::{
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, SessionEventEnvelope, SessionEventType, SessionStatsTokens,
-    StreamingBehavior,
+    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
+    SessionEventEnvelope, SessionEventType, SessionStatsTokens, StreamingBehavior,
+    serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -71,7 +72,6 @@ const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
 const COMMAND_CAPACITY: usize = 128;
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
-const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 1024 * 1024;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 
@@ -1488,8 +1488,9 @@ async fn session_websocket(
     let sessions = state.sessions.clone();
     let grants = Arc::clone(&state.grants);
     Ok(websocket
-        .max_message_size(MAX_WEBSOCKET_MESSAGE_SIZE)
-        .max_frame_size(MAX_WEBSOCKET_MESSAGE_SIZE)
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES)
         .protocols([WEBSOCKET_SUBPROTOCOL])
         .on_upgrade(move |socket| {
             websocket_connection(
@@ -1792,6 +1793,30 @@ enum RpcAccess {
     Revoked,
 }
 
+fn websocket_output_message(record: &RpcOutputRecord) -> Option<Message> {
+    let size = serialized_json_size(record).ok()?;
+    let json = if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+        let RpcOutputRecord::Response(response) = record else {
+            return None;
+        };
+        let id = response.id.as_ref().filter(|id| id.len() <= 1024).cloned();
+        let replacement = RpcResponse::failure(
+            id,
+            response.command.clone(),
+            format!(
+                "response is {size} bytes; the WebSocket limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+            ),
+        );
+        if serialized_json_size(&replacement).ok()? > MAX_WEBSOCKET_MESSAGE_BYTES {
+            return None;
+        }
+        serde_json::to_string(&replacement).ok()?
+    } else {
+        serde_json::to_string(record).ok()?
+    };
+    Some(Message::Text(json.into()))
+}
+
 async fn websocket_connection(
     socket: WebSocket,
     session: SessionHandle,
@@ -1903,18 +1928,20 @@ async fn websocket_connection(
                 break;
             }
             let message = match output {
-                SocketOutput::Record(record) => match serde_json::to_string(&record) {
-                    Ok(json) => Message::Text(json.into()),
-                    Err(_) => break,
-                },
+                SocketOutput::Record(record) => {
+                    let Some(message) = websocket_output_message(&record) else {
+                        break;
+                    };
+                    message
+                }
                 SocketOutput::SessionEvent { session_id, record } => {
                     if session_id != writer_session_id {
                         continue;
                     }
-                    match serde_json::to_string(&record) {
-                        Ok(json) => Message::Text(json.into()),
-                        Err(_) => break,
-                    }
+                    let Some(message) = websocket_output_message(&record) else {
+                        break;
+                    };
+                    message
                 }
                 SocketOutput::SetSession {
                     session_id,

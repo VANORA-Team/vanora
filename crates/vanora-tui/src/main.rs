@@ -47,12 +47,14 @@ use vanora_core::{
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind, InteractionRequestMessage,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
-    InteractionResponseType, PermissionDecision as RpcPermissionDecision, QueuedInputResult,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
+    InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
+    PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcInputRecord,
+    RpcOutputRecord, RpcThinkingLevel,
 };
 use vanora_tui::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteServerClient,
     RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
+    serialized_record_size,
 };
 
 #[derive(Debug, Parser)]
@@ -507,6 +509,7 @@ struct QueuedInputRequest {
     command: String,
     message: String,
     images: Vec<RawImageContent>,
+    image_source_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -615,6 +618,8 @@ const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
 const TOOL_IMAGE_THUMBNAIL_HEIGHT: u32 = 18;
 const MAX_PROMPT_IMAGES: usize = 3;
 const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
+const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TUI_RPC_CORRELATION_ID_BYTES: usize = 128;
 
 impl Transcript {
     fn push_str(&mut self, value: &str) {
@@ -1058,6 +1063,7 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     if argument.eq_ignore_ascii_case("clear") {
         let removed = app.pending_images.len();
         app.pending_images.clear();
+        app.pending_image_source_bytes = 0;
         app.status = if removed == 0 {
             "No pending images to clear".to_owned()
         } else {
@@ -1069,12 +1075,22 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
         app.status = format!("At most {MAX_PROMPT_IMAGES} images can be attached to one prompt");
     } else {
         match load_prompt_image(argument) {
-            Ok((image, name)) => {
-                app.pending_images.push(image);
-                app.status = format!(
-                    "Attached {name} · {} image(s) ready for the next prompt",
-                    app.pending_images.len()
-                );
+            Ok((image, name, source_bytes)) => {
+                let total_source_bytes =
+                    app.pending_image_source_bytes.saturating_add(source_bytes);
+                if total_source_bytes > MAX_PROMPT_IMAGE_SOURCE_BYTES {
+                    app.status = format!(
+                        "Attached images exceed the {} MiB combined source limit",
+                        MAX_PROMPT_IMAGE_SOURCE_BYTES / (1024 * 1024)
+                    );
+                } else {
+                    app.pending_images.push(image);
+                    app.pending_image_source_bytes = total_source_bytes;
+                    app.status = format!(
+                        "Attached {name} · {} image(s) ready for the next prompt",
+                        app.pending_images.len()
+                    );
+                }
             }
             Err(error) => {
                 let message = format!("{error:#}");
@@ -1498,6 +1514,7 @@ fn handle_tui_queue_input_command(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
     prompt: &str,
+    remote: bool,
 ) -> bool {
     if app.state != RunState::Running {
         return false;
@@ -1518,11 +1535,39 @@ fn handle_tui_queue_input_command(
             return true;
         }
     };
+    if remote {
+        if message.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+            app.status = format!(
+                "Remote queued input exceeds the {} MiB WebSocket request limit; shorten it or remove attachments.",
+                MAX_WEBSOCKET_MESSAGE_BYTES / (1024 * 1024)
+            );
+            return true;
+        }
+        let id = Some("x".repeat(MAX_TUI_RPC_CORRELATION_ID_BYTES));
+        let images = rpc_image_values(&app.pending_images);
+        let command = match mode {
+            QueueInputMode::Steer => RpcCommand::Steer {
+                id,
+                message: message.clone(),
+                images,
+            },
+            QueueInputMode::FollowUp => RpcCommand::FollowUp {
+                id,
+                message: message.clone(),
+                images,
+            },
+        };
+        if let Some(error) = remote_record_size_error(&RpcInputRecord::Command(command)) {
+            app.status = error;
+            return true;
+        }
+    }
     let request = QueuedInputRequest {
         mode,
         command,
         message,
         images: app.pending_images.clone(),
+        image_source_bytes: app.pending_image_source_bytes,
     };
     match queue_tx.send(request.clone()) {
         Ok(()) => {
@@ -1531,6 +1576,7 @@ fn handle_tui_queue_input_command(
             app.prompt.clear();
             app.cursor = 0;
             app.pending_images.clear();
+            app.pending_image_source_bytes = 0;
             app.exit_prompt_history_browsing();
             app.reset_prompt_undo_after_submit();
             app.status = format!("Queueing {} input…", mode.label());
@@ -1542,7 +1588,7 @@ fn handle_tui_queue_input_command(
     true
 }
 
-fn load_prompt_image(argument: &str) -> Result<(RawImageContent, String)> {
+fn load_prompt_image(argument: &str) -> Result<(RawImageContent, String, usize)> {
     let path_text = unquote_image_path(argument.trim());
     if path_text.is_empty() {
         bail!("provide a file path");
@@ -1566,12 +1612,13 @@ fn load_prompt_image(argument: &str) -> Result<(RawImageContent, String)> {
     }
 
     let image = RawImageContent::from_image_bytes(&bytes).context("read image attachment")?;
+    let source_bytes = bytes.len();
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .map(sanitize_single_line)
         .unwrap_or_else(|| "image".to_owned());
-    Ok((image, name))
+    Ok((image, name, source_bytes))
 }
 
 fn unquote_image_path(path: &str) -> &str {
@@ -1688,6 +1735,7 @@ struct App {
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<(String, usize)>,
     pending_images: Vec<RawImageContent>,
+    pending_image_source_bytes: usize,
     transcript: Transcript,
     status: String,
     last_response_usage: Option<String>,
@@ -2065,6 +2113,7 @@ impl App {
             prompt_history_index: None,
             prompt_history_draft: None,
             pending_images: Vec::new(),
+            pending_image_source_bytes: 0,
             prompt,
             transcript,
             status: "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
@@ -2994,6 +3043,7 @@ impl App {
                         self.cursor = self.prompt.graphemes(true).count();
                         if self.pending_images.is_empty() {
                             self.pending_images = request.images.clone();
+                            self.pending_image_source_bytes = request.image_source_bytes;
                         }
                     }
                     self.status = format!(
@@ -3108,6 +3158,7 @@ impl App {
                         self.cursor = self.prompt.graphemes(true).count();
                         if self.pending_images.is_empty() {
                             self.pending_images = request.images.clone();
+                            self.pending_image_source_bytes = request.image_source_bytes;
                         }
                     }
                 }
@@ -4431,7 +4482,16 @@ async fn main() -> Result<()> {
                                 &mut tabs[active_tab].app,
                                 &queue_tx,
                                 &prompt,
+                                matches!(&mode, SessionMode::Remote { .. }),
                             ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if matches!(&mode, SessionMode::Remote { .. })
+                                && let Some(error) = remote_prompt_size_error(
+                                    &prompt,
+                                    &tabs[active_tab].app.pending_images,
+                                )
+                            {
+                                tabs[active_tab].app.status = error;
                                 tabs[active_tab].app.follow_output();
                             } else {
                                 let pending_images = tabs[active_tab].app.pending_images.clone();
@@ -4462,6 +4522,7 @@ async fn main() -> Result<()> {
                                         attached
                                     ));
                                     tabs[active_tab].app.pending_images.clear();
+                                    tabs[active_tab].app.pending_image_source_bytes = 0;
                                     if !prompt.is_empty()
                                         && tabs[active_tab].title.starts_with("Session ")
                                     {
@@ -5613,6 +5674,41 @@ fn drain_queued_remote_prompts(prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt
 
 fn rpc_image_values(images: &[RawImageContent]) -> Vec<Value> {
     images.iter().map(RawImageContent::to_rpc_value).collect()
+}
+
+fn remote_record_size_error(record: &RpcInputRecord) -> Option<String> {
+    let size = match serialized_record_size(record) {
+        Ok(size) => size,
+        Err(error) => {
+            return Some(format!(
+                "Could not measure remote request size: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            ));
+        }
+    };
+    if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+        Some(format!(
+            "Remote request is {size} bytes; the WebSocket limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes. Shorten the prompt or remove attachments."
+        ))
+    } else {
+        None
+    }
+}
+
+fn remote_prompt_size_error(message: &str, images: &[RawImageContent]) -> Option<String> {
+    if message.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+        return Some(format!(
+            "Remote prompt exceeds the {} MiB WebSocket request limit; shorten the prompt or remove attachments.",
+            MAX_WEBSOCKET_MESSAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let record = RpcInputRecord::Command(RpcCommand::Prompt {
+        id: Some("x".repeat(MAX_TUI_RPC_CORRELATION_ID_BYTES)),
+        message: message.to_owned(),
+        images: rpc_image_values(images),
+        streaming_behavior: None,
+    });
+    remote_record_size_error(&record)
 }
 
 async fn request_remote_session_stats(

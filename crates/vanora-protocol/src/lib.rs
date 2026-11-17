@@ -29,11 +29,19 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
 /// `protocolVersion` reject clients that do not understand session event
 /// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.
 pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Maximum encoded Vanora JSON record accepted in one WebSocket message.
+/// Keep the server and TUI client message and frame limits aligned.
+pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum WebSocket write buffer, allowing one maximum-size message plus a
+/// 256 KiB margin above Tungstenite's default 128 KiB write target.
+pub const MAX_WEBSOCKET_WRITE_BUFFER_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES + 256 * 1024;
 
 /// Prompt a session, optionally specifying how to queue it during streaming.
 pub const COMMAND_PROMPT: &str = "prompt";
@@ -776,6 +784,26 @@ pub fn serialize_jsonl_record<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     Ok(line)
+}
+
+struct JsonSizeCounter(usize);
+
+impl io::Write for JsonSizeCounter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buffer.len());
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Measure the compact JSON encoding without allocating a serialized copy.
+pub fn serialized_json_size<T: Serialize>(value: &T) -> Result<usize, serde_json::Error> {
+    let mut counter = JsonSizeCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 /// Parse one JSONL input record. Accepts a line with LF, CRLF, or no trailing
