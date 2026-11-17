@@ -523,7 +523,7 @@ pub(crate) async fn execute(
     if !is_known_tool {
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
-    if let Err(error) = authorize(
+    let authorized = match authorize(
         call,
         permission_mode,
         interaction,
@@ -532,96 +532,29 @@ pub(crate) async fn execute(
     )
     .await
     {
-        return error_result(format!("tool permission error: {error:#}"));
-    }
+        Ok(authorized) => authorized,
+        Err(error) => return error_result(format!("tool permission error: {error:#}")),
+    };
     *execution_started_at = Some(Instant::now());
+    let call = authorized.call();
 
-    if is_mcp_resource_tool(&call.name) {
-        return finalize_tool_result(
-            execute_mcp_resource_tool(
-                &call.name,
-                &call.input,
-                mcp,
-                cancellation,
-                call.id.starts_with("codemode-"),
-            )
-            .await,
-        );
-    }
-
-    if call.name == "read" {
-        return match read_file(&call.input, workspace, model_image_resize, cancellation).await {
-            Ok(output) => finalize_tool_result(ToolResult {
-                content: output.content,
-                is_error: false,
-                content_blocks: output.content_blocks,
-                details: output.details,
-                codemode_value: None,
-            }),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        };
-    }
-
-    if call.name == "grep" {
-        return match grep_files(&call.input, workspace, cancellation).await {
-            Ok((content, details)) => finalize_tool_result(ToolResult {
-                content,
-                is_error: false,
-                content_blocks: Vec::new(),
-                details,
-                codemode_value: None,
-            }),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        };
+    if let Some(result) = dispatch_stateless(
+        call,
+        root,
+        workspace,
+        command_executor,
+        interaction,
+        mcp,
+        cancellation,
+        model_image_resize,
+        emit_event,
+    )
+    .await
+    {
+        return result;
     }
 
     let result = match call.name.as_str() {
-        "find" => find_files(&call.input, workspace, cancellation).await,
-        "ls" => list_directory(&call.input, workspace, cancellation).await,
-        "write" => write_file(&call.input, workspace, cancellation).await,
-        "edit" => {
-            return match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await
-            {
-                Ok(output) => finalize_tool_result(ToolResult {
-                    content: output.content,
-                    is_error: false,
-                    content_blocks: Vec::new(),
-                    details: Some(output.details),
-                    codemode_value: None,
-                }),
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            };
-        }
-        "bash" => {
-            return match run_shell(
-                &call.input,
-                root,
-                command_executor.as_ref(),
-                cancellation,
-                &call.id,
-                emit_event,
-            )
-            .await
-            {
-                Ok(result) => finalize_tool_result(result),
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            };
-        }
-        "process" => {
-            return match run_process(
-                &call.input,
-                root,
-                command_executor.as_ref(),
-                &call.id,
-                emit_event,
-            )
-            .await
-            {
-                Ok(result) => finalize_tool_result(result),
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            };
-        }
-        "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
         "todo" => todos.execute(&call.input),
         "codemode" => {
@@ -672,10 +605,6 @@ pub(crate) async fn execute(
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
-        name if name.starts_with("mcp__") => {
-            let result = mcp.call_tool(name, &call.input, cancellation).await;
-            return finalize_tool_result(result);
-        }
         name => Err(anyhow::anyhow!("unknown tool: {name}")),
     };
     match result {
@@ -685,11 +614,12 @@ pub(crate) async fn execute(
 }
 
 /// Execute an independent tool after the agent loop has completed its permission
-/// check. MCP calls synchronize per server; other tools in this subset do not
-/// borrow mutable agent-session state.
+/// check. The [`AuthorizedCall`] token makes the permission boundary explicit:
+/// this entry point cannot dispatch a call that never passed [`authorize`].
+/// Tools that borrow mutable agent-session state are rejected here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_parallel_tool(
-    call: &ToolCall,
+    authorized: AuthorizedCall<'_>,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -699,108 +629,179 @@ pub(crate) async fn execute_parallel_tool(
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> ToolResult {
+    let call = authorized.call();
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
     }
 
-    if is_mcp_resource_tool(&call.name) {
-        return finalize_tool_result(
-            execute_mcp_resource_tool(&call.name, &call.input, mcp, cancellation, false).await,
-        );
-    }
-
-    match call.name.as_str() {
-        "read" => match read_file(&call.input, workspace, model_image_resize, cancellation).await {
-            Ok(output) => finalize_tool_result(ToolResult {
-                content: output.content,
-                is_error: false,
-                content_blocks: output.content_blocks,
-                details: output.details,
-                codemode_value: None,
-            }),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "grep" => match grep_files(&call.input, workspace, cancellation).await {
-            Ok((content, details)) => finalize_tool_result(ToolResult {
-                content,
-                is_error: false,
-                content_blocks: Vec::new(),
-                details,
-                codemode_value: None,
-            }),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "find" => match find_files(&call.input, workspace, cancellation).await {
-            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "ls" => match list_directory(&call.input, workspace, cancellation).await {
-            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "write" => match write_file(&call.input, workspace, cancellation).await {
-            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "edit" => match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await
-        {
-            Ok(output) => finalize_tool_result(ToolResult {
-                content: output.content,
-                is_error: false,
-                content_blocks: Vec::new(),
-                details: Some(output.details),
-                codemode_value: None,
-            }),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "bash" => match run_shell(
-            &call.input,
-            root,
-            command_executor.as_ref(),
-            cancellation,
-            &call.id,
-            emit_event,
-        )
-        .await
-        {
-            Ok(result) => finalize_tool_result(result),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "process" => match run_process(
-            &call.input,
-            root,
-            command_executor.as_ref(),
-            &call.id,
-            emit_event,
-        )
-        .await
-        {
-            Ok(result) => finalize_tool_result(result),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        "ask" => match ask_user(&call.input, interaction).await {
-            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        },
-        name if name.starts_with("mcp__") => {
-            finalize_tool_result(mcp.call_tool(name, &call.input, cancellation).await)
-        }
-        _ => error_result(format!(
+    match dispatch_stateless(
+        call,
+        root,
+        workspace,
+        command_executor,
+        interaction,
+        mcp,
+        cancellation,
+        model_image_resize,
+        emit_event,
+    )
+    .await
+    {
+        Some(result) => result,
+        None => error_result(format!(
             "tool error: unsupported parallel tool: {}",
             call.name
         )),
     }
 }
 
-pub(crate) async fn authorize(
+/// Execute the tools that do not borrow mutable agent-session state.
+///
+/// Both the direct and parallel dispatch paths call this function, so
+/// permission-adjacent behavior, cancellation, output limits, and error
+/// formatting cannot diverge between them. Returns `None` for tools that need
+/// the direct path's mutable session state.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_stateless(
     call: &ToolCall,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    interaction: Option<&InteractionClient>,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Option<ToolResult> {
+    if is_mcp_resource_tool(&call.name) {
+        return Some(finalize_tool_result(
+            execute_mcp_resource_tool(
+                &call.name,
+                &call.input,
+                mcp,
+                cancellation,
+                call.id.starts_with("codemode-"),
+            )
+            .await,
+        ));
+    }
+
+    let result = match call.name.as_str() {
+        "read" => {
+            return Some(
+                match read_file(&call.input, workspace, model_image_resize, cancellation).await {
+                    Ok(output) => finalize_tool_result(ToolResult {
+                        content: output.content,
+                        is_error: false,
+                        content_blocks: output.content_blocks,
+                        details: output.details,
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "grep" => {
+            return Some(
+                match grep_files(&call.input, workspace, cancellation).await {
+                    Ok((content, details)) => finalize_tool_result(ToolResult {
+                        content,
+                        is_error: false,
+                        content_blocks: Vec::new(),
+                        details,
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "find" => find_files(&call.input, workspace, cancellation).await,
+        "ls" => list_directory(&call.input, workspace, cancellation).await,
+        "write" => write_file(&call.input, workspace, cancellation).await,
+        "edit" => {
+            return Some(
+                match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await {
+                    Ok(output) => finalize_tool_result(ToolResult {
+                        content: output.content,
+                        is_error: false,
+                        content_blocks: Vec::new(),
+                        details: Some(output.details),
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "bash" => {
+            return Some(
+                match run_shell(
+                    &call.input,
+                    root,
+                    command_executor.as_ref(),
+                    cancellation,
+                    &call.id,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "process" => {
+            return Some(
+                match run_process(
+                    &call.input,
+                    root,
+                    command_executor.as_ref(),
+                    &call.id,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "ask" => ask_user(&call.input, interaction).await,
+        name if name.starts_with("mcp__") => {
+            return Some(finalize_tool_result(
+                mcp.call_tool(name, &call.input, cancellation).await,
+            ));
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    })
+}
+
+/// Proof that a tool call passed the permission boundary.
+///
+/// Only [`authorize`] constructs this token, so both dispatch entry points
+/// require it before any tool can run.
+pub(crate) struct AuthorizedCall<'a> {
+    call: &'a ToolCall,
+}
+
+impl<'a> AuthorizedCall<'a> {
+    pub(crate) fn call(&self) -> &'a ToolCall {
+        self.call
+    }
+}
+
+pub(crate) async fn authorize<'a>(
+    call: &'a ToolCall,
     mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
-) -> Result<()> {
+) -> Result<AuthorizedCall<'a>> {
     if !is_side_effecting(call) || mode == PermissionMode::Allow {
-        return Ok(());
+        return Ok(AuthorizedCall { call });
     }
 
     if mode == PermissionMode::ReadOnly {
@@ -811,7 +812,7 @@ pub(crate) async fn authorize(
     }
 
     if session_allowed_tools.contains(&call.name) {
-        return Ok(());
+        return Ok(AuthorizedCall { call });
     }
 
     let interaction = interaction.ok_or_else(|| {
@@ -824,22 +825,23 @@ pub(crate) async fn authorize(
         tool_name: call.name.clone(),
         input: call.input.clone(),
     });
-    let response = if call.name == "bash" {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => bail!("Operation aborted"),
-            response = permission_request => response,
-        }
-    } else {
-        permission_request.await
+    // Every permission prompt is cancellable. write/edit settle after
+    // cancellation, so an uncancellable prompt would keep an aborted turn
+    // waiting for an answer that can no longer be used.
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        response = permission_request => response,
     }
     .context("permission request failed; refusing to run the tool")?;
 
     match response {
-        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => {
+            Ok(AuthorizedCall { call })
+        }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(call.name.clone());
-            Ok(())
+            Ok(AuthorizedCall { call })
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
             bail!("user denied permission to run tool {:?}", call.name)

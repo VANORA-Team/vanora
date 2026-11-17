@@ -1626,7 +1626,7 @@ where
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
                 let mut tool_execution_started_at = None;
-                let settles_before_cancel = matches!(call.name.as_str(), "bash" | "write" | "edit");
+                let settles_before_cancel = settles_before_cancel(call);
                 let result = {
                     let tool_execution = tools::execute(
                         call,
@@ -2142,6 +2142,18 @@ where
     sink(AgentEvent::MessageEnd { message })
 }
 
+/// Whether a tool call must finish after cancellation instead of being
+/// dropped. Bash returns the output it already collected, file mutations keep
+/// their per-path lock until the write settles, and process termination must
+/// not leave a process group running.
+fn settles_before_cancel(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "bash" | "write" | "edit" => true,
+        "process" => call.input.get("action").and_then(Value::as_str) == Some("terminate"),
+        _ => false,
+    }
+}
+
 /// Prepare a batch of independent tools, execute authorized calls concurrently,
 /// forward streaming output as it arrives, then append results in provider call
 /// order. MCP transport calls serialize on their server's client lock.
@@ -2217,7 +2229,7 @@ where
                 cancelled_before_dispatch = true;
                 break;
             }
-            Some(Ok(())) => authorized.push(index),
+            Some(Ok(authorized_call)) => authorized.push((index, authorized_call)),
             Some(Err(error)) => {
                 let content = format!("tool permission error: {error:#}");
                 let result = tools::finalize_tool_result(tools::ToolResult::text(content, true));
@@ -2256,22 +2268,22 @@ where
     } else {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut running = FuturesUnordered::new();
-        for index in authorized {
-            let call = calls[index].clone();
+        for (index, authorized_call) in authorized {
             let event_tx = event_tx.clone();
             let task_cancellation = cancellation.clone();
             running.push(async move {
+                let call = authorized_call.call();
                 let started_at = Instant::now();
                 let mut emit_event = |event| {
                     event_tx
                         .send(event)
                         .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
                 };
-                let settles_before_cancel = matches!(call.name.as_str(), "bash" | "write" | "edit");
+                let settles_before_cancel = settles_before_cancel(call);
                 let (result, interrupted) = if settles_before_cancel {
                     (
                         tools::execute_parallel_tool(
-                            &call,
+                            authorized_call,
                             tool_dir,
                             tool_workspace,
                             command_executor,
@@ -2295,7 +2307,7 @@ where
                             true,
                         ),
                         result = tools::execute_parallel_tool(
-                            &call,
+                            authorized_call,
                             tool_dir,
                             tool_workspace,
                             command_executor,
