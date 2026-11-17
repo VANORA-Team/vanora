@@ -21,11 +21,11 @@
 //! In server mode, runtime events carry the initiating RPC `promptId` and a
 //! server-generated `runId`. `session_settled` carries both IDs and is emitted
 //! after the current run and accepted queued work have ended and the queue is
-//! idle. RPC IDs correlate requests and responses on a connection; `runId`
-//! correlates a shared session execution across clients. The lower-level
-//! `agent_end` event marks only the end of one agent pass; retries or queued
-//! work may start another pass. Clients should use `session_settled` to detect
-//! when the run is over.
+//! idle. Its `outcome` is a [`SessionRunOutcome`]. RPC IDs correlate requests and
+//! responses on a connection. The `runId` identifies a shared session execution
+//! across clients. The `agent_end` event ends one agent pass. A retry or queued
+//! work may start another pass. Use `session_settled` to detect when the run is
+//! over.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -615,7 +615,29 @@ pub struct SessionActiveRun {
     pub truncated: bool,
 }
 
-/// Session state, history, and active output captured at one event cursor.
+/// Terminal state of a server-managed prompt run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRunOutcome {
+    /// The run finished normally.
+    Completed,
+    /// The run settled after cancellation.
+    Aborted,
+    /// The run ended with an error.
+    Failed,
+    /// The server recovered an unfinished run without a recorded outcome.
+    Interrupted,
+}
+
+/// The most recent terminal prompt run recorded for a session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunSummary {
+    pub run_id: String,
+    pub outcome: SessionRunOutcome,
+}
+
+/// Session state, history, and prompt activity captured at one event cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotResponse {
@@ -626,6 +648,9 @@ pub struct SessionSnapshotResponse {
     /// Prompt run activity to display alongside the persisted entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<SessionActiveRun>,
+    /// Most recent terminal prompt run available at this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<SessionRunSummary>,
     /// Entries in append order and the ID of the active leaf.
     #[serde(flatten)]
     pub entries: GetEntriesResult,
