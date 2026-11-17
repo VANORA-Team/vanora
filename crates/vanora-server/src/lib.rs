@@ -62,7 +62,7 @@ use vanora_protocol::{
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    SessionEventEnvelope, SessionEventType, SessionStatsTokens, StreamingBehavior,
+    SessionEventEnvelope, SessionEventType, SessionListItem, SessionStatsTokens, StreamingBehavior,
     serialized_json_size,
 };
 
@@ -460,6 +460,34 @@ impl SessionManager {
             .into_iter()
             .map(|session| session.id)
             .collect())
+    }
+
+    /// Return persisted session metadata in newest-first order.
+    pub fn session_summaries(&self) -> Result<Vec<SessionListItem>> {
+        Ok(self
+            .store
+            .list_sessions()?
+            .into_iter()
+            .map(|session| SessionListItem {
+                session_id: session.id.to_string(),
+                created_at_ms: session.created_at_ms,
+                session_name: session.display_name,
+                entry_count: session.entry_count,
+                active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+            })
+            .collect())
+    }
+
+    /// Return metadata for one persisted session without listing other sessions.
+    pub fn session_summary(&self, session_id: SessionId) -> Result<SessionListItem> {
+        let session = self.store.load(session_id)?;
+        Ok(SessionListItem {
+            session_id: session.id.to_string(),
+            created_at_ms: session.created_at_ms,
+            session_name: session.display_name().map(str::to_owned),
+            entry_count: session.entries.len(),
+            active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+        })
     }
 
     async fn attach_session(
@@ -1287,22 +1315,26 @@ async fn list_sessions(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let principal = authenticate(&headers, &state)?;
-    let sessions = match principal {
+    let session_summaries = match principal {
         AuthenticatedPrincipal::Owner => state
             .sessions
-            .session_ids()
+            .session_summaries()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        AuthenticatedPrincipal::Grant { bearer_token, .. } => state
-            .grants
-            .list_session_ids_for_token(&bearer_token)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    }
-    .into_iter()
-    .map(|id| id.to_string())
-    .collect::<Vec<_>>();
+        AuthenticatedPrincipal::Grant { grant, .. } => vec![
+            state
+                .sessions
+                .session_summary(grant.session_id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ],
+    };
+    let sessions = session_summaries
+        .iter()
+        .map(|summary| summary.session_id.clone())
+        .collect::<Vec<_>>();
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "sessions": sessions,
+        "sessionSummaries": session_summaries,
     })))
 }
 

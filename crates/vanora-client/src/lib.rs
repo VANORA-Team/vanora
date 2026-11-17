@@ -19,7 +19,7 @@ use tokio_tungstenite::{
 };
 use vanora_protocol::{
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION,
-    RpcInputRecord, RpcOutputRecord, serialized_json_size,
+    RpcInputRecord, RpcOutputRecord, SessionListItem, serialized_json_size,
 };
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
@@ -79,12 +79,7 @@ impl RemoteServerClient {
 
     /// List session IDs available to this authenticated principal.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
-        let url = self.endpoint(&["v2", "sessions"])?;
-        let response: SessionListResponse = self
-            .get_json(self.http.get(url))
-            .await
-            .context("list Vanora server sessions")?;
-        check_protocol_version(response.protocol_version)?;
+        let response = self.session_list_response().await?;
         if response
             .sessions
             .iter()
@@ -93,6 +88,24 @@ impl RemoteServerClient {
             bail!("Vanora server returned an empty session ID");
         }
         Ok(response.sessions)
+    }
+
+    /// List session IDs alongside display names, creation times, and branch
+    /// metadata for an authenticated principal.
+    pub async fn list_session_summaries(&self) -> Result<Vec<SessionListItem>> {
+        let response = self.session_list_response().await?;
+        let summaries = response
+            .session_summaries
+            .context("Vanora server does not provide session summaries")?;
+        if summaries.len() != response.sessions.len()
+            || summaries
+                .iter()
+                .zip(&response.sessions)
+                .any(|(summary, session_id)| summary.session_id != *session_id)
+        {
+            bail!("Vanora server returned inconsistent session summaries");
+        }
+        Ok(summaries)
     }
 
     /// Return whether this bearer token is the server owner or a session grant.
@@ -338,6 +351,16 @@ impl RemoteServerClient {
             .await
             .context("decode Vanora server response")
     }
+
+    async fn session_list_response(&self) -> Result<SessionListResponse> {
+        let url = self.endpoint(&["v2", "sessions"])?;
+        let response: SessionListResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list Vanora server sessions")?;
+        check_protocol_version(response.protocol_version)?;
+        Ok(response)
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,6 +368,8 @@ impl RemoteServerClient {
 struct SessionListResponse {
     protocol_version: u32,
     sessions: Vec<String>,
+    #[serde(default)]
+    session_summaries: Option<Vec<SessionListItem>>,
 }
 
 #[derive(Deserialize)]

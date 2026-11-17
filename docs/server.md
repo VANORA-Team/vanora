@@ -134,13 +134,16 @@ calls. Existing interactive session generation still goes through
 effects exactly-once; future tool tasks must define their replay policy and
 use idempotency keys where an external service supports them.
 
-Responses include `protocolVersion: 3`. The `/v2` path is the HTTP route prefix;
+Responses include `protocolVersion: 4`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
 `principal: {"kind":"owner"}` for the owner or a grant principal containing
 `grantId`, `sessionId`, `permission`, and `expiresAtMs`.
-`GET /v2/sessions` returns a `sessions` array. A grant token is bound to one
-session, so its session list contains only that session while the grant is
-active.
+`GET /v2/sessions` returns the `sessions` array of IDs and a parallel
+`sessionSummaries` array. Each summary includes `sessionId`, `createdAtMs`,
+`entryCount`, optional `sessionName`, and optional `activeLeaf`. A grant token is
+bound to one session, so both arrays contain only that session while the grant
+is active. The summary field is additive; existing clients can continue reading
+the ID array.
 
 Create a grant with a JSON body such as `{"permission":"view"}` or
 `{"permission":"full"}`. Add a positive `expiresInMs` integer to set its

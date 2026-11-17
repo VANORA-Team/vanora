@@ -495,6 +495,19 @@ pub struct RpcSessionState {
     pub todos: Value,
 }
 
+/// Persisted session metadata for a server's session-list response.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListItem {
+    pub session_id: String,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_leaf: Option<String>,
+}
+
 fn default_true() -> bool {
     true
 }
