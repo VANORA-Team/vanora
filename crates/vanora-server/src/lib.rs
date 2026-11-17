@@ -3493,7 +3493,7 @@ async fn run_worker(
                         continue;
                     }
                 };
-                run_prompt(RunPromptParams {
+                let pending_compaction = run_prompt(RunPromptParams {
                     agent: &mut agent,
                     queue: &queue,
                     prompt: message,
@@ -3512,6 +3512,32 @@ async fn run_worker(
                     model_snapshot: &model_snapshot,
                 })
                 .await;
+                if let Some(pending) = pending_compaction {
+                    if *shutdown.borrow() {
+                        send_failure(
+                            pending.response,
+                            pending.id,
+                            "compact",
+                            "server is shutting down",
+                        );
+                    } else {
+                        run_compact(RunCompactParams {
+                            agent: &mut agent,
+                            queue: &queue,
+                            id: pending.id,
+                            custom_instructions: pending.custom_instructions,
+                            response: pending.response,
+                            commands: &mut commands,
+                            events: &events,
+                            session_reader: session_reader.as_ref(),
+                            session_name: &session_name,
+                            shutdown: &mut shutdown,
+                            operation_gate: &operation_gate,
+                            model_snapshot: &model_snapshot,
+                        })
+                        .await;
+                    }
+                }
             }
             RpcInputRecord::Command(command) => {
                 if let RpcCommand::Compact {
@@ -4256,7 +4282,13 @@ struct RunPromptParams<'a> {
     model_snapshot: &'a RpcModelSnapshot,
 }
 
-async fn run_prompt(params: RunPromptParams<'_>) {
+struct PendingManualCompaction {
+    id: Option<String>,
+    custom_instructions: Option<String>,
+    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+}
+
+async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompaction> {
     let RunPromptParams {
         agent,
         queue,
@@ -4294,6 +4326,7 @@ async fn run_prompt(params: RunPromptParams<'_>) {
 
     let mut response = Some(response);
     let mut abort_responses = AbortResponses::new();
+    let mut pending_compaction = None;
     let prompt_id = id.clone();
     let run_id = Uuid::new_v4().to_string();
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -4349,6 +4382,7 @@ async fn run_prompt(params: RunPromptParams<'_>) {
                                 retry_control,
                                 session_name,
                                 abort_responses: &mut abort_responses,
+                                pending_compaction: &mut pending_compaction,
                                 model_snapshot,
                             })
                             .await;
@@ -4395,6 +4429,7 @@ async fn run_prompt(params: RunPromptParams<'_>) {
     for (id, response) in abort_responses {
         send_response(response, RpcResponse::success(id, "abort", None));
     }
+    pending_compaction
 }
 
 struct HandleRunningCommandParams<'a> {
@@ -4408,6 +4443,7 @@ struct HandleRunningCommandParams<'a> {
     retry_control: &'a RetryControlHandle,
     session_name: &'a SessionNameHandle,
     abort_responses: &'a mut AbortResponses,
+    pending_compaction: &'a mut Option<PendingManualCompaction>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -4423,6 +4459,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         retry_control,
         session_name,
         abort_responses,
+        pending_compaction,
         model_snapshot,
     } = params;
     match command {
@@ -4603,12 +4640,27 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             "bash",
             "cannot execute direct bash while the session is running; retry after it settles",
         ),
-        RpcCommand::Compact { id, .. } => send_failure(
-            response,
+        RpcCommand::Compact {
             id,
-            "compact",
-            "cannot compact while the session is running; retry after it settles",
-        ),
+            custom_instructions,
+        } => {
+            if pending_compaction.is_some() {
+                send_failure(
+                    response,
+                    id,
+                    "compact",
+                    "a manual compaction is already pending",
+                );
+                return;
+            }
+            close_pending_interactions(pending, events);
+            queue.abort();
+            *pending_compaction = Some(PendingManualCompaction {
+                id,
+                custom_instructions,
+                response,
+            });
+        }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }
         | RpcCommand::GetForkMessages { .. }

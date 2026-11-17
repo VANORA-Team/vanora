@@ -89,6 +89,11 @@ struct PendingNewSession {
     parent_session: Option<String>,
 }
 
+struct PendingManualCompaction {
+    id: Option<String>,
+    custom_instructions: Option<String>,
+}
+
 #[derive(Default)]
 struct RpcModelSnapshot {
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
@@ -599,7 +604,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     .await;
                     close_pending_interactions(&pending, &output)?;
                     agent.clear_interaction_client();
-                    let (eof, new_session) = prompt_result?;
+                    let (eof, new_session, manual_compaction) = prompt_result?;
                     if let Some(new_session) = new_session {
                         respond_new_session(
                             agent,
@@ -608,6 +613,26 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                             new_session.parent_session,
                             &queue_updates,
                         )?;
+                    }
+                    if let Some(manual_compaction) = manual_compaction {
+                        let compact_eof = run_compact(CliRunCompactParams {
+                            agent,
+                            queue: &queue,
+                            id: manual_compaction.id,
+                            custom_instructions: manual_compaction.custom_instructions,
+                            output: &output,
+                            model_snapshot: &model_snapshot,
+                            session_reader: session_reader.as_ref(),
+                            session_name: &session_name,
+                            bash_control: &bash_control,
+                            bash_executor: bash_executor.clone(),
+                            input_sender: input_sender.clone(),
+                            input: &mut input_receiver,
+                        })
+                        .await?;
+                        if compact_eof {
+                            break;
+                        }
                     }
                     if eof {
                         break;
@@ -1143,7 +1168,13 @@ struct CliRunPromptParams<'a> {
     model_snapshot: &'a RpcModelSnapshot,
 }
 
-async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<PendingNewSession>)> {
+async fn run_prompt(
+    params: CliRunPromptParams<'_>,
+) -> Result<(
+    bool,
+    Option<PendingNewSession>,
+    Option<PendingManualCompaction>,
+)> {
     let CliRunPromptParams {
         agent,
         queue,
@@ -1162,10 +1193,11 @@ async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<Pend
         input,
         model_snapshot,
     } = params;
-    let (result, accepted, eof, new_session) = {
+    let (result, accepted, eof, new_session, manual_compaction) = {
         let mut accepted = false;
         let mut eof = false;
         let mut new_session = None;
+        let mut manual_compaction = None;
         let prompt_id = id.clone();
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
@@ -1218,9 +1250,10 @@ async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<Pend
                                     bash_executor: &bash_executor,
                                     input_sender: &input_sender,
                                     pending_new_session: &mut new_session,
+                                    pending_manual_compaction: &mut manual_compaction,
                                     model_snapshot,
                                 }).await?;
-                                if is_new_session {
+                                if is_new_session && new_session.is_some() {
                                     queue.abort();
                                     close_pending_interactions(&pending, &output)?;
                                     input_closed = true;
@@ -1251,9 +1284,10 @@ async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<Pend
             }
         };
         drop(sink);
-        (result, accepted, eof, new_session)
+        (result, accepted, eof, new_session, manual_compaction)
     };
 
+    queue.wait_for_idle().await;
     if !accepted {
         match &result {
             Ok(()) => write_response(
@@ -1263,7 +1297,7 @@ async fn run_prompt(params: CliRunPromptParams<'_>) -> Result<(bool, Option<Pend
             Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
         }
     }
-    Ok((eof, new_session))
+    Ok((eof, new_session, manual_compaction))
 }
 
 struct CliHandleRunningCommandParams<'a> {
@@ -1279,6 +1313,7 @@ struct CliHandleRunningCommandParams<'a> {
     bash_executor: &'a RpcBashExecutionHandle,
     input_sender: &'a mpsc::UnboundedSender<InputRecord>,
     pending_new_session: &'a mut Option<PendingNewSession>,
+    pending_manual_compaction: &'a mut Option<PendingManualCompaction>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -1296,6 +1331,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         bash_executor,
         input_sender,
         pending_new_session,
+        pending_manual_compaction,
         model_snapshot,
     } = params;
     match command {
@@ -1481,13 +1517,42 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             "set_auto_retry",
             "cannot set auto retry while the session is running; retry after it settles",
         ),
-        RpcCommand::Compact { id, .. } => write_failure(
-            output,
+        RpcCommand::Compact {
             id,
-            "compact",
-            "cannot compact while the session is running; retry after it settles",
-        ),
+            custom_instructions,
+        } => {
+            if pending_new_session.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "compact",
+                    "cannot compact while a new session is pending",
+                );
+            }
+            if pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "compact",
+                    "a manual compaction is already pending",
+                );
+            }
+            *pending_manual_compaction = Some(PendingManualCompaction {
+                id,
+                custom_instructions,
+            });
+            queue.abort();
+            close_pending_interactions(pending, output)
+        }
         RpcCommand::NewSession { id, parent_session } => {
+            if pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "cannot start a new session while a manual compaction is pending",
+                );
+            }
             *pending_new_session = Some(PendingNewSession { id, parent_session });
             Ok(())
         }
