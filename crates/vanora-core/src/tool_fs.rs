@@ -194,10 +194,42 @@ pub trait ToolFileSystem: Send + Sync {
         })
     }
 
+    /// List at most `max_entries` direct child names without reading metadata.
+    ///
+    /// `ls` sorts the whole directory before deciding which entries to show, so
+    /// metadata is only needed for the displayed prefix. Backends should avoid
+    /// stat calls here; the default implementation falls back to
+    /// [`ToolFileSystem::read_directory`].
+    fn read_directory_names<'a>(
+        &'a self,
+        path: &'a ToolPath,
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, (Vec<String>, bool)> {
+        Box::pin(async move {
+            let (entries, truncated) = self.read_directory(path, max_entries, cancellation).await?;
+            Ok((
+                entries.into_iter().map(|entry| entry.name).collect(),
+                truncated,
+            ))
+        })
+    }
+
+    /// Build a child path for a direct entry name returned by
+    /// [`ToolFileSystem::read_directory_names`].
+    fn join_path(&self, directory: &ToolPath, name: &str) -> ToolPath {
+        let base = directory.as_str();
+        let separator = if base.ends_with('/') { "" } else { "/" };
+        ToolPath::new(format!("{base}{separator}{name}"))
+    }
+
     /// Walk visible and hidden entries below a resolved directory, applying
     /// the backend's ignore-file policy and returning at most `max_entries`.
     /// Set `truncated` when additional eligible entries were not returned.
-    /// Do not follow symlinks outside the workspace.
+    /// `max_entries` bounds visited entries, including symlinks and special
+    /// files that are filtered out, so a search cannot spend unbounded time on
+    /// entries it will never return. Do not follow symlinks outside the
+    /// workspace.
     fn walk_entries<'a>(
         &'a self,
         root: &'a ToolPath,
@@ -362,9 +394,15 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = resolve_path(&root, input);
-            let canonical = candidate
-                .canonicalize()
-                .with_context(|| format!("resolve {}", candidate.display()))?;
+            let canonical = match candidate.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    bail!("path not found: {input}");
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("resolve {}", candidate.display()));
+                }
+            };
             if !canonical.starts_with(&root) {
                 bail!("path escapes the working directory: {input}");
             }
@@ -567,6 +605,48 @@ impl ToolFileSystem for LocalToolFileSystem {
         })
     }
 
+    fn read_directory_names<'a>(
+        &'a self,
+        path: &'a ToolPath,
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, (Vec<String>, bool)> {
+        Box::pin(async move {
+            let path = local_path(path);
+            let mut reader = tokio::select! {
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = fs::read_dir(&path) => result
+                    .with_context(|| format!("read directory {}", path.display()))?,
+            };
+            let mut names = Vec::new();
+            let mut scanned = 0usize;
+            loop {
+                let entry = tokio::select! {
+                    _ = cancellation.cancelled() => bail!("Operation aborted"),
+                    result = reader.next_entry() => result
+                        .with_context(|| format!("read directory {}", path.display()))?,
+                };
+                let Some(entry) = entry else {
+                    return Ok((names, false));
+                };
+                if scanned >= max_entries {
+                    return Ok((names, true));
+                }
+                scanned = scanned.saturating_add(1);
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        })
+    }
+
+    fn join_path(&self, directory: &ToolPath, name: &str) -> ToolPath {
+        ToolPath::new(
+            local_path(directory)
+                .join(name)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
     fn read_directory<'a>(
         &'a self,
         path: &'a ToolPath,
@@ -692,6 +772,14 @@ impl ToolFileSystem for LocalToolFileSystem {
                 if entry.path() == walk_root {
                     continue;
                 }
+                // Count every visited entry, including symlinks and special
+                // files that are filtered out below, so the cap bounds actual
+                // traversal work instead of only returned candidates.
+                if scanned_entries >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                scanned_entries = scanned_entries.saturating_add(1);
                 let Some(file_type) = entry.file_type() else {
                     continue;
                 };
@@ -700,11 +788,6 @@ impl ToolFileSystem for LocalToolFileSystem {
                 if !file_type.is_file() && !file_type.is_dir() {
                     continue;
                 }
-                if scanned_entries >= max_entries {
-                    truncated = true;
-                    break;
-                }
-                scanned_entries = scanned_entries.saturating_add(1);
                 let relative_path = entry
                     .path()
                     .strip_prefix(&walk_root)

@@ -2158,10 +2158,12 @@ async fn read_image_file(
         if read_capacity == 0 {
             break;
         }
-        let bytes_read = reader
-            .read(&mut buffer[..read_capacity])
-            .await
-            .context("read image file")?;
+        let bytes_read = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            result = reader.read(&mut buffer[..read_capacity]) => result,
+        }
+        .context("read image file")?;
         if bytes_read == 0 {
             break;
         }
@@ -2234,18 +2236,14 @@ async fn list_directory(
         .floor()
         .max(1.0)
         .min(usize::MAX as f64) as usize;
-    let (mut entries, mut scan_truncated) = workspace
+    let (mut names, scan_truncated) = workspace
         .file_system
-        .read_directory(&path, MAX_LS_SCAN_ENTRIES, cancellation)
+        .read_directory_names(&path, MAX_LS_SCAN_ENTRIES, cancellation)
         .await?;
-    if entries.len() > MAX_LS_SCAN_ENTRIES {
-        scan_truncated = true;
-        entries.truncate(MAX_LS_SCAN_ENTRIES);
-    }
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
-    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    names.sort_by_cached_key(|name| name.to_lowercase());
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
@@ -2253,7 +2251,7 @@ async fn list_directory(
     let mut results = Vec::new();
     let mut entry_limit_reached = false;
     let mut total_bytes = 0usize;
-    for entry in entries {
+    for name in names {
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
         }
@@ -2261,10 +2259,17 @@ async fn list_directory(
             entry_limit_reached = true;
             break;
         }
-        let name = if entry.is_directory {
-            format!("{}/", entry.name)
+        // Pi stats only the entries it is about to show and skips entries whose
+        // metadata cannot be read.
+        let entry_path = workspace.file_system.join_path(&path, &name);
+        let is_directory = match workspace.file_system.is_directory(&entry_path).await {
+            Ok(is_directory) => is_directory,
+            Err(_) => continue,
+        };
+        let name = if is_directory {
+            format!("{name}/")
         } else {
-            entry.name
+            name
         };
         total_bytes =
             total_bytes.saturating_add(name.len() + if results.is_empty() { 0 } else { 1 });
