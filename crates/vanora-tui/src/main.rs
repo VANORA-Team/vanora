@@ -1705,6 +1705,82 @@ fn blend_preview_pixel([red, green, blue, alpha]: [u8; 4]) -> [u8; 3] {
     [blend(red), blend(green), blend(blue)]
 }
 
+fn compact_tool_summary(value: &str) -> String {
+    const MAX_GRAPHEMES: usize = 160;
+    let mut graphemes = value.graphemes(true);
+    let mut summary = String::new();
+    for grapheme in graphemes.by_ref().take(MAX_GRAPHEMES) {
+        summary.push_str(&sanitize_single_line(grapheme));
+    }
+    if graphemes.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+fn tool_call_summary(detail: &ToolCallDetails) -> String {
+    match detail.name.as_str() {
+        "bash" => detail
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| format!("bash: {}", compact_tool_summary(command)))
+            .unwrap_or_else(|| sanitize_single_line(&detail.name)),
+        "read" => {
+            let path = detail
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(compact_tool_summary)
+                .unwrap_or_else(|| "?".to_owned());
+            let offset = detail
+                .input
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1);
+            let end_line = detail
+                .output
+                .as_deref()
+                .filter(|_| !detail.is_error)
+                .and_then(|output| read_output_end_line(output, offset))
+                .or_else(|| {
+                    detail
+                        .input
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|limit| offset.saturating_add(limit.max(1).saturating_sub(1)))
+                });
+            match end_line {
+                Some(end_line) => format!("read: {path} · lines {offset}–{end_line}"),
+                None => format!("read: {path} · from line {offset}"),
+            }
+        }
+        "edit" => detail
+            .input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|path| format!("edit: {}", compact_tool_summary(path)))
+            .unwrap_or_else(|| sanitize_single_line(&detail.name)),
+        _ => sanitize_single_line(&detail.name),
+    }
+}
+
+fn read_output_end_line(output: &str, offset: u64) -> Option<u64> {
+    if let Some(range) = output
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("[Showing lines "))
+        .and_then(|line| line.split_whitespace().next())
+        && let Some((_, end_line)) = range.split_once('-')
+    {
+        return end_line.parse().ok();
+    }
+
+    let line_count = output.lines().count();
+    (line_count > 0).then(|| offset.saturating_add(line_count as u64 - 1))
+}
+
 fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
     let status = match (&detail.output, detail.is_error) {
         (None, _) => "running",
@@ -1717,15 +1793,21 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         .unwrap_or_default();
     if !show_details {
         let output_preview = detail.output.as_deref().unwrap_or_default();
-        let preview_lines = output_preview.lines().take(3).collect::<Vec<_>>();
-        let remaining_lines = output_preview
-            .lines()
-            .count()
-            .saturating_sub(preview_lines.len());
+        let output_lines = output_preview.lines().collect::<Vec<_>>();
+        let remaining_lines = output_lines.len().saturating_sub(3);
+        let preview_lines = if detail.name == "bash" {
+            output_lines
+                .iter()
+                .skip(remaining_lines)
+                .copied()
+                .collect::<Vec<_>>()
+        } else {
+            output_lines.iter().take(3).copied().collect::<Vec<_>>()
+        };
         let mut collapsed = format!(
             "{}{} · {status}{duration} · + Show details",
             if focused { "› " } else { "  " },
-            sanitize_single_line(&detail.name)
+            tool_call_summary(detail)
         );
         if !preview_lines.is_empty() {
             collapsed.push('\n');
@@ -1737,7 +1819,11 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                     .join("\n"),
             );
             if remaining_lines > 0 {
-                collapsed.push_str(&format!("\n+{remaining_lines} more lines"));
+                if detail.name == "bash" {
+                    collapsed.push_str(&format!("\n… {remaining_lines} earlier lines"));
+                } else {
+                    collapsed.push_str(&format!("\n+{remaining_lines} more lines"));
+                }
             }
         }
         return collapsed;
