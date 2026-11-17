@@ -40,7 +40,7 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
     GoalStatus, ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
     ProviderUsage, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
-    ThinkingSelection, TodoState, TodoStatus,
+    ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -233,6 +233,7 @@ impl SessionSettings {
             request_options: self.request_options.clone(),
             thinking_selection: self.thinking_selection,
             permission_mode: self.permission_mode.into(),
+            tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
         }
     }

@@ -786,6 +786,17 @@ pub enum PermissionMode {
     ReadOnly,
 }
 
+/// Scheduling policy for tool calls returned by one assistant response.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionMode {
+    /// Prepare calls in assistant order and run eligible tools concurrently.
+    #[default]
+    Parallel,
+    /// Prepare, execute, and finalize each call before starting the next one.
+    Sequential,
+}
+
 impl fmt::Display for PermissionMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -983,6 +994,8 @@ pub struct RunConfig {
     pub thinking_selection: ThinkingSelection,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
+    /// Scheduling policy for calls in one assistant response. Parallel is the Pi default.
+    pub tool_execution_mode: ToolExecutionMode,
     /// User-configured MCP stdio servers connected for this session.
     pub mcp: McpConfig,
 }
@@ -1292,6 +1305,7 @@ pub(crate) struct SubagentConfig {
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
     pub request_options: ProviderRequestOptions,
+    pub tool_execution_mode: ToolExecutionMode,
     pub system_prompt: String,
 }
 
@@ -1310,6 +1324,7 @@ impl SubagentConfig {
             agent_user_dir: config.agent_user_dir.clone(),
             agent_project_dir: config.agent_project_dir.clone(),
             request_options: config.request_options.clone(),
+            tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::SYSTEM_PROMPT.to_owned(),
         }
     }
@@ -1708,6 +1723,7 @@ pub struct AgentSession {
     retry_excluded_messages: std::collections::HashSet<usize>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
+    tool_execution_mode: ToolExecutionMode,
     interaction: Option<InteractionClient>,
     goal: GoalState,
     todos: TodoState,
@@ -2567,6 +2583,7 @@ impl AgentSession {
             retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
             permission_mode: config.permission_mode,
+            tool_execution_mode: config.tool_execution_mode,
             interaction: None,
             goal: GoalState::default(),
             todos: TodoState::default(),
@@ -3393,6 +3410,7 @@ impl AgentSession {
                 retry_excluded_messages,
                 persistence,
                 permission_mode,
+                tool_execution_mode,
                 interaction,
                 goal,
                 todos,
@@ -3485,6 +3503,7 @@ impl AgentSession {
                     tool_workspace,
                     command_executor,
                     *permission_mode,
+                    *tool_execution_mode,
                     interaction.as_ref(),
                     session_allowed_tools,
                     mcp,

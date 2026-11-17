@@ -23,8 +23,8 @@ use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, ProviderApi,
     ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
-    ThinkingSelection, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
-    radius_gateway_models, radius_models_store_entry,
+    ThinkingSelection, ToolExecutionMode, fetch_radius_gateway_config,
+    load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
 };
 
 mod json_events;
@@ -676,6 +676,7 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             .map(ThinkingArg::selection)
             .unwrap_or(ThinkingSelection::Unspecified),
         permission_mode: args.permission_mode,
+        tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
     })
 }

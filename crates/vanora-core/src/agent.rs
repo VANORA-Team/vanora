@@ -17,7 +17,8 @@ use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
     InteractionClient, PermissionMode, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    RetryControlHandle, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    RetryControlHandle, SubagentConfig, TodoState, ToolCommandExecutor, ToolExecutionMode,
+    ToolWorkspace,
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
@@ -451,6 +452,7 @@ pub(crate) async fn run_prompt<F>(
     tool_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
+    tool_execution_mode: ToolExecutionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
@@ -483,6 +485,7 @@ where
         tool_workspace,
         command_executor,
         permission_mode,
+        tool_execution_mode,
         interaction,
         session_allowed_tools,
         mcp,
@@ -518,6 +521,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     tool_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
+    tool_execution_mode: ToolExecutionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
@@ -553,6 +557,7 @@ where
         tool_workspace,
         command_executor,
         permission_mode,
+        tool_execution_mode,
         interaction,
         session_allowed_tools,
         mcp,
@@ -589,6 +594,7 @@ async fn run_prompt_inner<F>(
     tool_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     permission_mode: PermissionMode,
+    tool_execution_mode: ToolExecutionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
@@ -1035,7 +1041,12 @@ where
         }
 
         let mut tool_result_values = Vec::new();
-        let parallel_builtin_batch = stop_reason.as_deref() != Some("length")
+        let has_sequential_tool = tool_calls
+            .iter()
+            .any(|call| tool_requires_sequential_execution(&call.name));
+        let parallel_builtin_batch = tool_execution_mode == ToolExecutionMode::Parallel
+            && !has_sequential_tool
+            && stop_reason.as_deref() != Some("length")
             && tool_calls.iter().all(|call| {
                 matches!(
                     call.name.as_str(),
@@ -1408,6 +1419,15 @@ fn current_model_tool_specs(
         }
     }
     Ok(tool_specs)
+}
+
+/// Vanora tools that borrow mutable session state use Pi's per-tool sequential
+/// override semantics. The remaining built-ins do not borrow that shared state.
+fn tool_requires_sequential_execution(name: &str) -> bool {
+    matches!(
+        name,
+        "goal" | "todo" | "codemode" | "subagent" | "tool_search"
+    ) || name.starts_with("mcp__")
 }
 
 fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {

@@ -1517,6 +1517,7 @@ async fn run_one_subagent(
         child_workspace,
         command_executor,
         permission_mode,
+        config.tool_execution_mode,
         interaction,
         &mut session_allowed_tools,
         &mut child_mcp,
