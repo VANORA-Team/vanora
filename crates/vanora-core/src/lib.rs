@@ -3122,7 +3122,14 @@ impl AgentSession {
                 request_options,
                 ..
             } = self;
-            mcp.connect().await?;
+            // MCP startup can spend up to the configured timeout per server.
+            // Keep abort responsive during that setup, then let the normal
+            // cancelled prompt path persist the user input and close events.
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {},
+                result = mcp.connect() => result?,
+            }
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
             }
