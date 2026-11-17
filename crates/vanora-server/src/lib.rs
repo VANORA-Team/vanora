@@ -109,8 +109,6 @@ struct SessionWorker {
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
-    /// Serializes conversation mutations with branch creation for this session.
-    operation_gate: Arc<AsyncMutex<()>>,
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -531,7 +529,6 @@ impl SessionSupervisor {
             rpc_requests: rpc_requests.clone(),
             queue: queue.clone(),
             session_reader: session_reader.clone(),
-            operation_gate: Arc::clone(&operation_gate),
         };
 
         let mut sessions = write_lock(&self.sessions);
@@ -562,7 +559,6 @@ impl SessionSupervisor {
                 rpc_requests,
                 queue,
                 session_reader,
-                operation_gate,
                 bash_control,
                 shutdown,
                 task,
@@ -582,7 +578,6 @@ impl SessionSupervisor {
             rpc_requests: worker.rpc_requests.clone(),
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
-            operation_gate: Arc::clone(&worker.operation_gate),
         })
     }
 
@@ -1180,7 +1175,6 @@ pub struct SessionHandle {
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
-    operation_gate: Arc<AsyncMutex<()>>,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.

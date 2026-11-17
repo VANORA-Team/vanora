@@ -820,7 +820,7 @@ where
     }
     // Computed once per turn so a retried request resends the same update instead of
     // losing it, and cleared when the turn advances.
-    let mut pending_mid_convo: Option<Vec<MidConvoUpdate>> = None;
+    let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = 1;
     loop {
         pending_mid_convo = None;
