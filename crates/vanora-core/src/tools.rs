@@ -97,23 +97,26 @@ fn merge_tool_details(base: Option<Value>, extra: Option<Value>) -> Option<Value
 
 pub(crate) fn truncation_details(
     omitted_bytes: usize,
-    omitted_lines: usize,
+    omitted_lines: Option<usize>,
     reason: &str,
 ) -> Option<Value> {
-    if omitted_bytes == 0 && omitted_lines == 0 {
+    if omitted_bytes == 0 && omitted_lines.unwrap_or_default() == 0 {
         return None;
     }
-    Some(json!({
+    let mut details = json!({
         "truncation": {
             "truncated": true,
             "omittedBytes": omitted_bytes,
-            "omittedLines": omitted_lines,
             "fullOutput": {
                 "available": false,
                 "reason": reason,
             }
         }
-    }))
+    });
+    if let Some(omitted_lines) = omitted_lines {
+        details["truncation"]["omittedLines"] = json!(omitted_lines);
+    }
+    Some(details)
 }
 
 fn limit_output_with_details(output: String) -> (String, Option<Value>) {
@@ -131,7 +134,7 @@ fn limit_output_with_details(output: String) -> (String, Option<Value>) {
         format!("{}\n[tool output truncated]", &output[..end]),
         truncation_details(
             omitted_bytes,
-            omitted_lines,
+            Some(omitted_lines),
             "The tool result exceeded its output limit; the full output was not saved.",
         ),
     )
@@ -1562,7 +1565,7 @@ async fn read_file(
             content_blocks: Vec::new(),
             details: truncation_details(
                 truncation.total_bytes,
-                truncation.total_lines as usize,
+                Some(truncation.total_lines as usize),
                 "The full read result was not saved; request additional offset/limit ranges or inspect the long line with a bounded command.",
             ),
         });
@@ -1588,9 +1591,12 @@ async fn read_file(
                 truncation
                     .total_bytes
                     .saturating_sub(truncation.content.len()),
-                truncation
-                    .total_lines
-                    .saturating_sub(truncation.output_lines as u64) as usize,
+                Some(
+                    truncation
+                        .total_lines
+                        .saturating_sub(truncation.output_lines as u64)
+                        as usize,
+                ),
                 "The full read result was not saved; request additional offset/limit ranges to read omitted content.",
             ),
         });
@@ -3385,9 +3391,11 @@ fn bash_output_truncation_details(truncation: &BashTruncation, reason: &str) -> 
         usize::try_from(truncation.total_bytes)
             .unwrap_or(usize::MAX)
             .saturating_sub(truncation.output_bytes),
-        truncation
-            .total_lines
-            .saturating_sub(truncation.output_lines),
+        Some(
+            truncation
+                .total_lines
+                .saturating_sub(truncation.output_lines),
+        ),
         reason,
     )
 }
@@ -3836,9 +3844,11 @@ fn format_process_snapshot(
                 .unwrap_or(usize::MAX)
                 .saturating_sub(truncation.output_bytes)
                 .saturating_add(discarded_bytes),
-            truncation
-                .total_lines
-                .saturating_sub(truncation.output_lines),
+            (discarded_bytes == 0).then(|| {
+                truncation
+                    .total_lines
+                    .saturating_sub(truncation.output_lines)
+            }),
             "Process sessions retain only bounded recent output; discarded output was not saved.",
         )
     } else {

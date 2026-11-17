@@ -1951,6 +1951,7 @@ fn render_tool_result_details(details: &Value) -> Vec<String> {
         let omitted_lines = truncation
             .get("omittedLines")
             .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
             .map(|count| format!(" · {count} lines omitted"))
             .unwrap_or_default();
         lines.push(format!("[Output truncated{omitted_bytes}{omitted_lines}]"));

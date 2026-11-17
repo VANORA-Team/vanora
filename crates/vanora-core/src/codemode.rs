@@ -1481,7 +1481,7 @@ fn truncate_output(mut output: String) -> (String, Option<Value>) {
     output.push_str("\n[output truncated]");
     let details = tools::truncation_details(
         omitted_bytes,
-        omitted_lines,
+        Some(omitted_lines),
         "CodeMode output is retained within its result limit; the complete output was not saved.",
     );
     (output, details)
