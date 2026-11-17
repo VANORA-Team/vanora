@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +41,7 @@ use grants::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc, oneshot, watch},
@@ -60,10 +61,10 @@ use vanora_protocol::{
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind as ProtocolInteractionKind, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponseMessage,
-    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    SessionEventEnvelope, SessionEventType, SessionListItem, SessionStatsTokens, StreamingBehavior,
-    serialized_json_size,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
+    SessionListItem, SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -77,6 +78,10 @@ const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
+const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
+const RPC_REQUEST_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -96,6 +101,7 @@ struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
+    rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
@@ -144,6 +150,245 @@ struct WorkerRequest {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
 }
 
+struct SocketRpcRequest {
+    record: RpcInputRecord,
+    request_id: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RpcRequestLedger {
+    state: Arc<Mutex<RpcRequestLedgerState>>,
+}
+
+#[derive(Default)]
+struct RpcRequestLedgerState {
+    entries: HashMap<String, RpcRequestEntry>,
+    cached_response_bytes: usize,
+}
+
+struct RpcRequestEntry {
+    fingerprint: [u8; 32],
+    completed_at: Option<Instant>,
+    response_bytes: usize,
+    completion: watch::Sender<Option<CachedRpcOutcome>>,
+}
+
+#[derive(Clone, Debug)]
+enum CachedRpcOutcome {
+    Response(Option<RpcOutputRecord>),
+    Failure(String),
+}
+
+enum RpcRequestClaim {
+    New,
+    Existing(watch::Receiver<Option<CachedRpcOutcome>>),
+    Conflict,
+    Full,
+}
+
+impl RpcRequestLedger {
+    fn claim(&self, request_id: &str, fingerprint: [u8; 32]) -> RpcRequestClaim {
+        let now = Instant::now();
+        let mut state = mutex_lock(&self.state);
+        let expired = state
+            .entries
+            .iter()
+            .filter_map(|(request_id, entry)| {
+                entry
+                    .completed_at
+                    .is_some_and(|completed| {
+                        now.duration_since(completed) >= RPC_REQUEST_LEDGER_TTL
+                    })
+                    .then_some(request_id.clone())
+            })
+            .collect::<Vec<_>>();
+        for expired_id in expired {
+            remove_rpc_request_entry(&mut state, &expired_id);
+        }
+
+        if let Some(entry) = state.entries.get(request_id) {
+            return if entry.fingerprint == fingerprint {
+                RpcRequestClaim::Existing(entry.completion.subscribe())
+            } else {
+                RpcRequestClaim::Conflict
+            };
+        }
+
+        if state.entries.len() >= RPC_REQUEST_LEDGER_CAPACITY {
+            return RpcRequestClaim::Full;
+        }
+
+        let (completion, _) = watch::channel(None);
+        state.entries.insert(
+            request_id.to_owned(),
+            RpcRequestEntry {
+                fingerprint,
+                completed_at: None,
+                response_bytes: 0,
+                completion,
+            },
+        );
+        RpcRequestClaim::New
+    }
+
+    fn complete(&self, request_id: &str, result: Result<Option<RpcOutputRecord>, String>) {
+        let (mut cached, mut response_bytes) = match result {
+            Ok(response) => {
+                let response_bytes = match response.as_ref() {
+                    Some(response) => serialized_json_size(response).unwrap_or(usize::MAX),
+                    None => 0,
+                };
+                if response_bytes > RPC_REQUEST_RESPONSE_MAX_BYTES {
+                    (
+                        CachedRpcOutcome::Failure(format!(
+                            "request already completed and was not re-executed, but its response exceeds the {} byte replay-cache limit; reconnect and recover the result from session events/history, or issue a read-only query with a new requestId",
+                            RPC_REQUEST_RESPONSE_MAX_BYTES
+                        )),
+                        0,
+                    )
+                } else {
+                    (CachedRpcOutcome::Response(response), response_bytes)
+                }
+            }
+            Err(error)
+                if error.len().saturating_add(256) > RPC_REQUEST_RESPONSE_MAX_BYTES =>
+            {
+                (
+                    CachedRpcOutcome::Failure(
+                        "request completed with an error too large to replay; inspect session state and logs"
+                            .to_owned(),
+                    ),
+                    0,
+                )
+            }
+            Err(error) => {
+                let response_bytes = error.len().saturating_add(256);
+                (CachedRpcOutcome::Failure(error), response_bytes)
+            }
+        };
+
+        let mut state = mutex_lock(&self.state);
+        let Some(entry) = state.entries.get(request_id) else {
+            return;
+        };
+        if entry.completed_at.is_some() {
+            return;
+        }
+
+        if state.cached_response_bytes.saturating_add(response_bytes)
+            > RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES
+        {
+            cached = CachedRpcOutcome::Failure(
+                "request already completed and was not re-executed, but the response replay cache is full; reconnect and recover the result from session events/history, or issue a read-only query with a new requestId"
+                    .to_owned(),
+            );
+            response_bytes = 0;
+        }
+
+        let entry = state
+            .entries
+            .get_mut(request_id)
+            .expect("pending RPC request remains in ledger");
+        entry.completed_at = Some(Instant::now());
+        entry.response_bytes = response_bytes;
+        entry.completion.send_replace(Some(cached));
+        state.cached_response_bytes = state.cached_response_bytes.saturating_add(response_bytes);
+    }
+}
+
+fn remove_rpc_request_entry(state: &mut RpcRequestLedgerState, request_id: &str) {
+    if let Some(entry) = state.entries.remove(request_id) {
+        state.cached_response_bytes = state
+            .cached_response_bytes
+            .saturating_sub(entry.response_bytes);
+    }
+}
+
+async fn wait_for_rpc_request(
+    mut completion: watch::Receiver<Option<CachedRpcOutcome>>,
+) -> CachedRpcOutcome {
+    loop {
+        if let Some(outcome) = completion.borrow_and_update().clone() {
+            return outcome;
+        }
+        if completion.changed().await.is_err() {
+            return CachedRpcOutcome::Failure(
+                "the server dropped the idempotent request record before it completed".to_owned(),
+            );
+        }
+    }
+}
+
+fn rpc_request_fingerprint(record: &RpcInputRecord) -> Result<[u8; 32], String> {
+    let mut value = serde_json::to_value(record)
+        .map_err(|error| format!("serialize RPC request for deduplication: {error}"))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("id");
+    }
+    let payload = serde_json::to_vec(&value)
+        .map_err(|error| format!("encode RPC request for deduplication: {error}"))?;
+    Ok(Sha256::digest(payload).into())
+}
+
+fn replay_rpc_request_outcome(
+    outcome: CachedRpcOutcome,
+    response_id: Option<String>,
+) -> Result<Option<RpcOutputRecord>, String> {
+    match outcome {
+        CachedRpcOutcome::Response(Some(RpcOutputRecord::Response(mut response))) => {
+            response.id = response_id;
+            Ok(Some(RpcOutputRecord::Response(response)))
+        }
+        CachedRpcOutcome::Response(response) => Ok(response),
+        CachedRpcOutcome::Failure(error) => Err(error),
+    }
+}
+
+async fn request_with_idempotency(
+    session: &SessionHandle,
+    request_id: String,
+    record: RpcInputRecord,
+) -> Result<Option<RpcOutputRecord>, String> {
+    let fingerprint = rpc_request_fingerprint(&record)?;
+    let (response_id, command) = rpc_correlation(&record);
+    match session.rpc_requests.claim(&request_id, fingerprint) {
+        RpcRequestClaim::Conflict => Err(format!(
+            "requestId {request_id:?} was already used for a different RPC payload"
+        )),
+        RpcRequestClaim::Full => Err(format!(
+            "the session retains {RPC_REQUEST_LEDGER_CAPACITY} idempotent RPC requests; retry after a retained request expires"
+        )),
+        RpcRequestClaim::Existing(completion) => {
+            replay_rpc_request_outcome(wait_for_rpc_request(completion).await, response_id)
+        }
+        RpcRequestClaim::New => {
+            let (response_sender, response_receiver) = oneshot::channel();
+            let session = session.clone();
+            let ledger = session.rpc_requests.clone();
+            let completion_id = request_id.clone();
+            tokio::spawn(async move {
+                let result = session
+                    .request(record)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                ledger.complete(&completion_id, result.clone());
+                let _ = response_sender.send(result);
+            });
+            let result = response_receiver.await.map_err(|_| {
+                format!("idempotent RPC request {request_id:?} did not return a response")
+            })?;
+            match result {
+                Ok(Some(RpcOutputRecord::Response(mut response))) => {
+                    response.id = response_id;
+                    response.command = command;
+                    Ok(Some(RpcOutputRecord::Response(response)))
+                }
+                other => other,
+            }
+        }
+    }
+}
+
 /// Registry of independent per-session workers.
 ///
 /// The supervisor does not construct sessions or decide who may access them.
@@ -166,11 +411,13 @@ impl SessionSupervisor {
         let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
             PendingInteractionState::default(),
         ))));
+        let rpc_requests = RpcRequestLedger::default();
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
             events: event_tx.clone(),
             pending: Arc::clone(&pending),
+            rpc_requests: rpc_requests.clone(),
         };
 
         let mut sessions = write_lock(&self.sessions);
@@ -198,6 +445,7 @@ impl SessionSupervisor {
                 commands: command_tx,
                 events: handle.events.clone(),
                 pending,
+                rpc_requests,
                 queue,
                 bash_control,
                 shutdown,
@@ -215,6 +463,7 @@ impl SessionSupervisor {
             commands: worker.commands.clone(),
             events: worker.events.clone(),
             pending: Arc::clone(&worker.pending),
+            rpc_requests: worker.rpc_requests.clone(),
         })
     }
 
@@ -711,6 +960,7 @@ pub struct SessionHandle {
     commands: mpsc::Sender<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
+    rpc_requests: RpcRequestLedger,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
@@ -2151,7 +2401,7 @@ async fn websocket_connection(
         }
     });
 
-    let (requests, request_receiver) = mpsc::channel(SOCKET_INBOUND_CAPACITY);
+    let (requests, request_receiver) = mpsc::channel::<SocketRpcRequest>(SOCKET_INBOUND_CAPACITY);
     let dispatch_task = tokio::spawn(dispatch_requests(
         request_receiver,
         session,
@@ -2208,11 +2458,35 @@ async fn websocket_connection(
                     break;
                 };
                 match message {
-                    Message::Text(text) => match vanora_protocol::parse_input_record(text.as_bytes()) {
-                        Ok(record) => {
+                    Message::Text(text) => match serde_json::from_str::<RpcWebSocketInput>(text.as_str()) {
+                        Ok(input) => {
+                            let (record, request_id) = match input {
+                                RpcWebSocketInput::Request(envelope) => (
+                                    RpcInputRecord::Command(envelope.command),
+                                    Some(envelope.request_id),
+                                ),
+                                RpcWebSocketInput::Record(record) => (record, None),
+                            };
+                            if request_id.as_deref().is_some_and(|request_id| {
+                                request_id.trim().is_empty()
+                                    || request_id.len() > MAX_RPC_REQUEST_ID_BYTES
+                            }) {
+                                let (id, command) = rpc_correlation(&record);
+                                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                    id,
+                                    command,
+                                    format!(
+                                        "requestId must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes"
+                                    ),
+                                ));
+                                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                             match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
                                 Ok(RpcAccess::Allowed) => {
-                                    if requests.send(record).await.is_err() {
+                                    if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
                                         break;
                                     }
                                 }
@@ -2285,13 +2559,35 @@ async fn websocket_connection(
 }
 
 async fn dispatch_requests(
-    mut requests: mpsc::Receiver<RpcInputRecord>,
+    mut requests: mpsc::Receiver<SocketRpcRequest>,
     mut session: SessionHandle,
     outbound: mpsc::Sender<SocketOutput>,
     sessions: SessionManager,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
 ) {
-    while let Some(record) = requests.recv().await {
+    while let Some(input) = requests.recv().await {
+        let SocketRpcRequest { record, request_id } = input;
+        if request_id.is_some()
+            && matches!(
+                &record,
+                RpcInputRecord::Command(
+                    RpcCommand::NewSession { .. }
+                        | RpcCommand::Fork { .. }
+                        | RpcCommand::Clone { .. }
+                )
+            )
+        {
+            let (id, command) = rpc_correlation(&record);
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command,
+                "requestId is not supported for new_session, fork, or clone; use the raw command form",
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record {
             let id = id.clone();
             let parent_session = parent_session.clone();
@@ -2440,7 +2736,14 @@ async fn dispatch_requests(
             }
             continue;
         }
-        match session.request(record).await {
+        let request_result = match request_id {
+            Some(request_id) => request_with_idempotency(&session, request_id, record).await,
+            None => session
+                .request(record)
+                .await
+                .map_err(|error| format!("{error:#}")),
+        };
+        match request_result {
             Ok(Some(response)) => {
                 if outbound.send(SocketOutput::Record(response)).await.is_err() {
                     break;
@@ -2448,11 +2751,7 @@ async fn dispatch_requests(
             }
             Ok(None) => {}
             Err(error) => {
-                let response = RpcOutputRecord::Response(RpcResponse::failure(
-                    id,
-                    command,
-                    format!("{error:#}"),
-                ));
+                let response = RpcOutputRecord::Response(RpcResponse::failure(id, command, error));
                 if outbound.send(SocketOutput::Record(response)).await.is_err() {
                     break;
                 }

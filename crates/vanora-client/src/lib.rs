@@ -18,8 +18,9 @@ use tokio_tungstenite::{
     },
 };
 use vanora_protocol::{
-    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION,
-    RpcInputRecord, RpcOutputRecord, SessionListItem, serialized_json_size,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
+    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
+    SessionListItem, serialized_json_size,
 };
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
@@ -589,6 +590,35 @@ impl RemoteSessionWriter {
             .send(Message::Text(record.into()))
             .await
             .context("send Vanora WebSocket record")
+    }
+
+    /// Send a command with a stable request ID for safe retries after a
+    /// reconnect. Reuse the same ID and command payload when retrying; use a
+    /// fresh ID for a new operation. The command's own `id` remains a
+    /// per-connection response correlation ID.
+    pub async fn send_request(
+        &mut self,
+        request_id: impl Into<String>,
+        command: RpcCommand,
+    ) -> Result<()> {
+        let request_id = request_id.into();
+        if request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
+            bail!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
+        }
+        let envelope = RpcRequestEnvelope::new(request_id, command);
+        let size =
+            serialized_json_size(&envelope).context("measure Vanora idempotent RPC request")?;
+        if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+            bail!(
+                "Vanora WebSocket request is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+            );
+        }
+        let record =
+            serde_json::to_string(&envelope).context("serialize Vanora idempotent RPC request")?;
+        self.socket
+            .send(Message::Text(record.into()))
+            .await
+            .context("send Vanora idempotent WebSocket request")
     }
 
     /// Close the WebSocket command stream.

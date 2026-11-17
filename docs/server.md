@@ -270,6 +270,35 @@ requests and responses on their connection; use `runId` for attribution across
 clients. The `agent_end` event marks the end of one agent pass; use
 `session_settled` to detect that the queue is idle.
 
+Clients that may retry a command after reconnecting can send an optional
+idempotent envelope instead of the raw command:
+
+```json
+{"type":"rpc_request","requestId":"client-generated-stable-key","command":{"type":"prompt","id":"connection-local-id","message":"Continue the task"}}
+```
+
+`requestId` is separate from the command's connection-local `id`. Reuse the
+same `requestId` and command payload for one operation; the server returns the
+first response without enqueueing the command again. A retry may use a new
+command `id`, which is used in the replayed response. Reusing a key with a
+different command payload returns a failure response. Keys must be unique per
+session; UUIDs are recommended. The fingerprint ignores only command `id`; all
+other command fields must match. Existing raw Pi RPC records remain accepted
+but do not get deduplicated.
+
+The ledger is scoped to one session worker and the current server process. It
+retains up to 1,024 keys for 15 minutes after each request completes and stores
+only a SHA-256 payload fingerprint plus a bounded response. The ledger rejects
+new idempotent requests while full instead of evicting unexpired keys. Responses
+over 64 KiB, or responses beyond the per-session 1 MiB replay budget, are not
+cached; the original call still receives its response, while a duplicate gets
+a failure stating that the operation completed and was not re-executed. Recover
+the result from session events/history, or use a new key for a safe read-only
+query. `new_session`, `fork`, and `clone` are rejected inside this envelope
+because they create or switch sessions. The raw forms of those commands remain
+available without deduplication. All ledger state is lost on server restart,
+so this does not provide durable exactly-once execution across process crashes.
+
 The `bash` command accepts `command` and optional `excludeFromContext` fields.
 It emits `bash_execution_update` records as stdout and stderr arrive, then
 returns `output`, `exitCode`, `cancelled`, `truncated`, and `fullOutputPath`

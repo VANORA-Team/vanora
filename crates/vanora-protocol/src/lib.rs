@@ -39,6 +39,8 @@ pub const PROTOCOL_VERSION: u32 = 4;
 /// Maximum encoded Vanora JSON record accepted in one WebSocket message.
 /// Keep the server and TUI client message and frame limits aligned.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum UTF-8 length accepted for a server-side RPC idempotency key.
+pub const MAX_RPC_REQUEST_ID_BYTES: usize = 256;
 /// Maximum WebSocket write buffer, allowing one maximum-size message plus a
 /// 256 KiB margin above Tungstenite's default 128 KiB write target.
 pub const MAX_WEBSOCKET_WRITE_BUFFER_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES + 256 * 1024;
@@ -619,6 +621,38 @@ pub struct RpcResponse {
     pub error: Option<String>,
 }
 
+/// Optional WebSocket envelope for a stable, retry-safe RPC request.
+///
+/// `requestId` is distinct from the command's optional `id`: it identifies an
+/// operation across reconnects, while `id` correlates one response on one
+/// connection. The server retains deduplication state only in memory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcRequestEnvelope {
+    #[serde(rename = "type")]
+    pub request_type: RpcRequestType,
+    pub request_id: String,
+    pub command: RpcCommand,
+}
+
+impl RpcRequestEnvelope {
+    /// Construct a retry-safe WebSocket request envelope.
+    pub fn new(request_id: impl Into<String>, command: RpcCommand) -> Self {
+        Self {
+            request_type: RpcRequestType::Request,
+            request_id: request_id.into(),
+            command,
+        }
+    }
+}
+
+/// Discriminator for an idempotent WebSocket RPC request envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RpcRequestType {
+    #[serde(rename = "rpc_request")]
+    Request,
+}
+
 /// Marker serialized as the literal JSON string `"response"`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ResponseType {
@@ -664,6 +698,15 @@ impl RpcResponse {
 pub enum RpcInputRecord {
     Command(RpcCommand),
     InteractionResponse(InteractionResponseMessage),
+}
+
+/// A WebSocket input record, including the optional retry-safe envelope.
+/// Pi-compatible raw records remain accepted and unwrapped.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum RpcWebSocketInput {
+    Request(RpcRequestEnvelope),
+    Record(RpcInputRecord),
 }
 
 /// A message from the frontend resolving a pending core interaction.
