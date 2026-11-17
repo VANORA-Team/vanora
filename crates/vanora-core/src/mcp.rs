@@ -41,7 +41,7 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
-const MAX_RESOURCE_LIST_PAGES: usize = 100;
+const MAX_RESOURCE_LIST_PAGES: usize = 1_000;
 const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// MCP server definitions loaded from user and trusted project configuration.
@@ -739,54 +739,88 @@ impl McpClientManager {
             bail!("MCP resource cursor requires a server name");
         }
 
+        let mut client_indices = self.resource_servers.clone();
+        client_indices.sort_by(|left, right| {
+            self.client_configs[*left]
+                .0
+                .cmp(&self.client_configs[*right].0)
+        });
+        let results = futures_util::future::join_all(client_indices.iter().map(|&client_index| {
+            self.list_all_resource_pages(client_index, method, collection_key, cancellation)
+        }))
+        .await;
+
         let mut all_items = Vec::new();
-        for &client_index in &self.resource_servers {
-            let server_name = self.client_configs[client_index].0.as_str();
-            let mut next_cursor = None;
-            let mut seen_cursors = HashSet::new();
-            for _ in 0..MAX_RESOURCE_LIST_PAGES {
-                let page = self
-                    .resource_page(
-                        client_index,
-                        method,
-                        collection_key,
-                        next_cursor.as_deref(),
-                        cancellation,
-                    )
-                    .await?;
-                let page_items = page[collection_key]
-                    .as_array()
-                    .context("validated MCP resource page lost its collection")?;
-                for item in page_items {
-                    let mut item = item.clone();
-                    annotate_resource_server(&mut item, server_name)?;
-                    omit_resource_icons(&mut item);
-                    all_items.push(item);
-                }
-                next_cursor = page
-                    .get("nextCursor")
-                    .and_then(Value::as_str)
-                    .filter(|cursor| !cursor.is_empty())
-                    .map(str::to_owned);
-                let Some(next) = next_cursor.as_ref() else {
-                    break;
-                };
-                if !seen_cursors.insert(next.clone()) {
-                    bail!("MCP server {server_name:?} returned duplicate cursor {next:?}");
-                }
-                if seen_cursors.len() == MAX_RESOURCE_LIST_PAGES {
-                    bail!(
-                        "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
-                    );
-                }
+        let mut errors = Vec::new();
+        for (&client_index, result) in client_indices.iter().zip(results) {
+            match result {
+                Ok(items) => all_items.extend(items),
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(error) => errors.push(json!({
+                    "server": self.client_configs[client_index].0,
+                    "error": format!("{error:#}"),
+                })),
             }
-            if next_cursor.is_some() {
+        }
+
+        let mut result = json!({collection_key: all_items});
+        if !errors.is_empty() {
+            result
+                .as_object_mut()
+                .context("MCP aggregate result must be an object")?
+                .insert("errors".to_owned(), Value::Array(errors));
+        }
+        Ok(result)
+    }
+
+    async fn list_all_resource_pages(
+        &self,
+        client_index: usize,
+        method: &str,
+        collection_key: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Value>> {
+        let server_name = self.client_configs[client_index].0.as_str();
+        let mut all_items = Vec::new();
+        let mut next_cursor = None;
+        let mut seen_cursors = HashSet::new();
+        for _ in 0..MAX_RESOURCE_LIST_PAGES {
+            let page = self
+                .resource_page(
+                    client_index,
+                    method,
+                    collection_key,
+                    next_cursor.as_deref(),
+                    cancellation,
+                )
+                .await?;
+            let page_items = page[collection_key]
+                .as_array()
+                .context("validated MCP resource page lost its collection")?;
+            for item in page_items {
+                let mut item = item.clone();
+                annotate_resource_server(&mut item, server_name)?;
+                omit_resource_icons(&mut item);
+                all_items.push(item);
+            }
+            next_cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            let Some(next) = next_cursor.as_ref() else {
+                return Ok(all_items);
+            };
+            if !seen_cursors.insert(next.clone()) {
+                bail!("MCP server {server_name:?} returned duplicate cursor {next:?}");
+            }
+            if seen_cursors.len() == MAX_RESOURCE_LIST_PAGES {
                 bail!(
                     "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
                 );
             }
         }
-        Ok(json!({collection_key: all_items}))
+        bail!("MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages")
     }
 
     async fn resource_page(
@@ -2280,7 +2314,7 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "list_mcp_resources".to_owned(),
-            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to list every page from every visible resource server.".to_owned(),
+            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include resources from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2294,7 +2328,7 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_mcp_resource_templates".to_owned(),
-            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to list every page from every visible resource server.".to_owned(),
+            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include templates from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
