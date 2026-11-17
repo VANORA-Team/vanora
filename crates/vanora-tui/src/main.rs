@@ -43,9 +43,9 @@ use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
     GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
-    ProviderRequestOptions, ProviderUsage, RawImageContent, RunConfig, SessionId, SessionStore,
-    ThinkingLevel, ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath,
+    ProviderRequestOptions, ProviderUsage, RawImageContent, RunConfig, SessionId,
+    SessionReadHandle, SessionStore, ThinkingLevel, ThinkingSelection, TodoState, TodoStatus,
+    ToolExecutionMode, ToolFileSystem, ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -314,6 +314,12 @@ enum UiEvent {
         todos: TodoState,
     },
     SessionNameInfo(Option<String>),
+    SessionInfoFinished {
+        session_name: Option<String>,
+        stats: Option<vanora_core::SessionStatsSnapshot>,
+        error: Option<String>,
+        uncertain: bool,
+    },
     SessionNameFinished {
         command: String,
         name: Option<String>,
@@ -664,9 +670,15 @@ struct SessionNameRequest {
 }
 
 #[derive(Clone)]
+struct SessionInfoRequest {
+    session_name: Option<String>,
+}
+
+#[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
     Name(SessionNameRequest),
+    SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),
     Agent(AgentSettingRequest),
     RefreshAgentSettings { sync_id: u64 },
@@ -1428,6 +1440,70 @@ fn parse_tui_session_name_command(prompt: &str) -> Option<SessionNameRequest> {
         command: command.to_owned(),
         name: (!name.is_empty()).then(|| name.to_owned()),
     })
+}
+
+fn handle_tui_session_info_command(
+    app: &mut App,
+    tab_id: usize,
+    reader: Option<SessionReadHandle>,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    prompt: &str,
+) -> bool {
+    if prompt.trim() != "/session" {
+        return false;
+    }
+    if app.session_info_pending {
+        app.status = "Session information is already being loaded".to_owned();
+        return true;
+    }
+
+    let request = SessionInfoRequest {
+        session_name: app.session_name.clone(),
+    };
+    if let Some(reader) = reader {
+        let event_tx = event_tx.clone();
+        app.session_info_pending = true;
+        app.status = "Reading session information…".to_owned();
+        clear_submitted_command(app, prompt);
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || reader.load()).await;
+            let event = match result {
+                Ok(Ok(snapshot)) => UiEvent::SessionInfoFinished {
+                    session_name: snapshot.session_name,
+                    stats: Some(snapshot.stats),
+                    error: None,
+                    uncertain: false,
+                },
+                Ok(Err(error)) => UiEvent::SessionInfoFinished {
+                    session_name: None,
+                    stats: None,
+                    error: Some(format!("{error:#}")),
+                    uncertain: false,
+                },
+                Err(error) => UiEvent::SessionInfoFinished {
+                    session_name: None,
+                    stats: None,
+                    error: Some(format!("session reader task failed: {error}")),
+                    uncertain: false,
+                },
+            };
+            let _ = event_tx.send((tab_id, event));
+        });
+    } else {
+        match setting_tx.send(SessionSettingRequest::SessionInfo(request)) {
+            Ok(()) => {
+                app.session_info_pending = true;
+                app.status = "Reading remote session information…".to_owned();
+                clear_submitted_command(app, prompt);
+            }
+            Err(_) => {
+                app.status =
+                    "Session unavailable · session information request was not sent".to_owned();
+            }
+        }
+    }
+    true
 }
 
 fn handle_tui_session_name_command(
@@ -2380,6 +2456,7 @@ struct App {
     model_label: String,
     session_name: Option<String>,
     session_name_pending: bool,
+    session_info_pending: bool,
     model_switch_pending: bool,
     model_switch_uncertain: bool,
     thinking_selection: ThinkingSelection,
@@ -2462,6 +2539,7 @@ struct Tab {
     title: String,
     app: App,
     autocomplete_root: Option<PathBuf>,
+    session_reader: Option<SessionReadHandle>,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
@@ -2483,6 +2561,7 @@ impl Tab {
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
+        let session_reader = session.session_read_handle();
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
@@ -2528,6 +2607,7 @@ impl Tab {
                 .unwrap_or_else(|| format!("Session {id}")),
             app,
             autocomplete_root,
+            session_reader,
             remote_session_id: None,
             prompt_tx,
             queue_tx,
@@ -2582,6 +2662,7 @@ impl Tab {
             title: format!("Session {id}"),
             app,
             autocomplete_root: None,
+            session_reader: None,
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
@@ -2803,6 +2884,7 @@ impl App {
             model_label: sanitize_terminal_text(model.as_ref()),
             session_name: None,
             session_name_pending: false,
+            session_info_pending: false,
             model_switch_pending: false,
             model_switch_uncertain: false,
             thinking_selection: ThinkingSelection::Unspecified,
@@ -3687,6 +3769,34 @@ impl App {
             }
             UiEvent::SessionNameInfo(name) => {
                 self.session_name = name;
+            }
+            UiEvent::SessionInfoFinished {
+                session_name,
+                stats,
+                error,
+                uncertain,
+            } => {
+                self.session_info_pending = false;
+                if let Some(error) = error {
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Session information result is uncertain"
+                        } else {
+                            "Could not read session information"
+                        },
+                        sanitize_terminal_text(&error)
+                    );
+                } else if let Some(stats) = stats {
+                    self.session_usage = Some(session_usage_summary(&stats));
+                    append_session_info(&mut self.transcript, session_name.as_deref(), &stats);
+                    self.status = "Session information".to_owned();
+                    self.follow_output();
+                } else {
+                    self.status =
+                        "Could not read session information: server returned no statistics"
+                            .to_owned();
+                }
             }
             UiEvent::SessionNameFinished {
                 command,
@@ -5863,7 +5973,17 @@ async fn main() -> Result<()> {
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
-                            if handle_tui_theme_command(&mut tabs[active_tab].app, &prompt) {
+                            let session_reader = tabs[active_tab].session_reader.clone();
+                            if handle_tui_session_info_command(
+                                &mut tabs[active_tab].app,
+                                tab_id,
+                                session_reader,
+                                &setting_tx,
+                                &event_tx,
+                                &prompt,
+                            ) {
+                                tabs[active_tab].app.follow_output();
+                            } else if handle_tui_theme_command(&mut tabs[active_tab].app, &prompt) {
                                 tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
@@ -7097,6 +7217,17 @@ async fn run_remote_session_worker(
                                 changed,
                             }));
                         }
+                        SessionSettingRequest::SessionInfo(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::SessionInfoFinished {
+                                session_name: request.session_name,
+                                stats: None,
+                                error: Some(
+                                    "connection was lost while reading session information; reconnect and request it again"
+                                        .to_owned(),
+                                ),
+                                uncertain: true,
+                            }));
+                        }
                         SessionSettingRequest::Model(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
                                 command: request.command,
@@ -7528,6 +7659,17 @@ async fn run_remote_session_connection(
                             };
                             writer
                                 .send_record(RpcInputRecord::Command(command))
+                                .await?;
+                        }
+                        SessionSettingRequest::SessionInfo(request) => {
+                            pending_settings.insert(
+                                id.clone(),
+                                SessionSettingRequest::SessionInfo(request.clone()),
+                            );
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetSessionStats {
+                                    id: Some(id),
+                                }))
                                 .await?;
                         }
                         SessionSettingRequest::Model(request) => {
@@ -8250,7 +8392,52 @@ async fn run_remote_session_connection(
                     RpcOutputRecord::Response(response)
                         if response.command == "get_session_stats" =>
                     {
-                        if response.id.as_deref() == latest_stats_id.as_deref()
+                        let info_request = response.id.as_deref().and_then(|id| {
+                            match pending_settings.remove(id) {
+                                Some(SessionSettingRequest::SessionInfo(request)) => Some(request),
+                                Some(other) => {
+                                    pending_settings.insert(id.to_owned(), other);
+                                    None
+                                }
+                                None => None,
+                            }
+                        });
+                        if let Some(request) = info_request {
+                            let (stats, error) = if response.success {
+                                match response.data {
+                                    Some(data) => match serde_json::from_value::<
+                                        vanora_core::SessionStatsSnapshot,
+                                    >(data) {
+                                        Ok(stats) => (Some(stats), None),
+                                        Err(error) => (
+                                            None,
+                                            Some(format!(
+                                                "could not decode session statistics: {error}"
+                                            )),
+                                        ),
+                                    },
+                                    None => (
+                                        None,
+                                        Some("server returned no session statistics".to_owned()),
+                                    ),
+                                }
+                            } else {
+                                (
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "server could not read session information".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::SessionInfoFinished {
+                                    session_name: request.session_name,
+                                    stats,
+                                    error,
+                                    uncertain: false,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        } else if response.id.as_deref() == latest_stats_id.as_deref()
                             && response.success
                             && let Some(data) = response.data
                             && let Ok(stats) = serde_json::from_value::<
@@ -8966,6 +9153,28 @@ async fn run_session_worker(
                                     error,
                                     uncertain: false,
                                     changed,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::SessionInfo(request) => {
+                            let result = session
+                                .session_read_handle()
+                                .map(|reader| reader.load())
+                                .unwrap_or_else(|| {
+                                    Err(anyhow::anyhow!("session reader is unavailable"))
+                                });
+                            let (session_name, stats, error) = match result {
+                                Ok(snapshot) => {
+                                    (snapshot.session_name, Some(snapshot.stats), None)
+                                }
+                                Err(error) => (None, None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::SessionInfoFinished {
+                                    session_name,
+                                    stats,
+                                    error,
+                                    uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
@@ -10800,6 +11009,140 @@ fn session_usage_summary(stats: &vanora_core::SessionStatsSnapshot) -> String {
         parts.push(format!("${:.3}", stats.cost));
     }
     parts.join(" ")
+}
+
+fn append_session_info(
+    transcript: &mut Transcript,
+    session_name: Option<&str>,
+    stats: &vanora_core::SessionStatsSnapshot,
+) {
+    fn line(transcript: &mut Transcript, label: &str, value: &str) {
+        transcript.begin_theme_style("muted", None);
+        transcript.push_str(label);
+        transcript.end_theme_style();
+        transcript.push(' ');
+        transcript.push_str(value);
+        transcript.push('\n');
+    }
+
+    if !transcript.is_empty() && !transcript.ends_with('\n') {
+        transcript.push('\n');
+    }
+    transcript.push('\n');
+    transcript.begin_theme_style("accent", None);
+    transcript.push_str("Session Info");
+    transcript.end_theme_style();
+    transcript.push_str("\n\n");
+    if let Some(name) = session_name.filter(|name| !name.is_empty()) {
+        line(transcript, "Name:", &sanitize_single_line(name));
+    }
+    if let Some(path) = stats.session_file.as_deref() {
+        line(transcript, "File:", &sanitize_single_line(path));
+    } else if stats.session_id.is_none() {
+        line(transcript, "File:", "In-memory");
+    } else {
+        line(transcript, "Storage:", "Vanora session store");
+    }
+    if let Some(id) = stats.session_id.as_deref() {
+        line(transcript, "ID:", &sanitize_single_line(id));
+    }
+
+    transcript.push('\n');
+    transcript.begin_theme_style("accent", None);
+    transcript.push_str("Messages");
+    transcript.end_theme_style();
+    transcript.push('\n');
+    line(
+        transcript,
+        "Total:",
+        &format_session_integer(stats.total_messages as u64),
+    );
+    line(
+        transcript,
+        "User:",
+        &format_session_integer(stats.user_messages as u64),
+    );
+    line(
+        transcript,
+        "Assistant:",
+        &format_session_integer(stats.assistant_messages as u64),
+    );
+    line(
+        transcript,
+        "Tools:",
+        &format!(
+            "{} calls, {} results",
+            format_session_integer(stats.tool_calls as u64),
+            format_session_integer(stats.tool_results as u64)
+        ),
+    );
+
+    let prompt_tokens = stats
+        .tokens
+        .input
+        .saturating_add(stats.tokens.cache_read)
+        .saturating_add(stats.tokens.cache_write);
+    transcript.push('\n');
+    transcript.begin_theme_style("accent", None);
+    transcript.push_str("Tokens");
+    transcript.end_theme_style();
+    transcript.push('\n');
+    line(transcript, "Input:", &format_session_integer(prompt_tokens));
+    if prompt_tokens > 0 && (stats.tokens.cache_read > 0 || stats.tokens.cache_write > 0) {
+        let cache_rate = (stats.tokens.cache_read as f64 / prompt_tokens as f64) * 100.0;
+        line(
+            transcript,
+            "Cached:",
+            &format!(
+                "{} ({cache_rate:.1}%)",
+                format_session_integer(stats.tokens.cache_read)
+            ),
+        );
+        let uncached = stats.tokens.input.saturating_add(stats.tokens.cache_write);
+        let written = if stats.tokens.cache_write > 0 {
+            format!(
+                " ({} written to cache)",
+                format_session_integer(stats.tokens.cache_write)
+            )
+        } else {
+            String::new()
+        };
+        line(
+            transcript,
+            "Uncached:",
+            &format!("{}{written}", format_session_integer(uncached)),
+        );
+    }
+    line(
+        transcript,
+        "Output:",
+        &format_session_integer(stats.tokens.output),
+    );
+    line(
+        transcript,
+        "Total:",
+        &format_session_integer(stats.tokens.total),
+    );
+    if stats.cost.is_finite() && stats.cost > 0.0 {
+        transcript.push('\n');
+        transcript.begin_theme_style("accent", None);
+        transcript.push_str("Cost");
+        transcript.end_theme_style();
+        transcript.push('\n');
+        line(transcript, "Total:", &format!("${:.3}", stats.cost));
+    }
+    transcript.push('\n');
+}
+
+fn format_session_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let mut groups = digits
+        .as_bytes()
+        .rchunks(3)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+        .collect::<Vec<_>>();
+    groups.reverse();
+    groups.join(",")
 }
 
 fn format_token_count(count: u64) -> String {
