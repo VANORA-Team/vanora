@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -250,19 +250,25 @@ impl SessionSettings {
 
 #[derive(Clone)]
 enum SessionMode {
-    Local {
-        settings: SessionSettings,
-        provider: ProviderKind,
-        api: Option<ProviderApi>,
-        model: String,
-        model_autocomplete_items: Vec<PromptAutocompleteItem>,
-        thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
-    },
-    Remote {
-        client: RemoteServerClient,
-        access: RemoteAccess,
-        model_autocomplete_items: Vec<PromptAutocompleteItem>,
-    },
+    Local(Box<LocalSessionMode>),
+    Remote(Box<RemoteSessionMode>),
+}
+
+#[derive(Clone)]
+struct LocalSessionMode {
+    settings: SessionSettings,
+    provider: ProviderKind,
+    api: Option<ProviderApi>,
+    model: String,
+    model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+}
+
+#[derive(Clone)]
+struct RemoteSessionMode {
+    client: RemoteServerClient,
+    access: RemoteAccess,
+    model_autocomplete_items: Vec<PromptAutocompleteItem>,
 }
 
 impl SessionMode {
@@ -272,40 +278,29 @@ impl SessionMode {
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
         match self {
-            Self::Local {
-                settings,
-                provider,
-                api,
-                model,
-                model_autocomplete_items,
-                thinking_autocomplete_items,
-            } => Ok(Tab::new(
+            Self::Local(local) => Ok(Tab::new(NewTabParams {
                 id,
-                settings.create_session()?,
-                settings.clone(),
-                provider.clone(),
-                *api,
-                model.clone(),
-                model_autocomplete_items.clone(),
-                thinking_autocomplete_items.clone(),
+                session: local.settings.create_session()?,
+                settings: local.settings.clone(),
+                provider: local.provider.clone(),
+                api: local.api,
+                model: local.model.clone(),
+                model_autocomplete_items: local.model_autocomplete_items.clone(),
+                thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                 event_tx,
-            )),
-            Self::Remote {
-                client,
-                access,
-                model_autocomplete_items,
-            } => {
-                let session_id = match access.session_id() {
+            })),
+            Self::Remote(remote) => {
+                let session_id = match remote.access.session_id() {
                     Some(session_id) => session_id.to_owned(),
-                    None => client.create_session().await?,
+                    None => remote.client.create_session().await?,
                 };
-                let connection = client.connect_session(&session_id).await?;
+                let connection = remote.client.connect_session(&session_id).await?;
                 Ok(Tab::new_remote(
                     id,
                     connection,
-                    client.clone(),
-                    access.clone(),
-                    model_autocomplete_items.clone(),
+                    remote.client.clone(),
+                    remote.access.clone(),
+                    remote.model_autocomplete_items.clone(),
                     event_tx,
                 ))
             }
@@ -2678,18 +2673,31 @@ struct Tab {
     interaction_worker: Option<JoinHandle<()>>,
 }
 
+struct NewTabParams {
+    id: usize,
+    session: AgentSession,
+    settings: SessionSettings,
+    provider: ProviderKind,
+    api: Option<ProviderApi>,
+    model: String,
+    model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
 impl Tab {
-    fn new(
-        id: usize,
-        mut session: AgentSession,
-        settings: SessionSettings,
-        provider: ProviderKind,
-        api: Option<ProviderApi>,
-        model: String,
-        model_autocomplete_items: Vec<PromptAutocompleteItem>,
-        thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
-        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Self {
+    fn new(params: NewTabParams) -> Self {
+        let NewTabParams {
+            id,
+            mut session,
+            settings,
+            provider,
+            api,
+            model,
+            model_autocomplete_items,
+            thinking_autocomplete_items,
+            event_tx,
+        } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let session_reader = session.session_read_handle();
         let session_id = session.session_id().map(|id| id.to_string());
@@ -2720,8 +2728,8 @@ impl Tab {
             interaction_receiver,
             event_tx.clone(),
         ));
-        let worker = tokio::spawn(run_session_worker(
-            id,
+        let worker = tokio::spawn(run_session_worker(SessionWorkerParams {
+            tab_id: id,
             session,
             settings,
             interaction_client,
@@ -2730,7 +2738,7 @@ impl Tab {
             setting_rx,
             cancel_rx,
             event_tx,
-        ));
+        }));
         Self {
             id,
             title: session_name
@@ -2778,19 +2786,19 @@ impl Tab {
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let (writer, reader) = connection.into_parts();
-        let worker = tokio::spawn(run_remote_session_worker(
-            id,
-            session_id.clone(),
+        let worker = tokio::spawn(run_remote_session_worker(RemoteSessionWorkerParams {
+            tab_id: id,
+            session_id: session_id.clone(),
             client,
             writer,
             reader,
             prompt_rx,
             queue_rx,
             setting_rx,
-            remote_interaction_rx,
+            interaction_rx: remote_interaction_rx,
             cancel_rx,
             event_tx,
-        ));
+        }));
         Self {
             id,
             title: format!("Session {id}"),
@@ -5854,11 +5862,11 @@ async fn main() -> Result<()> {
             event_tx.clone(),
         );
         (
-            SessionMode::Remote {
+            SessionMode::Remote(Box::new(RemoteSessionMode {
                 client,
                 access,
                 model_autocomplete_items,
-            },
+            })),
             tab,
             None,
         )
@@ -5929,10 +5937,10 @@ async fn main() -> Result<()> {
                 .collect::<Vec<_>>();
             let (selected_provider, selected_model) =
                 vanora_core::select_configured_chat_model(&candidates).with_context(|| {
-                    if requested_provider.is_some() {
+                    if let Some(requested_provider) = &requested_provider {
                         format!(
                             "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                            requested_provider.expect("checked above").id()
+                            requested_provider.id()
                         )
                     } else {
                         "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
@@ -6068,26 +6076,26 @@ async fn main() -> Result<()> {
             ),
             None => (settings.create_session()?, None),
         };
-        let tab = Tab::new(
-            1,
+        let tab = Tab::new(NewTabParams {
+            id: 1,
             session,
-            settings.clone(),
-            provider.clone(),
-            display_api,
-            model.clone(),
-            model_autocomplete_items.clone(),
-            thinking_autocomplete_items.clone(),
-            event_tx.clone(),
-        );
+            settings: settings.clone(),
+            provider: provider.clone(),
+            api: display_api,
+            model: model.clone(),
+            model_autocomplete_items: model_autocomplete_items.clone(),
+            thinking_autocomplete_items: thinking_autocomplete_items.clone(),
+            event_tx: event_tx.clone(),
+        });
         (
-            SessionMode::Local {
+            SessionMode::Local(Box::new(LocalSessionMode {
                 settings,
                 provider,
                 api: display_api,
                 model,
                 model_autocomplete_items,
                 thinking_autocomplete_items,
-            },
+            })),
             tab,
             resumed_transcript,
         )
@@ -6267,18 +6275,17 @@ async fn main() -> Result<()> {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
-                            if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt) {
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_session_info_command(
-                                &mut tabs[active_tab].app,
-                                tab_id,
-                                session_reader,
-                                &setting_tx,
-                                &event_tx,
-                                &prompt,
-                            ) {
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_theme_command(&mut tabs[active_tab].app, &prompt) {
+                            if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_session_info_command(
+                                    &mut tabs[active_tab].app,
+                                    tab_id,
+                                    session_reader,
+                                    &setting_tx,
+                                    &event_tx,
+                                    &prompt,
+                                )
+                                || handle_tui_theme_command(&mut tabs[active_tab].app, &prompt)
+                            {
                                 tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
@@ -6292,9 +6299,7 @@ async fn main() -> Result<()> {
                                 &mut tabs[active_tab].app,
                                 &setting_tx,
                                 &prompt,
-                            ) {
-                                tabs[active_tab].app.follow_output();
-                            } else if handle_tui_model_command(
+                            ) || handle_tui_model_command(
                                 &mut tabs[active_tab].app,
                                 &setting_tx,
                                 &prompt,
@@ -6363,16 +6368,16 @@ async fn main() -> Result<()> {
                             } else if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · prompts are disabled".to_owned();
-                            } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt) {
+                            } else if handle_tui_image_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_queue_input_command(
+                                    &mut tabs[active_tab].app,
+                                    &queue_tx,
+                                    &prompt,
+                                    matches!(&mode, SessionMode::Remote(_)),
+                                )
+                            {
                                 tabs[active_tab].app.follow_output();
-                            } else if handle_tui_queue_input_command(
-                                &mut tabs[active_tab].app,
-                                &queue_tx,
-                                &prompt,
-                                matches!(&mode, SessionMode::Remote { .. }),
-                            ) {
-                                tabs[active_tab].app.follow_output();
-                            } else if matches!(&mode, SessionMode::Remote { .. })
+                            } else if matches!(&mode, SessionMode::Remote(_))
                                 && let Some(error) = remote_prompt_size_error(
                                     &prompt,
                                     &tabs[active_tab].app.pending_images,
@@ -6392,7 +6397,7 @@ async fn main() -> Result<()> {
                                         tabs[active_tab].app.add_prompt_history(&prompt);
                                     }
                                     tabs[active_tab].app.last_response_usage = None;
-                                    if matches!(&mode, SessionMode::Remote { .. }) {
+                                    if matches!(&mode, SessionMode::Remote(_)) {
                                         tabs[active_tab].app.pending_remote_prompt =
                                             Some(PendingRemotePrompt {
                                                 text: prompt.clone(),
@@ -6497,7 +6502,7 @@ async fn main() -> Result<()> {
                         }
                         Action::CloseTab => {
                             if tabs.len() == 1 {
-                                if matches!(&mode, SessionMode::Remote { .. }) {
+                                if matches!(&mode, SessionMode::Remote(_)) {
                                     let tab = tabs.remove(active_tab);
                                     shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
                                     break;
@@ -6600,16 +6605,20 @@ async fn main() -> Result<()> {
                             tabs[active_tab].app.set_focused_tool_detail_expanded(false);
                         }
                         Action::ToggleAccess => match &mode {
-                            SessionMode::Remote { client, access, .. } => {
+                            SessionMode::Remote(remote) => {
                                 let session_id = tabs[active_tab]
                                     .remote_session_id
                                     .clone()
                                     .context("remote tab has no session ID")?;
-                                let panel =
-                                    open_access_panel(client, access.clone(), session_id).await;
+                                let panel = open_access_panel(
+                                    &remote.client,
+                                    remote.access.clone(),
+                                    session_id,
+                                )
+                                .await;
                                 tabs[active_tab].app.access_panel = Some(panel);
                             }
-                            SessionMode::Local { .. } => {
+                            SessionMode::Local(_) => {
                                 tabs[active_tab].app.status =
                                     "Sharing controls require --server mode".to_owned();
                             }
@@ -6619,13 +6628,13 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.access_panel = None;
                             }
                             action => match &mode {
-                                SessionMode::Remote { client, .. } => {
+                                SessionMode::Remote(remote) => {
                                     if let Some(panel) = tabs[active_tab].app.access_panel.as_mut()
                                     {
-                                        handle_access_action(panel, action, client).await;
+                                        handle_access_action(panel, action, &remote.client).await;
                                     }
                                 }
-                                SessionMode::Local { .. } => {}
+                                SessionMode::Local(_) => {}
                             },
                         },
                         Action::None => {}
@@ -7287,19 +7296,34 @@ async fn forward_interactions(
     }
 }
 
-async fn run_remote_session_worker(
+struct RemoteSessionWorkerParams {
     tab_id: usize,
     session_id: String,
     client: RemoteServerClient,
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
-    mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
-    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
-    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
-    mut interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
-    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
+    interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
+}
+
+async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<()> {
+    let RemoteSessionWorkerParams {
+        tab_id,
+        session_id,
+        client,
+        writer,
+        reader,
+        mut prompt_rx,
+        mut queue_rx,
+        mut setting_rx,
+        mut interaction_rx,
+        mut cancel_rx,
+        event_tx,
+    } = params;
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
@@ -7451,36 +7475,36 @@ async fn run_remote_session_worker(
             }
         };
 
-        match run_remote_session_connection(
+        match run_remote_session_connection(RemoteConnectionParams {
             tab_id,
             writer,
             reader,
-            &mut prompt_rx,
-            &mut setting_rx,
-            &mut interaction_rx,
-            &mut cancel_rx,
-            &event_tx,
-            &mut active_prompt,
-            &mut next_command_id,
-            &mut interactions_open,
-            &mut history_loaded_once,
-            &mut abort_pending,
-            &mut pending_abort_id,
-            &mut clear_queue_pending,
-            &mut pending_queue_clear_id,
-            &mut queue_clear_uncertain,
-            &mut cancel_event_reported,
-            &mut ignored_prompt_settlements,
-            &mut pending_settlements,
-            &mut event_cursors,
-            &mut pending_settings,
-            &mut tracked_queue_inputs,
-            &mut pending_agent_settings_refreshes,
-            &mut queue_rx,
-            &mut queue_channel_open,
-            &mut setting_channel_open,
-            &prompt_id_namespace,
-        )
+            prompt_rx: &mut prompt_rx,
+            setting_rx: &mut setting_rx,
+            interaction_rx: &mut interaction_rx,
+            cancel_rx: &mut cancel_rx,
+            event_tx: &event_tx,
+            active_prompt: &mut active_prompt,
+            next_command_id: &mut next_command_id,
+            interactions_open: &mut interactions_open,
+            history_loaded_once: &mut history_loaded_once,
+            abort_pending: &mut abort_pending,
+            pending_abort_id: &mut pending_abort_id,
+            clear_queue_pending: &mut clear_queue_pending,
+            pending_queue_clear_id: &mut pending_queue_clear_id,
+            queue_clear_uncertain: &mut queue_clear_uncertain,
+            cancel_event_reported: &mut cancel_event_reported,
+            ignored_prompt_settlements: &mut ignored_prompt_settlements,
+            pending_settlements: &mut pending_settlements,
+            event_cursors: &mut event_cursors,
+            pending_settings: &mut pending_settings,
+            tracked_queue_inputs: &mut tracked_queue_inputs,
+            pending_agent_settings_refreshes: &mut pending_agent_settings_refreshes,
+            queue_rx: &mut queue_rx,
+            queue_channel_open: &mut queue_channel_open,
+            setting_channel_open: &mut setting_channel_open,
+            prompt_id_namespace: &prompt_id_namespace,
+        })
         .await
         {
             Ok(()) => return Ok(()),
@@ -7741,36 +7765,68 @@ async fn request_agent_settings_refresh(
     Ok(())
 }
 
-async fn run_remote_session_connection(
+struct RemoteConnectionParams<'a> {
     tab_id: usize,
-    mut writer: RemoteSessionWriter,
-    mut reader: RemoteSessionReader,
-    prompt_rx: &mut mpsc::UnboundedReceiver<TuiPrompt>,
-    setting_rx: &mut mpsc::UnboundedReceiver<SessionSettingRequest>,
-    interaction_rx: &mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
-    cancel_rx: &mut tokio::sync::watch::Receiver<CancelCommand>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    active_prompt: &mut ActiveRemotePrompt,
-    next_command_id: &mut u64,
-    interactions_open: &mut bool,
-    history_loaded_once: &mut bool,
-    abort_pending: &mut bool,
-    pending_abort_id: &mut Option<String>,
-    clear_queue_pending: &mut bool,
-    pending_queue_clear_id: &mut Option<String>,
-    queue_clear_uncertain: &mut bool,
-    cancel_event_reported: &mut bool,
-    ignored_prompt_settlements: &mut HashSet<String>,
-    pending_settlements: &mut HashMap<String, PendingRemoteSettlement>,
-    event_cursors: &mut HashMap<String, u64>,
-    pending_settings: &mut HashMap<String, SessionSettingRequest>,
-    tracked_queue_inputs: &mut Vec<QueuedInputRequest>,
-    pending_agent_settings_refreshes: &mut HashSet<u64>,
-    queue_rx: &mut mpsc::UnboundedReceiver<QueuedInputRequest>,
-    queue_channel_open: &mut bool,
-    setting_channel_open: &mut bool,
-    prompt_id_namespace: &str,
-) -> Result<()> {
+    writer: RemoteSessionWriter,
+    reader: RemoteSessionReader,
+    prompt_rx: &'a mut mpsc::UnboundedReceiver<TuiPrompt>,
+    setting_rx: &'a mut mpsc::UnboundedReceiver<SessionSettingRequest>,
+    interaction_rx: &'a mut mpsc::UnboundedReceiver<RemoteInteractionReply>,
+    cancel_rx: &'a mut tokio::sync::watch::Receiver<CancelCommand>,
+    event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
+    active_prompt: &'a mut ActiveRemotePrompt,
+    next_command_id: &'a mut u64,
+    interactions_open: &'a mut bool,
+    history_loaded_once: &'a mut bool,
+    abort_pending: &'a mut bool,
+    pending_abort_id: &'a mut Option<String>,
+    clear_queue_pending: &'a mut bool,
+    pending_queue_clear_id: &'a mut Option<String>,
+    queue_clear_uncertain: &'a mut bool,
+    cancel_event_reported: &'a mut bool,
+    ignored_prompt_settlements: &'a mut HashSet<String>,
+    pending_settlements: &'a mut HashMap<String, PendingRemoteSettlement>,
+    event_cursors: &'a mut HashMap<String, u64>,
+    pending_settings: &'a mut HashMap<String, SessionSettingRequest>,
+    tracked_queue_inputs: &'a mut Vec<QueuedInputRequest>,
+    pending_agent_settings_refreshes: &'a mut HashSet<u64>,
+    queue_rx: &'a mut mpsc::UnboundedReceiver<QueuedInputRequest>,
+    queue_channel_open: &'a mut bool,
+    setting_channel_open: &'a mut bool,
+    prompt_id_namespace: &'a str,
+}
+
+async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Result<()> {
+    let RemoteConnectionParams {
+        tab_id,
+        mut writer,
+        mut reader,
+        prompt_rx,
+        setting_rx,
+        interaction_rx,
+        cancel_rx,
+        event_tx,
+        active_prompt,
+        next_command_id,
+        interactions_open,
+        history_loaded_once,
+        abort_pending,
+        pending_abort_id,
+        clear_queue_pending,
+        pending_queue_clear_id,
+        queue_clear_uncertain,
+        cancel_event_reported,
+        ignored_prompt_settlements,
+        pending_settlements,
+        event_cursors,
+        pending_settings,
+        tracked_queue_inputs,
+        pending_agent_settings_refreshes,
+        queue_rx,
+        queue_channel_open,
+        setting_channel_open,
+        prompt_id_namespace,
+    } = params;
     let mut reconciling_after_reconnect = *history_loaded_once;
     let mut reconnect_prompt_id = reconciling_after_reconnect
         .then(|| active_prompt.id.clone())
@@ -9343,10 +9399,13 @@ fn handle_remote_record(
                     if correlated_to_active_prompt {
                         active_prompt.agent_started = true;
                     }
-                    event_tx
+                    if event_tx
                         .send((tab_id, UiEvent::Agent(AgentEvent::AgentEnd)))
-                        .and_then(|()| event_tx.send((tab_id, UiEvent::RemotePassEnded)))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        .is_err()
+                        || event_tx.send((tab_id, UiEvent::RemotePassEnded)).is_err()
+                    {
+                        bail!("TUI event receiver closed");
+                    }
                 }
                 Ok(AgentEvent::AgentCancelled) => {
                     if correlated_to_active_prompt {
@@ -9416,17 +9475,30 @@ fn compact_result_from_core(result: vanora_core::ManualCompactionResult) -> Comp
     }
 }
 
-async fn run_session_worker(
+struct SessionWorkerParams {
     tab_id: usize,
-    mut session: AgentSession,
+    session: AgentSession,
     settings: SessionSettings,
     interaction_client: InteractionClient,
-    mut prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
-    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
-    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
-    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
+    queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
+    cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
+}
+
+async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
+    let SessionWorkerParams {
+        tab_id,
+        mut session,
+        settings,
+        interaction_client,
+        mut prompt_rx,
+        mut queue_rx,
+        mut setting_rx,
+        mut cancel_rx,
+        event_tx,
+    } = params;
     send_agent_state(tab_id, &session, &event_tx)?;
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut queue_channel_open = true;
@@ -10751,7 +10823,7 @@ fn schedule_prompt_autocomplete(
 }
 
 async fn prompt_path_suggestions(
-    root: &PathBuf,
+    root: &Path,
     key: &PromptAutocompleteKey,
 ) -> Vec<PromptAutocompleteItem> {
     const MAX_WALK_ENTRIES: usize = 20_000;
@@ -12410,10 +12482,7 @@ fn draw(
         let focused_line = wrap_text(&display_text[..focused_offset], safe_width)
             .len()
             .saturating_sub(1);
-        if focused_line < start {
-            start = focused_line;
-            end = (start + output_rows).min(lines.len());
-        } else if focused_line >= end {
+        if focused_line < start || focused_line >= end {
             start = focused_line;
             end = (start + output_rows).min(lines.len());
         }
