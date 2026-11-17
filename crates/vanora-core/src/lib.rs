@@ -1421,6 +1421,12 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
     },
+    /// The durable session goal or TODO state changed during tool execution.
+    /// Frontends can update state panels before the current agent turn ends.
+    GoalTodoStateChanged {
+        goal: GoalState,
+        todos: TodoState,
+    },
     TurnEnd {
         turn: usize,
         tool_calls: usize,

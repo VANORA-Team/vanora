@@ -272,6 +272,7 @@ pub(crate) async fn execute(
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    on_goal_todo_change: &mut impl FnMut(&GoalState, &TodoState) -> Result<()>,
     codemode_store: &mut CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     subagent_config: &SubagentConfig,
@@ -430,6 +431,7 @@ pub(crate) async fn execute(
                         todos,
                         persist_goal,
                         persist_todos,
+                        on_goal_todo_change,
                         codemode_store,
                         persist_codemode_store,
                         subagent_config,
@@ -442,17 +444,32 @@ pub(crate) async fn execute(
                 };
                 let mut result = result;
                 let mut persistence_errors = Vec::new();
-                if *goal != previous_goal
-                    && let Err(error) = persist_goal(goal)
-                {
-                    *goal = previous_goal;
-                    persistence_errors.push(format!("could not persist goal state: {error:#}"));
+                let mut persisted_state_changed = false;
+                if *goal != previous_goal {
+                    match persist_goal(goal) {
+                        Ok(()) => persisted_state_changed = true,
+                        Err(error) => {
+                            *goal = previous_goal;
+                            persistence_errors
+                                .push(format!("could not persist goal state: {error:#}"));
+                        }
+                    }
                 }
-                if *todos != previous_todos
-                    && let Err(error) = persist_todos(todos)
+                if *todos != previous_todos {
+                    match persist_todos(todos) {
+                        Ok(()) => persisted_state_changed = true,
+                        Err(error) => {
+                            *todos = previous_todos;
+                            persistence_errors
+                                .push(format!("could not persist TODO state: {error:#}"));
+                        }
+                    }
+                }
+                if persisted_state_changed
+                    && let Err(error) = on_goal_todo_change(goal, todos)
                 {
-                    *todos = previous_todos;
-                    persistence_errors.push(format!("could not persist TODO state: {error:#}"));
+                    stop_runtime(&runtime_stopped, &mut stop_sender);
+                    break Err(error.context("could not emit goal/TODO state change"));
                 }
                 if !persistence_errors.is_empty() {
                     result.content = format!(

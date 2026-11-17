@@ -132,6 +132,7 @@ impl PiJsonEventMapper {
                     duration_ms,
                 })?);
             }
+            AgentEvent::GoalTodoStateChanged { .. } => {}
             AgentEvent::TurnEnd {
                 turn,
                 tool_calls,

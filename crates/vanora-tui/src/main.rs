@@ -2593,6 +2593,10 @@ impl App {
                 };
                 self.follow_output();
             }
+            AgentEvent::GoalTodoStateChanged { goal, todos } => {
+                self.goal_state = goal;
+                self.todo_state = todos;
+            }
             AgentEvent::TurnEnd {
                 turn,
                 tool_calls,

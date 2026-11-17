@@ -1118,6 +1118,12 @@ where
             let previous_goal = goal.clone();
             let previous_todos = todos.clone();
             let mut tool_execution_started_at = None;
+            let mut on_goal_todo_change = |goal: &GoalState, todos: &TodoState| {
+                sink(AgentEvent::GoalTodoStateChanged {
+                    goal: goal.clone(),
+                    todos: todos.clone(),
+                })
+            };
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
@@ -1134,6 +1140,7 @@ where
                     todos,
                     persist_goal,
                     persist_todos,
+                    &mut on_goal_todo_change,
                     codemode_store,
                     persist_codemode_store,
                     subagent_config,
@@ -1144,6 +1151,7 @@ where
                     &mut tool_execution_started_at,
                 ) => Some(result),
             };
+            drop(on_goal_todo_change);
             let Some(mut result) = result else {
                 let duration_ms = tool_execution_started_at.map(|started_at| {
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
@@ -1175,19 +1183,34 @@ where
             // Goal state is independent session data rather than conversation
             // text. Roll back an in-memory update if the durable append fails,
             // then report the failure to the model as the tool result.
+            let mut state_persisted = false;
             if call.name == "goal" && *goal != previous_goal {
-                if let Err(error) = persist_goal(goal) {
-                    *goal = previous_goal;
-                    result.content = format!("tool error: could not persist goal state: {error:#}");
-                    result.is_error = true;
+                match persist_goal(goal) {
+                    Ok(()) => state_persisted = true,
+                    Err(error) => {
+                        *goal = previous_goal;
+                        result.content =
+                            format!("tool error: could not persist goal state: {error:#}");
+                        result.is_error = true;
+                    }
                 }
             }
             if call.name == "todo" && *todos != previous_todos {
-                if let Err(error) = persist_todos(todos) {
-                    *todos = previous_todos;
-                    result.content = format!("tool error: could not persist TODO state: {error:#}");
-                    result.is_error = true;
+                match persist_todos(todos) {
+                    Ok(()) => state_persisted = true,
+                    Err(error) => {
+                        *todos = previous_todos;
+                        result.content =
+                            format!("tool error: could not persist TODO state: {error:#}");
+                        result.is_error = true;
+                    }
                 }
+            }
+            if state_persisted {
+                sink(AgentEvent::GoalTodoStateChanged {
+                    goal: goal.clone(),
+                    todos: todos.clone(),
+                })?;
             }
 
             sink(AgentEvent::ToolCallEnd {
