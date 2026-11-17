@@ -137,6 +137,39 @@ Vanora reads the prompt from stdin before starting the session. JSON mode does
 not accept RPC commands on stdin; use `--mode rpc` for prompt, steering,
 follow-up, abort, session, and history commands.
 
+## Default settings
+
+Vanora reads `~/.vanora/settings.json` and
+`<tool-dir>/.vanora/settings.json`. Project values override the corresponding
+user values. Vanora reports invalid fields to stderr and applies the valid
+fields. If a file contains malformed JSON, Vanora uses the other layer.
+
+```json
+{
+  "defaultProvider": "work",
+  "defaultModel": "team-model",
+  "defaultThinkingLevel": "low",
+  "steeringMode": "all",
+  "followUpMode": "one-at-a-time",
+  "compaction": { "enabled": true },
+  "retry": { "enabled": false }
+}
+```
+
+Use a configured provider and model ID together to set the startup preference.
+Vanora checks that pair against the authenticated models available at startup
+and falls back to automatic selection when the pair is unavailable.
+`--provider` or `VANORA_PROVIDER` limits model selection to that provider.
+`--model` selects a model explicitly. `--thinking` overrides the configured
+thinking level, which otherwise applies to new sessions.
+
+Queue modes accept `all` or `one-at-a-time`. The compaction and retry switches
+are booleans. New sessions capture these four values at creation. Resuming or
+forking a session restores its captured queue modes and the compaction and retry
+settings at the selected branch. RPC can change queue modes for the current
+session process. Changes to automatic compaction and retry are saved on the
+active branch.
+
 ## Prompt templates
 
 Save a Markdown file in `<tool-dir>/.vanora/prompts/` or

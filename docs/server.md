@@ -50,6 +50,12 @@ bearer tokens to a remote HTTP listener or disable certificate verification.
 Supplying `--tls-cert` and `--tls-key` also enables HTTPS on loopback; that
 listener then serves HTTPS only.
 
+`vanora serve` reads user and project settings at startup. Each new session,
+including one created through the request-ID route, stores its startup queue,
+compaction, and retry defaults. Reopening a session restores its own saved
+settings. See [Default settings](json-mode.md#default-settings) for the file
+format.
+
 Rust clients can supply an app-specific private CA bundle directly to
 `vanora-client`:
 
