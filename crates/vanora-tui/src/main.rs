@@ -9899,8 +9899,14 @@ fn draw(
                             "  "
                         };
                         let line = sanitize_single_line(line);
-                        let padding =
-                            safe_width.saturating_sub(display_width(label) + display_width(&line));
+                        let line_width = display_width(&line);
+                        let (line, cursor_width) = if line_index == layout.cursor_row {
+                            render_prompt_line_with_fake_cursor(&line, layout.cursor_column)
+                        } else {
+                            (line, 0)
+                        };
+                        let padding = safe_width
+                            .saturating_sub(display_width(label) + line_width + cursor_width);
                         let content = format!("{label}{line}{}", " ".repeat(padding));
                         let content =
                             theme::styled(Some("userMessageText"), Some("userMessageBg"), &content);
@@ -9946,6 +9952,8 @@ fn draw(
                         let input = sanitize_single_line(&app.interaction_input);
                         let (visible, cursor_col) =
                             visible_input(&input, app.interaction_cursor, input_width);
+                        let (visible, _) =
+                            render_prompt_line_with_fake_cursor(&visible, cursor_col);
                         queue!(
                             stdout,
                             MoveTo(0, input_row),
@@ -11153,6 +11161,31 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
         cursor_column,
         cursor_positions,
     }
+}
+
+fn render_prompt_line_with_fake_cursor(line: &str, cursor_column: usize) -> (String, usize) {
+    let mut rendered = String::with_capacity(line.len() + 16);
+    let mut column = 0usize;
+    let mut cursor_rendered = false;
+    for grapheme in line.graphemes(true) {
+        if !cursor_rendered && column == cursor_column {
+            // Pi renders a reverse-video block cursor so its position remains visible while the
+            // terminal hardware cursor stays hidden for the full-screen UI.
+            rendered.push_str("\x1b[7m");
+            rendered.push_str(grapheme);
+            rendered.push_str("\x1b[27m");
+            cursor_rendered = true;
+        } else {
+            rendered.push_str(grapheme);
+        }
+        column = column.saturating_add(grapheme.width());
+    }
+    let mut cursor_width = 0;
+    if !cursor_rendered && column == cursor_column {
+        rendered.push_str("\x1b[7m \x1b[27m");
+        cursor_width = 1;
+    }
+    (rendered, cursor_width)
 }
 
 fn visible_input(input: &str, cursor: usize, width: usize) -> (String, usize) {
