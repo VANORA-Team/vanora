@@ -30,7 +30,11 @@ const SUMMARY_SYSTEM_PROMPT: &str = "You summarize a coding-agent transcript int
 
 const SUMMARY_PROMPT: &str = "Summarize the transcript below as a continuation checkpoint. Organize it under Goal, Constraints, Progress, Current State, and Next Steps. Keep important file paths, commands, identifiers, errors, and unresolved questions exact. Do not claim that unfinished work is complete.\n\n<conversation>\n";
 
+const UPDATE_SUMMARY_PROMPT: &str = "The transcript below contains new conversation messages to incorporate into the existing context checkpoint. Update the summary using these messages and the previous summary that follows.\n\n<conversation>\n";
+
 const SUMMARY_PROMPT_SUFFIX: &str = "\n</conversation>";
+
+const UPDATE_SUMMARY_INSTRUCTIONS: &str = "\n\nPreserve all still-relevant information from the previous summary. Add new progress, decisions, and context; move completed work out of pending work; and update the next steps. Preserve exact paths, identifiers, and errors. Use the same Goal, Constraints, Progress, Current State, and Next Steps structure as the initial summary. Only state facts supported by the transcript or previous summary.";
 
 const COMPACTION_SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUMMARY_SUFFIX: &str = "\n</summary>";
@@ -263,7 +267,7 @@ async fn compact_context(
             return Ok(CompactionOutcome::Cancelled);
         }
         let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-        let cut = compaction_cut(&context, keep_recent_tokens).first_kept;
+        let cut = compaction_cut(&context, keep_recent_tokens, 0).first_kept;
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
         } else {
@@ -322,26 +326,34 @@ async fn compact_context(
     // over the original transcript (or the latest local checkpoint), omitting
     // opaque remote records that another provider cannot interpret.
     let local_context = project_context_excluding(messages, ("", "", ""), excluded_messages);
+    let previous_summary =
+        latest_checkpoint(messages, ("", "", "")).and_then(|(_, checkpoint)| match checkpoint {
+            Checkpoint::Local(checkpoint) => Some(checkpoint.summary),
+            Checkpoint::Codex(_) => None,
+        });
+    let context_start = usize::from(
+        local_context
+            .first()
+            .is_some_and(is_compaction_summary_message),
+    );
     let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-    let cut = compaction_cut(&local_context, keep_recent_tokens);
-    let (history_to_summarize, turn_prefix, retained_messages) =
-        if cut.first_kept == 0 || cut.first_kept == local_context.len() {
-            (&local_context[..], &local_context[0..0], 0)
-        } else if let Some(turn_start) = cut.turn_start {
-            (
-                &local_context[..turn_start],
-                &local_context[turn_start..cut.first_kept],
-                retained_message_count_from(&local_context, cut.first_kept),
-            )
-        } else {
-            (
-                &local_context[..cut.first_kept],
-                &local_context[0..0],
-                retained_message_count_from(&local_context, cut.first_kept),
-            )
-        };
+    let cut = compaction_cut(&local_context, keep_recent_tokens, context_start);
+    let history_end = cut.turn_start.unwrap_or(cut.first_kept);
+    let history_to_summarize = &local_context[context_start..history_end];
+    let turn_prefix = cut
+        .turn_start
+        .map(|turn_start| &local_context[turn_start..cut.first_kept])
+        .unwrap_or(&local_context[0..0]);
+    let retained_messages = retained_message_count_from(&local_context, cut.first_kept);
+    if history_to_summarize.is_empty() && turn_prefix.is_empty() {
+        return Ok(CompactionOutcome::Unchanged);
+    }
     let (summary, usage) = if turn_prefix.is_empty() {
-        let prompt = summary_prompt(history_to_summarize, custom_instructions);
+        let prompt = summary_prompt(
+            history_to_summarize,
+            custom_instructions,
+            previous_summary.as_deref(),
+        );
         match generate_summary(
             provider,
             prompt,
@@ -356,9 +368,18 @@ async fn compact_context(
         }
     } else {
         let (history_summary, history_usage) = if history_to_summarize.is_empty() {
-            ("No prior history.".to_owned(), None)
+            (
+                previous_summary
+                    .clone()
+                    .unwrap_or_else(|| "No prior history.".to_owned()),
+                None,
+            )
         } else {
-            let prompt = summary_prompt(history_to_summarize, custom_instructions);
+            let prompt = summary_prompt(
+                history_to_summarize,
+                custom_instructions,
+                previous_summary.as_deref(),
+            );
             match generate_summary(
                 provider,
                 prompt,
@@ -666,9 +687,13 @@ struct CompactionCut {
     turn_start: Option<usize>,
 }
 
+fn is_compaction_summary_message(message: &Message) -> bool {
+    matches!(message, Message::User(text) if text.starts_with(COMPACTION_SUMMARY_PREFIX))
+}
+
 fn is_user_message(message: &Message) -> bool {
     match message {
-        Message::User(text) => !text.starts_with(COMPACTION_SUMMARY_PREFIX),
+        Message::User(_) => !is_compaction_summary_message(message),
         Message::UserAt { .. } | Message::UserWithImages { .. } => true,
         Message::Assistant { .. } | Message::ToolResult { .. } => false,
     }
@@ -679,55 +704,59 @@ fn is_compaction_cut_point(message: &Message) -> bool {
         && (is_user_message(message) || matches!(message, Message::Assistant { .. }))
 }
 
-fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> CompactionCut {
-    if messages.is_empty() {
+fn compaction_cut(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    start_index: usize,
+) -> CompactionCut {
+    let start_index = start_index.min(messages.len());
+    if start_index == messages.len() {
         return CompactionCut {
-            first_kept: 0,
+            first_kept: start_index,
             turn_start: None,
         };
     }
 
     let mut suffix_tokens = 0u64;
     let mut target = None;
-    for (index, message) in messages.iter().enumerate().rev() {
-        suffix_tokens = suffix_tokens.saturating_add(estimate_message_tokens(message));
+    for index in (start_index..messages.len()).rev() {
+        suffix_tokens = suffix_tokens.saturating_add(estimate_message_tokens(&messages[index]));
         if suffix_tokens >= keep_recent_tokens {
             target = Some(index);
             break;
         }
     }
 
-    let Some(target) = target else {
-        return CompactionCut {
-            first_kept: messages.len(),
-            turn_start: None,
-        };
-    };
     let cut_points = messages
         .iter()
         .enumerate()
-        .filter_map(|(index, message)| is_compaction_cut_point(message).then_some(index))
+        .filter_map(|(index, message)| {
+            (index >= start_index && is_compaction_cut_point(message)).then_some(index)
+        })
         .collect::<Vec<_>>();
-    let Some(first_kept) = cut_points
-        .iter()
-        .copied()
-        .find(|index| *index >= target)
-        .or_else(|| cut_points.last().copied())
-    else {
+    let Some(first_cut_point) = cut_points.first().copied() else {
         return CompactionCut {
-            first_kept: messages.len(),
+            first_kept: start_index,
             turn_start: None,
         };
     };
-
-    if first_kept == 0 || first_kept >= messages.len() {
+    let first_kept = target
+        .and_then(|target| cut_points.iter().copied().find(|index| *index >= target))
+        .or_else(|| target.and_then(|_| cut_points.last().copied()))
+        .unwrap_or(first_cut_point);
+    if first_kept >= messages.len() {
         return CompactionCut {
-            first_kept: messages.len(),
+            first_kept,
             turn_start: None,
         };
     }
     let turn_start = (!is_user_message(&messages[first_kept]))
-        .then(|| messages[..first_kept].iter().rposition(is_user_message))
+        .then(|| {
+            messages[start_index..first_kept]
+                .iter()
+                .rposition(is_user_message)
+                .map(|index| index + start_index)
+        })
         .flatten();
     CompactionCut {
         first_kept,
@@ -735,15 +764,31 @@ fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> CompactionCu
     }
 }
 
-fn summary_prompt(messages: &[Message], custom_instructions: Option<&str>) -> String {
-    format!(
-        "{SUMMARY_PROMPT}{}{SUMMARY_PROMPT_SUFFIX}{}",
+fn summary_prompt(
+    messages: &[Message],
+    custom_instructions: Option<&str>,
+    previous_summary: Option<&str>,
+) -> String {
+    let prompt_prefix = if previous_summary.is_some() {
+        UPDATE_SUMMARY_PROMPT
+    } else {
+        SUMMARY_PROMPT
+    };
+    let mut prompt = format!(
+        "{prompt_prefix}{}{SUMMARY_PROMPT_SUFFIX}",
         serialize_transcript(messages),
-        custom_instructions
-            .filter(|instructions| !instructions.trim().is_empty())
-            .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
-            .unwrap_or_default(),
-    )
+    );
+    if let Some(previous_summary) = previous_summary {
+        prompt.push_str("\n\n<previous-summary>\n");
+        prompt.push_str(previous_summary);
+        prompt.push_str("\n</previous-summary>");
+        prompt.push_str(UPDATE_SUMMARY_INSTRUCTIONS);
+    }
+    if let Some(instructions) = custom_instructions.filter(|value| !value.trim().is_empty()) {
+        prompt.push_str("\n\nAdditional focus: ");
+        prompt.push_str(instructions);
+    }
+    prompt
 }
 
 fn combine_optional_tokens(left: Option<u64>, right: Option<u64>) -> Option<u64> {
