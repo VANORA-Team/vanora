@@ -72,6 +72,51 @@ HTTPS requests and WSS session connections. The server hostname and certificate
 chain are still verified. `RemoteServerClient::new` continues to use the
 default trust stores without additional roots.
 
+### Rust App client
+
+`RemoteSessionCoordinator` owns one remote session connection. It reconnects
+with backoff, preserves the received event cursor, and emits a fresh snapshot
+of session state, active-branch messages, and the branch tree on first attach
+or after a server resync. Pass `None` for a fresh local view. Pass a saved
+cursor only when the App also has the matching local session state:
+
+```rust,no_run
+use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionUpdate};
+
+async fn read_remote_session(
+    client: RemoteServerClient,
+    session_id: String,
+) -> anyhow::Result<()> {
+    let mut session = RemoteSessionCoordinator::spawn(client, session_id, None)?;
+    while let Some(update) = session.next_update().await {
+        match update {
+            RemoteSessionUpdate::Snapshot(snapshot) => {
+                let _state = snapshot.state;
+                let _messages = snapshot.messages.messages;
+                let _tree = snapshot.tree;
+            }
+            RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
+                eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
+            }
+            RemoteSessionUpdate::SnapshotFailed { error } => eprintln!("snapshot failed: {error}"),
+            other => eprintln!("{other:?}"),
+        }
+    }
+    Ok(())
+}
+```
+
+Consume updates continuously; the bounded channel applies backpressure instead
+of silently dropping records. `PendingInteractionsReset` clears the App's old
+ask/permission prompts, then the server's current interaction records arrive
+in stream order. Commands are never replayed automatically. A write or
+disconnect without a matching RPC response produces `RequestOutcomeUnknown`;
+inspect the snapshot and session history before asking the user whether to
+submit work again. An explicit `send_request` retry is deduplicated only while
+the same session worker still has its in-memory request ledger. A recovered
+snapshot after restart does not restore that ledger or make a previous
+operation safe to replay.
+
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
 HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
