@@ -315,7 +315,10 @@ impl RemoteServerClient {
         Ok(RemoteSessionConnection {
             session_id: session_id.to_owned(),
             writer: RemoteSessionWriter { socket: writer },
-            reader: RemoteSessionReader { socket: reader },
+            reader: RemoteSessionReader {
+                socket: reader,
+                last_event_cursor: after_cursor,
+            },
         })
     }
 
@@ -600,9 +603,20 @@ impl RemoteSessionWriter {
 /// WebSocket half for receiving typed Vanora RPC records.
 pub struct RemoteSessionReader {
     socket: SessionSocketReader,
+    last_event_cursor: Option<u64>,
 }
 
 impl RemoteSessionReader {
+    /// Return the cursor of the last session event received on this connection.
+    ///
+    /// Save this value before reconnecting and pass it to
+    /// [`RemoteServerClient::connect_session_after`] to replay retained events.
+    /// The server may still require the caller to resynchronize the persisted
+    /// session state if the cursor is outside the retained event window.
+    pub fn last_event_cursor(&self) -> Option<u64> {
+        self.last_event_cursor
+    }
+
     /// Receive the next protocol record, or `None` when the server closes the
     /// WebSocket. Binary and malformed server messages are reported as errors.
     pub async fn receive_record(&mut self) -> Result<Option<RpcOutputRecord>> {
@@ -613,6 +627,9 @@ impl RemoteSessionReader {
                 Some(Ok(Message::Text(text))) => {
                     let record = serde_json::from_str(text.as_str())
                         .context("decode Vanora WebSocket record")?;
+                    if let RpcOutputRecord::SessionEvent(event) = &record {
+                        self.last_event_cursor = Some(event.cursor);
+                    }
                     return Ok(Some(record));
                 }
                 Some(Ok(Message::Binary(_))) => {
