@@ -42,9 +42,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
-    GoalStatus, ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
-    ProviderUsage, RawImageContent, RunConfig, SessionId, SessionStore, ThinkingLevel,
-    ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode,
+    GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
+    ProviderRequestOptions, ProviderUsage, RawImageContent, RunConfig, SessionId, SessionStore,
+    ThinkingLevel, ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -301,6 +302,12 @@ impl SessionMode {
 }
 
 enum UiEvent {
+    PromptAutocompleteResults {
+        request_id: u64,
+        key: PromptAutocompleteKey,
+        items: Vec<PromptAutocompleteItem>,
+        explicit_tab: bool,
+    },
     Agent(AgentEvent),
     AgentState {
         goal: GoalState,
@@ -606,6 +613,26 @@ struct AgentSettingCompletion {
     enabled: Option<bool>,
     error: Option<String>,
     uncertain: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PromptAutocompleteKey {
+    prefix: String,
+    replacement_start: usize,
+    cursor_byte: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PromptAutocompleteItem {
+    value: String,
+    label: String,
+    description: String,
+    is_directory: bool,
+}
+
+struct PromptAutocompleteMenu {
+    items: Vec<PromptAutocompleteItem>,
+    selected: usize,
 }
 
 #[derive(Clone)]
@@ -2385,6 +2412,10 @@ struct App {
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<PromptHistoryDraft>,
+    prompt_autocomplete_request: Option<PromptAutocompleteKey>,
+    prompt_autocomplete_request_id: u64,
+    prompt_autocomplete_task: Option<tokio::task::AbortHandle>,
+    prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -2430,6 +2461,7 @@ struct Tab {
     id: usize,
     title: String,
     app: App,
+    autocomplete_root: Option<PathBuf>,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
@@ -2450,6 +2482,7 @@ impl Tab {
         model: String,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
+        let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
@@ -2494,6 +2527,7 @@ impl Tab {
                 .map(|name| tab_title(name, id))
                 .unwrap_or_else(|| format!("Session {id}")),
             app,
+            autocomplete_root,
             remote_session_id: None,
             prompt_tx,
             queue_tx,
@@ -2547,6 +2581,7 @@ impl Tab {
             id,
             title: format!("Session {id}"),
             app,
+            autocomplete_root: None,
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
@@ -2799,6 +2834,10 @@ impl App {
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
+            prompt_autocomplete_request: None,
+            prompt_autocomplete_request_id: 0,
+            prompt_autocomplete_task: None,
+            prompt_autocomplete_menu: None,
             pending_images: Vec::new(),
             pending_image_source_bytes: 0,
             prompt,
@@ -2986,6 +3025,7 @@ impl App {
     }
 
     fn set_prompt(&mut self, prompt: String) {
+        self.cancel_prompt_autocomplete();
         self.prompt_pastes.clear();
         self.prompt_paste_counter = 0;
         self.prompt = normalize_prompt_newlines(prompt);
@@ -3017,6 +3057,7 @@ impl App {
     }
 
     fn clear_prompt_text(&mut self) {
+        self.cancel_prompt_autocomplete();
         self.prompt.clear();
         self.cursor = 0;
         self.prompt_pastes.clear();
@@ -3079,6 +3120,16 @@ impl App {
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
         self.prompt_vertical_column = None;
+    }
+
+    fn cancel_prompt_autocomplete(&mut self) {
+        self.prompt_autocomplete_request_id =
+            self.prompt_autocomplete_request_id.wrapping_add(1).max(1);
+        if let Some(task) = self.prompt_autocomplete_task.take() {
+            task.abort();
+        }
+        self.prompt_autocomplete_request = None;
+        self.prompt_autocomplete_menu = None;
     }
 
     fn record_prompt_character_edit(&mut self, ch: char) {
@@ -3608,6 +3659,27 @@ impl App {
 
     fn handle_worker_event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::PromptAutocompleteResults {
+                request_id,
+                key,
+                items,
+                explicit_tab,
+            } => {
+                if self.prompt_autocomplete_request_id == request_id
+                    && self.prompt_autocomplete_request.as_ref() == Some(&key)
+                {
+                    self.prompt_autocomplete_task = None;
+                    if explicit_tab && items.len() == 1 {
+                        if let Some(item) = items.first() {
+                            apply_prompt_autocomplete(self, &key, item);
+                        }
+                        self.cancel_prompt_autocomplete();
+                    } else {
+                        self.prompt_autocomplete_menu = (!items.is_empty())
+                            .then_some(PromptAutocompleteMenu { items, selected: 0 });
+                    }
+                }
+            }
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::AgentState { goal, todos } => {
                 self.goal_state = goal;
@@ -5745,7 +5817,47 @@ async fn main() -> Result<()> {
                     let input_width = usize::from(width.max(1))
                         .saturating_sub(display_width("> "))
                         .max(1);
-                    let action = handle_key(&mut tabs[active_tab].app, key, input_width);
+                    let tab_id = tabs[active_tab].id;
+                    let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
+                    let autocomplete_action =
+                        handle_prompt_autocomplete_key(&mut tabs[active_tab].app, key);
+                    let autocomplete_handled = autocomplete_action.is_some();
+                    let explicit_tab_autocomplete = autocomplete_action.is_none()
+                        && key.code == KeyCode::Tab
+                        && key.modifiers.is_empty()
+                        && autocomplete_root.is_some()
+                        && prompt_editor_active(&tabs[active_tab].app)
+                        && tabs[active_tab].app.theme_picker.is_none()
+                        && extract_prompt_at_prefix(
+                            &tabs[active_tab].app.prompt,
+                            tabs[active_tab].app.prompt_cursor_byte(),
+                        )
+                        .is_some();
+                    let action = if let Some(action) = autocomplete_action {
+                        action
+                    } else if explicit_tab_autocomplete {
+                        schedule_prompt_autocomplete(
+                            &mut tabs[active_tab].app,
+                            tab_id,
+                            autocomplete_root.clone(),
+                            &event_tx,
+                            true,
+                        );
+                        Action::None
+                    } else {
+                        handle_key(&mut tabs[active_tab].app, key, input_width)
+                    };
+                    if !matches!(&action, Action::None) {
+                        tabs[active_tab].app.cancel_prompt_autocomplete();
+                    } else if !autocomplete_handled && !explicit_tab_autocomplete {
+                        schedule_prompt_autocomplete(
+                            &mut tabs[active_tab].app,
+                            tab_id,
+                            autocomplete_root,
+                            &event_tx,
+                            false,
+                        );
+                    }
                     match action {
                         Action::Quit => break,
                         Action::Submit(prompt) => {
@@ -6140,6 +6252,15 @@ async fn main() -> Result<()> {
                         RunState::Editing | RunState::Running
                     ) {
                         tabs[active_tab].app.insert_prompt_paste(&text);
+                        let tab_id = tabs[active_tab].id;
+                        let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
+                        schedule_prompt_autocomplete(
+                            &mut tabs[active_tab].app,
+                            tab_id,
+                            autocomplete_root,
+                            &event_tx,
+                            false,
+                        );
                     } else {
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
                         for ch in text.chars().filter(|ch| !ch.is_control()) {
@@ -9582,6 +9703,384 @@ fn replace_backslash_enter_with_newline(app: &mut App) -> bool {
     true
 }
 
+fn prompt_autocomplete_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | '．'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '［'
+                | '］'
+                | '｛'
+                | '｝'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '…'
+                | '—'
+        )
+}
+
+fn prompt_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '=') || prompt_autocomplete_separator(ch)
+}
+
+fn prompt_is_wrapper(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '<' | '`')
+}
+
+fn prompt_autocomplete_token_start(text: &str, at_byte: usize) -> bool {
+    let before_at = &text[..at_byte];
+    let mut token_start = before_at.len();
+    for (byte, ch) in before_at.char_indices().rev() {
+        if prompt_is_wrapper(ch) {
+            token_start = byte;
+        } else {
+            break;
+        }
+    }
+    token_start == 0
+        || before_at[..token_start]
+            .chars()
+            .next_back()
+            .is_some_and(prompt_autocomplete_separator)
+}
+
+fn extract_prompt_at_prefix(prompt: &str, cursor_byte: usize) -> Option<PromptAutocompleteKey> {
+    let prompt_before_cursor = prompt.get(..cursor_byte)?;
+    let line_start = prompt_before_cursor
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let text = &prompt_before_cursor[line_start..];
+
+    let mut open_quote = None;
+    let mut in_quotes = false;
+    for (byte, ch) in text.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            open_quote = in_quotes.then_some(byte);
+        }
+    }
+    if in_quotes
+        && let Some(quote_byte) = open_quote
+        && quote_byte > 0
+        && text[..quote_byte].ends_with('@')
+    {
+        let at_byte = quote_byte - 1;
+        if prompt_autocomplete_token_start(text, at_byte) {
+            let prefix = &text[at_byte..];
+            return Some(PromptAutocompleteKey {
+                prefix: prefix.to_owned(),
+                replacement_start: line_start + at_byte,
+                cursor_byte,
+            });
+        }
+    }
+
+    let mut token_start = 0;
+    for (byte, ch) in text.char_indices() {
+        if prompt_path_delimiter(ch) {
+            token_start = byte + ch.len_utf8();
+        }
+    }
+    while text[token_start..]
+        .chars()
+        .next()
+        .is_some_and(prompt_is_wrapper)
+    {
+        token_start += text[token_start..].chars().next()?.len_utf8();
+    }
+    if !text[token_start..].starts_with('@') {
+        return None;
+    }
+
+    Some(PromptAutocompleteKey {
+        prefix: text[token_start..].to_owned(),
+        replacement_start: line_start + token_start,
+        cursor_byte,
+    })
+}
+
+fn schedule_prompt_autocomplete(
+    app: &mut App,
+    tab_id: usize,
+    root: Option<PathBuf>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    explicit_tab: bool,
+) {
+    let key = if prompt_editor_active(app) && app.theme_picker.is_none() {
+        extract_prompt_at_prefix(&app.prompt, app.prompt_cursor_byte())
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        if app.prompt_autocomplete_request.is_some()
+            || app.prompt_autocomplete_task.is_some()
+            || app.prompt_autocomplete_menu.is_some()
+        {
+            app.cancel_prompt_autocomplete();
+        }
+        return;
+    };
+    let Some(root) = root else {
+        app.cancel_prompt_autocomplete();
+        return;
+    };
+    if !explicit_tab && app.prompt_autocomplete_request.as_ref() == Some(&key) {
+        return;
+    }
+
+    app.cancel_prompt_autocomplete();
+    let request_id = app.prompt_autocomplete_request_id;
+    app.prompt_autocomplete_request = Some(key.clone());
+    let event_tx = event_tx.clone();
+    let task = tokio::spawn(async move {
+        if !explicit_tab {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let items = prompt_path_suggestions(&root, &key).await;
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::PromptAutocompleteResults {
+                request_id,
+                key,
+                items,
+                explicit_tab,
+            },
+        ));
+    });
+    app.prompt_autocomplete_task = Some(task.abort_handle());
+}
+
+async fn prompt_path_suggestions(
+    root: &PathBuf,
+    key: &PromptAutocompleteKey,
+) -> Vec<PromptAutocompleteItem> {
+    const MAX_WALK_ENTRIES: usize = 20_000;
+    const MAX_SUGGESTIONS: usize = 20;
+
+    let (raw_query, is_quoted) = if let Some(query) = key.prefix.strip_prefix("@\"") {
+        (query, true)
+    } else if let Some(query) = key.prefix.strip_prefix('@') {
+        (query, false)
+    } else {
+        return Vec::new();
+    };
+    if raw_query.starts_with('/') || raw_query.starts_with('~') {
+        return Vec::new();
+    }
+
+    let (display_base, search_base, name_query) =
+        if let Some((directory, name)) = raw_query.rsplit_once('/') {
+            let display_base = format!("{directory}/");
+            let search_base = display_base.trim_start_matches("./");
+            (display_base, search_base.to_owned(), name.to_owned())
+        } else {
+            (String::new(), String::new(), raw_query.to_owned())
+        };
+    if PathBuf::from(&search_base).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Vec::new();
+    }
+
+    let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
+    let walk = match LocalToolFileSystem
+        .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
+        .await
+    {
+        Ok(walk) => walk,
+        Err(_) => return Vec::new(),
+    };
+    let query_lower = name_query.to_lowercase();
+    let query_is_case_sensitive = name_query.chars().any(char::is_uppercase);
+    let base_prefix = if search_base.is_empty() {
+        String::new()
+    } else if search_base.ends_with('/') {
+        search_base.clone()
+    } else {
+        format!("{search_base}/")
+    };
+    let mut matches = Vec::new();
+    for entry in walk.entries {
+        let Some(relative_path) = entry.relative_path.strip_prefix(&base_prefix) else {
+            continue;
+        };
+        if relative_path.is_empty() {
+            continue;
+        }
+        let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
+        let matches_query = if query_is_case_sensitive {
+            basename.contains(&name_query)
+        } else {
+            basename.to_lowercase().contains(&query_lower)
+        };
+        if !query_lower.is_empty() && !matches_query {
+            continue;
+        }
+
+        let lower_name = basename.to_lowercase();
+        let score = (if query_lower.is_empty() {
+            1
+        } else if lower_name == query_lower {
+            100
+        } else if lower_name.starts_with(&query_lower) {
+            80
+        } else if lower_name.contains(&query_lower) {
+            50
+        } else if relative_path.to_lowercase().contains(&query_lower) {
+            30
+        } else {
+            0
+        }) + if entry.is_directory { 10 } else { 0 };
+        let display_path = format!("{display_base}{relative_path}");
+        let depth = relative_path.matches('/').count();
+        matches.push((
+            score,
+            depth,
+            display_path.len(),
+            display_path,
+            basename.to_owned(),
+            entry.is_directory,
+        ));
+    }
+    matches.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(&right.3))
+    });
+
+    matches
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|(_, _, _, display_path, basename, is_directory)| {
+            let completion_path = if is_directory {
+                format!("{display_path}/")
+            } else {
+                display_path.clone()
+            };
+            let needs_quotes =
+                is_quoted || completion_path.chars().any(prompt_autocomplete_separator);
+            let value = if needs_quotes {
+                format!("@\"{completion_path}\"")
+            } else {
+                format!("@{completion_path}")
+            };
+            PromptAutocompleteItem {
+                value,
+                label: if is_directory {
+                    format!("{basename}/")
+                } else {
+                    basename
+                },
+                description: display_path,
+                is_directory,
+            }
+        })
+        .collect()
+}
+
+fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    if !prompt_editor_active(app) || app.theme_picker.is_some() {
+        if app.prompt_autocomplete_menu.is_some()
+            || app.prompt_autocomplete_task.is_some()
+            || app.prompt_autocomplete_request.is_some()
+        {
+            app.cancel_prompt_autocomplete();
+        }
+        return None;
+    }
+    app.prompt_autocomplete_menu.as_ref()?;
+    match key.code {
+        KeyCode::Esc if key.modifiers.is_empty() => {
+            app.cancel_prompt_autocomplete();
+            Some(Action::None)
+        }
+        KeyCode::Up if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = if menu.selected == 0 {
+                    menu.items.len().saturating_sub(1)
+                } else {
+                    menu.selected - 1
+                };
+            }
+            Some(Action::None)
+        }
+        KeyCode::Down if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = if menu.selected + 1 >= menu.items.len() {
+                    0
+                } else {
+                    menu.selected + 1
+                };
+            }
+            Some(Action::None)
+        }
+        KeyCode::PageUp if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = menu.selected.saturating_sub(5);
+            }
+            Some(Action::None)
+        }
+        KeyCode::PageDown if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = (menu.selected + 5).min(menu.items.len().saturating_sub(1));
+            }
+            Some(Action::None)
+        }
+        KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
+            let menu = app.prompt_autocomplete_menu.as_ref()?;
+            let item = menu.items.get(menu.selected)?.clone();
+            let key = app.prompt_autocomplete_request.clone()?;
+            apply_prompt_autocomplete(app, &key, &item);
+            app.cancel_prompt_autocomplete();
+            Some(Action::None)
+        }
+        _ => None,
+    }
+}
+
+fn apply_prompt_autocomplete(
+    app: &mut App,
+    key: &PromptAutocompleteKey,
+    item: &PromptAutocompleteItem,
+) {
+    let cursor_byte = key.cursor_byte.min(app.prompt.len());
+    let after_cursor = &app.prompt[cursor_byte..];
+    let is_quoted = key.prefix.starts_with("@\"");
+    let after_cursor = if is_quoted && item.value.ends_with('"') && after_cursor.starts_with('"') {
+        &after_cursor[1..]
+    } else {
+        after_cursor
+    };
+    let suffix = if item.is_directory { "" } else { " " };
+    let replacement = format!("{}{suffix}{after_cursor}", item.value);
+    app.record_prompt_atomic_edit();
+    app.exit_prompt_history_browsing();
+    app.prompt
+        .replace_range(key.replacement_start..cursor_byte, &replacement);
+    let cursor_offset = if item.is_directory && item.value.ends_with('"') {
+        item.value.len().saturating_sub(1)
+    } else {
+        item.value.len()
+    };
+    app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset + suffix.len());
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if let Some(mut picker) = app.theme_picker.take() {
         let changed = match key.code {
@@ -10506,7 +11005,17 @@ fn draw(
     let input_rows = prompt_layout
         .as_ref()
         .map_or(1, |layout| layout.lines.len().min(max_input_rows));
-    let input_start_row = usize::from(safe_height).saturating_sub(input_rows);
+    let autocomplete_rows = if editing_prompt {
+        app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
+            let visible_items = menu.items.len().min(5);
+            let scroll_row = usize::from(menu.items.len() > visible_items);
+            (visible_items + scroll_row)
+                .min(usize::from(safe_height).saturating_sub(input_rows + 5))
+        })
+    } else {
+        0
+    };
+    let input_start_row = usize::from(safe_height).saturating_sub(input_rows + autocomplete_rows);
     let status_row = input_start_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let api = app
@@ -10751,6 +11260,8 @@ fn draw(
         .collect::<Vec<_>>();
     let editor_hint = if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
+    } else if app.prompt_autocomplete_menu.is_some() {
+        " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
     } else if app.tool_detail_focus.is_some() {
         " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
     } else if app.manual_compaction_pending {
@@ -10990,6 +11501,61 @@ fn draw(
                     )
                 )?;
             }
+        }
+    }
+    if autocomplete_rows > 0
+        && let Some(menu) = &app.prompt_autocomplete_menu
+    {
+        let visible_items = autocomplete_rows.min(menu.items.len()).min(5);
+        let visible_start = menu
+            .selected
+            .saturating_sub(visible_items / 2)
+            .min(menu.items.len().saturating_sub(visible_items));
+        for (row, index) in (visible_start..menu.items.len())
+            .take(visible_items)
+            .enumerate()
+        {
+            let item = &menu.items[index];
+            let marker = if index == menu.selected { "›" } else { " " };
+            let line = format!(
+                " {marker} {}  {}",
+                sanitize_single_line(&item.label),
+                sanitize_single_line(&item.description)
+            );
+            let padding = safe_width.saturating_sub(display_width(&line));
+            let line = format!("{line}{}", " ".repeat(padding));
+            let line = if index == menu.selected {
+                theme::foreground("text", &theme::background("selectedBg", &line))
+            } else {
+                theme::foreground("muted", &line)
+            };
+            queue!(
+                stdout,
+                MoveTo(
+                    0,
+                    input_start_row
+                        .saturating_add(input_rows)
+                        .saturating_add(row)
+                        .min(usize::from(u16::MAX)) as u16
+                ),
+                Clear(ClearType::CurrentLine),
+                Print(clip_width(&line, safe_width))
+            )?;
+        }
+        if autocomplete_rows > visible_items {
+            let line = format!("  ({}/{})", menu.selected + 1, menu.items.len());
+            queue!(
+                stdout,
+                MoveTo(
+                    0,
+                    input_start_row
+                        .saturating_add(input_rows)
+                        .saturating_add(visible_items)
+                        .min(usize::from(u16::MAX)) as u16
+                ),
+                Clear(ClearType::CurrentLine),
+                Print(clip_width(&theme::foreground("muted", &line), safe_width))
+            )?;
         }
     }
     stdout.flush().context("draw TUI")?;
