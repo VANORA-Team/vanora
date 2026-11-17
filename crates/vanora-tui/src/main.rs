@@ -306,6 +306,38 @@ impl SessionMode {
             }
         }
     }
+
+    async fn create_resumed_tab(
+        &self,
+        id: usize,
+        session_id: SessionId,
+        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Result<Tab> {
+        match self {
+            Self::Local(local) => {
+                let session = AgentSession::resume(
+                    local.settings.run_config(),
+                    local.settings.store.clone(),
+                    session_id,
+                )?;
+                let transcript = transcript_from_session(&local.settings.store, session_id)?;
+                let mut tab = Tab::new(NewTabParams {
+                    id,
+                    session,
+                    settings: local.settings.clone(),
+                    provider: local.provider.clone(),
+                    api: local.api,
+                    model: local.model.clone(),
+                    model_autocomplete_items: local.model_autocomplete_items.clone(),
+                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    event_tx,
+                });
+                tab.app.transcript.merge_history_after_header(transcript);
+                Ok(tab)
+            }
+            Self::Remote(_) => bail!("resume is not available for remote tabs"),
+        }
+    }
 }
 
 enum UiEvent {
@@ -737,6 +769,17 @@ struct ToolCallDetails {
 struct ThemePicker {
     items: Vec<String>,
     selected: usize,
+}
+
+struct SessionPicker {
+    items: Vec<SessionPickerItem>,
+    selected: usize,
+}
+
+struct SessionPickerItem {
+    id: SessionId,
+    name: String,
+    entries: usize,
 }
 
 #[derive(Default)]
@@ -1417,6 +1460,60 @@ fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
             app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
         Err(message) => app.status = message,
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/resume") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let argument = argument.trim();
+    if !argument.is_empty() {
+        match argument.parse::<SessionId>() {
+            Ok(id) => {
+                app.pending_resume_session = Some(id);
+                app.status = format!("Resuming session {id}…");
+            }
+            Err(_) => {
+                app.status = "Use /resume or /resume <session-id>".to_owned();
+            }
+        }
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let Some(store) = store else {
+        app.status = "Resume is available for local tabs".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    match store.list_sessions() {
+        Ok(summaries) => {
+            let items = summaries
+                .into_iter()
+                .map(|summary| SessionPickerItem {
+                    id: summary.id,
+                    name: summary
+                        .display_name
+                        .unwrap_or_else(|| "(unnamed)".to_owned()),
+                    entries: summary.entry_count,
+                })
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                app.status = "No saved sessions found".to_owned();
+            } else {
+                app.session_picker = Some(SessionPicker { items, selected: 0 });
+                app.status = "Resume session · ↑/↓ select · Enter open · Esc cancel".to_owned();
+            }
+        }
+        Err(error) => {
+            app.status = format!("Could not list sessions: {error:#}");
+        }
     }
     clear_submitted_command(app, prompt);
     true
@@ -2800,6 +2897,8 @@ struct App {
     remote_access: Option<RemoteAccess>,
     access_panel: Option<AccessPanel>,
     theme_picker: Option<ThemePicker>,
+    session_picker: Option<SessionPicker>,
+    pending_resume_session: Option<SessionId>,
 }
 
 struct AccessPanel {
@@ -3259,6 +3358,8 @@ impl App {
             remote_access: None,
             access_panel: None,
             theme_picker: None,
+            session_picker: None,
+            pending_resume_session: None,
         }
     }
 
@@ -6557,6 +6658,14 @@ async fn main() -> Result<()> {
                                     &prompt,
                                 )
                                 || handle_tui_theme_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_resume_command(
+                                    &mut tabs[active_tab].app,
+                                    match &mode {
+                                        SessionMode::Local(local) => Some(&local.settings.store),
+                                        SessionMode::Remote(_) => None,
+                                    },
+                                    &prompt,
+                                )
                             {
                                 tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
@@ -6713,6 +6822,24 @@ async fn main() -> Result<()> {
                                         "Session unavailable · press Esc or q to close".to_owned();
                                 }
                             }
+                            if let Some(session_id) =
+                                tabs[active_tab].app.pending_resume_session.take()
+                            {
+                                match mode
+                                    .create_resumed_tab(next_tab_id, session_id, event_tx.clone())
+                                    .await
+                                {
+                                    Ok(tab) => {
+                                        tabs.push(tab);
+                                        active_tab = tabs.len() - 1;
+                                        next_tab_id += 1;
+                                    }
+                                    Err(error) => {
+                                        tabs[active_tab].app.status =
+                                            format!("Could not resume session: {error:#}");
+                                    }
+                                }
+                            }
                         }
                         Action::Cancel => {
                             if tabs[active_tab].app.is_view_only() {
@@ -6770,6 +6897,22 @@ async fn main() -> Result<()> {
                             tabs.push(tab);
                             active_tab = tabs.len() - 1;
                             next_tab_id += 1;
+                        }
+                        Action::ResumeTab(session_id) => {
+                            match mode
+                                .create_resumed_tab(next_tab_id, session_id, event_tx.clone())
+                                .await
+                            {
+                                Ok(tab) => {
+                                    tabs.push(tab);
+                                    active_tab = tabs.len() - 1;
+                                    next_tab_id += 1;
+                                }
+                                Err(error) => {
+                                    tabs[active_tab].app.status =
+                                        format!("Could not resume session: {error:#}");
+                                }
+                            }
                         }
                         Action::CloseTab => {
                             if tabs.len() == 1 {
@@ -10653,6 +10796,7 @@ enum Action {
     Cancel,
     Respond(InteractionResponse),
     NewTab,
+    ResumeTab(SessionId),
     CloseTab,
     NextTab,
     PreviousTab,
@@ -11221,6 +11365,7 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
         ("name", "Show or change the session name", "[name]", false),
         ("new", "Start a new session tab", "", false),
         ("quit", "Quit Vanora", "", false),
+        ("resume", "Resume a saved session", "[session-id]", false),
         ("session", "Show session details and usage", "", false),
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
@@ -11742,6 +11887,37 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             app.scroll_from_bottom = 0;
         }
         app.theme_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.session_picker.take() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = picker.items.get(picker.selected) {
+                    app.status = format!("Resuming session {}…", item.id);
+                    return Action::ResumeTab(item.id);
+                }
+                app.session_picker = Some(picker);
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Resume cancelled".to_owned();
+                return Action::None;
+            }
+            _ => {
+                app.session_picker = Some(picker);
+                return Action::None;
+            }
+        }
+        app.session_picker = Some(picker);
         return Action::None;
     }
 
@@ -12809,6 +12985,7 @@ fn draw(
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
         && app.theme_picker.is_none()
+        && app.session_picker.is_none()
         && !app.show_todos
         && !app.is_view_only()
         && !app.has_pending_session_operation();
@@ -13037,6 +13214,29 @@ fn draw(
             display_text.push('\n');
         }
     }
+    if let Some(picker) = &app.session_picker {
+        display_text.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
+        for (index, item) in picker.items.iter().enumerate() {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let line = format!(
+                "{marker} {} · {} entries · {}",
+                sanitize_single_line(&item.name),
+                item.entries,
+                item.id
+            );
+            if index == picker.selected {
+                let padding = safe_width.saturating_sub(display_width(&line));
+                let line = format!("{line}{}", " ".repeat(padding));
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &line),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &line));
+            }
+            display_text.push('\n');
+        }
+    }
     if app.show_todos {
         display_text = render_todos_panel(app);
         focused_detail_offset = None;
@@ -13113,6 +13313,8 @@ fn draw(
         .collect::<Vec<_>>();
     let editor_hint = if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
+    } else if app.session_picker.is_some() {
+        " · ↑/↓ select · Enter open · Esc cancel"
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
     } else if app.tool_detail_focus.is_some() {
@@ -13257,6 +13459,15 @@ fn draw(
             Print(theme::foreground(
                 "muted",
                 " ↑/↓ or j/k preview · Enter save · Esc cancel "
+            ))
+        )?;
+    } else if app.session_picker.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " ↑/↓ select · Enter open · Esc cancel "
             ))
         )?;
     } else if app.is_view_only() {
