@@ -103,19 +103,19 @@ impl AzureOpenAiResponsesProvider {
                 .iter()
                 .any(|modality| modality == "image")
         });
+        let instruction_role = if self.supports_reasoning
+            && model_compat
+                .as_ref()
+                .and_then(|compat| compat.get("supportsDeveloperRole"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            "developer"
+        } else {
+            "system"
+        };
         let mut input = Vec::with_capacity(replay_messages.len() + 1);
         if !system.is_empty() {
-            let instruction_role = if self.supports_reasoning
-                && model_compat
-                    .as_ref()
-                    .and_then(|compat| compat.get("supportsDeveloperRole"))
-                    .and_then(Value::as_bool)
-                    != Some(false)
-            {
-                "developer"
-            } else {
-                "system"
-            };
             input.push(json!({"role": instruction_role, "content": system}));
         }
         for (message_index, message) in replay_messages.iter().enumerate() {
@@ -233,6 +233,15 @@ impl AzureOpenAiResponsesProvider {
 
         let (base_url, api_version) = azure_request_config(self, options)?;
         let deployment = azure_request_deployment(self, options);
+        if let Some(updates) = options.mid_convo.as_ref() {
+            super::openai::append_mid_convo_items(
+                &mut input,
+                instruction_role,
+                &self.model,
+                model_compat.as_ref(),
+                updates,
+            );
+        }
         let endpoint = responses_endpoint(&base_url, &api_version)?;
         let mut request_body = json!({
             "model": deployment,

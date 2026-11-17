@@ -308,80 +308,14 @@ impl OpenAiProvider {
                 Ok(definition)
             })
             .collect::<Result<Vec<_>>>()?;
-        // Later system messages reach the API at their transcript position, and tool
-        // additions ride `additional_tools` or a tool-search pair depending on model
-        // support (openai-responses-shared.ts:167-174, 236-296).
         if let Some(updates) = options.mid_convo.as_ref() {
-            let tool_support = responses_tool_support(self.compat.as_ref());
-            let mut declared_additional_tools = false;
-            let mut unavailable: Vec<String> = Vec::new();
-            for update in updates {
-                let added_names = update
-                    .tools_added
-                    .iter()
-                    .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-                    .collect::<Vec<_>>();
-                for name in &added_names {
-                    unavailable.retain(|existing| existing != name);
-                }
-                if !update.tools_added.is_empty() {
-                    match tool_support {
-                        ResponsesToolSupport::Changes => {
-                            if declared_additional_tools {
-                                input.push(json!({
-                                    "role": instruction_role,
-                                    "content": render_incremental_tools_notice(&unavailable)
-                                }));
-                            }
-                            declared_additional_tools = true;
-                            input.push(json!({
-                                "type": "additional_tools",
-                                "role": "developer",
-                                "tools": update.tools_added
-                            }));
-                        }
-                        ResponsesToolSupport::Additions => {
-                            let query = added_names.join(" ");
-                            let call_id = format!(
-                                "pi_tool_load_{}",
-                                responses_short_hash(&format!("{}:{query}", self.model))
-                            );
-                            input.push(json!({
-                                "type": "tool_search_call",
-                                "call_id": call_id,
-                                "execution": "client",
-                                "status": "completed",
-                                "arguments": {"query": query, "limit": added_names.len()}
-                            }));
-                            input.push(json!({
-                                "type": "tool_search_output",
-                                "call_id": call_id,
-                                "execution": "client",
-                                "status": "completed",
-                                "tools": update.tools_added
-                            }));
-                        }
-                        ResponsesToolSupport::None => {}
-                    }
-                }
-                let mut text = super::render_mid_convo_update(update);
-                let removed = update
-                    .tools_removed
-                    .iter()
-                    .filter(|name| !added_names.iter().any(|added| added == &name.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !removed.is_empty() {
-                    if !text.is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&render_tool_removal_notice(&removed));
-                    unavailable.extend(removed);
-                }
-                if !text.is_empty() {
-                    input.push(json!({"role": instruction_role, "content": text}));
-                }
-            }
+            append_mid_convo_items(
+                &mut input,
+                instruction_role,
+                &self.model,
+                self.compat.as_ref(),
+                updates,
+            );
         }
         let mut request_body = json!({
             "model": self.model,
@@ -2176,6 +2110,89 @@ fn split_response_replay_tool_call_id<'a>(
             .map_or((id, None), |(call_id, item_id)| (call_id, Some(item_id)))
     } else {
         split_responses_tool_call_id(provider, id)
+    }
+}
+
+/// Append later system messages and tool changes at their transcript position.
+///
+/// Tool additions ride `additional_tools` or a tool-search pair depending on model
+/// support (openai-responses-shared.ts:167-174, 236-296).
+pub(crate) fn append_mid_convo_items(
+    input: &mut Vec<Value>,
+    instruction_role: &str,
+    model: &str,
+    compat: Option<&Value>,
+    updates: &[super::request::MidConvoUpdate],
+) {
+    let tool_support = responses_tool_support(compat);
+    let mut declared_additional_tools = false;
+    let mut unavailable: Vec<String> = Vec::new();
+    for update in updates {
+        let added_names = update
+            .tools_added
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        for name in &added_names {
+            unavailable.retain(|existing| existing != name);
+        }
+        if !update.tools_added.is_empty() {
+            match tool_support {
+                ResponsesToolSupport::Changes => {
+                    if declared_additional_tools {
+                        input.push(json!({
+                            "role": instruction_role,
+                            "content": render_incremental_tools_notice(&unavailable)
+                        }));
+                    }
+                    declared_additional_tools = true;
+                    input.push(json!({
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": update.tools_added
+                    }));
+                }
+                ResponsesToolSupport::Additions => {
+                    let query = added_names.join(" ");
+                    let call_id = format!(
+                        "pi_tool_load_{}",
+                        responses_short_hash(&format!("{model}:{query}"))
+                    );
+                    input.push(json!({
+                        "type": "tool_search_call",
+                        "call_id": call_id,
+                        "execution": "client",
+                        "status": "completed",
+                        "arguments": {"query": query, "limit": added_names.len()}
+                    }));
+                    input.push(json!({
+                        "type": "tool_search_output",
+                        "call_id": call_id,
+                        "execution": "client",
+                        "status": "completed",
+                        "tools": update.tools_added
+                    }));
+                }
+                ResponsesToolSupport::None => {}
+            }
+        }
+        let mut text = super::render_mid_convo_update(update);
+        let removed = update
+            .tools_removed
+            .iter()
+            .filter(|name| !added_names.iter().any(|added| added == &name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&render_tool_removal_notice(&removed));
+            unavailable.extend(removed);
+        }
+        if !text.is_empty() {
+            input.push(json!({"role": instruction_role, "content": text}));
+        }
     }
 }
 

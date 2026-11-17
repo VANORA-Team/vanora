@@ -362,12 +362,31 @@ impl OpenAiCodexResponsesProvider {
             .unwrap_or(false);
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let instruction_role = if self.supports_reasoning
+            && model_compat
+                .and_then(|compat| compat.get("supportsDeveloperRole"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            "developer"
+        } else {
+            "system"
+        };
         let mut input = codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
         )?;
+        if let Some(updates) = options.mid_convo.as_ref() {
+            super::openai::append_mid_convo_items(
+                &mut input,
+                instruction_role,
+                &self.model,
+                model_compat,
+                updates,
+            );
+        }
         // This control is sent only with the compaction request; it is not
         // persisted as part of the compacted transcript.
         input.push(json!({"type": "compaction_trigger"}));
