@@ -58,6 +58,7 @@ pub(crate) struct ToolResult {
     pub is_error: bool,
     /// Extra structured blocks appended after the legacy text projection.
     pub content_blocks: Vec<PiInputContent>,
+    pub details: Option<Value>,
 }
 
 impl ToolResult {
@@ -66,8 +67,74 @@ impl ToolResult {
             content,
             is_error,
             content_blocks: Vec::new(),
+            details: None,
         }
     }
+}
+
+pub(crate) fn finalize_tool_result(mut result: ToolResult) -> ToolResult {
+    let (content, truncation) = limit_output_with_details(result.content);
+    result.content = content;
+    result.details = merge_tool_details(result.details, truncation);
+    result
+}
+
+fn merge_tool_details(base: Option<Value>, extra: Option<Value>) -> Option<Value> {
+    match (base, extra) {
+        (None, details) | (details, None) => details,
+        (Some(mut base), Some(extra)) => {
+            if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            } else {
+                return Some(extra);
+            }
+            Some(base)
+        }
+    }
+}
+
+pub(crate) fn truncation_details(
+    omitted_bytes: usize,
+    omitted_lines: usize,
+    reason: &str,
+) -> Option<Value> {
+    if omitted_bytes == 0 && omitted_lines == 0 {
+        return None;
+    }
+    Some(json!({
+        "truncation": {
+            "truncated": true,
+            "omittedBytes": omitted_bytes,
+            "omittedLines": omitted_lines,
+            "fullOutput": {
+                "available": false,
+                "reason": reason,
+            }
+        }
+    }))
+}
+
+fn limit_output_with_details(output: String) -> (String, Option<Value>) {
+    if output.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return (output, None);
+    }
+    let original_len = output.len();
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted_bytes = original_len.saturating_sub(end);
+    let omitted_lines = output[end..].lines().count();
+    (
+        format!("{}\n[tool output truncated]", &output[..end]),
+        truncation_details(
+            omitted_bytes,
+            omitted_lines,
+            "The tool result exceeded its output limit; the full output was not saved.",
+        ),
+    )
 }
 
 pub(crate) fn definitions() -> Vec<ToolSpec> {
@@ -433,11 +500,12 @@ pub(crate) async fn execute(
 
     if call.name == "read" {
         return match read_file(&call.input, workspace, model_image_resize, cancellation).await {
-            Ok(output) => ToolResult {
-                content: limit_output(output.content),
+            Ok(output) => finalize_tool_result(ToolResult {
+                content: output.content,
                 is_error: false,
                 content_blocks: output.content_blocks,
-            },
+                details: output.details,
+            }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         };
     }
@@ -447,9 +515,19 @@ pub(crate) async fn execute(
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace).await,
-        "edit" => edit_file(&call.input, workspace).await,
+        "edit" => {
+            return match edit_file(&call.input, workspace).await {
+                Ok(output) => finalize_tool_result(ToolResult {
+                    content: output.content,
+                    is_error: false,
+                    content_blocks: Vec::new(),
+                    details: Some(output.details),
+                }),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
         "bash" => {
-            run_shell(
+            return match run_shell(
                 &call.input,
                 root,
                 command_executor.as_ref(),
@@ -458,9 +536,13 @@ pub(crate) async fn execute(
                 emit_event,
             )
             .await
+            {
+                Ok(result) => finalize_tool_result(result),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
         }
         "process" => {
-            run_process(
+            return match run_process(
                 &call.input,
                 root,
                 command_executor.as_ref(),
@@ -468,12 +550,16 @@ pub(crate) async fn execute(
                 emit_event,
             )
             .await
+            {
+                Ok(result) => finalize_tool_result(result),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
         }
         "ask" => ask_user(&call.input, interaction).await,
         "goal" => goal.execute(&call.input),
         "todo" => todos.execute(&call.input),
         "codemode" => {
-            return Box::pin(crate::codemode::execute(
+            let result = Box::pin(crate::codemode::execute(
                 &call.input,
                 root,
                 workspace,
@@ -496,6 +582,7 @@ pub(crate) async fn execute(
                 model_image_resize,
             ))
             .await;
+            return finalize_tool_result(result);
         }
         "subagent" => {
             return match Box::pin(run_subagents(
@@ -512,27 +599,20 @@ pub(crate) async fn execute(
             ))
             .await
             {
-                Ok((content, is_error)) => ToolResult {
-                    content: limit_output(content),
-                    is_error,
-                    content_blocks: Vec::new(),
-                },
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
         name if name.starts_with("mcp__") => {
             let mut result = mcp.call_tool(name, &call.input, cancellation).await;
-            result.content = limit_output(result.content);
-            return result;
+            return finalize_tool_result(result);
         }
         name => Err(anyhow::anyhow!("unknown tool: {name}")),
     };
     match result {
-        Ok(content) => ToolResult {
-            content: limit_output(content),
-            is_error: false,
-            content_blocks: Vec::new(),
-        },
+        Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
         Err(error) => error_result(format!("tool error: {error:#}")),
     }
 }
@@ -1349,12 +1429,13 @@ async fn run_one_subagent(
 }
 
 fn error_result(message: String) -> ToolResult {
-    ToolResult::text(limit_output(message), true)
+    finalize_tool_result(ToolResult::text(message, true))
 }
 
 struct ReadFileOutput {
     content: String,
     content_blocks: Vec<PiInputContent>,
+    details: Option<Value>,
 }
 
 impl ReadFileOutput {
@@ -1362,6 +1443,7 @@ impl ReadFileOutput {
         Self {
             content,
             content_blocks: Vec::new(),
+            details: None,
         }
     }
 }
@@ -1469,13 +1551,21 @@ async fn read_file(
     let start_line_display = offset;
 
     if truncation.first_line_exceeds_limit {
-        return Ok(ReadFileOutput::text(format!(
-            "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
-            format_size(truncation.first_line_bytes),
-            format_size(MAX_READ_OUTPUT_BYTES),
-            path_arg,
-            MAX_READ_OUTPUT_BYTES,
-        )));
+        return Ok(ReadFileOutput {
+            content: format!(
+                "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
+                format_size(truncation.first_line_bytes),
+                format_size(MAX_READ_OUTPUT_BYTES),
+                path_arg,
+                MAX_READ_OUTPUT_BYTES,
+            ),
+            content_blocks: Vec::new(),
+            details: truncation_details(
+                truncation.total_bytes,
+                truncation.total_lines as usize,
+                "The full read result was not saved; request additional offset/limit ranges or inspect the long line with a bounded command.",
+            ),
+        });
     }
 
     if truncation.truncated {
@@ -1491,10 +1581,19 @@ async fn read_file(
                 format_size(MAX_READ_OUTPUT_BYTES)
             )
         };
-        return Ok(ReadFileOutput::text(format!(
-            "{}\n\n{notice}",
-            truncation.content
-        )));
+        return Ok(ReadFileOutput {
+            content: format!("{}\n\n{notice}", truncation.content),
+            content_blocks: Vec::new(),
+            details: truncation_details(
+                truncation
+                    .total_bytes
+                    .saturating_sub(truncation.content.len()),
+                truncation
+                    .total_lines
+                    .saturating_sub(truncation.output_lines as u64) as usize,
+                "The full read result was not saved; request additional offset/limit ranges to read omitted content.",
+            ),
+        });
     }
 
     if let Some(limit) = limit {
@@ -2266,6 +2365,8 @@ struct ReadTruncation {
     truncated: bool,
     by_lines: bool,
     output_lines: usize,
+    total_lines: u64,
+    total_bytes: usize,
     first_line_exceeds_limit: bool,
     first_line_bytes: usize,
 }
@@ -2405,6 +2506,8 @@ impl ReadSelection {
                 truncated: false,
                 by_lines: false,
                 output_lines: counted_lines as usize,
+                total_lines: counted_lines,
+                total_bytes: self.selected_bytes,
                 first_line_exceeds_limit: false,
                 first_line_bytes: 0,
             };
@@ -2416,6 +2519,8 @@ impl ReadSelection {
                 truncated: true,
                 by_lines: false,
                 output_lines: 0,
+                total_lines: counted_lines,
+                total_bytes: self.selected_bytes,
                 first_line_exceeds_limit: true,
                 first_line_bytes: self.first_line_bytes,
             };
@@ -2449,6 +2554,8 @@ impl ReadSelection {
             truncated: true,
             by_lines,
             output_lines: output_lines.len(),
+            total_lines: counted_lines,
+            total_bytes: self.selected_bytes,
             first_line_exceeds_limit: false,
             first_line_bytes: self.first_line_bytes,
         }
@@ -2522,6 +2629,7 @@ struct BashTruncation {
     truncated_by_lines: bool,
     total_lines: usize,
     output_lines: usize,
+    total_bytes: u64,
     output_bytes: usize,
     last_line_partial: bool,
     last_line_bytes: usize,
@@ -2575,6 +2683,7 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
                 truncated_by_lines: false,
                 total_lines,
                 output_lines: total_lines,
+                total_bytes: total_bytes as u64,
                 output_bytes: total_bytes,
                 last_line_partial: false,
                 last_line_bytes: 0,
@@ -2616,6 +2725,7 @@ fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
         truncated_by_lines,
         total_lines,
         output_lines: output_lines.len(),
+        total_bytes: total_bytes as u64,
         output_bytes: output.len(),
         last_line_partial,
         last_line_bytes,
@@ -2639,7 +2749,12 @@ async fn write_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> 
     Ok(format!("Successfully wrote to {path_arg}"))
 }
 
-async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
+struct EditFileOutput {
+    content: String,
+    details: Value,
+}
+
+async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<EditFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace
         .file_system
@@ -2745,6 +2860,18 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         }
         bail!("No changes made to {path_arg}. The replacements produced identical content.");
     }
+    let (added_lines, removed_lines) = base_replacements.iter().fold(
+        (0_usize, 0_usize),
+        |(added_lines, removed_lines), replacement| {
+            let start = replacement.match_index;
+            let end = start + replacement.match_length;
+            let old_hunk = &content[start..end];
+            (
+                added_lines.saturating_add(replacement.new_text.lines().count()),
+                removed_lines.saturating_add(old_hunk.lines().count()),
+            )
+        },
+    );
     workspace
         .file_system
         .write(
@@ -2757,10 +2884,20 @@ async fn edit_file(input: &Value, workspace: &ToolWorkspace) -> Result<String> {
         )
         .await
         .with_context(|| format!("write {}", path.as_str()))?;
-    Ok(format!(
-        "Successfully replaced {} block(s) in {path_arg}.",
-        edits.len()
-    ))
+    Ok(EditFileOutput {
+        content: format!(
+            "Successfully replaced {} block(s) in {path_arg}.",
+            edits.len()
+        ),
+        details: json!({
+            "editDiff": {
+                "path": path_arg,
+                "replacementCount": edits.len(),
+                "addedLines": added_lines,
+                "removedLines": removed_lines,
+            }
+        }),
+    })
 }
 
 /// Text used for edit matching, with normalized byte offsets mapped back to the
@@ -3155,7 +3292,7 @@ async fn run_shell(
     cancellation: &CancellationToken,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
-) -> Result<String> {
+) -> Result<ToolResult> {
     let command_text = string_arg(input, "command")?;
     let working_directory = tokio::select! {
         biased;
@@ -3193,6 +3330,10 @@ async fn run_shell(
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
+    let details = bash_output_truncation_details(
+        &truncation,
+        "Bash output is retained as a bounded tail; the complete output was not saved.",
+    );
 
     let exit_code = match execution {
         None => {
@@ -3200,14 +3341,14 @@ async fn run_shell(
                 bail!("Operation aborted");
             }
             combined.push_str("\ncommand interrupted by user");
-            bail!("{combined}");
+            return Ok(tool_error_result(combined, details));
         }
         Some(Err(error)) => {
             if combined.is_empty() {
                 return Err(error);
             }
             combined.push_str(&format!("\ncommand failed: {error:#}"));
-            bail!("{combined}");
+            return Ok(tool_error_result(combined, details));
         }
         Some(Ok(exit_code)) => exit_code,
     };
@@ -3217,12 +3358,38 @@ async fn run_shell(
             |code| format!("exit code {code}"),
         );
         combined.push_str(&format!("\ncommand failed with {status}"));
-        bail!("{combined}");
+        return Ok(tool_error_result(combined, details));
     }
     if combined.is_empty() {
         combined.push_str("(no output)");
     }
-    Ok(combined)
+    Ok(ToolResult {
+        content: combined,
+        is_error: false,
+        content_blocks: Vec::new(),
+        details,
+    })
+}
+
+fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
+    ToolResult {
+        content: format!("tool error: {content}"),
+        is_error: true,
+        content_blocks: Vec::new(),
+        details,
+    }
+}
+
+fn bash_output_truncation_details(truncation: &BashTruncation, reason: &str) -> Option<Value> {
+    truncation_details(
+        usize::try_from(truncation.total_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(truncation.output_bytes),
+        truncation
+            .total_lines
+            .saturating_sub(truncation.output_lines),
+        reason,
+    )
 }
 
 struct ToolOutputEventEmitter {
@@ -3439,6 +3606,7 @@ impl BashOutputAccumulator {
         }
 
         let (mut output, mut truncation) = truncate_bash_tail(&tail);
+        truncation.total_bytes = self.total_bytes;
         if was_truncated && !last_line_partial && output.ends_with('\n') {
             output.pop();
         }
@@ -3528,7 +3696,7 @@ async fn run_process(
     executor: &dyn ToolCommandExecutor,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
-) -> Result<String> {
+) -> Result<ToolResult> {
     let action = string_arg(input, "action")?;
     let wait = process_wait(input)?;
     match action {
@@ -3602,17 +3770,24 @@ fn process_snapshot_result(
     snapshot: ToolCommandSessionSnapshot,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
-) -> Result<String> {
-    let (content, output) = format_process_snapshot(snapshot);
+) -> Result<ToolResult> {
+    let (content, output, details) = format_process_snapshot(snapshot);
     if let Some(output) = output {
         let mut output_events = ToolOutputEventEmitter::new(call_id);
         output_events.push(&output, emit_event)?;
         output_events.finish(emit_event)?;
     }
-    Ok(content)
+    Ok(ToolResult {
+        content,
+        is_error: false,
+        content_blocks: Vec::new(),
+        details,
+    })
 }
 
-fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> (String, Option<String>) {
+fn format_process_snapshot(
+    snapshot: ToolCommandSessionSnapshot,
+) -> (String, Option<String>, Option<Value>) {
     let bytes = snapshot.combined_output.unwrap_or_else(|| {
         let mut bytes = snapshot.stdout;
         bytes.extend_from_slice(&snapshot.stderr);
@@ -3624,11 +3799,13 @@ fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> (String, Opt
         output.push_str("\n\n");
         output.push_str(&notice);
     }
-    let truncated = snapshot
+    let discarded_bytes = snapshot
         .stdout_truncated_bytes
         .saturating_add(snapshot.stderr_truncated_bytes);
-    if truncated > 0 {
-        output.push_str(&format!("\n[{truncated} earlier output bytes discarded]"));
+    if discarded_bytes > 0 {
+        output.push_str(&format!(
+            "\n[{discarded_bytes} earlier output bytes discarded]"
+        ));
     }
     let output_for_event = if output.is_empty() {
         None
@@ -3653,7 +3830,21 @@ fn format_process_snapshot(snapshot: ToolCommandSessionSnapshot) -> (String, Opt
             snapshot.id
         )),
     }
-    (output, output_for_event)
+    let details = if truncation.truncated || discarded_bytes > 0 {
+        truncation_details(
+            usize::try_from(truncation.total_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(truncation.output_bytes)
+                .saturating_add(discarded_bytes),
+            truncation
+                .total_lines
+                .saturating_sub(truncation.output_lines),
+            "Process sessions retain only bounded recent output; discarded output was not saved.",
+        )
+    } else {
+        None
+    };
+    (output, output_for_event, details)
 }
 
 fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {

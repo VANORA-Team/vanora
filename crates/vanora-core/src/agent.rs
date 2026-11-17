@@ -1038,6 +1038,7 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    details: None,
                     duration_ms: None,
                 })?;
                 let value = append_tool_result_message(
@@ -1057,6 +1058,7 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    details: None,
                     duration_ms: None,
                 })?;
                 let value = append_tool_result_message(
@@ -1075,6 +1077,7 @@ where
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error: true,
+                    details: None,
                     duration_ms: None,
                 })?;
                 let value = append_tool_result_message(
@@ -1096,20 +1099,17 @@ where
                     };
                 let duration_ms =
                     Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                let details = serde_json::json!({"loaded": loaded});
                 sink(AgentEvent::ToolCallEnd {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     content: content.clone(),
                     is_error,
+                    details: Some(details.clone()),
                     duration_ms,
                 })?;
-                let message = tool_result_message_with_details(
-                    call,
-                    content,
-                    is_error,
-                    duration_ms,
-                    serde_json::json!({"loaded": loaded}),
-                );
+                let message =
+                    tool_result_message_with_details(call, content, is_error, duration_ms, details);
                 let value = append_tool_result_message(messages, message, persist, sink)?;
                 tool_result_values.push(value);
                 continue;
@@ -1223,16 +1223,18 @@ where
                 name: call.name.clone(),
                 content: result.content.clone(),
                 is_error: result.is_error,
+                details: result.details.clone(),
                 duration_ms,
             })?;
             let value = append_tool_result_message(
                 messages,
-                tool_result_message_with_blocks(
+                tool_result_message_with_blocks_and_details(
                     call,
                     result.content,
                     result.is_error,
                     duration_ms,
                     result.content_blocks,
+                    result.details,
                 ),
                 persist,
                 sink,
@@ -1647,6 +1649,7 @@ where
             name: call.name.clone(),
             content: content.to_owned(),
             is_error: true,
+            details: None,
             duration_ms,
         })?;
         tool_results.push(append_tool_result_message(

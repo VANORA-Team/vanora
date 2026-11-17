@@ -1427,6 +1427,8 @@ pub enum AgentEvent {
         content: String,
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
     },
     /// The durable session goal or TODO state changed during tool execution.

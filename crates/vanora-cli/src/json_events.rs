@@ -121,6 +121,7 @@ impl PiJsonEventMapper {
                 content,
                 is_error,
                 duration_ms,
+                details,
             } => {
                 let mut pi_event = json!({
                     "type": "tool_execution_end",
@@ -128,7 +129,7 @@ impl PiJsonEventMapper {
                     "toolName": name,
                     "result": {
                         "content": [{"type": "text", "text": content}],
-                        "details": {},
+                        "details": details.clone().unwrap_or_else(|| json!({})),
                     },
                     "isError": is_error,
                 });
@@ -141,6 +142,7 @@ impl PiJsonEventMapper {
                     name,
                     content,
                     is_error,
+                    details,
                     duration_ms,
                 })?);
             }

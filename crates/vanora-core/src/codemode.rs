@@ -663,10 +663,12 @@ pub(crate) async fn execute(
         }
     }
 
+    let (content, details) = truncate_output(output);
     ToolResult {
-        content: truncate_output(output),
+        content,
         is_error: !succeeded,
         content_blocks,
+        details,
     }
 }
 
@@ -1463,17 +1465,26 @@ fn to_js_identifier(name: &str) -> String {
     }
 }
 
-fn truncate_output(mut output: String) -> String {
+fn truncate_output(mut output: String) -> (String, Option<Value>) {
     if output.len() <= MAX_RESULT_BYTES {
-        return output;
+        return (output, None);
     }
+    let total_bytes = output.len();
+    let total_lines = output.lines().count();
     let mut end = MAX_RESULT_BYTES.saturating_sub("\n[output truncated]".len());
     while !output.is_char_boundary(end) {
         end -= 1;
     }
+    let omitted_bytes = total_bytes.saturating_sub(end);
+    let omitted_lines = total_lines.saturating_sub(output[..end].lines().count());
     output.truncate(end);
     output.push_str("\n[output truncated]");
-    output
+    let details = tools::truncation_details(
+        omitted_bytes,
+        omitted_lines,
+        "CodeMode output is retained within its result limit; the complete output was not saved.",
+    );
+    (output, details)
 }
 
 fn error_result(content: impl Into<String>) -> ToolResult {
