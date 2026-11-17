@@ -10,12 +10,17 @@ use std::{
 };
 
 use axum::{
-    Router, body::Body, extract::State, http::header, response::IntoResponse, routing::post,
+    Json, Router, body::Body, extract::State, http::header, response::IntoResponse, routing::post,
 };
 use common::test_config;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 use vanora_client::{
     RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
 };
@@ -188,7 +193,7 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
 }
 
 #[test]
-fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
+fn queued_images_do_not_block_controls_during_preflight() {
     tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
@@ -206,15 +211,7 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
                 .route("/v1/chat/completions", post(model_reply))
                 .with_state(Arc::clone(&replies));
             let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
-            let mut config = test_config(
-                directory.path(),
-                "openai/gpt-4o-mini",
-                ThinkingSelection::Unspecified,
-            );
-            config.provider = "openrouter".parse().expect("OpenRouter provider");
-            config.api = Some(ProviderApi::OpenAiCompletions);
-            config.base_url = Some(model_url.clone());
-            config.base_url_override = Some(model_url);
+            let config = image_model_config(directory.path(), model_url);
             let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
             let session = sessions.create_session().expect("create session");
             timeout(WAIT, session.snapshot())
@@ -237,17 +234,14 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
             let prompt = RpcInputRecord::Command(RpcCommand::Prompt {
                 id: Some("image-prompt".to_owned()),
                 message: "Describe this pixel.".to_owned(),
-                images: vec![json!({
-                    "type": "image", "mimeType": "image/png",
-                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
-                })],
+                images: vec![fixture_image()],
                 streaming_behavior: None,
             });
             let follow_up_text = "Keep the description brief.";
             let follow_up = RpcInputRecord::Command(RpcCommand::Prompt {
                 id: Some("follow-up".to_owned()),
                 message: follow_up_text.to_owned(),
-                images: Vec::new(),
+                images: vec![fixture_image()],
                 streaming_behavior: Some(StreamingBehavior::FollowUp),
             });
             let get_state = RpcInputRecord::Command(RpcCommand::GetState {
@@ -256,7 +250,7 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
             let abort = RpcInputRecord::Command(RpcCommand::Abort {
                 id: Some("abort-preflight".to_owned()),
             });
-            let (prompt, preflight, follow_up, state, abort, ()) = timeout(WAIT, async {
+            let (prompt, preflight, follow_up, state, abort, ()) = timeout(WAIT * 2, async {
                 tokio::join!(
                     biased;
                     session.request(prompt),
@@ -265,8 +259,11 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
                     session.request(get_state),
                     session.request(abort),
                     async {
-                        // Wait for the worker to process the abort before releasing normalization.
-                        session.snapshot().await.expect("snapshot after processing abort");
+                        // The ordered snapshot fences the follow-up, get_state, and abort.
+                        timeout(WAIT, session.snapshot())
+                            .await
+                            .expect("session controls must finish while image normalization is blocked")
+                            .expect("snapshot after processing abort");
                         release.send(()).expect("release blocking worker");
                     },
                 )
@@ -328,9 +325,7 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
             let invalid = RpcInputRecord::Command(RpcCommand::Prompt {
                 id: Some("invalid-image".to_owned()),
                 message: "This prompt has an incomplete image.".to_owned(),
-                images: vec![json!({
-                    "type": "image", "mimeType": "image/jpeg", "data": "/9j/4A=="
-                })],
+                images: vec![fixture_incomplete_jpeg()],
                 streaming_behavior: None,
             });
             let Some(RpcOutputRecord::Response(invalid)) = timeout(WAIT, session.request(invalid))
@@ -354,6 +349,128 @@ fn image_preflight_admits_follow_up_and_aborts_without_calling_provider() {
             sessions.shutdown_workers().await.expect("stop session worker");
             model_task.abort();
         });
+}
+
+#[tokio::test]
+async fn queued_images_are_normalized_for_their_follow_up_turns() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let (resume, pause) = oneshot::channel();
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        completion(PARTIAL_TEXT, Some(pause)),
+        completion("I received the valid image.", None),
+        completion(FINAL_TEXT, None),
+    ])));
+    let (capture, mut requests) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(capture_model_reply))
+        .with_state((Arc::clone(&replies), capture));
+    let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = image_model_config(directory.path(), model_url);
+    let server = TestServer::start(directory.path(), config).await;
+    let client = server.client(OWNER_TOKEN);
+    let session = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session)
+        .await
+        .expect("connect session")
+        .into_parts();
+
+    let run_id = prompt(&mut writer, &mut reader, "initial").await;
+    let partial = next_event(&mut reader, "text_delta").await;
+    assert_eq!(partial.event["runId"], run_id);
+
+    let valid_text = "Describe the pixel in this follow-up.";
+    let invalid_text = "Continue even if this image cannot be decoded.";
+    let valid_image = fixture_image();
+    let image_url = format!(
+        "data:image/png;base64,{}",
+        valid_image["data"].as_str().expect("fixture base64")
+    );
+    for (id, message, image) in [
+        ("valid-image", valid_text, valid_image),
+        ("invalid-image", invalid_text, fixture_incomplete_jpeg()),
+    ] {
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some(id.to_owned()),
+                message: message.to_owned(),
+                images: vec![image],
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+            }))
+            .await
+            .expect("send follow-up");
+        assert_eq!(
+            assert_success(&mut reader, id).await,
+            json!({ "disposition": "queued", "runId": run_id })
+        );
+    }
+
+    resume.send(()).expect("finish initial model response");
+    settlement(
+        &mut reader,
+        "initial",
+        &run_id,
+        SessionRunOutcome::Completed,
+    )
+    .await;
+    assert!(replies.lock().expect("model replies").is_empty());
+
+    let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+    let newest_user_message = |index: usize| {
+        let message = requests[index]["messages"]
+            .as_array()
+            .expect("model request messages")
+            .last()
+            .expect("model request has a user message");
+        assert_eq!(message["role"], "user");
+        &message["content"]
+    };
+    assert_eq!(requests.len(), 3);
+    assert_eq!(newest_user_message(0), "Exercise the initial scenario.");
+    assert_eq!(
+        newest_user_message(1),
+        &json!([
+            {"type": "text", "text": valid_text},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ])
+    );
+    let fallback = newest_user_message(2).as_str().expect("text-only fallback");
+    assert!(
+        fallback.starts_with(&format!("{invalid_text}\n\n[Image attachment 1 omitted: ")),
+        "{fallback:?}"
+    );
+
+    writer.close().await.expect("close WebSocket");
+    server.stop().await;
+    model_task.abort();
+}
+
+fn image_model_config(directory: &Path, model_url: String) -> RunConfig {
+    let mut config = test_config(
+        directory,
+        "openai/gpt-4o-mini",
+        ThinkingSelection::Unspecified,
+    );
+    config.provider = "openrouter".parse().expect("OpenRouter provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    config
+}
+
+fn fixture_incomplete_jpeg() -> Value {
+    json!({ "type": "image", "mimeType": "image/jpeg", "data": "/9j/4A==" })
+}
+
+fn fixture_image() -> Value {
+    json!({
+        "type": "image", "mimeType": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+    })
 }
 
 fn successful_command_response(
@@ -438,6 +555,14 @@ async fn model_reply(State(replies): State<ModelReplies>) -> impl IntoResponse {
         .pop_front()
         .expect("unexpected model request");
     ([(header::CONTENT_TYPE, "text/event-stream")], body)
+}
+
+async fn capture_model_reply(
+    State((replies, requests)): State<(ModelReplies, mpsc::UnboundedSender<Value>)>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    requests.send(request).expect("capture model request");
+    model_reply(State(replies)).await
 }
 
 fn completion(text: &str, pause: Option<oneshot::Receiver<()>>) -> Body {
