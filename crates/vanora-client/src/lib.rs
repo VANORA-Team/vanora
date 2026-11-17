@@ -168,6 +168,31 @@ impl RemoteServerClient {
         })
     }
 
+    /// List models available to the authenticated server principal.
+    ///
+    /// The response contains model selection and display metadata only; it
+    /// does not include provider credentials, request headers, or endpoints.
+    pub async fn list_models(&self) -> Result<Vec<RemoteModel>> {
+        let url = self.endpoint(&["v2", "models"])?;
+        let response: ModelListResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list Vanora server models")?;
+        check_protocol_version(response.protocol_version)?;
+
+        for model in &response.models {
+            if model.provider.trim().is_empty()
+                || model.id.trim().is_empty()
+                || model.name.trim().is_empty()
+                || model.api.trim().is_empty()
+            {
+                bail!("Vanora server returned a model without provider, id, name, or API");
+            }
+        }
+
+        Ok(response.models)
+    }
+
     /// List session IDs available to this authenticated principal.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
         let response = self.session_list_response().await?;
@@ -649,6 +674,30 @@ struct AccessResponse {
 struct HealthResponse {
     status: String,
     protocol_version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelListResponse {
+    protocol_version: u32,
+    models: Vec<RemoteModel>,
+}
+
+/// Safe model metadata returned by the Vanora server model catalog.
+///
+/// This Pi-compatible subset is sufficient to display and select a model. It
+/// deliberately omits server-side endpoints, headers, and credentials.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModel {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub reasoning: bool,
+    pub input: Vec<String>,
+    pub context_window: u64,
+    pub max_tokens: u64,
 }
 
 /// Health status returned by a Vanora server compatible with this client.
