@@ -62,9 +62,10 @@ use vanora_core::{
     InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
     ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
-    RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, SessionSnapshot, SessionStore, SessionTreeOrder, SkillCatalog,
-    ThinkingLevel, ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
+    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionNameHandle,
+    SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig, SessionStore,
+    SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
+    configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
 use vanora_protocol::{
@@ -1033,6 +1034,7 @@ pub struct SessionManager {
     config: Arc<RunConfig>,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
+    session_defaults: SessionDefaults,
 }
 
 impl SessionManager {
@@ -1080,7 +1082,21 @@ impl SessionManager {
             config: Arc::new(config),
             prompt_templates,
             skills,
+            session_defaults: SessionDefaults::default(),
         }
+    }
+
+    /// Set the initial runtime options captured when this server creates a session.
+    pub fn with_session_defaults(mut self, defaults: SessionDefaults) -> Self {
+        self.session_defaults = defaults;
+        self
+    }
+
+    fn start_config(&self) -> SessionStartConfig {
+        self.config
+            .as_ref()
+            .clone()
+            .with_session_defaults(self.session_defaults)
     }
 
     fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
@@ -1097,7 +1113,7 @@ impl SessionManager {
     /// Create a new persistent session and start its worker.
     pub fn create_session(&self) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
-        let agent = AgentSession::create(self.config.as_ref().clone(), self.store.clone())?;
+        let agent = AgentSession::create(self.start_config(), self.store.clone())?;
         self.register(agent)
     }
 
@@ -1105,7 +1121,7 @@ impl SessionManager {
     fn create_session_with_parent(&self, parent_session: Option<&str>) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
         let agent = AgentSession::create_with_parent(
-            self.config.as_ref().clone(),
+            self.start_config(),
             self.store.clone(),
             parent_session,
         )?;

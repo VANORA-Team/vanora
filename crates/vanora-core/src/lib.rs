@@ -19,6 +19,7 @@ pub mod model_catalog;
 mod model_config;
 mod prompt_templates;
 mod provider;
+mod settings;
 mod skills;
 pub mod subagent_request;
 pub mod subagent_runtime;
@@ -87,6 +88,7 @@ pub use provider::{
     resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
+pub use settings::VanoraSettings;
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,
@@ -250,6 +252,27 @@ pub enum QueueMode {
     OneAtATime,
 }
 
+/// Runtime defaults recorded when a conversation starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDefaults {
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+    pub auto_compaction_enabled: bool,
+    pub auto_retry_enabled: bool,
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::OneAtATime,
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+        }
+    }
+}
+
 /// Current queue contents and lifecycle state for an agent session.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct AgentQueueSnapshot {
@@ -400,8 +423,12 @@ fn queue_has_prefix(pending: &VecDeque<Arc<QueuedInput>>, selected: &[Arc<Queued
 }
 
 impl AgentQueueHandle {
-    fn new() -> Self {
-        let state = PendingQueue::default();
+    fn new(defaults: SessionDefaults) -> Self {
+        let state = PendingQueue {
+            steering_mode: defaults.steering_mode,
+            follow_up_mode: defaults.follow_up_mode,
+            ..PendingQueue::default()
+        };
         let (updates, _) = watch::channel(queue_snapshot(&state));
         Self(Arc::new(QueueController {
             state: Mutex::new(state),
@@ -642,6 +669,13 @@ impl AgentQueueHandle {
     pub fn set_follow_up_mode(&self, mode: QueueMode) {
         let mut state = queue_lock(&self.0.state);
         state.follow_up_mode = mode;
+        self.publish(&state);
+    }
+
+    fn restore_modes(&self, defaults: SessionDefaults) {
+        let mut state = queue_lock(&self.0.state);
+        state.steering_mode = defaults.steering_mode;
+        state.follow_up_mode = defaults.follow_up_mode;
         self.publish(&state);
     }
 
@@ -1160,6 +1194,29 @@ pub struct RunConfig {
     pub mcp: McpConfig,
 }
 
+/// Run configuration and runtime defaults for starting a new conversation.
+#[derive(Clone)]
+pub struct SessionStartConfig {
+    runtime: RunConfig,
+    defaults: SessionDefaults,
+}
+
+impl RunConfig {
+    /// Configure the queue policies and automatic behaviors of a new session.
+    pub fn with_session_defaults(self, defaults: SessionDefaults) -> SessionStartConfig {
+        SessionStartConfig {
+            runtime: self,
+            defaults,
+        }
+    }
+}
+
+impl From<RunConfig> for SessionStartConfig {
+    fn from(runtime: RunConfig) -> Self {
+        runtime.with_session_defaults(SessionDefaults::default())
+    }
+}
+
 /// Thinking selection carried across CLI, TUI, and persisted sessions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThinkingSelection {
@@ -1462,15 +1519,6 @@ struct AgentSettings {
     auto_retry_enabled: bool,
 }
 
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            auto_compaction_enabled: true,
-            auto_retry_enabled: true,
-        }
-    }
-}
-
 fn agent_settings_value(settings: AgentSettings) -> Value {
     serde_json::json!({
         "autoCompactionEnabled": settings.auto_compaction_enabled,
@@ -1497,15 +1545,28 @@ fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<AgentSetting
     })
 }
 
-fn persisted_agent_settings(snapshot: &vanora_session::SessionSnapshot) -> Result<AgentSettings> {
-    snapshot
+fn persisted_session_settings(
+    snapshot: &vanora_session::SessionSnapshot,
+) -> Result<SessionDefaults> {
+    let mut settings = snapshot
+        .metadata
+        .0
+        .get("runtimeDefaults")
+        .map(SessionDefaults::deserialize)
+        .transpose()
+        .context("decode session runtime defaults")?
+        .unwrap_or_default();
+    if let Some(entry) = snapshot
         .active_branch()?
         .into_iter()
         .rev()
         .find(|entry| entry.kind == "agent_settings_change")
-        .map(|entry| decode_agent_settings(&entry.data, entry.id))
-        .transpose()
-        .map(|settings| settings.unwrap_or_default())
+    {
+        let changes = decode_agent_settings(&entry.data, entry.id)?;
+        settings.auto_compaction_enabled = changes.auto_compaction_enabled;
+        settings.auto_retry_enabled = changes.auto_retry_enabled;
+    }
+    Ok(settings)
 }
 
 /// Provider and discovery settings inherited by native child agents.
@@ -2053,7 +2114,25 @@ struct Persistence {
     id: SessionId,
 }
 
-fn empty_session_snapshot(metadata: Value) -> vanora_session::SessionSnapshot {
+fn session_metadata(
+    provider: &provider::ProviderClient,
+    defaults: SessionDefaults,
+    parent_session: Option<&str>,
+) -> SessionMetadata {
+    let (provider, api, model) = provider.history_identity();
+    let mut metadata = serde_json::json!({
+        "provider": provider,
+        "api": api,
+        "model": model,
+        "runtimeDefaults": defaults,
+    });
+    if let Some(parent_session) = parent_session {
+        metadata["parentSession"] = Value::String(parent_session.to_owned());
+    }
+    SessionMetadata::new(metadata)
+}
+
+fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_session::SessionSnapshot {
     vanora_session::SessionSnapshot {
         id: SessionId::new(),
         created_at_ms: SystemTime::now()
@@ -2061,7 +2140,7 @@ fn empty_session_snapshot(metadata: Value) -> vanora_session::SessionSnapshot {
             .unwrap_or_default()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64,
-        metadata: SessionMetadata::new(metadata),
+        metadata,
         entries: Vec::new(),
         active_leaf: None,
     }
@@ -2257,7 +2336,7 @@ type DecodedPersistedSession = (
     GoalState,
     TodoState,
     codemode::CodeModeStore,
-    AgentSettings,
+    SessionDefaults,
 );
 
 fn decode_persisted_session(
@@ -2320,7 +2399,7 @@ fn decode_persisted_session(
         goal,
         todos,
         codemode_store,
-        persisted_agent_settings(snapshot)?,
+        persisted_session_settings(snapshot)?,
     ))
 }
 
@@ -2681,7 +2760,7 @@ impl SessionReadHandle {
         };
         let stats = session_stats(&snapshot, session_id);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
-        let agent_settings = persisted_agent_settings(&snapshot)?;
+        let agent_settings = persisted_session_settings(&snapshot)?;
         let model = persisted_model_selection(&snapshot)?
             .as_ref()
             .map(|selection| {
@@ -2945,7 +3024,11 @@ fn json_fits_depth(value: &Value, remaining: usize) -> bool {
 
 impl AgentSession {
     /// Construct a new in-memory conversation using explicit credentials and settings.
-    pub fn new(mut config: RunConfig) -> Result<Self> {
+    pub fn new(config: impl Into<SessionStartConfig>) -> Result<Self> {
+        let SessionStartConfig {
+            runtime: mut config,
+            defaults,
+        } = config.into();
         let configured_reasoning = config.request_options.reasoning;
         apply_thinking_selection(
             &mut config.request_options,
@@ -2977,12 +3060,9 @@ impl AgentSession {
         let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
         let provider = subagent_config.provider_client(None)?;
-        let (provider_id, api, model_id) = provider.history_identity();
-        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(serde_json::json!({
-            "provider": provider_id,
-            "api": api,
-            "model": model_id,
-        }))));
+        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
+            &provider, defaults, None,
+        ))));
         let runtime_provider_overrides = HashMap::from([(
             config.provider.id().to_owned(),
             RuntimeProviderOverrides {
@@ -3019,11 +3099,11 @@ impl AgentSession {
             request_options: config.request_options,
             configured_reasoning,
             thinking_selection: config.thinking_selection,
-            auto_compaction_enabled: true,
-            auto_retry_enabled: true,
+            auto_compaction_enabled: defaults.auto_compaction_enabled,
+            auto_retry_enabled: defaults.auto_retry_enabled,
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
-            queue: AgentQueueHandle::new(),
+            queue: AgentQueueHandle::new(defaults),
             mcp,
         };
         session.persist_current_thinking_selection()?;
@@ -3445,43 +3525,39 @@ impl AgentSession {
 
     /// Create a persistent conversation in the supplied Vanora session store.
     /// Provider credentials are never included in session metadata.
-    pub fn create(config: RunConfig, store: SessionStore) -> Result<Self> {
+    pub fn create(config: impl Into<SessionStartConfig>, store: SessionStore) -> Result<Self> {
         Self::create_with_parent(config, store, None)
     }
 
     /// Create a persistent conversation and optionally record its parent
     /// session in the metadata.
     pub fn create_with_parent(
-        config: RunConfig,
+        config: impl Into<SessionStartConfig>,
         store: SessionStore,
         parent_session: Option<&str>,
     ) -> Result<Self> {
-        Self::create_persisted(config, store, parent_session, None)
+        Self::create_persisted(config.into(), store, parent_session, None)
     }
 
     /// Create a persistent conversation at a reserved ID. The initial
     /// thinking selection is committed with the session's creation.
-    pub fn create_with_id(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
-        Self::create_persisted(config, store, None, Some(id))
+    pub fn create_with_id(
+        config: impl Into<SessionStartConfig>,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        Self::create_persisted(config.into(), store, None, Some(id))
     }
 
     fn create_persisted(
-        config: RunConfig,
+        config: SessionStartConfig,
         store: SessionStore,
         parent_session: Option<&str>,
         reserved_id: Option<SessionId>,
     ) -> Result<Self> {
+        let defaults = config.defaults;
         let mut session = Self::new(config)?;
-        let (provider, api, model) = session.provider.history_identity();
-        let mut metadata = serde_json::json!({
-            "provider": provider,
-            "api": api,
-            "model": model,
-        });
-        if let Some(parent_session) = parent_session {
-            metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
-        }
-        let metadata = SessionMetadata::new(metadata);
+        let metadata = session_metadata(&session.provider, defaults, parent_session);
         let snapshot = match reserved_id {
             Some(id) => {
                 let initial_entry = thinking_selection_entry(session.thinking_selection)
@@ -3514,14 +3590,12 @@ impl AgentSession {
         let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&snapshot)?;
 
-        let mut session = Self::new(config)?;
+        let mut session = Self::new(config.with_session_defaults(settings))?;
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;
         session.todos = todos;
         session.codemode_store = codemode_store;
-        session.auto_compaction_enabled = settings.auto_compaction_enabled;
-        session.auto_retry_enabled = settings.auto_retry_enabled;
         session.persistence = Some(Persistence { store, id });
         session.sync_session_name_state(session_name);
         if selection_changed {
@@ -3534,7 +3608,8 @@ impl AgentSession {
     /// provider, tool, and permission configuration. Persisted sessions are
     /// created in the same store and retain an optional parent reference.
     pub fn new_session(&mut self, parent_session: Option<&str>) -> Result<Option<SessionId>> {
-        if self.queue.snapshot().running {
+        let queue = self.queue.snapshot();
+        if queue.running {
             anyhow::bail!("cannot create a new session while its agent is running");
         }
         let active_background_tasks = self.background_subagents.active_count();
@@ -3544,32 +3619,19 @@ impl AgentSession {
             );
         }
 
+        let defaults = SessionDefaults {
+            steering_mode: queue.steering_mode,
+            follow_up_mode: queue.follow_up_mode,
+            auto_compaction_enabled: self.auto_compaction_enabled,
+            auto_retry_enabled: self.auto_retry_enabled,
+        };
+        let metadata = session_metadata(&self.provider, defaults, parent_session);
         let new_persistence = if let Some(persistence) = &self.persistence {
-            let (provider, api, model) = self.provider.history_identity();
-            let mut metadata = serde_json::json!({
-                "provider": provider,
-                "api": api,
-                "model": model,
-            });
-            if let Some(parent_session) = parent_session {
-                metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
-            }
-            let snapshot = persistence.store.create(SessionMetadata::new(metadata))?;
+            let snapshot = persistence.store.create(metadata.clone())?;
             if let Some(data) = thinking_selection_entry(self.thinking_selection) {
                 persistence
                     .store
                     .append(snapshot.id, "thinking_level_change", data)?;
-            }
-            let settings = AgentSettings {
-                auto_compaction_enabled: self.auto_compaction_enabled,
-                auto_retry_enabled: self.auto_retry_enabled,
-            };
-            if settings != AgentSettings::default() {
-                persistence.store.append(
-                    snapshot.id,
-                    "agent_settings_change",
-                    agent_settings_value(settings),
-                )?;
             }
             Some(Persistence {
                 store: persistence.store.clone(),
@@ -3588,27 +3650,14 @@ impl AgentSession {
         self.todos = TodoState::default();
         self.codemode_store.clear();
         self.session_allowed_tools.clear();
-        let (provider, api, model) = self.provider.history_identity();
         *self
             .read_snapshot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            empty_session_snapshot(serde_json::json!({
-                "provider": provider,
-                "api": api,
-                "model": model,
-            }));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty_session_snapshot(metadata);
         self.persistence = new_persistence;
         self.sync_session_name_state(None);
         if self.persistence.is_none() {
             self.persist_current_thinking_selection()?;
-            let settings = AgentSettings {
-                auto_compaction_enabled: self.auto_compaction_enabled,
-                auto_retry_enabled: self.auto_retry_enabled,
-            };
-            if settings != AgentSettings::default() {
-                self.persist_agent_settings(settings)?;
-            }
         }
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
@@ -3695,6 +3744,7 @@ impl AgentSession {
             .expect("persistent session checked above")
             .id = branch.id;
         self.sync_session_name_state(branch_name);
+        self.queue.restore_modes(settings);
         Ok(SessionForkResult {
             session_id: branch.id,
             selected_text,
@@ -4534,7 +4584,7 @@ mod queue_tests {
 
     #[test]
     fn closing_an_empty_run_keeps_it_active_through_settlement() {
-        let queue = AgentQueueHandle::new();
+        let queue = AgentQueueHandle::new(SessionDefaults::default());
         let run = queue
             .start(QueueRunState::Prompt, CancellationToken::new())
             .unwrap();
@@ -4568,7 +4618,7 @@ mod queue_tests {
                 });
                 blocking_started.await.unwrap();
 
-                let queue = AgentQueueHandle::new();
+                let queue = AgentQueueHandle::new(SessionDefaults::default());
                 let cancellation = CancellationToken::new();
                 let _run = queue
                     .start(QueueRunState::Prompt, cancellation.clone())
@@ -4614,17 +4664,12 @@ mod queue_tests {
 }
 
 #[cfg(test)]
-mod reserved_session_tests {
+mod session_initialization_tests {
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn reserved_create_and_fork_save_thinking_before_resume() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let user_agents = directory.path().join("user-agents");
-        let project_agents = directory.path().join("project-agents");
-        let mut config = RunConfig {
+    fn run_config(directory: &Path) -> RunConfig {
+        RunConfig {
             provider: "openai".parse().unwrap(),
             api: Some(ProviderApi::OpenAiResponses),
             model: "gpt-4o-mini".into(),
@@ -4634,18 +4679,171 @@ mod reserved_session_tests {
             base_url: None,
             google_cloud_project: None,
             google_cloud_location: None,
-            tool_dir: directory.path().to_path_buf(),
+            tool_dir: directory.to_path_buf(),
             no_context_files: true,
             system_prompt: None,
             append_system_prompt: Vec::new(),
-            agent_user_dir: user_agents,
-            agent_project_dir: project_agents,
+            agent_user_dir: directory.join("user-agents"),
+            agent_project_dir: directory.join("project-agents"),
             request_options: Default::default(),
-            thinking_selection: ThinkingSelection::Level(ThinkingLevel::Low),
+            thinking_selection: ThinkingSelection::Unspecified,
             permission_mode: Default::default(),
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
+        }
+    }
+
+    fn assert_runtime_settings(session: &AgentSession, expected: SessionDefaults) {
+        let queue = session.queue_handle().snapshot();
+        assert_eq!(queue.steering_mode, expected.steering_mode);
+        assert_eq!(queue.follow_up_mode, expected.follow_up_mode);
+        assert_eq!(
+            session.auto_compaction_enabled(),
+            expected.auto_compaction_enabled
+        );
+        assert_eq!(session.auto_retry_enabled(), expected.auto_retry_enabled);
+        let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(
+            snapshot.auto_compaction_enabled,
+            expected.auto_compaction_enabled
+        );
+        assert_eq!(snapshot.auto_retry_enabled, expected.auto_retry_enabled);
+    }
+
+    #[test]
+    fn fresh_memory_sessions_report_defaults_before_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let defaults = SessionDefaults {
+            steering_mode: QueueMode::All,
+            follow_up_mode: QueueMode::OneAtATime,
+            auto_compaction_enabled: false,
+            auto_retry_enabled: false,
         };
+        let config = run_config(directory.path()).with_session_defaults(defaults);
+        let mut session = AgentSession::new(config).unwrap();
+        assert_runtime_settings(&session, defaults);
+
+        session.queue_handle().set_follow_up_mode(QueueMode::All);
+        session.set_auto_retry_enabled(true).unwrap();
+        assert_eq!(session.new_session(None).unwrap(), None);
+        assert_runtime_settings(
+            &session,
+            SessionDefaults {
+                follow_up_mode: QueueMode::All,
+                auto_retry_enabled: true,
+                ..defaults
+            },
+        );
+        assert!(
+            session
+                .session_read_handle()
+                .unwrap()
+                .load_flat()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reserved_session_defaults_restore_including_at_earlier_fork_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let defaults = SessionDefaults {
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::All,
+            auto_compaction_enabled: false,
+            auto_retry_enabled: false,
+        };
+        let id = SessionId::new();
+        let mut session = AgentSession::create_with_id(
+            config.clone().with_session_defaults(defaults),
+            store.clone(),
+            id,
+        )
+        .unwrap();
+        assert_runtime_settings(&session, defaults);
+        let source = store.load(id).unwrap();
+        assert_eq!(source.metadata.0["runtimeDefaults"], json!(defaults));
+        assert!(source.entries.is_empty());
+
+        let first = store
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "Fork here"}),
+            )
+            .unwrap();
+        session.set_auto_retry_enabled(true).unwrap();
+        session.queue_handle().set_steering_mode(QueueMode::All);
+        drop(session);
+
+        let mut resumed = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
+        assert_runtime_settings(
+            &resumed,
+            SessionDefaults {
+                auto_retry_enabled: true,
+                ..defaults
+            },
+        );
+        resumed.queue_handle().set_steering_mode(QueueMode::All);
+        let fork = resumed
+            .fork_session(Some(first.id), SessionForkPosition::At)
+            .unwrap();
+        assert_runtime_settings(&resumed, defaults);
+        assert_eq!(
+            store.load(fork.session_id).unwrap().metadata.0["runtimeDefaults"],
+            json!(defaults)
+        );
+
+        resumed.queue_handle().set_steering_mode(QueueMode::All);
+        let next_id = resumed
+            .new_session(Some(&fork.session_id.to_string()))
+            .unwrap()
+            .unwrap();
+        let next = AgentSession::resume(config, store, next_id).unwrap();
+        assert_runtime_settings(
+            &next,
+            SessionDefaults {
+                steering_mode: QueueMode::All,
+                ..defaults
+            },
+        );
+    }
+
+    #[test]
+    fn older_sessions_use_the_built_in_defaults_and_recorded_toggles() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let older = store.create(SessionMetadata::empty()).unwrap();
+        let session = AgentSession::resume(config.clone(), store.clone(), older.id).unwrap();
+        assert_runtime_settings(&session, SessionDefaults::default());
+
+        store
+            .append(
+                older.id,
+                "agent_settings_change",
+                json!({"autoCompactionEnabled": true, "autoRetryEnabled": false}),
+            )
+            .unwrap();
+        let resumed = AgentSession::resume(config, store, older.id).unwrap();
+        assert_runtime_settings(
+            &resumed,
+            SessionDefaults {
+                auto_retry_enabled: false,
+                ..SessionDefaults::default()
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved_create_and_fork_save_thinking_before_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
 
         let id = SessionId::new();
         let session = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();

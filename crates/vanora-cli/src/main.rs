@@ -24,7 +24,7 @@ use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
     InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, PromptTemplates,
     ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog, ThinkingLevel,
-    ThinkingSelection, ToolExecutionMode, fetch_radius_gateway_config,
+    ThinkingSelection, ToolExecutionMode, VanoraSettings, fetch_radius_gateway_config,
     load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
 };
 
@@ -251,15 +251,20 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
     if let Some(id) = args.runtime.session {
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
-    let config = build_run_config(&args.runtime).await?;
+    let user_config_dir = user_config_dir()?;
+    let settings = VanoraSettings::load(&args.runtime.tool_dir, &user_config_dir);
+    let config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
     let templates = runtime_prompt_templates(&args.runtime, Some(&config.agent_user_dir));
     let skills = runtime_skill_catalog(&args.runtime, Some(&config.agent_user_dir));
     let mut agent = if args.runtime.no_session {
-        AgentSession::new(config)?
+        AgentSession::new(config.with_session_defaults(settings.session_defaults))?
     } else if let Some(id) = args.runtime.session {
         AgentSession::resume(config, session_store, id)?
     } else {
-        AgentSession::create(config, session_store)?
+        AgentSession::create(
+            config.with_session_defaults(settings.session_defaults),
+            session_store,
+        )?
     };
     agent.set_prompt_templates(templates);
     agent.set_skill_catalog(skills);
@@ -552,8 +557,16 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     if !explicit_model_selection && let Some(id) = args.runtime.session {
         restore_session_model_selection(&mut args.runtime, &store, id)?;
     }
-    let config = build_run_config(&args.runtime).await?;
-    let resume_config = explicit_model_selection.then(|| config.clone());
+    let user_config_dir = user_config_dir()?;
+    let settings = VanoraSettings::load(&args.runtime.tool_dir, &user_config_dir);
+    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    let resume_config =
+        (explicit_model_selection || args.runtime.thinking.is_some()).then(|| config.clone());
+    if config.thinking_selection == ThinkingSelection::Unspecified
+        && let Some(selection) = settings.default_thinking_level
+    {
+        config.thinking_selection = selection;
+    }
     let durable =
         vanora_server::DurableManager::open(args.runtime.tool_dir.join(".vanora/durable.sqlite"))?;
     let listener = tokio::net::TcpListener::bind(args.listen)
@@ -562,7 +575,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let templates = runtime_prompt_templates(&args.runtime, None);
     let skills = runtime_skill_catalog(&args.runtime, None);
     let sessions =
-        vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills);
+        vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills)
+            .with_session_defaults(settings.session_defaults);
     let session = if let Some(id) = args.runtime.session {
         match resume_config {
             Some(config) => sessions.resume_session_with_config(id, config).await?,
@@ -646,7 +660,11 @@ fn validate_session_name(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
+async fn build_run_config(
+    args: &RuntimeArgs,
+    settings: &VanoraSettings,
+    user_config_dir: &Path,
+) -> Result<RunConfig> {
     let model_config = ModelConfig::load_default()?;
     let provider_name = args
         .provider
@@ -693,8 +711,20 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             Some(&model_config),
         )
         .await?;
-        let (selected_provider, selected_model) =
-            vanora_core::select_configured_chat_model(&candidates).with_context(|| {
+        let preferred = settings
+            .default_provider
+            .as_deref()
+            .zip(settings.default_model.as_deref())
+            .and_then(|(provider_id, model_id)| {
+                let provider = candidates
+                    .iter()
+                    .find(|entry| entry.provider.id() == provider_id)?;
+                let model = provider.models.iter().find(|model| model.id == model_id)?;
+                Some((provider, model))
+            });
+        let (selected_provider, selected_model) = preferred
+            .or_else(|| vanora_core::select_configured_chat_model(&candidates))
+            .with_context(|| {
                 if let Some(requested_provider) = &requested_provider {
                     format!(
                         "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
@@ -799,12 +829,15 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
             .iter()
             .map(|value| resolve_prompt_input(value, "appended system prompt"))
             .collect(),
-        agent_user_dir: user_agent_dir()?,
+        agent_user_dir: user_config_dir.join("agents"),
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,
         thinking_selection: args
             .thinking
             .map(ThinkingArg::selection)
+            .or(settings
+                .default_thinking_level
+                .filter(|_| args.session.is_none()))
             .unwrap_or(ThinkingSelection::Unspecified),
         permission_mode: args.permission_mode,
         tool_execution_mode: ToolExecutionMode::Parallel,
@@ -1123,11 +1156,11 @@ fn persist_model_catalog_store(
         .with_context(|| format!("write model catalog cache {}", store_path.display()))
 }
 
-fn user_agent_dir() -> Result<PathBuf> {
+fn user_config_dir() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
-        .context("cannot locate the home directory for user subagent definitions")?;
-    Ok(PathBuf::from(home).join(".vanora/agents"))
+        .context("cannot locate the home directory for Vanora configuration")?;
+    Ok(PathBuf::from(home).join(".vanora"))
 }
 
 fn runtime_prompt_templates(

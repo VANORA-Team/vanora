@@ -108,13 +108,12 @@ pub(super) async fn request_session(
         SessionOperation::Create => {
             if !already_created {
                 let agent = AgentSession::create_with_id(
-                    sessions.config.as_ref().clone(),
+                    sessions.start_config(),
                     sessions.store.clone(),
                     id,
                 )
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 sessions
-                    .supervisor
                     .register(agent)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
