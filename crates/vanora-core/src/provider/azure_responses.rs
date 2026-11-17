@@ -1543,13 +1543,28 @@ fn azure_env_value(options: &ProviderRequestOptions, name: &str) -> Option<Strin
         })
 }
 
+/// Request-scoped Azure endpoint overrides win over the matching environment
+/// value, which still applies when the override is absent or blank. This mirrors
+/// pi-ai's `AzureEndpointOptions` precedence (azure-openai-config.ts:27-35,
+/// :72-105).
+fn azure_option_value(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 fn azure_request_config(
     provider: &AzureOpenAiResponsesProvider,
     options: &ProviderRequestOptions,
 ) -> Result<(String, String)> {
-    let base_url = if let Some(base_url) = azure_env_value(options, "AZURE_OPENAI_BASE_URL") {
+    let base_url = if let Some(base_url) = azure_option_value(options.azure_base_url.as_deref())
+        .or_else(|| azure_env_value(options, "AZURE_OPENAI_BASE_URL"))
+    {
         resolve_azure_base_url(Some(base_url), Some(provider.base_url.clone()))?
-    } else if let Some(resource) = azure_env_value(options, "AZURE_OPENAI_RESOURCE_NAME") {
+    } else if let Some(resource) = azure_option_value(options.azure_resource_name.as_deref())
+        .or_else(|| azure_env_value(options, "AZURE_OPENAI_RESOURCE_NAME"))
+    {
         resolve_azure_base_url(
             Some(format!(
                 "https://{}.openai.azure.com/openai/v1",
@@ -1560,7 +1575,8 @@ fn azure_request_config(
     } else {
         provider.base_url.clone()
     };
-    let api_version = azure_env_value(options, "AZURE_OPENAI_API_VERSION")
+    let api_version = azure_option_value(options.azure_api_version.as_deref())
+        .or_else(|| azure_env_value(options, "AZURE_OPENAI_API_VERSION"))
         .unwrap_or_else(|| provider.api_version.clone());
     Ok((base_url, api_version))
 }
@@ -1569,6 +1585,9 @@ fn azure_request_deployment(
     provider: &AzureOpenAiResponsesProvider,
     options: &ProviderRequestOptions,
 ) -> String {
+    if let Some(deployment) = azure_option_value(options.azure_deployment_name.as_deref()) {
+        return deployment;
+    }
     let Some(deployment_map) = azure_env_value(options, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP") else {
         return if provider.deployment_name.trim().is_empty() {
             provider.model.clone()

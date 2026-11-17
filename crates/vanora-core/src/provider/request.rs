@@ -554,6 +554,19 @@ pub struct ProviderRequestOptions {
     pub region: Option<String>,
     /// Bedrock AWS shared-credentials profile override.
     pub profile: Option<String>,
+    /// Azure OpenAI API version override. Wins over `AZURE_OPENAI_API_VERSION`;
+    /// the environment value still applies when this is absent.
+    pub azure_api_version: Option<String>,
+    /// Azure OpenAI resource name override used to build the default
+    /// `https://{resource}.openai.azure.com/openai/v1` base URL. Wins over
+    /// `AZURE_OPENAI_RESOURCE_NAME`.
+    pub azure_resource_name: Option<String>,
+    /// Azure OpenAI base URL override. Wins over `AZURE_OPENAI_BASE_URL`; the
+    /// environment value still applies when this is absent.
+    pub azure_base_url: Option<String>,
+    /// Azure OpenAI deployment name override. Wins over
+    /// `AZURE_OPENAI_DEPLOYMENT_NAME_MAP`.
+    pub azure_deployment_name: Option<String>,
     /// Claude thinking-block display mode for Anthropic Messages and Bedrock.
     /// When reasoning is enabled, defaults to `summarized`; `omitted` returns
     /// an empty thinking field while retaining the signature for continuity.
@@ -633,6 +646,10 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("location", &self.location)
             .field("region", &self.region)
             .field("profile", &self.profile)
+            .field("azure_api_version", &self.azure_api_version)
+            .field("azure_resource_name", &self.azure_resource_name)
+            .field("azure_base_url", &self.azure_base_url)
+            .field("azure_deployment_name", &self.azure_deployment_name)
             .field("thinking_display", &self.thinking_display)
             .field("interleaved_thinking", &self.interleaved_thinking)
             .field("service_tier", &self.service_tier)
@@ -818,6 +835,34 @@ impl ProviderRequestOptions {
             .is_some_and(|value| !value.trim().is_empty())
         {
             names.push("profile");
+        }
+        if self
+            .azure_api_version
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("azure_api_version");
+        }
+        if self
+            .azure_resource_name
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("azure_resource_name");
+        }
+        if self
+            .azure_base_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("azure_base_url");
+        }
+        if self
+            .azure_deployment_name
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            names.push("azure_deployment_name");
         }
         if self.thinking_display.is_some() {
             names.push("thinking_display");

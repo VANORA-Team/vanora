@@ -891,6 +891,10 @@ impl ProviderClient {
                 "reasoning_summary",
                 "sampling_params",
                 "session_id",
+                "azure_api_version",
+                "azure_resource_name",
+                "azure_base_url",
+                "azure_deployment_name",
             ],
             ProviderAdapter::Bedrock(_) => &[
                 "api_key",
