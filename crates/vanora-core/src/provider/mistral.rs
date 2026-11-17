@@ -67,10 +67,10 @@ impl MistralProvider {
         }
 
         let model_record = find_model("mistral", &self.model);
-        // Pi decides whether to send image content from the selected model's
-        // declared input modalities. Unknown model IDs have no local modality
-        // metadata, so preserve the existing pass-through behavior for them.
-        let supports_images = model_record.as_ref().is_none_or(|model| {
+        // Pi gates image content on the selected model's declared input
+        // modalities (transform-messages.ts:62-65). Unknown model IDs declare
+        // no modality metadata, so they are treated as text-only like Pi.
+        let supports_images = model_record.as_ref().is_some_and(|model| {
             model
                 .capabilities
                 .input_modalities
@@ -98,17 +98,23 @@ impl MistralProvider {
                 }
                 Message::UserWithImages { text, images } => {
                     if !supports_images {
-                        let mut content = Vec::with_capacity(usize::from(!text.is_empty()));
+                        let mut content = Vec::with_capacity(
+                            usize::from(!text.is_empty()) + usize::from(!images.is_empty()),
+                        );
                         if !text.is_empty() {
                             content.push(json!({"type": "text", "text": text}));
                         }
+                        if !images.is_empty() {
+                            // Pi keeps this placeholder as a content item even
+                            // when the turn also carries text
+                            // (transform-messages.ts:12,67-73).
+                            content.push(json!({
+                                "type": "text",
+                                "text": "(image omitted: model does not support images)"
+                            }));
+                        }
                         if !content.is_empty() {
                             chat_messages.push(json!({"role": "user", "content": content}));
-                        } else if !images.is_empty() {
-                            chat_messages.push(json!({
-                                "role": "user",
-                                "content": "(image omitted: model does not support images)"
-                            }));
                         }
                         continue;
                     }
@@ -1306,10 +1312,13 @@ fn mistral_usage(value: &Value) -> Option<ProviderUsage> {
                 .get("num_cached_tokens")
                 .filter(|value| !value.is_null())
         });
+    // Pi accepts any finite cached-token count and clamps it to the prompt
+    // size (mistral-conversations.ts:547-566).
     let cache_read_tokens = raw_cached_tokens
-        .and_then(Value::as_u64)
+        .and_then(Value::as_f64)
+        .filter(|tokens| tokens.is_finite())
         .unwrap_or_default()
-        .min(reported_input_tokens);
+        .clamp(0.0, reported_input_tokens as f64) as u64;
     let input_tokens = reported_input_tokens.saturating_sub(cache_read_tokens);
     let total_tokens = object
         .get("total_tokens")
