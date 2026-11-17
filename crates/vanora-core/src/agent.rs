@@ -29,14 +29,24 @@ use crate::{
 
 pub(crate) const SYSTEM_PROMPT: &str = "You are Vanora, a coding agent. Use the provided tools to inspect and change the working tree when needed. Use ls to inspect a directory, find to locate paths by glob, and grep to search file contents; these file tools respect ignore rules and stay inside the working directory. Explain the result clearly. File tools resolve paths inside the working directory. Shell commands run with that directory as its current directory. Use bash for short commands. Use process to start long-running commands that should keep running while you continue the conversation; read their output only when useful, and terminate sessions you started when they are no longer needed. Use ask when a user decision or missing preference blocks progress; do not assume an answer. Use goal for the persistent objective of substantial multi-step work: define how success will be checked, record progress, and only complete it with concrete evidence. Pause, resume, or clear a goal only when the user explicitly asks. Use todo to keep an actionable checklist for work with multiple concrete steps, and update item statuses as work progresses. Use subagent for independent work when a configured agent fits; list agents first if you do not know their IDs. Respect permission denials and do not retry the same side effect through another tool.";
 
-pub(crate) fn build_system_prompt(context_files: &[crate::context_files::ContextFile]) -> String {
+pub(crate) fn build_system_prompt(
+    custom_prompt: Option<&str>,
+    append_system_prompt: &[String],
+    context_files: &[crate::context_files::ContextFile],
+) -> String {
+    let mut prompt = custom_prompt
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(SYSTEM_PROMPT)
+        .to_owned();
+    for addition in append_system_prompt.iter().filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(addition);
+    }
     if context_files.is_empty() {
-        return SYSTEM_PROMPT.to_owned();
+        return prompt;
     }
 
-    let mut prompt = format!(
-        "{SYSTEM_PROMPT}\n\n<project_context>\nProject-specific instructions and guidelines:"
-    );
+    prompt.push_str("\n\n<project_context>\nProject-specific instructions and guidelines:");
     for file in context_files {
         prompt.push_str("\n\n<project_instructions path=\"");
         prompt.push_str(&escape_xml_attribute(&file.path.to_string_lossy()));

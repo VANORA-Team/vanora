@@ -220,6 +220,8 @@ impl SessionSettings {
             google_cloud_location: self.google_cloud_location.clone(),
             tool_dir: self.tool_dir.clone(),
             no_context_files: false,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
             agent_user_dir: self.agent_user_dir.clone(),
             agent_project_dir: self.agent_project_dir.clone(),
             request_options: self.request_options.clone(),

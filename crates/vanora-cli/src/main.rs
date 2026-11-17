@@ -115,6 +115,14 @@ struct RuntimeArgs {
     /// Disable AGENTS.md and CLAUDE.md instruction discovery.
     #[arg(long)]
     no_context_files: bool,
+
+    /// Replace the default system prompt with text or a file's contents.
+    #[arg(long)]
+    system_prompt: Option<String>,
+
+    /// Append text or file contents to the system prompt. May be repeated.
+    #[arg(long = "append-system-prompt")]
+    append_system_prompt: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -651,6 +659,15 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         google_cloud_location,
         tool_dir: args.tool_dir.clone(),
         no_context_files: args.no_context_files,
+        system_prompt: args
+            .system_prompt
+            .as_deref()
+            .map(|value| resolve_prompt_input(value, "system prompt")),
+        append_system_prompt: args
+            .append_system_prompt
+            .iter()
+            .map(|value| resolve_prompt_input(value, "appended system prompt"))
+            .collect(),
         agent_user_dir: user_agent_dir()?,
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,
@@ -661,6 +678,25 @@ async fn build_run_config(args: &RuntimeArgs) -> Result<RunConfig> {
         permission_mode: args.permission_mode,
         mcp: vanora_core::McpConfig::load_default()?,
     })
+}
+
+fn resolve_prompt_input(input: &str, description: &str) -> String {
+    let path = PathBuf::from(input);
+    if path.exists() {
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => {
+                return contents
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(&contents)
+                    .to_owned();
+            }
+            Err(error) => eprintln!(
+                "vanora: could not read {description} file {}: {error}",
+                path.display()
+            ),
+        }
+    }
+    input.to_owned()
 }
 
 async fn refresh_runtime_model_catalog(

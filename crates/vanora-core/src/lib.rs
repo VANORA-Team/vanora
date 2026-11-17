@@ -967,6 +967,10 @@ pub struct RunConfig {
     pub tool_dir: PathBuf,
     /// Skip automatic AGENTS.md/CLAUDE.md instruction discovery.
     pub no_context_files: bool,
+    /// Replace the default system prompt when present.
+    pub system_prompt: Option<String>,
+    /// Append additional system instructions in order.
+    pub append_system_prompt: Vec<String>,
     /// User-wide Markdown subagent definitions (typically `~/.vanora/agents`).
     pub agent_user_dir: PathBuf,
     /// Project Markdown subagent definitions (typically `<tool_dir>/.vanora/agents`).
@@ -2531,7 +2535,11 @@ impl AgentSession {
                 .unwrap_or(&config.agent_user_dir);
             context_files::load_project_context_files(&tool_dir, agent_dir)
         };
-        let system_prompt = agent::build_system_prompt(&context_files);
+        let system_prompt = agent::build_system_prompt(
+            config.system_prompt.as_deref(),
+            &config.append_system_prompt,
+            &context_files,
+        );
         let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
         let provider = subagent_config.provider_client(None)?;
