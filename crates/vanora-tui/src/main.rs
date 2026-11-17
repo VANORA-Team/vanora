@@ -2212,7 +2212,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · /name · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /name · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -3336,7 +3336,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned();
+                        "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -3907,6 +3907,84 @@ impl App {
             .map_or(graphemes.len(), |offset| cursor + offset);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
+    }
+
+    fn move_prompt_cursor_word_left(&mut self) {
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let mut cursor = self.cursor.min(graphemes.len());
+        while cursor > 0 && !prompt_grapheme_is_word(graphemes[cursor - 1]) {
+            cursor -= 1;
+        }
+        while cursor > 0 && prompt_grapheme_is_word(graphemes[cursor - 1]) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+    }
+
+    fn move_prompt_cursor_word_right(&mut self) {
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let mut cursor = self.cursor.min(graphemes.len());
+        while cursor < graphemes.len() && prompt_grapheme_is_word(graphemes[cursor]) {
+            cursor += 1;
+        }
+        while cursor < graphemes.len() && !prompt_grapheme_is_word(graphemes[cursor]) {
+            cursor += 1;
+        }
+        self.cursor = cursor;
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+    }
+
+    fn delete_prompt_word_before_cursor(&mut self) {
+        self.exit_prompt_history_browsing();
+        let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
+        let cursor = self.cursor.min(graphemes.len());
+        let mut start = cursor;
+        while start > 0 && !prompt_grapheme_is_word(graphemes[start - 1]) {
+            start -= 1;
+        }
+        while start > 0 && prompt_grapheme_is_word(graphemes[start - 1]) {
+            start -= 1;
+        }
+        if start == cursor {
+            return;
+        }
+        let byte_start = graphemes
+            .get(start)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        let byte_end = graphemes
+            .get(cursor)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        self.record_prompt_atomic_edit();
+        self.prompt.replace_range(byte_start..byte_end, "");
+        self.cursor = start;
+    }
+
+    fn delete_prompt_word_after_cursor(&mut self) {
+        self.exit_prompt_history_browsing();
+        let graphemes = self.prompt.grapheme_indices(true).collect::<Vec<_>>();
+        let start = self.cursor.min(graphemes.len());
+        let mut end = start;
+        while end < graphemes.len() && !prompt_grapheme_is_word(graphemes[end].1) {
+            end += 1;
+        }
+        while end < graphemes.len() && prompt_grapheme_is_word(graphemes[end].1) {
+            end += 1;
+        }
+        if start == end {
+            return;
+        }
+        let byte_start = graphemes
+            .get(start)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        let byte_end = graphemes
+            .get(end)
+            .map_or(self.prompt.len(), |(byte, _)| *byte);
+        self.record_prompt_atomic_edit();
+        self.prompt.replace_range(byte_start..byte_end, "");
+        self.cursor = start;
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -7981,12 +8059,35 @@ enum AccessAction {
     AcknowledgeToken,
 }
 
+fn prompt_grapheme_is_word(grapheme: &str) -> bool {
+    grapheme.chars().any(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn prompt_editor_active(app: &App) -> bool {
+    if app.is_view_only() || app.access_panel.is_some() || app.tool_detail_focus.is_some() {
+        return false;
+    }
+    match app.state {
+        RunState::Editing => true,
+        RunState::Running => !app.has_pending_session_operation(),
+        RunState::AwaitingInteraction
+        | RunState::Cancelling
+        | RunState::Connecting
+        | RunState::Uncertain
+        | RunState::Unavailable => false,
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
             KeyCode::PageUp => return Action::PreviousTab,
             KeyCode::Char('n') => return Action::NewTab,
+            KeyCode::Char('w' | 'W') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                return Action::CloseTab;
+            }
+            KeyCode::Char('w') if prompt_editor_active(app) => {}
             KeyCode::Char('w') => return Action::CloseTab,
             KeyCode::Char('o') => return Action::ToggleProgressDetails,
             KeyCode::Char('t') => return Action::ToggleToolDetails,
@@ -8194,6 +8295,58 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.insert_char('\n');
+                Action::None
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.delete_prompt_word_before_cursor();
+                Action::None
+            }
+            KeyCode::Backspace
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.delete_prompt_word_before_cursor();
+                Action::None
+            }
+            KeyCode::Char('d')
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.delete_prompt_word_after_cursor();
+                Action::None
+            }
+            KeyCode::Delete
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.delete_prompt_word_after_cursor();
+                Action::None
+            }
+            KeyCode::Left
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && prompt_editor_active(app) =>
+            {
+                app.move_prompt_cursor_word_left();
+                Action::None
+            }
+            KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && prompt_editor_active(app) =>
+            {
+                app.move_prompt_cursor_word_right();
+                Action::None
+            }
+            KeyCode::Char('b')
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.move_prompt_cursor_word_left();
+                Action::None
+            }
+            KeyCode::Char('f')
+                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
+            {
+                app.move_prompt_cursor_word_right();
                 Action::None
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -8912,7 +9065,7 @@ fn draw(
     } else if app.manual_compaction_pending {
         " · Esc interrupt compaction"
     } else if app.state == RunState::Editing {
-        " · ↑/↓ move/history · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter/Ctrl+J newline"
+        " · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
     } else if app.state == RunState::Running {
         " · while running: /steer or /follow-up · Esc interrupt"
     } else {
@@ -9081,7 +9234,9 @@ fn draw(
                 queue!(
                     stdout,
                     MoveTo(0, input_row),
-                    Print(" Ctrl+N new · Ctrl+Tab switch · Ctrl+W close · Esc/q close ")
+                    Print(
+                        " Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word · Esc/q close "
+                    )
                 )?;
             }
         }
