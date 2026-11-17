@@ -8637,6 +8637,17 @@ fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
+fn replace_backslash_enter_with_newline(app: &mut App) -> bool {
+    let cursor = app.cursor.min(app.prompt.graphemes(true).count());
+    if app.prompt.graphemes(true).take(cursor).last() != Some("\\") {
+        return false;
+    }
+
+    app.delete_before_cursor();
+    app.insert_char('\n');
+    true
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if let Some(mut picker) = app.theme_picker.take() {
         let changed = match key.code {
@@ -8893,14 +8904,18 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Enter => {
-                let prompt = app.prompt.trim().to_owned();
-                if app.state == RunState::Running {
-                    Action::Submit(prompt)
-                } else if prompt.is_empty() && app.pending_images.is_empty() {
-                    app.status = "Enter a prompt before sending".to_owned();
+                if replace_backslash_enter_with_newline(app) {
                     Action::None
                 } else {
-                    Action::Submit(prompt)
+                    let prompt = app.prompt.trim().to_owned();
+                    if app.state == RunState::Running {
+                        Action::Submit(prompt)
+                    } else if prompt.is_empty() && app.pending_images.is_empty() {
+                        app.status = "Enter a prompt before sending".to_owned();
+                        Action::None
+                    } else {
+                        Action::Submit(prompt)
+                    }
                 }
             }
             KeyCode::Char('-') if key.modifiers.contains(KeyModifiers::CONTROL) => {
