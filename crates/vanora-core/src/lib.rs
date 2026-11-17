@@ -1415,13 +1415,15 @@ pub async fn restore_session_run_config(
         return Ok(base.clone());
     };
     let same_provider = base.provider.id() == selection.provider;
+    // The session header records the effective API. A startup model outside
+    // the catalog can infer that API from a provider with a single choice.
     if !selection.from_model_change
         && same_provider
         && base.model == selection.model_id
-        && selection
-            .api
-            .as_deref()
-            .is_none_or(|api| base.api.map(|current| current.as_str()) == Some(api))
+        && selection.api.as_deref().is_none_or(|api| match base.api {
+            Some(current) => current.as_str() == api,
+            None => matches!(base.provider.chat_apis().as_slice(), [only_api] if only_api.as_str() == api),
+        })
     {
         return Ok(base.clone());
     }

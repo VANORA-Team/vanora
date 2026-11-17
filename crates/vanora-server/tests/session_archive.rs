@@ -20,7 +20,7 @@ use vanora_client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader, RemoteSessionWriter,
 };
-use vanora_core::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
+use vanora_core::{RunConfig, SessionStore, ThinkingSelection};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
@@ -28,7 +28,7 @@ use vanora_protocol::{
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-archive-test-token";
-const MODEL: &str = "deepseek-chat";
+const MODEL: &str = "local-archive-test-model";
 const SESSION_NAME: &str = "Archived conversation";
 const PARTIAL_TEXT: &str = "The answer before archival";
 const FINAL_TEXT: &str = "A new answer after restoration.";
@@ -58,7 +58,6 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
 
     let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
     config.provider = "deepseek".parse().expect("DeepSeek provider");
-    config.api = Some(ProviderApi::OpenAiCompletions);
     config.base_url = Some(model_url.clone());
     config.base_url_override = Some(model_url);
     let server = TestServer::start(directory.path(), config.clone()).await;
