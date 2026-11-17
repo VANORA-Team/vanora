@@ -6,12 +6,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -22,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{CancellationToken, ConstrainedSampling, model::ToolSpec, tools::ToolResult};
@@ -33,6 +35,7 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
+const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// MCP stdio server definitions, loaded from `~/.vanora/mcp.json`.
 #[derive(Clone, Debug, Default)]
@@ -368,16 +371,18 @@ impl McpClientManager {
             }
         }
 
-        let call = self.clients[client_index]
-            .call_tool(&server_tool_name, Value::Object(arguments.clone()));
-        let result = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            result = call => Some(result),
-        };
-        let Some(result) = result else {
-            return ToolResult::text("MCP tool call aborted", true);
-        };
+        let result = self.clients[client_index]
+            .call_tool(
+                &server_tool_name,
+                Value::Object(arguments.clone()),
+                cancellation,
+            )
+            .await;
+        if let Err(error) = &result
+            && let Some(cancelled) = error.downcast_ref::<McpCallCancelled>()
+        {
+            return ToolResult::text(cancelled.to_string(), true);
+        }
         match result {
             Ok(result) => {
                 let content = mcp_result_content(&result);
@@ -482,9 +487,16 @@ impl McpClient {
         bail!("MCP tools/list exceeded {MAX_TOOL_LIST_PAGES} pages")
     }
 
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        self.request("tools/call", json!({"name":name,"arguments":arguments}))
-            .await
+    async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        match self {
+            Self::Stdio(client) => client.call_tool(name, arguments, cancellation).await,
+            Self::Http(client) => client.call_tool(name, arguments, cancellation).await,
+        }
     }
 }
 
@@ -524,6 +536,40 @@ fn initialize_params() -> Value {
         "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
     })
 }
+
+fn cancelled_notification(request_id: u64, reason: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": request_id,
+            "reason": reason,
+        }
+    })
+}
+
+enum CancellableWait<T> {
+    Cancelled,
+    TimedOut,
+    Completed(T),
+}
+
+#[derive(Debug)]
+struct McpCallCancelled {
+    notification_error: Option<String>,
+}
+
+impl fmt::Display for McpCallCancelled {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MCP tool call aborted")?;
+        if let Some(error) = &self.notification_error {
+            write!(formatter, "; cancellation notification failed: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for McpCallCancelled {}
 
 /// A dropped stdio request can leave a partial frame in the decoder or a
 /// partial request in the child input, so the byte stream must not be reused.
@@ -657,26 +703,123 @@ impl McpStdioClient {
         }
     }
 
+    async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        if cancellation.is_cancelled() {
+            return Err(McpCallCancelled {
+                notification_error: None,
+            }
+            .into());
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            bail!("MCP connection is unusable after a previous incomplete request");
+        }
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let request = json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        });
+        let deadline = Instant::now() + self.timeout;
+        let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
+        match timeout_at(deadline, self.write_message(&request)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                bail!(
+                    "MCP request \"tools/call\" timed out after {:.3} seconds",
+                    self.timeout.as_secs_f64()
+                );
+            }
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => CancellableWait::Cancelled,
+            result = timeout_at(deadline, self.read_response(id)) => match result {
+                Ok(result) => CancellableWait::Completed(result),
+                Err(_) => CancellableWait::TimedOut,
+            },
+        };
+        match outcome {
+            CancellableWait::Cancelled => {
+                let notification_error = self
+                    .try_send_cancelled_notification(id, "tool call cancelled by the host")
+                    .await
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                Err(McpCallCancelled { notification_error }.into())
+            }
+            CancellableWait::TimedOut => {
+                if let Err(error) = self
+                    .try_send_cancelled_notification(id, "MCP request timed out")
+                    .await
+                {
+                    bail!(
+                        "MCP request \"tools/call\" timed out after {:.3} seconds; failed to send cancellation notification: {error:#}",
+                        self.timeout.as_secs_f64()
+                    );
+                }
+                bail!(
+                    "MCP request \"tools/call\" timed out after {:.3} seconds",
+                    self.timeout.as_secs_f64()
+                );
+            }
+            CancellableWait::Completed(Ok(result)) => {
+                cancellation_guard.complete();
+                Ok(result)
+            }
+            CancellableWait::Completed(Err(error)) => {
+                if error.downcast_ref::<McpRemoteError>().is_some() {
+                    cancellation_guard.complete();
+                }
+                Err(error)
+            }
+        }
+    }
+
     async fn notify(&mut self, method: &str) -> Result<()> {
+        self.notify_message(&json!({"jsonrpc":"2.0","method":method}))
+            .await
+    }
+
+    async fn notify_message(&mut self, message: &Value) -> Result<()> {
         if self.poisoned.load(Ordering::Acquire) {
             bail!("MCP connection is unusable after a previous incomplete request");
         }
         let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
-        match timeout(
-            self.timeout,
-            self.write_message(&json!({"jsonrpc":"2.0","method":method})),
-        )
-        .await
-        {
+        match timeout(self.timeout, self.write_message(message)).await {
             Ok(result) => {
                 result?;
                 cancellation_guard.complete();
                 Ok(())
             }
             Err(_) => bail!(
-                "MCP notification {method:?} timed out after {:.3} seconds",
+                "MCP notification timed out after {:.3} seconds",
                 self.timeout.as_secs_f64()
             ),
+        }
+    }
+
+    async fn try_send_cancelled_notification(
+        &mut self,
+        request_id: u64,
+        reason: &str,
+    ) -> Result<()> {
+        let notification = cancelled_notification(request_id, reason);
+        match timeout(
+            CANCELLATION_NOTIFICATION_TIMEOUT,
+            self.notify_message(&notification),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => bail!("MCP cancellation notification timed out after 1 second"),
         }
     }
 
@@ -855,6 +998,97 @@ impl McpHttpClient {
         }
     }
 
+    async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        if cancellation.is_cancelled() {
+            return Err(McpCallCancelled {
+                notification_error: None,
+            }
+            .into());
+        }
+        if self.needs_initialize {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    return Err(McpCallCancelled {
+                        notification_error: None,
+                    }
+                    .into());
+                }
+                result = self.reinitialize_session() => result?,
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err(McpCallCancelled {
+                notification_error: None,
+            }
+            .into());
+        }
+
+        let id = self.next_id();
+        let message = json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        });
+        let deadline = Instant::now() + self.timeout;
+        let outcome = {
+            let mut request = Box::pin(self.request_with_recovery(&message, id));
+            let first_poll = std::future::poll_fn(|context| match request.as_mut().poll(context) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => Poll::Ready(None),
+            })
+            .await;
+            if let Some(result) = first_poll {
+                CancellableWait::Completed(result)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => CancellableWait::Cancelled,
+                    result = timeout_at(deadline, &mut request) => match result {
+                        Ok(result) => CancellableWait::Completed(result),
+                        Err(_) => CancellableWait::TimedOut,
+                    },
+                }
+            }
+        };
+        match outcome {
+            CancellableWait::Cancelled => {
+                let notification_error = self
+                    .try_send_cancelled_notification(id, "tool call cancelled by the host")
+                    .await
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                Err(McpCallCancelled { notification_error }.into())
+            }
+            CancellableWait::TimedOut => {
+                if let Err(error) = self
+                    .try_send_cancelled_notification(id, "MCP request timed out")
+                    .await
+                {
+                    bail!(
+                        "MCP HTTP request \"tools/call\" timed out after {:.3} seconds; failed to send cancellation notification: {error:#}",
+                        self.timeout.as_secs_f64()
+                    );
+                }
+                bail!(
+                    "MCP HTTP request \"tools/call\" timed out after {:.3} seconds",
+                    self.timeout.as_secs_f64()
+                );
+            }
+            CancellableWait::Completed(Ok(Some(result))) => Ok(result),
+            CancellableWait::Completed(Ok(None)) => {
+                bail!("MCP HTTP response did not contain the requested JSON-RPC response")
+            }
+            CancellableWait::Completed(Err(error)) => Err(error),
+        }
+    }
+
     async fn notify(&mut self, method: &str) -> Result<()> {
         let message = json!({"jsonrpc":"2.0","method":method});
         match timeout(self.timeout, async {
@@ -896,6 +1130,23 @@ impl McpHttpClient {
                 self.post(message, None).await
             }
             result => result,
+        }
+    }
+
+    async fn try_send_cancelled_notification(
+        &mut self,
+        request_id: u64,
+        reason: &str,
+    ) -> Result<()> {
+        let notification = cancelled_notification(request_id, reason);
+        match timeout(
+            CANCELLATION_NOTIFICATION_TIMEOUT,
+            self.post(&notification, None),
+        )
+        .await
+        {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => bail!("MCP cancellation notification timed out after 1 second"),
         }
     }
 
