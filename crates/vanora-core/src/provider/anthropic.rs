@@ -45,6 +45,8 @@ const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
+const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
@@ -852,6 +854,16 @@ impl AnthropicProvider {
         }
         if allowed_fallbacks.is_some() {
             beta_features.push(SERVER_SIDE_FALLBACK_BETA.to_owned());
+        }
+        let supports_mid_conversation_effort = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsMidConvoEffort"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if supports_mid_conversation_effort {
+            beta_features.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA.to_owned());
+            beta_features.push(THINKING_BINDING_CONTROLS_BETA.to_owned());
         }
         if thread_session_id.is_some() {
             beta_features.push(MESSAGE_THREADS_BETA.to_owned());
@@ -2211,17 +2223,6 @@ fn apply_generation_options(
         return Ok(());
     }
 
-    let Some(reasoning) = options.reasoning.filter(|_| model_supports_reasoning) else {
-        return Ok(());
-    };
-
-    let force_adaptive = compat
-        .and_then(|compat| compat.get("forceAdaptiveThinking"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if supports_mid_conversation_effort {
-        bail!("Anthropic mid-conversation effort requires transcript message support");
-    }
     let thinking_display = match options
         .thinking_display
         .unwrap_or(AnthropicThinkingDisplay::Summarized)
@@ -2229,6 +2230,45 @@ fn apply_generation_options(
         AnthropicThinkingDisplay::Summarized => "summarized",
         AnthropicThinkingDisplay::Omitted => "omitted",
     };
+    let requested_reasoning = options.reasoning.filter(|_| model_supports_reasoning);
+    if supports_mid_conversation_effort {
+        // Managed-effort models use adaptive thinking so a prefix mismatch is dropped instead
+        // of surfacing as a persistent 400 (anthropic-messages.ts:1543-1554).
+        request_body["thinking"] = json!({
+            "type": "adaptive",
+            "display": thinking_display,
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+        });
+        // The top-level effort is part of the cached prefix, so it stays "low": organizations
+        // can cap effort and reject requests containing any level above the cap. The requested
+        // level is carried by the trailing effort marker instead
+        // (anthropic-messages.ts:1474, 1551-1554, 1830-1844).
+        request_body["output_config"] = json!({"effort": "low"});
+        // A catalog that forbids disabling thinking (`off: null`) always sends this marker, so
+        // the request falls back to Pi's default level when the caller requests none.
+        let active_effort = requested_reasoning
+            .map(|reasoning| anthropic_effort(reasoning, thinking_level_map))
+            .unwrap_or_else(|| "high".to_owned());
+        if let Some(messages) = request_body
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+        {
+            messages.push(json!({
+                "role": "system",
+                "content": [],
+                "output_config": {"effort": active_effort}
+            }));
+        }
+        return Ok(());
+    }
+    let Some(reasoning) = requested_reasoning else {
+        return Ok(());
+    };
+
+    let force_adaptive = compat
+        .and_then(|compat| compat.get("forceAdaptiveThinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if force_adaptive {
         request_body["thinking"] = json!({"type": "adaptive", "display": thinking_display});
         request_body["output_config"] =
