@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 use uuid::Uuid;
 use vanora_core::{
@@ -76,6 +76,7 @@ const SOCKET_INBOUND_CAPACITY: usize = 64;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -95,6 +96,10 @@ struct SessionWorker {
     commands: mpsc::Sender<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
+    queue: AgentQueueHandle,
+    bash_control: BashControlHandle,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -147,6 +152,7 @@ struct WorkerRequest {
 #[derive(Clone, Default)]
 pub struct SessionSupervisor {
     sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl SessionSupervisor {
@@ -168,18 +174,34 @@ impl SessionSupervisor {
         };
 
         let mut sessions = write_lock(&self.sessions);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            bail!("server session supervisor is shutting down");
+        }
         if sessions.contains_key(&session_id) {
             bail!("session {session_id} already has a server worker");
         }
-        tokio::runtime::Handle::try_current()
+        let queue = agent.queue_handle();
+        let bash_control = agent.bash_control_handle();
+        let (shutdown, shutdown_receiver) = watch::channel(false);
+        let task = tokio::runtime::Handle::try_current()
             .context("session workers must be registered inside a Tokio runtime")?
-            .spawn(run_worker(agent, command_rx, event_tx, pending.clone()));
+            .spawn(run_worker(
+                agent,
+                command_rx,
+                event_tx,
+                pending.clone(),
+                shutdown_receiver,
+            ));
         sessions.insert(
             session_id,
             SessionWorker {
                 commands: command_tx,
                 events: handle.events.clone(),
                 pending,
+                queue,
+                bash_control,
+                shutdown,
+                task,
             },
         );
         Ok(handle)
@@ -199,6 +221,64 @@ impl SessionSupervisor {
     /// Return IDs of sessions that currently have an in-process worker.
     pub fn session_ids(&self) -> Vec<SessionId> {
         read_lock(&self.sessions).keys().copied().collect()
+    }
+
+    /// Cancel session work and wait for each worker to persist its cancellation
+    /// boundary before the server process exits.
+    pub async fn shutdown(&self) -> Result<()> {
+        let workers = {
+            let mut sessions = write_lock(&self.sessions);
+            self.shutting_down.store(true, Ordering::SeqCst);
+            sessions
+                .drain()
+                .map(|(_, worker)| worker)
+                .collect::<Vec<_>>()
+        };
+
+        for worker in &workers {
+            worker.queue.clear_queue();
+            worker.queue.abort();
+            worker.bash_control.abort_bash();
+            worker.shutdown.send_replace(true);
+        }
+
+        let tasks = workers
+            .into_iter()
+            .map(|worker| {
+                drop(worker.commands);
+                worker.task
+            })
+            .collect::<Vec<_>>();
+        let deadline = tokio::time::Instant::now() + SESSION_WORKER_SHUTDOWN_GRACE;
+        let mut timed_out = false;
+        let mut join_error = None;
+        for mut task in tasks {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                task.abort();
+                let _ = task.await;
+                timed_out = true;
+                continue;
+            }
+            match tokio::time::timeout(remaining, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    join_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    timed_out = true;
+                }
+            }
+        }
+        if let Some(error) = join_error {
+            return Err(error).context("join Vanora session worker during shutdown");
+        }
+        if timed_out {
+            bail!("Vanora session workers did not stop within {SESSION_WORKER_SHUTDOWN_GRACE:?}");
+        }
+        Ok(())
     }
 }
 
@@ -325,6 +405,11 @@ impl SessionManager {
             store,
             config: Arc::new(config),
         }
+    }
+
+    /// Stop all in-process session workers before shutting down the server.
+    pub async fn shutdown_workers(&self) -> Result<()> {
+        self.supervisor.shutdown().await
     }
 
     /// Create a new persistent session and start its worker.
@@ -928,6 +1013,7 @@ async fn serve_inner(
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
+    let sessions_for_shutdown = sessions.clone();
     let grants = SessionGrantStore::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
 
@@ -1018,13 +1104,16 @@ async fn serve_inner(
     tokio::pin!(scheduler);
     let server_result = tokio::select! {
         result = &mut server => result,
-        result = &mut scheduler => {
-            result.context("run server Durable scheduler")?;
-            bail!("server Durable scheduler stopped before server shutdown");
+        result = &mut scheduler => match result {
+            Ok(()) => Err(anyhow::anyhow!("server Durable scheduler stopped before server shutdown")),
+            Err(error) => Err(error).context("run server Durable scheduler"),
         }
     };
+    let worker_shutdown = sessions_for_shutdown.shutdown_workers().await;
     durable_shutdown.send_replace(true);
-    scheduler.await.context("run server Durable scheduler")?;
+    let scheduler_shutdown = scheduler.await.context("run server Durable scheduler");
+    worker_shutdown.context("stop Vanora session workers")?;
+    scheduler_shutdown?;
     server_result
 }
 
@@ -2494,11 +2583,37 @@ fn close_pending_interactions(pending: &PendingInteractions, events: &SessionEve
     pending.requests.clear();
 }
 
+async fn wait_for_worker_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn reject_worker_request(request: WorkerRequest, reason: &str) {
+    match request.record {
+        RpcInputRecord::InteractionResponse(_) => {
+            let _ = request.response.send(Ok(None));
+        }
+        RpcInputRecord::Command(command) => send_failure(
+            request.response,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            reason,
+        ),
+    }
+}
+
 async fn run_worker(
     mut agent: AgentSession,
     mut commands: mpsc::Receiver<WorkerRequest>,
     events: SessionEventHub,
     pending: PendingInteractionRouter,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let queue = agent.queue_handle();
     let retry_control = agent.retry_control_handle();
@@ -2506,7 +2621,29 @@ async fn run_worker(
     let session_name = agent.session_name_control_handle();
     let session_reader = agent.session_read_handle();
     let interaction_ids = InteractionIdAllocator::new();
-    while let Some(request) = commands.recv().await {
+    loop {
+        let request = tokio::select! {
+            biased;
+            _ = wait_for_worker_shutdown(&mut shutdown) => {
+                queue.clear_queue();
+                queue.abort();
+                bash_control.abort_bash();
+                commands.close();
+                while let Some(request) = commands.recv().await {
+                    reject_worker_request(request, "server is shutting down");
+                }
+                break;
+            }
+            request = commands.recv() => {
+                let Some(request) = request else {
+                    queue.clear_queue();
+                    queue.abort();
+                    bash_control.abort_bash();
+                    break;
+                };
+                request
+            }
+        };
         match request.record {
             RpcInputRecord::InteractionResponse(message) => {
                 // Match stdio RPC behavior: stale interaction replies are
@@ -2531,6 +2668,7 @@ async fn run_worker(
                     &queue,
                     &bash_control,
                     &session_name,
+                    &mut shutdown,
                 )
                 .await;
             }
@@ -2561,6 +2699,7 @@ async fn run_worker(
                     session_reader.as_ref(),
                     &retry_control,
                     &session_name,
+                    &mut shutdown,
                 )
                 .await;
             }
@@ -2579,6 +2718,7 @@ async fn run_worker(
                         &mut commands,
                         session_reader.as_ref(),
                         &session_name,
+                        &mut shutdown,
                     )
                     .await;
                 } else {
@@ -2608,6 +2748,7 @@ async fn run_bash(
     queue: &AgentQueueHandle,
     bash_control: &BashControlHandle,
     session_name: &SessionNameHandle,
+    shutdown: &mut watch::Receiver<bool>,
 ) {
     let command_id = id.clone();
     let result = {
@@ -2626,6 +2767,7 @@ async fn run_bash(
             agent.execute_bash_rpc(&command, exclude_from_context, &mut on_output, &mut sink);
         tokio::pin!(bash_future);
         let mut commands_open = true;
+        let mut shutdown_open = true;
         loop {
             if !commands_open {
                 break bash_future.await;
@@ -2633,6 +2775,13 @@ async fn run_bash(
             tokio::select! {
                 biased;
                 result = &mut bash_future => break result,
+                _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
+                    shutdown_open = false;
+                    commands_open = false;
+                    queue.clear_queue();
+                    queue.abort();
+                    bash_control.abort_bash();
+                }
                 request = commands.recv() => {
                     let Some(request) = request else {
                         commands_open = false;
@@ -2719,15 +2868,23 @@ async fn run_compact(
     commands: &mut mpsc::Receiver<WorkerRequest>,
     session_reader: Option<&SessionReadHandle>,
     session_name: &SessionNameHandle,
+    shutdown: &mut watch::Receiver<bool>,
 ) {
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
     let mut abort_responses = Vec::new();
     let mut commands_open = true;
+    let mut shutdown_open = true;
     let result = loop {
         tokio::select! {
             biased;
             result = &mut compact_future => break result,
+            _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
+                shutdown_open = false;
+                commands_open = false;
+                queue.clear_queue();
+                queue.abort();
+            }
             request = commands.recv(), if commands_open => {
                 let Some(request) = request else {
                     commands_open = false;
@@ -3125,6 +3282,7 @@ async fn run_prompt(
     session_reader: Option<&SessionReadHandle>,
     retry_control: &RetryControlHandle,
     session_name: &SessionNameHandle,
+    shutdown: &mut watch::Receiver<bool>,
 ) {
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     *write_lock(pending_router) = Arc::clone(&pending);
@@ -3164,10 +3322,17 @@ async fn run_prompt(
         let prompt_future = agent.prompt_with_raw_images(prompt, images, &mut sink);
         tokio::pin!(prompt_future);
         let mut commands_open = true;
+        let mut shutdown_open = true;
         loop {
             tokio::select! {
                 biased;
                 result = &mut prompt_future => break result,
+                _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
+                    shutdown_open = false;
+                    commands_open = false;
+                    queue.clear_queue();
+                    queue.abort();
+                }
                 request = commands.recv(), if commands_open => {
                     let Some(request) = request else {
                         commands_open = false;

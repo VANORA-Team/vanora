@@ -52,8 +52,12 @@ listener then serves HTTPS only.
 On Unix, send `SIGINT` or `SIGTERM` to stop the server. On other platforms,
 `Ctrl+C` stops it. The server stops accepting new connections and gives active
 HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
-Session history remains on disk and can be reopened after restart; in-memory
-event cursors do not survive a restart, so clients must resynchronize state.
+It then cancels active session runs and direct Bash commands, rejects buffered
+RPC commands, clears queued steering/follow-up input, and waits up to 30 seconds
+for session workers to persist cancellation results. Workers that exceed that
+deadline are aborted. Session history remains on disk and can be reopened after
+restart; in-memory event cursors and queued input do not survive a restart, so
+clients must resynchronize state and resubmit work that was not completed.
 
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
 the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
