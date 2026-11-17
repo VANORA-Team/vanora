@@ -103,7 +103,9 @@ pub use tool_fs::{
     ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
-pub use vanora_session::{EntryId, SessionError, SessionId, SessionMetadata, SessionStore};
+pub use vanora_session::{
+    EntryId, SessionError, SessionId, SessionMetadata, SessionSnapshot, SessionStore,
+};
 
 /// Parse bounded Pi-style RPC image content while retaining the original
 /// source bytes until the active model's image limits are available.
@@ -1515,14 +1517,41 @@ pub async fn restore_session_run_config(
 /// and persisted-entry errors before creating a child session.
 pub async fn restore_fork_run_config(
     base: &RunConfig,
-    source: &vanora_session::SessionSnapshot,
+    source: &SessionSnapshot,
     fork_at: Option<EntryId>,
 ) -> Result<RunConfig> {
+    let (config, _) = validate_fork_preview(base, source, fork_at).await?;
+    Ok(config)
+}
+
+/// Prepare a fork and the optional thinking entry to commit with its history.
+/// This applies the same explicit thinking override as [`AgentSession::resume`].
+pub async fn prepare_session_fork(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<(RunConfig, Option<(String, Value)>)> {
+    let (config, preview) = validate_fork_preview(base, source, fork_at).await?;
+    let stored_selection = persisted_thinking_selection(&preview)?;
+    let extra_entry = if config.thinking_selection == stored_selection {
+        None
+    } else {
+        thinking_selection_entry(config.thinking_selection)
+            .map(|data| ("thinking_level_change".to_owned(), data))
+    };
+    Ok((config, extra_entry))
+}
+
+async fn validate_fork_preview(
+    base: &RunConfig,
+    source: &SessionSnapshot,
+    fork_at: Option<EntryId>,
+) -> Result<(RunConfig, SessionSnapshot)> {
     let entries = match fork_at {
         Some(entry_id) => source.branch_to(entry_id)?.into_iter().cloned().collect(),
         None => Vec::new(),
     };
-    let preview = vanora_session::SessionSnapshot {
+    let preview = SessionSnapshot {
         id: source.id,
         created_at_ms: source.created_at_ms,
         metadata: source.metadata.clone(),
@@ -1532,7 +1561,7 @@ pub async fn restore_fork_run_config(
     let config = restore_session_run_config(base, &preview).await?;
     decode_persisted_session(&preview)?;
     let _probe = AgentSession::new(config.clone())?;
-    Ok(config)
+    Ok((config, preview))
 }
 
 /// Structured lifecycle and output events emitted by the headless agent runtime.
@@ -3209,6 +3238,21 @@ impl AgentSession {
         store: SessionStore,
         parent_session: Option<&str>,
     ) -> Result<Self> {
+        Self::create_persisted(config, store, parent_session, None)
+    }
+
+    /// Create a persistent conversation at a reserved ID. The initial
+    /// thinking selection is committed with the session's creation.
+    pub fn create_with_id(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+        Self::create_persisted(config, store, None, Some(id))
+    }
+
+    fn create_persisted(
+        config: RunConfig,
+        store: SessionStore,
+        parent_session: Option<&str>,
+        reserved_id: Option<SessionId>,
+    ) -> Result<Self> {
         let mut session = Self::new(config)?;
         let (provider, api, model) = session.provider.history_identity();
         let mut metadata = serde_json::json!({
@@ -3220,11 +3264,20 @@ impl AgentSession {
             metadata["parentSession"] = serde_json::Value::String(parent_session.to_owned());
         }
         let metadata = SessionMetadata::new(metadata);
-        let snapshot = store.create(metadata)?;
+        let snapshot = match reserved_id {
+            Some(id) => {
+                let initial_entry = thinking_selection_entry(session.thinking_selection)
+                    .map(|data| ("thinking_level_change".to_owned(), data));
+                store.create_with_id(id, metadata, initial_entry)?
+            }
+            None => store.create(metadata)?,
+        };
         let id = snapshot.id;
         session.persistence = Some(Persistence { store, id });
         session.sync_session_name_state(None);
-        session.persist_current_thinking_selection()?;
+        if reserved_id.is_none() {
+            session.persist_current_thinking_selection()?;
+        }
         Ok(session)
     }
 
@@ -4167,4 +4220,77 @@ where
     F: FnMut(AgentEvent) -> Result<()>,
 {
     AgentSession::new(config)?.prompt(prompt, sink).await
+}
+
+#[cfg(test)]
+mod reserved_session_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn reserved_create_and_fork_save_thinking_before_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let user_agents = directory.path().join("user-agents");
+        let project_agents = directory.path().join("project-agents");
+        let mut config = RunConfig {
+            provider: "openai".parse().unwrap(),
+            api: Some(ProviderApi::OpenAiResponses),
+            model: "gpt-4o-mini".into(),
+            api_key: "test-key".into(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: directory.path().to_path_buf(),
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: user_agents,
+            agent_project_dir: project_agents,
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Level(ThinkingLevel::Low),
+            permission_mode: Default::default(),
+            tool_execution_mode: Default::default(),
+            mcp: Default::default(),
+        };
+
+        let id = SessionId::new();
+        let session = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();
+        assert_eq!(session.session_id(), Some(id));
+        let source = store.load(id).unwrap();
+        let [initial] = source.entries.as_slice() else {
+            panic!("expected one initial thinking selection");
+        };
+        assert_eq!(source.active_leaf, Some(initial.id));
+        assert_eq!(initial.kind, "thinking_level_change");
+        assert_eq!(initial.data, json!({"thinkingLevel": "low"}));
+
+        let (_, extra_entry) = prepare_session_fork(&config, &source, source.active_leaf)
+            .await
+            .unwrap();
+        assert!(extra_entry.is_none());
+
+        config.thinking_selection = ThinkingSelection::Off;
+        let (fork_config, extra_entry) = prepare_session_fork(&config, &source, source.active_leaf)
+            .await
+            .unwrap();
+        let target = SessionId::new();
+        let fork = store
+            .create_branch_with_id(id, source.active_leaf, target, extra_entry)
+            .unwrap();
+        let [copied, changed] = fork.entries.as_slice() else {
+            panic!("expected the copied selection and override");
+        };
+        assert_eq!(fork.active_leaf, Some(changed.id));
+        assert_eq!(changed.parent_id, Some(copied.id));
+        assert_eq!(changed.kind, "thinking_level_change");
+        assert_eq!(changed.data, json!({"thinkingLevel": "off"}));
+
+        let resumed = AgentSession::resume(fork_config, store.clone(), target).unwrap();
+        assert_eq!(resumed.thinking_selection(), ThinkingSelection::Off);
+        assert_eq!(store.load(target).unwrap(), fork);
+        assert_eq!(store.load(id).unwrap(), source);
+    }
 }
