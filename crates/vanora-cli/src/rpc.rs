@@ -1606,7 +1606,7 @@ fn pi_message_with_role(message: &serde_json::Value, role: &str) -> Option<serde
 /// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
 /// Pi's SessionEntry timestamp representation. Values outside the JavaScript
 /// Date range stay in the original Vanora shape.
-fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
+pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
     const DAY_MS: u64 = 86_400_000;
     const MAX_DATE_MS: u64 = 8_640_000_000_000_000;
     if timestamp_ms > MAX_DATE_MS {

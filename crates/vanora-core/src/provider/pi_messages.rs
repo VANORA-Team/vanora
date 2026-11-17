@@ -972,7 +972,7 @@ fn pi_context(
 
     for message in messages {
         match message {
-            Message::User(content) | Message::UserAt { text: content, .. } => {
+            Message::User(content) => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,
@@ -982,6 +982,18 @@ fn pi_context(
                     "role": "user",
                     "content": content,
                     "timestamp": 0
+                }));
+            }
+            Message::UserAt { text, timestamp } => {
+                close_pending_tool_calls(
+                    &mut transcript,
+                    &mut pending_tool_calls,
+                    &mut existing_tool_result_ids,
+                );
+                transcript.push(json!({
+                    "role": "user",
+                    "content": text,
+                    "timestamp": timestamp
                 }));
             }
             Message::UserWithImages { text, images } => {

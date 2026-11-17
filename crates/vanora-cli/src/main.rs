@@ -270,9 +270,11 @@ async fn run_agent(mut args: Args) -> Result<()> {
             &mut stdout,
             &serde_json::json!({
                 "type": "session",
-                "version": 1,
-                "sessionId": agent.session_id().map(|id| id.to_string()),
-                "toolDir": tool_dir.to_string_lossy().into_owned(),
+                "version": 3,
+                "id": agent.session_id().map(|id| id.to_string()),
+                "timestamp": rpc::pi_iso_timestamp(unix_timestamp_ms())
+                    .context("format JSON session header timestamp")?,
+                "cwd": tool_dir.to_string_lossy().into_owned(),
             }),
         )?;
     }
@@ -396,6 +398,13 @@ fn write_json_line(output: &mut impl Write, value: &impl serde::Serialize) -> Re
         .context("write JSON event delimiter")?;
     output.flush().context("flush JSON event")?;
     Ok(())
+}
+
+fn unix_timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
 }
 
 async fn run_server(mut args: ServeArgs) -> Result<()> {
