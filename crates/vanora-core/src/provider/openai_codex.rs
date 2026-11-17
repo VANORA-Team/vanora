@@ -3106,7 +3106,7 @@ fn codex_input_message(
 ) -> Result<Vec<Value>> {
     let mut input = Vec::new();
     match message {
-        Message::User(content) => input.push(json!({
+        Message::User(content) | Message::UserAt { text: content, .. } => input.push(json!({
             "role": "user",
             "content": [{"type": "input_text", "text": content}]
         })),

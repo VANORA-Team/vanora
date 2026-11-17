@@ -105,7 +105,7 @@ impl AzureOpenAiResponsesProvider {
         }
         for (message_index, message) in replay_messages.iter().enumerate() {
             match message {
-                Message::User(content) => {
+                Message::User(content) | Message::UserAt { text: content, .. } => {
                     input.push(json!({
                         "role": "user",
                         "content": [{"type": "input_text", "text": content}]
@@ -836,7 +836,7 @@ fn prepare_azure_responses_messages(messages: &[Message]) -> Vec<Message> {
                     &mut existing_tool_result_ids,
                 );
             }
-            Message::User(_) | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

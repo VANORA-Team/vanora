@@ -620,13 +620,18 @@ fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
     }
     messages[..=cut]
         .iter()
-        .rposition(|message| matches!(message, Message::User(_) | Message::UserWithImages { .. }))
+        .rposition(|message| {
+            matches!(
+                message,
+                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. }
+            )
+        })
         .unwrap_or(messages.len())
 }
 
 fn estimate_message_tokens(message: &Message) -> u64 {
     let chars = match message {
-        Message::User(text) => text.chars().count() as u64,
+        Message::User(text) | Message::UserAt { text: text, .. } => text.chars().count() as u64,
         Message::UserWithImages { text, images } => (text.chars().count() as u64)
             .saturating_add((images.len() as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE)),
         Message::Assistant {
@@ -658,7 +663,7 @@ fn serialize_transcript(messages: &[Message]) -> String {
             continue;
         }
         match message {
-            Message::User(text) => {
+            Message::User(text) | Message::UserAt { text: text, .. } => {
                 transcript.push_str("User: ");
                 transcript.push_str(text);
                 transcript.push('\n');

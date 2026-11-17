@@ -1038,7 +1038,12 @@ impl AnthropicProvider {
         }
         if is_copilot {
             let initiator = if messages.last().is_some_and(|message| {
-                !matches!(message, Message::User(_) | Message::UserWithImages { .. })
+                !matches!(
+                    message,
+                    Message::User(_)
+                        | Message::UserAt { text: _, .. }
+                        | Message::UserWithImages { .. }
+                )
             }) {
                 "agent"
             } else {
@@ -1685,7 +1690,7 @@ fn anthropic_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
-            Message::User(content) => {
+            Message::User(content) | Message::UserAt { text: content, .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

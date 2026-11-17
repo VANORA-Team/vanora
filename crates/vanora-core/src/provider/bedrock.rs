@@ -969,7 +969,7 @@ fn bedrock_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
-            Message::User(content) => {
+            Message::User(content) | Message::UserAt { text: content, .. } => {
                 result.push(
                     BedrockMessage::builder()
                         .role(ConversationRole::User)
@@ -1333,7 +1333,7 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 existing_tool_result_ids.insert(normalize_tool_call_id(id));
                 transformed.push(message.clone());
             }
-            Message::User(_) | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut transformed,
                     &mut pending_tool_calls,

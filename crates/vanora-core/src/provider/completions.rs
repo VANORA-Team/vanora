@@ -151,7 +151,7 @@ impl OpenAiCompletionsProvider {
         while message_index < transcript_messages.len() {
             let message = &transcript_messages[message_index];
             match message {
-                Message::User(content) => {
+                Message::User(content) | Message::UserAt { text: content, .. } => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
                         transcript.push(json!({
                             "role": "assistant",
@@ -2298,7 +2298,10 @@ fn completions_headers(
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(Message::User(_) | Message::UserWithImages { .. }) | None => "user",
+            Some(
+                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. },
+            )
+            | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
         insert_completions_header(&mut headers, "X-Initiator", initiator)?;
@@ -2443,7 +2446,9 @@ fn has_tool_history(messages: &[Message]) -> bool {
     messages.iter().any(|message| match message {
         Message::ToolResult { .. } => true,
         Message::Assistant { tool_calls, .. } => !tool_calls.is_empty(),
-        Message::User(_) | Message::UserWithImages { .. } => false,
+        Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
+            false
+        }
     })
 }
 
@@ -2885,7 +2890,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
-            Message::User(_) | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

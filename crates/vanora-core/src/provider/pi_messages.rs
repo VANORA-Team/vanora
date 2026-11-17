@@ -972,7 +972,7 @@ fn pi_context(
 
     for message in messages {
         match message {
-            Message::User(content) => {
+            Message::User(content) | Message::UserAt { text: content, .. } => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,

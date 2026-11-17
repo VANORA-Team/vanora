@@ -137,6 +137,14 @@ pub(crate) struct UserInput {
     pub images: Vec<ImageContent>,
 }
 
+/// Milliseconds since the Unix epoch, matching Pi's message timestamps.
+fn unix_timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 impl UserInput {
     pub(crate) fn text(text: String) -> Self {
         Self {
@@ -147,7 +155,10 @@ impl UserInput {
 
     pub(crate) fn into_message(self) -> Message {
         if self.images.is_empty() {
-            Message::User(self.text)
+            Message::UserAt {
+                text: self.text,
+                timestamp: unix_timestamp_ms(),
+            }
         } else {
             Message::UserWithImages {
                 text: self.text,
@@ -162,6 +173,14 @@ impl UserInput {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Message {
     User(String),
+    /// A user turn carrying the timestamp Pi records on every message.
+    ///
+    /// Kept separate from `User` so transcripts written before timestamps existed
+    /// still deserialize; adapters treat both identically.
+    UserAt {
+        text: String,
+        timestamp: u64,
+    },
     UserWithImages {
         text: String,
         images: Vec<ImageContent>,
@@ -198,6 +217,13 @@ impl Message {
             Self::User(content) => PiMessage::User(PiUserMessage {
                 content: PiUserContent::Text(content.clone()),
                 timestamp,
+            }),
+            Self::UserAt {
+                text,
+                timestamp: recorded,
+            } => PiMessage::User(PiUserMessage {
+                content: PiUserContent::Text(text.clone()),
+                timestamp: *recorded,
             }),
             Self::UserWithImages { text, images } => {
                 let text_block_count = if text.is_empty() { 0 } else { 1 };

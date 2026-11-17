@@ -157,7 +157,7 @@ impl OpenAiProvider {
         let mut message_index = 0;
         for message in &replay_messages {
             match message {
-                Message::User(content) => {
+                Message::User(content) | Message::UserAt { text: content, .. } => {
                     input.push(json!({
                         "role": "user",
                         "content": [{"type": "input_text", "text": content}]
@@ -1498,7 +1498,7 @@ fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
                 );
                 continue;
             }
-            Message::User(_) | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
@@ -2778,7 +2778,10 @@ fn responses_headers(
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(Message::User(_) | Message::UserWithImages { .. }) | None => "user",
+            Some(
+                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. },
+            )
+            | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
         insert_responses_header(&mut headers, "X-Initiator", initiator)?;
@@ -2791,7 +2794,7 @@ fn responses_headers(
                     .iter()
                     .any(|block| matches!(block, PiInputContent::Image(_)))
             }),
-            Message::User(_) | Message::Assistant { .. } => false,
+            Message::User(_) | Message::UserAt { text: _, .. } | Message::Assistant { .. } => false,
         });
         if has_images {
             insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;

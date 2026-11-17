@@ -1291,7 +1291,7 @@ fn google_contents(
 
     for message in messages {
         match message {
-            Message::User(content) => {
+            Message::User(content) | Message::UserAt { text: content, .. } => {
                 append_missing_vertex_tool_results(
                     &mut contents,
                     &pending_tool_calls,
