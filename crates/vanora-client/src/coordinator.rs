@@ -6,7 +6,8 @@
 //! if the App stops draining updates, the socket reader backpressures instead
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
-//! response and fetches persisted session state, messages, and tree. The
+//! response and fetches persisted session state and entries at one cursor.
+//! It delivers the snapshot before replaying events after that cursor. The
 //! server persists bounded request-ID fingerprints and outcomes, while its
 //! response replay cache remains worker-memory scoped. Callers can reuse a
 //! stable `requestId` for an explicit retry, but must inspect history after an
@@ -20,16 +21,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
     GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope, RpcResponse, RpcSessionState,
-    serialized_json_size,
+    SessionSnapshotResponse, serialized_json_size,
 };
 
 use crate::{
-    RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionReader,
-    RemoteSessionWriter, serialized_record_size,
+    RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionConnection,
+    RemoteSessionReader, RemoteSessionWriter, serialized_record_size,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -91,7 +93,14 @@ impl RemoteSessionCoordinator {
     /// `RequestOutcomeUnknown` update when their response is lost. An error
     /// means the write failed; the server may still have received the record,
     /// so reconcile session history before deciding to submit again.
+    /// Use the HTTP session creation or fork API and a new coordinator to
+    /// switch sessions.
     pub async fn send_record(&self, record: RpcInputRecord) -> Result<()> {
+        if matches!(&record, RpcInputRecord::Command(command) if switches_session(command)) {
+            bail!(
+                "this coordinator is bound to one session; create or fork a session over HTTP and open a new coordinator"
+            );
+        }
         let size = serialized_record_size(&record)?;
         if size > MAX_WEBSOCKET_MESSAGE_BYTES {
             bail!(
@@ -197,9 +206,9 @@ pub enum RemoteSessionUpdate {
     /// A server RPC response, ask/permission record, or runtime event. Record
     /// order matches the WebSocket receive order.
     Record(RpcOutputRecord),
-    /// Fresh persisted state fetched with separate read-only RPCs. These reads
-    /// are not an atomic transaction; use subsequent records to apply changes
-    /// that race with the snapshot.
+    /// Fresh persisted state, delivered before events that follow its cursor.
+    /// Older v4 servers provide a fallback view with separate reads and no
+    /// snapshot cursor.
     Snapshot(Box<RemoteSessionSnapshot>),
     SnapshotFailed {
         error: String,
@@ -303,6 +312,134 @@ enum ActorExit {
     Closed,
     Stopped,
     Disconnected { error: String, stable: bool },
+    Resync { stable: bool },
+}
+
+struct OpenSession {
+    connection: RemoteSessionConnection,
+    resume_after: Option<u64>,
+    snapshot: Option<RemoteSessionSnapshot>,
+}
+
+enum SessionOpenError {
+    Snapshot(anyhow::Error),
+    WebSocket(anyhow::Error),
+}
+
+async fn open_session(
+    client: &RemoteServerClient,
+    session_id: &str,
+    cursor: Option<u64>,
+) -> Result<OpenSession, SessionOpenError> {
+    let snapshot = if cursor.is_none() {
+        match client.session_snapshot(session_id).await {
+            Ok(snapshot) => {
+                Some(project_snapshot(session_id, snapshot).map_err(SessionOpenError::Snapshot)?)
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<RemoteServerHttpError>()
+                    .is_some_and(|http| http.status() == 404 && http.code().is_none()) =>
+            {
+                // A v4 server predating the snapshot route can still be used
+                // with the three legacy WebSocket reads.
+                None
+            }
+            Err(error) => return Err(SessionOpenError::Snapshot(error)),
+        }
+    } else {
+        None
+    };
+    let resume_after = cursor.or_else(|| snapshot.as_ref().and_then(|value| value.cursor));
+    let connection = client
+        .connect_session_after(session_id, resume_after)
+        .await
+        .map_err(SessionOpenError::WebSocket)?;
+    Ok(OpenSession {
+        connection,
+        resume_after,
+        snapshot,
+    })
+}
+
+fn project_snapshot(
+    session_id: &str,
+    response: SessionSnapshotResponse,
+) -> Result<RemoteSessionSnapshot> {
+    let entries = response.entries.entries;
+    let leaf_id = response.entries.leaf_id;
+    let mut indices = HashMap::with_capacity(entries.len());
+    let mut parents = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .context("session snapshot entry has no ID")?;
+        let parent = match entry.get("parent_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(parent)) => {
+                Some(*indices.get(parent.as_str()).with_context(|| {
+                    format!("session snapshot entry {id} has an unknown or out of order parent")
+                })?)
+            }
+            Some(_) => bail!("session snapshot entry {id} has an invalid parent ID"),
+        };
+        if indices.insert(id, index).is_some() {
+            bail!("session snapshot contains duplicate entry ID {id}");
+        }
+        if entry.get("kind").and_then(Value::as_str).is_none() || entry.get("data").is_none() {
+            bail!("session snapshot entry {id} is missing its kind or data");
+        }
+        parents.push(parent);
+    }
+
+    let mut current = match leaf_id.as_deref() {
+        Some(id) => Some(
+            *indices
+                .get(id)
+                .context("session snapshot leaf is missing")?,
+        ),
+        None => None,
+    };
+    let mut messages = Vec::new();
+    while let Some(index) = current {
+        let entry = &entries[index];
+        if entry.get("kind").and_then(Value::as_str) == Some("message") {
+            messages.push(entry["data"].clone());
+        }
+        current = parents[index];
+    }
+    if response.state.message_count != messages.len() {
+        bail!("session snapshot message count does not match its active branch");
+    }
+    messages.reverse();
+
+    // Parent entries precede their children. Build nodes from the bottom up
+    // and move each subtree into its parent without serializing it again.
+    let mut children = vec![Vec::new(); entries.len()];
+    let mut tree = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate().rev() {
+        let mut subtree = std::mem::take(&mut children[index]);
+        subtree.reverse();
+        let node = Value::Object(Map::from_iter([
+            ("entry".to_owned(), entry),
+            ("children".to_owned(), Value::Array(subtree)),
+        ]));
+        match parents[index] {
+            Some(parent) => children[parent].push(node),
+            None => tree.push(node),
+        }
+    }
+    tree.reverse();
+
+    Ok(RemoteSessionSnapshot {
+        session_id: session_id.to_owned(),
+        cursor: Some(response.cursor),
+        state: response.state,
+        messages: GetMessagesResult { messages },
+        tree: GetTreeResult { tree, leaf_id },
+    })
 }
 
 async fn run_actor(
@@ -315,7 +452,6 @@ async fn run_actor(
     let mut outstanding = HashMap::<(String, String), OutstandingRequest>::new();
     let mut attempt = 0_u32;
     let mut retry_delay = INITIAL_RECONNECT_DELAY;
-    let mut needs_snapshot = cursor.is_none();
     let mut connected_once = false;
 
     loop {
@@ -329,9 +465,14 @@ async fn run_actor(
             return;
         }
 
-        let resume_after = cursor;
-        let previously_connected = connected_once;
-        let connect = client.connect_session_after(&session_id, resume_after);
+        let continuity = if cursor.is_some() {
+            RemoteSessionContinuity::SameWorker
+        } else if connected_once {
+            RemoteSessionContinuity::Recovered
+        } else {
+            RemoteSessionContinuity::Initial
+        };
+        let connect = open_session(&client, &session_id, cursor);
         tokio::pin!(connect);
         let connection = loop {
             tokio::select! {
@@ -350,32 +491,17 @@ async fn run_actor(
             }
         };
 
-        let (mut writer, mut reader) = match connection {
-            Ok(connection) => {
-                if !emit(
-                    &updates,
-                    RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Connected {
-                        session_id: session_id.clone(),
-                        after_cursor: resume_after,
-                    }),
-                )
-                .await
-                    || !emit(&updates, RemoteSessionUpdate::PendingInteractionsReset).await
-                {
-                    return;
-                }
-                if previously_connected && resume_after.is_none() {
-                    needs_snapshot = true;
-                    if !outstanding.is_empty()
-                        && !report_outstanding_unknown(&mut outstanding, &updates).await
-                    {
-                        return;
-                    }
-                }
-                connected_once = true;
-                connection.into_parts()
-            }
-            Err(error) => {
+        let OpenSession {
+            connection,
+            resume_after,
+            snapshot,
+        } = match connection {
+            Ok(opened) => opened,
+            Err(failure) => {
+                let (error, snapshot_failed) = match failure {
+                    SessionOpenError::Snapshot(error) => (error, true),
+                    SessionOpenError::WebSocket(error) => (error, false),
+                };
                 let http_error = error.downcast_ref::<RemoteServerHttpError>();
                 if let Some(&http_error) = http_error.filter(|error| is_terminal_rejection(error)) {
                     emit(
@@ -394,10 +520,18 @@ async fn run_actor(
                             .unwrap_or_default(),
                     )
                     .min(MAX_RECONNECT_DELAY);
-                if !emit_disconnected(&updates, &format!("{error:#}"), retry_in).await {
-                    return;
-                }
-                if !wait_retry_or_close(&mut commands, retry_in).await {
+                let error = format!("{error:#}");
+                if (snapshot_failed
+                    && !emit(
+                        &updates,
+                        RemoteSessionUpdate::SnapshotFailed {
+                            error: error.clone(),
+                        },
+                    )
+                    .await)
+                    || !emit_disconnected(&updates, &error, retry_in).await
+                    || !wait_retry_or_close(&mut commands, retry_in).await
+                {
                     return;
                 }
                 retry_delay = next_retry_delay(retry_delay);
@@ -405,26 +539,57 @@ async fn run_actor(
             }
         };
 
-        let mut snapshot = None;
-        if needs_snapshot
-            && let Err(error) = start_snapshot(&mut writer, &mut snapshot).await
-            && !emit(&updates, RemoteSessionUpdate::SnapshotFailed { error }).await
+        if !emit(
+            &updates,
+            RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Connected {
+                session_id: session_id.clone(),
+                after_cursor: resume_after,
+            }),
+        )
+        .await
+            || !emit(&updates, RemoteSessionUpdate::PendingInteractionsReset).await
         {
             return;
         }
+        if let Some(snapshot) = snapshot {
+            if !emit(&updates, RemoteSessionUpdate::Snapshot(Box::new(snapshot))).await {
+                return;
+            }
+            cursor = resume_after;
+        }
+        connected_once = true;
 
-        match run_connected(ConnectedRun {
+        let (mut writer, mut reader) = connection.into_parts();
+        let mut legacy_snapshot = None;
+        if resume_after.is_none()
+            && let Err(error) = start_legacy_snapshot(&mut writer, &mut legacy_snapshot).await
+        {
+            if !emit(
+                &updates,
+                RemoteSessionUpdate::SnapshotFailed {
+                    error: error.clone(),
+                },
+            )
+            .await
+                || !emit_disconnected(&updates, &error, retry_delay).await
+                || !wait_retry_or_close(&mut commands, retry_delay).await
+            {
+                return;
+            }
+            retry_delay = next_retry_delay(retry_delay);
+            continue;
+        }
+
+        let (error, stable) = match run_connected(ConnectedRun {
             session_id: &session_id,
-            resume_after,
-            previously_connected,
             cursor: &mut cursor,
-            needs_snapshot: &mut needs_snapshot,
             writer: &mut writer,
             reader: &mut reader,
             commands: &mut commands,
             updates: &updates,
             outstanding: &mut outstanding,
-            snapshot: &mut snapshot,
+            legacy_snapshot: &mut legacy_snapshot,
+            continuity,
         })
         .await
         {
@@ -433,59 +598,72 @@ async fn run_actor(
                 return;
             }
             ActorExit::Stopped => return,
-            ActorExit::Disconnected { error, stable } => {
-                if !report_outstanding_unknown(&mut outstanding, &updates).await {
+            ActorExit::Disconnected { error, stable } => (Some(error), stable),
+            ActorExit::Resync { stable } => {
+                let previous_cursor = cursor.take();
+                if !emit(&updates, RemoteSessionUpdate::PendingInteractionsReset).await
+                    || !emit(
+                        &updates,
+                        RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Resyncing {
+                            cursor: previous_cursor,
+                        }),
+                    )
+                    .await
+                {
                     return;
                 }
-                if !stable {
-                    retry_delay = next_retry_delay(retry_delay);
-                } else {
-                    retry_delay = INITIAL_RECONNECT_DELAY;
-                }
-                if !emit_disconnected(&updates, &error, retry_delay).await {
-                    return;
-                }
-                if !wait_retry_or_close(&mut commands, retry_delay).await {
-                    return;
-                }
+                (None, stable)
             }
+        };
+        drop((writer, reader));
+        if legacy_snapshot.is_some() {
+            cursor = None;
+        }
+        if !report_outstanding_unknown(&mut outstanding, &updates).await {
+            return;
+        }
+        retry_delay = if stable {
+            INITIAL_RECONNECT_DELAY
+        } else {
+            next_retry_delay(retry_delay)
+        };
+        if let Some(error) = error
+            && !emit_disconnected(&updates, &error, retry_delay).await
+        {
+            return;
+        }
+        if !wait_retry_or_close(&mut commands, retry_delay).await {
+            return;
         }
     }
 }
 
 struct ConnectedRun<'a> {
     session_id: &'a str,
-    resume_after: Option<u64>,
-    previously_connected: bool,
     cursor: &'a mut Option<u64>,
-    needs_snapshot: &'a mut bool,
     writer: &'a mut RemoteSessionWriter,
     reader: &'a mut RemoteSessionReader,
     commands: &'a mut mpsc::Receiver<ActorCommand>,
     updates: &'a mpsc::Sender<RemoteSessionUpdate>,
     outstanding: &'a mut HashMap<(String, String), OutstandingRequest>,
-    snapshot: &'a mut Option<SnapshotAssembly>,
+    legacy_snapshot: &'a mut Option<SnapshotAssembly>,
+    continuity: RemoteSessionContinuity,
 }
 
 async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
     let ConnectedRun {
         session_id,
-        resume_after,
-        previously_connected,
         cursor,
-        needs_snapshot,
         writer,
         reader,
         commands,
         updates,
         outstanding,
-        snapshot,
+        legacy_snapshot,
+        continuity,
     } = context;
     let mut stream_ready = false;
-    let mut stable = false;
-    let mut resync_pending = false;
     let mut stream_control_seen = false;
-    let mut require_snapshot_before_ready = previously_connected && *needs_snapshot;
 
     loop {
         tokio::select! {
@@ -527,7 +705,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             Err(error) => {
                                 let error = format!("send remote RPC record: {error:#}");
                                 let _ = response.send(Err(error.clone()));
-                                return ActorExit::Disconnected { error, stable };
+                                return ActorExit::Disconnected { error, stable: stream_ready };
                             }
                         }
                     }
@@ -547,7 +725,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             Err(error) => {
                                 let error = format!("send idempotent remote RPC request: {error:#}");
                                 let _ = response.send(Err(error.clone()));
-                                return ActorExit::Disconnected { error, stable };
+                                return ActorExit::Disconnected { error, stable: stream_ready };
                             }
                         }
                     }
@@ -558,149 +736,59 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                     Ok(Some(record)) => record,
                     Ok(None) => return ActorExit::Disconnected {
                         error: "remote session WebSocket closed".to_owned(),
-                        stable,
+                        stable: stream_ready,
                     },
                     Err(error) => return ActorExit::Disconnected {
                         error: format!("read remote session WebSocket: {error:#}"),
-                        stable,
+                        stable: stream_ready,
                     },
                 };
-                let previous_cursor = *cursor;
-                if reader.last_event_cursor().is_some() {
-                    *cursor = reader.last_event_cursor();
-                }
-                let (explicit_resync, stream_control) = record_control(&record);
-                let cursor_regressed = stream_control
-                    && previous_cursor.zip(*cursor).is_some_and(|(previous, current)| current < previous);
-                let cursor_gap = matches!(&record, RpcOutputRecord::SessionEvent(_))
-                    && !explicit_resync
-                    && !stream_control
-                    && previous_cursor.zip(*cursor).is_some_and(|(previous, current)| {
-                        current > previous.saturating_add(1)
-                    });
-                let duplicate_event = matches!(&record, RpcOutputRecord::SessionEvent(_))
-                    && !explicit_resync
-                    && !stream_control
-                    && previous_cursor.zip(*cursor).is_some_and(|(previous, current)| current <= previous);
-                if duplicate_event {
-                    continue;
-                }
-                let resync = explicit_resync || cursor_regressed || cursor_gap;
-                if resync {
-                    stream_ready = false;
-                    resync_pending = true;
-                    require_snapshot_before_ready = true;
-                    *needs_snapshot = true;
-                    if !reset_pending_and_report_unknown(outstanding, updates).await
-                        || !emit(
-                            updates,
-                            RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Resyncing {
-                                cursor: *cursor,
-                            }),
-                        ).await
-                    {
-                        return ActorExit::Closed;
-                    }
-                    if let Err(error) = start_snapshot(writer, snapshot).await {
-                        *snapshot = None;
-                        if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
-                            return ActorExit::Closed;
-                        }
+                let event_cursor = match &record {
+                    RpcOutputRecord::SessionEvent(event) if event.session_id != session_id => {
                         return ActorExit::Disconnected {
-                            error: "could not request a session snapshot after resync".to_owned(),
-                            stable,
+                            error: "Vanora server returned an event for a different session".to_owned(),
+                            stable: false,
                         };
                     }
-                } else if stream_control {
-                    stream_control_seen = true;
-                    stable = true;
-                    if !resync_pending
-                        && (!require_snapshot_before_ready || !*needs_snapshot)
-                    {
-                        stream_ready = true;
-                        if !emit(
-                            updates,
-                            RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Ready {
-                                cursor: *cursor,
-                                continuity: ready_continuity(resume_after, previously_connected),
-                            }),
-                        ).await {
-                            return ActorExit::Closed;
-                        }
-                    }
-                    if *needs_snapshot
-                        && snapshot.is_none()
-                        && let Err(error) = start_snapshot(writer, snapshot).await
-                    {
-                        if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
-                            return ActorExit::Closed;
-                        }
-                        if require_snapshot_before_ready {
-                            return ActorExit::Disconnected {
-                                error: "could not request the required session recovery snapshot".to_owned(),
-                                stable,
-                            };
-                        }
-                    }
+                    RpcOutputRecord::SessionEvent(event) => Some(event.cursor),
+                    _ => None,
+                };
+                let (explicit_resync, stream_control) = record_control(&record);
+                if explicit_resync {
+                    return ActorExit::Resync { stable: stream_ready };
                 }
+                if let Some(current) = event_cursor {
+                    if let Some(previous) = *cursor {
+                        // Ready follows the retained replay. A different
+                        // cursor there means that continuity was never proven.
+                        if (stream_control && current != previous)
+                            || (!stream_control && current > previous.saturating_add(1))
+                        {
+                            return ActorExit::Resync { stable: stream_ready };
+                        }
+                        if !stream_control && current <= previous {
+                            continue;
+                        }
+                    }
+                    *cursor = Some(current);
+                }
+                stream_control_seen |= stream_control;
 
                 match record {
                     RpcOutputRecord::Response(response)
                         if is_internal_snapshot_id(response.id.as_deref()) =>
                     {
-                        match snapshot_response(
-                            response,
-                            snapshot,
-                            session_id,
-                            *cursor,
-                        ) {
-                            SnapshotResponse::Ignored => {}
-                            SnapshotResponse::Partial => {}
+                        match legacy_snapshot_response(response, legacy_snapshot, session_id) {
+                            SnapshotResponse::Ignored | SnapshotResponse::Partial => {}
                             SnapshotResponse::Failed(error) => {
-                                *needs_snapshot = true;
-                                if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error }).await {
+                                *cursor = None;
+                                if !emit(updates, RemoteSessionUpdate::SnapshotFailed { error: error.clone() }).await {
                                     return ActorExit::Closed;
                                 }
-                                if resync_pending || require_snapshot_before_ready {
-                                    return ActorExit::Disconnected {
-                                        error: "required session recovery snapshot failed".to_owned(),
-                                        stable,
-                                    };
-                                }
+                                return ActorExit::Disconnected { error, stable: false };
                             }
                             SnapshotResponse::Complete(value) => {
-                                *needs_snapshot = false;
-                                stable = true;
-                                if resync_pending
-                                    || (stream_control_seen && require_snapshot_before_ready)
-                                {
-                                    // Resync controls intentionally have no
-                                    // following event_stream_ready record.
-                                    let continuity = if resync_pending {
-                                        RemoteSessionContinuity::Recovered
-                                    } else {
-                                        ready_continuity(resume_after, previously_connected)
-                                    };
-                                    stream_ready = true;
-                                    resync_pending = false;
-                                    require_snapshot_before_ready = false;
-                                    stable = true;
-                                    if !emit(
-                                        updates,
-                                        RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Ready {
-                                            cursor: *cursor,
-                                            continuity,
-                                        }),
-                                    ).await {
-                                        return ActorExit::Closed;
-                                    }
-                                }
-                                if !emit(
-                                    updates,
-                                    RemoteSessionUpdate::Snapshot(Box::new(*value)),
-                                )
-                                .await
-                                {
+                                if !emit(updates, RemoteSessionUpdate::Snapshot(value)).await {
                                     return ActorExit::Closed;
                                 }
                             }
@@ -718,6 +806,18 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                         if !emit(updates, RemoteSessionUpdate::Record(other)).await {
                             return ActorExit::Closed;
                         }
+                    }
+                }
+                if !stream_ready && stream_control_seen && legacy_snapshot.is_none() {
+                    stream_ready = true;
+                    if !emit(
+                        updates,
+                        RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Ready {
+                            cursor: *cursor,
+                            continuity,
+                        }),
+                    ).await {
+                        return ActorExit::Closed;
                     }
                 }
             }
@@ -738,19 +838,6 @@ fn record_control(record: &RpcOutputRecord) -> (bool, bool) {
         event_type == Some("server_resync_required"),
         event_type == Some("server_event_stream_ready"),
     )
-}
-
-fn ready_continuity(
-    resume_after: Option<u64>,
-    previously_connected: bool,
-) -> RemoteSessionContinuity {
-    if resume_after.is_some() {
-        RemoteSessionContinuity::SameWorker
-    } else if previously_connected {
-        RemoteSessionContinuity::Recovered
-    } else {
-        RemoteSessionContinuity::Initial
-    }
 }
 
 fn track_raw_command(
@@ -849,16 +936,6 @@ fn clear_outstanding(
     }
 }
 
-async fn reset_pending_and_report_unknown(
-    outstanding: &mut HashMap<(String, String), OutstandingRequest>,
-    updates: &mpsc::Sender<RemoteSessionUpdate>,
-) -> bool {
-    if !emit(updates, RemoteSessionUpdate::PendingInteractionsReset).await {
-        return false;
-    }
-    report_outstanding_unknown(outstanding, updates).await
-}
-
 async fn report_outstanding_unknown(
     outstanding: &mut HashMap<(String, String), OutstandingRequest>,
     updates: &mpsc::Sender<RemoteSessionUpdate>,
@@ -882,7 +959,7 @@ async fn report_outstanding_unknown(
     true
 }
 
-async fn start_snapshot(
+async fn start_legacy_snapshot(
     writer: &mut RemoteSessionWriter,
     assembly: &mut Option<SnapshotAssembly>,
 ) -> std::result::Result<(), String> {
@@ -924,11 +1001,10 @@ enum SnapshotField {
     Tree,
 }
 
-fn snapshot_response(
+fn legacy_snapshot_response(
     response: RpcResponse,
     assembly: &mut Option<SnapshotAssembly>,
     session_id: &str,
-    cursor: Option<u64>,
 ) -> SnapshotResponse {
     let Some(progress) = assembly.as_ref() else {
         return SnapshotResponse::Ignored;
@@ -984,7 +1060,7 @@ fn snapshot_response(
     let progress = assembly.take().expect("complete snapshot remains present");
     SnapshotResponse::Complete(Box::new(RemoteSessionSnapshot {
         session_id: session_id.to_owned(),
-        cursor,
+        cursor: None,
         state: progress.state.expect("complete snapshot has state"),
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
@@ -1011,13 +1087,17 @@ fn validate_request(request_id: &str, command: &RpcCommand) -> Result<()> {
     if is_internal_snapshot_id(command.id()) {
         bail!("RPC command IDs beginning with {SNAPSHOT_ID_PREFIX} are reserved");
     }
-    if matches!(
-        command,
-        RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
-    ) {
+    if switches_session(command) {
         bail!("new_session, fork, and clone do not support request ID envelopes");
     }
     Ok(())
+}
+
+fn switches_session(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
+    )
 }
 
 fn next_snapshot_ids() -> (String, String, String) {

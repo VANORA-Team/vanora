@@ -24,7 +24,7 @@ use tokio_tungstenite::{
 use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionListItem, serialized_json_size,
+    SessionListItem, SessionSnapshotResponse, serialized_json_size,
 };
 
 mod coordinator;
@@ -463,6 +463,25 @@ impl RemoteServerClient {
             selected_text: response.selected_text,
             selected_images: response.selected_images,
         })
+    }
+
+    /// Read session state and persisted entries at one event cursor.
+    /// Connect with [`Self::connect_session_after`] and the returned cursor to
+    /// receive the events that followed the snapshot.
+    pub async fn session_snapshot(&self, session_id: &str) -> Result<SessionSnapshotResponse> {
+        if session_id.is_empty() {
+            bail!("Vanora session ID must not be empty");
+        }
+        let url = self.endpoint(&["v2", "sessions", session_id, "snapshot"])?;
+        let snapshot: SessionSnapshotResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("read Vanora server session snapshot")?;
+        check_protocol_version(snapshot.protocol_version)?;
+        if snapshot.state.session_id.as_deref() != Some(session_id) {
+            bail!("Vanora server returned a snapshot for a different session");
+        }
+        Ok(snapshot)
     }
 
     /// Open the versioned WebSocket for one existing session.

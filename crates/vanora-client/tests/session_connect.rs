@@ -1,45 +1,85 @@
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::timeout,
 };
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, handshake::derive_accept_key, protocol::Role},
+};
 use vanora_client::{
     RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionConnectionStatus, RemoteSessionCoordinator, RemoteSessionUpdate,
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionUpdate,
 };
+use vanora_protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord};
 
-async fn serve_rejections(replies: Vec<String>) -> (RemoteServerClient, JoinHandle<()>) {
+const SESSION_ID: &str = "session-id";
+
+async fn listener_and_client() -> (TcpListener, RemoteServerClient) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
+    (listener, client)
+}
+
+async fn accept_session_request(listener: &TcpListener) -> (TcpStream, String) {
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        if !request.starts_with("GET /v2/health ") {
+            assert!(
+                request
+                    .lines()
+                    .any(|line| { line.eq_ignore_ascii_case("authorization: Bearer test-token") })
+            );
+            return (stream, request);
+        }
+        let body = json!({"status": "ok", "protocolVersion": PROTOCOL_VERSION});
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &body.to_string(),
+        )
+        .await;
+    }
+}
+
+async fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+    stream
+        .write_all(http_reply(status, headers, body).as_bytes())
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+async fn serve_rejections(replies: Vec<String>) -> (RemoteServerClient, JoinHandle<()>) {
+    let (listener, client) = listener_and_client().await;
     let task = tokio::spawn(async move {
         let mut replies = replies.into_iter().peekable();
         while replies.peek().is_some() {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
+            let (mut stream, request) = accept_session_request(&listener).await;
+            if request.starts_with("GET /v2/sessions/session-id/snapshot ") {
+                respond(&mut stream, "404 Not Found", "", "").await;
+                continue;
             }
-            let reply = if request.starts_with(b"GET /v2/health ") {
-                let body = format!(
-                    r#"{{"status":"ok","protocolVersion":{}}}"#,
-                    vanora_protocol::PROTOCOL_VERSION,
-                );
-                http_reply("200 OK", "content-type: application/json\r\n", &body)
-            } else {
-                assert!(request.starts_with(b"GET /v2/sessions/session-id/ws "));
-                replies.next().expect("expected WebSocket handshake")
-            };
+            assert!(request.starts_with("GET /v2/sessions/session-id/ws "));
+            let reply = replies.next().expect("expected WebSocket handshake");
             stream.write_all(reply.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         }
     });
-    (
-        RemoteServerClient::new(&base_url, "test-token").unwrap(),
-        task,
-    )
+    (client, task)
 }
 
 fn http_reply(status: &str, headers: &str, body: &str) -> String {
@@ -150,4 +190,296 @@ async fn retries_relay_404_and_restore_503_until_session_not_found() {
     );
     assert!(next_status(&mut coordinator).await.is_none());
     server.await.unwrap();
+}
+
+async fn send_snapshot(listener: &TcpListener, cursor: u64, name: &str) {
+    let (mut stream, request) = accept_session_request(listener).await;
+    assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+    let body = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": cursor,
+        "state": {"sessionId": SESSION_ID, "sessionName": name, "messageCount": 2},
+        "entries": [
+            {"id": "root", "parent_id": null, "kind": "message", "data": "first"},
+            {"id": "chosen", "parent_id": "root", "kind": "message", "data": name},
+            {"id": "other", "parent_id": "root", "kind": "message", "data": "other branch"}
+        ],
+        "leafId": "chosen"
+    });
+    respond(
+        &mut stream,
+        "200 OK",
+        "content-type: application/json\r\n",
+        &body.to_string(),
+    )
+    .await;
+}
+
+async fn accept_websocket(
+    listener: &TcpListener,
+    after: Option<u64>,
+) -> WebSocketStream<TcpStream> {
+    let (mut stream, request) = accept_session_request(listener).await;
+    let query = after
+        .map(|cursor| format!("?after={cursor}"))
+        .unwrap_or_default();
+    assert!(request.starts_with(&format!("GET /v2/sessions/{SESSION_ID}/ws{query} ")));
+    let key = request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(header, _)| header.eq_ignore_ascii_case("Sec-WebSocket-Key"))
+        .map(|(_, value)| derive_accept_key(value.trim().as_bytes()))
+        .unwrap();
+    let reply = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {key}\r\nSec-WebSocket-Protocol: vanora.v{PROTOCOL_VERSION}\r\n\r\n"
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    WebSocketStream::from_raw_socket(stream, Role::Server, None).await
+}
+
+async fn socket_json(socket: &mut WebSocketStream<TcpStream>, value: Value) {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn socket_event(socket: &mut WebSocketStream<TcpStream>, cursor: u64, event: &str) {
+    socket_json(
+        socket,
+        json!({
+            "type": "session_event",
+            "sessionId": SESSION_ID,
+            "cursor": cursor,
+            "event": {"type": event},
+        }),
+    )
+    .await;
+}
+
+async fn require_update(coordinator: &mut RemoteSessionCoordinator) -> RemoteSessionUpdate {
+    timeout(Duration::from_secs(5), coordinator.next_update())
+        .await
+        .expect("timed out waiting for update")
+        .expect("update stream closed")
+}
+
+async fn expect_open(coordinator: &mut RemoteSessionCoordinator, after_cursor: Option<u64>) {
+    assert!(matches!(
+        next_status(coordinator).await,
+        Some(RemoteSessionConnectionStatus::Connecting { .. })
+    ));
+    assert!(
+        matches!(next_status(coordinator).await, Some(RemoteSessionConnectionStatus::Connected { after_cursor: cursor, .. }) if cursor == after_cursor)
+    );
+    assert!(matches!(
+        require_update(coordinator).await,
+        RemoteSessionUpdate::PendingInteractionsReset
+    ));
+}
+
+async fn expect_event(coordinator: &mut RemoteSessionCoordinator, cursor: u64, kind: &str) {
+    let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =
+        require_update(coordinator).await
+    else {
+        panic!("expected session event {kind}");
+    };
+    assert_eq!(event.cursor, cursor);
+    assert_eq!(event.event["type"], kind);
+}
+
+async fn expect_ready(
+    coordinator: &mut RemoteSessionCoordinator,
+    cursor: u64,
+    continuity: RemoteSessionContinuity,
+) {
+    expect_event(coordinator, cursor, "server_event_stream_ready").await;
+    assert!(
+        matches!(next_status(coordinator).await, Some(RemoteSessionConnectionStatus::Ready { cursor: Some(received), continuity: actual }) if received == cursor && actual == continuity)
+    );
+}
+
+#[tokio::test]
+async fn snapshot_precedes_replayed_events_and_ready() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        send_snapshot(&listener, 41, "snapshot-name").await;
+        let mut socket = accept_websocket(&listener, Some(41)).await;
+        socket_event(&mut socket, 40, "stale").await;
+        socket_event(&mut socket, 42, "following_event").await;
+        socket_event(&mut socket, 42, "server_event_stream_ready").await;
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, Some(41)).await;
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected snapshot before events");
+    };
+    assert_eq!(snapshot.cursor, Some(41));
+    assert_eq!(
+        snapshot.state.session_name.as_deref(),
+        Some("snapshot-name")
+    );
+    assert_eq!(
+        snapshot.messages.messages,
+        vec![json!("first"), json!("snapshot-name")]
+    );
+    assert_eq!(snapshot.tree.leaf_id.as_deref(), Some("chosen"));
+    assert_eq!(
+        snapshot.tree.tree[0]["children"][0]["entry"]["id"],
+        "chosen"
+    );
+    assert_eq!(snapshot.tree.tree[0]["children"][1]["entry"]["id"], "other");
+    expect_event(&mut coordinator, 42, "following_event").await;
+    expect_ready(&mut coordinator, 42, RemoteSessionContinuity::Initial).await;
+    assert!(
+        coordinator
+            .send_record(RpcInputRecord::Command(RpcCommand::Clone {
+                id: Some("switch".to_owned()),
+            }))
+            .await
+            .is_err()
+    );
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn resync_and_cursor_gap_refresh_snapshot_without_retrying_commands() {
+    for cause in ["server_resync_required", "out_of_order"] {
+        let (listener, client) = listener_and_client().await;
+        let server = tokio::spawn(async move {
+            let mut old = accept_websocket(&listener, Some(80)).await;
+            socket_event(&mut old, 79, "stale").await;
+            socket_event(&mut old, 81, "retained").await;
+            socket_event(&mut old, 81, "server_event_stream_ready").await;
+            let command = old.next().await.unwrap().unwrap().into_text().unwrap();
+            let command: Value = serde_json::from_str(command.as_str()).unwrap();
+            assert_eq!(command["requestId"], "stable-key");
+            assert_eq!(command["command"]["id"], "rename");
+            socket_event(&mut old, 100, cause).await;
+            drop(old);
+
+            send_snapshot(&listener, 115, "recovered").await;
+            let mut new = accept_websocket(&listener, Some(115)).await;
+            socket_event(&mut new, 116, "following_recovery").await;
+            socket_event(&mut new, 116, "server_event_stream_ready").await;
+            assert!(matches!(new.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut coordinator =
+            RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(80)).unwrap();
+        expect_open(&mut coordinator, Some(80)).await;
+        expect_event(&mut coordinator, 81, "retained").await;
+        expect_ready(&mut coordinator, 81, RemoteSessionContinuity::SameWorker).await;
+        coordinator
+            .send_request(
+                "stable-key",
+                RpcCommand::SetSessionName {
+                    id: Some("rename".to_owned()),
+                    name: "requested-name".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            require_update(&mut coordinator).await,
+            RemoteSessionUpdate::PendingInteractionsReset
+        ));
+        assert!(matches!(
+            next_status(&mut coordinator).await,
+            Some(RemoteSessionConnectionStatus::Resyncing { cursor: Some(81) })
+        ));
+        assert!(
+            matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::RequestOutcomeUnknown { request_id: Some(ref request_id), ref command_id, .. } if request_id == "stable-key" && command_id == "rename")
+        );
+        expect_open(&mut coordinator, Some(115)).await;
+        assert!(
+            matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::Snapshot(snapshot) if snapshot.cursor == Some(115) && snapshot.state.session_name.as_deref() == Some("recovered"))
+        );
+        expect_event(&mut coordinator, 116, "following_recovery").await;
+        expect_ready(&mut coordinator, 116, RemoteSessionContinuity::Recovered).await;
+        coordinator.close().await.unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn legacy_snapshot_waits_for_all_three_read_responses() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+        respond(&mut stream, "404 Not Found", "", "").await;
+        let mut socket = accept_websocket(&listener, None).await;
+        socket_event(&mut socket, 9, "server_event_stream_ready").await;
+        for (command, data) in [
+            ("get_state", json!({"sessionId": SESSION_ID})),
+            ("get_messages", json!({"messages": []})),
+            ("get_tree", json!({"tree": []})),
+        ] {
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(request.as_str()).unwrap();
+            assert_eq!(request["type"], command);
+            socket_json(
+                &mut socket,
+                json!({
+                    "type": "response",
+                    "id": request["id"],
+                    "command": command,
+                    "success": true,
+                    "data": data,
+                }),
+            )
+            .await;
+        }
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, None).await;
+    expect_event(&mut coordinator, 9, "server_event_stream_ready").await;
+    assert!(
+        matches!(require_update(&mut coordinator).await, RemoteSessionUpdate::Snapshot(snapshot) if snapshot.cursor.is_none())
+    );
+    assert!(matches!(
+        next_status(&mut coordinator).await,
+        Some(RemoteSessionConnectionStatus::Ready {
+            cursor: Some(9),
+            ..
+        })
+    ));
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_access_rejection_stops_before_websocket_upgrade() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+        respond(&mut stream, "403 Forbidden", "", "").await;
+    });
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    assert!(matches!(
+        next_status(&mut coordinator).await,
+        Some(RemoteSessionConnectionStatus::Connecting { .. })
+    ));
+    assert!(
+        matches!(next_status(&mut coordinator).await, Some(RemoteSessionConnectionStatus::Rejected { error }) if error.status() == 403)
+    );
+    assert!(next_status(&mut coordinator).await.is_none());
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
