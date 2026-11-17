@@ -4274,6 +4274,7 @@ export class InteractiveMode {
 			theme,
 			state: this.pendingWindowState,
 			load: () => this.pendingWindowTasks(),
+			viewportHeight: () => this.transcriptScrollView?.viewportHeight ?? 0,
 			onAnswer: (question, answer) => this.answerPendingFromView(question, answer),
 			onFocusEditor: () => this.ui.setFocus(this.editor),
 			onClose: () => this.closePendingView(),

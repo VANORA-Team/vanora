@@ -241,6 +241,7 @@
 - Continuing a settled assignment clears its recorded validations: the old attempt's runs no longer endorse the new attempt's code.
 - Pending decisions no longer reload and regroup their conversation on every sidebar refresh; relevant decision changes refresh the view directly.
 - Fixed orchestration sidebar lag: event-driven refreshes coalesce, and unchanged session todo lists reuse their cached projection.
+- Pending decision panes stay within the viewport and scroll independently; wrapped conversation history is reused while scrolling.
 
 ## [1.4.0] - 2026-10-21
 

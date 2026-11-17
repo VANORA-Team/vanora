@@ -5,9 +5,9 @@
  * answers, and its draft, selection and "same as previous" memory live in a host-owned state
  * object, so closing the view or switching to another view loses nothing.
  *
- * The view is a scroll document of its own, built the same way as the chat and the read-only
- * transcript: a stack of themed rows the transcript host scrolls, so switching tasks never resizes
- * the pane. The conversation pane is the sole answer surface, ask-style: the cursor moves over the
+ * The view fills the transcript viewport and keeps independent scroll positions for its two columns,
+ * so scrolling one side never moves the other. The conversation pane is the sole answer surface,
+ * ask-style: the cursor moves over the
  * option rows and enter submits the picked option on the spot, the arrows switch the selected task,
  * and enter on the supplement row turns the pane in place into a single-line input (the list stays,
  * enter submits, escape returns to the list). The main editor below the pane stays the root
@@ -17,13 +17,17 @@
 
 import {
 	type Component,
+	Container,
 	type Focusable,
 	getKeybindings,
 	HStack,
 	Input,
 	Spacer,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	truncateToWidth,
-	VirtualStack,
+	type VirtualDocument,
 	wrapTextWithAnsi,
 } from "@vanora/tui";
 import { t } from "../../../core/i18n/index.ts";
@@ -149,20 +153,34 @@ export function groupPendingDecisions(
 		key === CROSS_TASK_KEY
 			? t("orchestrator.pending.crossTask")
 			: (titles.get(key) ?? t("orchestrator.pending.untitled"));
-	const historyOf = (key: string): PendingWindowTask["history"] =>
-		answered
-			.filter((item) => keyOf(item) === key && item.answer !== undefined)
-			.map((item) => ({ question: item.question, answer: item.answer ?? "" }));
+	const histories = new Map<string, PendingWindowTask["history"]>();
+	for (const item of answered) {
+		if (item.answer === undefined) continue;
+		const key = keyOf(item);
+		let history = histories.get(key);
+		if (!history) {
+			history = [];
+			histories.set(key, history);
+		}
+		history.push({ question: item.question, answer: item.answer });
+	}
+	const historyOf = (key: string): PendingWindowTask["history"] => histories.get(key) ?? [];
 	const byKey = new Map<string, PendingSourceItem[]>();
 	for (const item of open) {
 		if (item.answer !== undefined) continue;
-		byKey.set(keyOf(item), [...(byKey.get(keyOf(item)) ?? []), item]);
+		const key = keyOf(item);
+		let items = byKey.get(key);
+		if (!items) {
+			items = [];
+			byKey.set(key, items);
+		}
+		items.push(item);
 	}
 	const entries = [...byKey].map(([key, items]) => {
 		const ordered = [...items].sort((a, b) => RANK[a.blocking] - RANK[b.blocking] || a.createdAt - b.createdAt);
 		const first = ordered[0]!;
 		return {
-			oldest: Math.min(...items.map((item) => item.createdAt)),
+			oldest: items.reduce((oldest, item) => Math.min(oldest, item.createdAt), Number.POSITIVE_INFINITY),
 			task: {
 				key,
 				title: titleOf(key),
@@ -214,47 +232,94 @@ export interface PendingWindowOptions {
 	onFocusEditor?: () => void;
 	/** Leave the view; nothing is discarded. */
 	onClose: () => void;
+	/** Visible transcript rows, so the two panes can scroll inside the fixed page. */
+	viewportHeight?: () => number;
 }
 
 /** The view the transcript host shows: title, hints, and the task list beside the conversation. */
-export type PendingWindowComponent = VirtualStack &
+export type PendingWindowComponent = Container &
+	VirtualDocument &
 	Focusable & { handleInput(data: string): void; refresh(): void; onFocusChange?(focused: boolean): void };
 
 /**
- * The scroll document of the pending view. Children render at the document width like the chat
- * transcript's rows; the columns are rebuilt on a width change and re-render on every invalidation,
- * reading the live tasks and focus state.
+ * Fixed-height page shown in the transcript slot. Its columns handle wheel scrolling independently;
+ * the outer transcript scroller therefore has no long document to lay out or repaint.
  */
-export class PendingWindowView extends VirtualStack {
-	private readonly hint: () => string;
-	private readonly body: Component;
+export class PendingWindowView extends Container implements VirtualDocument, Focusable {
+	private readonly title: ThemedText;
+	private readonly hint: ThemedText;
+	private readonly spacer = new Spacer(1);
+	private readonly body: (width: number, height: number) => string[];
+	private readonly bodyMouse: (event: TuiMouseEvent, headerHeight: number) => TuiMouseEventResult | undefined;
+	private readonly viewportHeight: () => number;
 	private readonly delegate: Pick<PendingWindowComponent, "handleInput" | "refresh" | "onFocusChange">;
 	private focusedValue = false;
-	private builtWidth?: number;
 
 	constructor(
 		title: () => string,
 		hint: () => string,
-		body: Component,
+		viewportHeight: () => number,
+		body: (width: number, height: number) => string[],
+		bodyMouse: (event: TuiMouseEvent, headerHeight: number) => TuiMouseEventResult | undefined,
 		delegate: Pick<PendingWindowComponent, "handleInput" | "refresh" | "onFocusChange">,
 	) {
 		super();
-		this.hint = hint;
+		this.title = new ThemedText(title, 1, 0);
+		this.hint = new ThemedText(hint, 1, 0);
+		this.viewportHeight = viewportHeight;
 		this.body = body;
+		this.bodyMouse = bodyMouse;
 		this.delegate = delegate;
-		this.addChild(new ThemedText(title, 1, 0));
-		this.addChild(new ThemedText(() => this.hint(), 1, 0));
-		this.addChild(new Spacer(1));
-		this.addChild(this.body);
+		this.addChild(this.title);
+		this.addChild(this.hint);
+		this.addChild(this.spacer);
+	}
+
+	private headerLines(width: number): string[] {
+		return [...this.title.render(width), ...this.hint.render(width), ...this.spacer.render(width)];
+	}
+
+	measureLines(_width: number): number {
+		// The page stays inside the transcript viewport; the columns own the scrolling below it.
+		return Math.max(1, Math.floor(this.viewportHeight()) || 24);
+	}
+
+	headerHeight(width: number): number {
+		return this.headerLines(Math.max(1, Math.floor(width))).length;
+	}
+
+	renderLines(width: number, start: number, end: number): string[] {
+		const safeWidth = Math.max(1, Math.floor(width));
+		const totalHeight = this.measureLines(safeWidth);
+		const header = this.headerLines(safeWidth);
+		const bodyHeight = Math.max(0, totalHeight - header.length);
+		const body = this.body(safeWidth, bodyHeight).slice(0, bodyHeight);
+		while (body.length < bodyHeight) body.push("");
+		const page = [...header, ...body].slice(0, totalHeight);
+		return page.slice(Math.max(0, start), Math.min(totalHeight, end));
 	}
 
 	override render(width: number): string[] {
-		const safeWidth = Math.max(1, Math.floor(width));
-		if (this.builtWidth !== safeWidth) {
-			this.builtWidth = safeWidth;
-			this.invalidate();
-		}
-		return super.render(safeWidth);
+		return this.renderLines(width, 0, this.measureLines(width));
+	}
+
+	override handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
+		if (event.type !== "wheel" || event.wheelDelta === 0) return undefined;
+		const headerHeight = this.headerLines(Math.max(1, event.width)).length;
+		if (event.y < headerHeight || event.y >= event.height) return undefined;
+		const result = this.bodyMouse(event, headerHeight);
+		if (!result) return undefined;
+		return {
+			...result,
+			handled: true,
+			target: {
+				component: this,
+				originX: event.screenX - event.x,
+				originY: event.screenY - event.y,
+				width: event.width,
+				height: event.height,
+			},
+		};
 	}
 
 	get focused(): boolean {
@@ -286,6 +351,12 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	const { tui, theme, state } = options;
 	let tasks = options.load();
 	let submitting = false;
+	let leftScrollTop = 0;
+	let revealLeftSelection = true;
+	let revealRightFocus = true;
+	const rightScrollTops = new Map<string, number>();
+	type HistoryLine = { color: "muted" | "accent"; text: string };
+	const historyLineCache = new WeakMap<PendingWindowTask, Map<number, HistoryLine[]>>();
 	const input = new Input({
 		placeholder: t("orchestrator.pending.placeholder"),
 		placeholderStyle: (text) => theme.fg("muted", text),
@@ -305,6 +376,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		if (!selectedTask()) {
 			state.selectedKey = tasks[0]?.key;
 			state.optionIndex = -1;
+			revealLeftSelection = true;
 		}
 		// The cursor belongs on the first row of an open question, so enter answers at once.
 		if (selectedTask()?.open && state.optionIndex < 0) state.optionIndex = 0;
@@ -378,6 +450,8 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 					if (next !== undefined) state.selectedKey = next;
 				}
 				reconcile();
+				revealLeftSelection = true;
+				revealRightFocus = true;
 			})
 			.finally(() => {
 				submitting = false;
@@ -394,6 +468,8 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		state.selectedKey = tasks[(index + delta + tasks.length) % tasks.length]!.key;
 		state.optionIndex = -1;
 		reconcile();
+		revealLeftSelection = true;
+		revealRightFocus = true;
 		update();
 	}
 
@@ -404,12 +480,25 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		const count = optionCount(task.open) + 1;
 		state.optionIndex =
 			state.optionIndex < 0 ? (delta > 0 ? 0 : count - 1) : (state.optionIndex + delta + count) % count;
+		revealRightFocus = true;
 		update();
 	}
 
-	function renderTaskList(width: number): string[] {
-		if (tasks.length === 0) return [theme.fg("muted", t("orchestrator.pending.none"))];
-		return tasks.map((task) => {
+	function renderTaskList(width: number, height: number): string[] {
+		if (height <= 0) return [];
+		if (revealLeftSelection) {
+			const selectedIndex = tasks.findIndex((task) => task.key === state.selectedKey);
+			if (selectedIndex >= 0) {
+				if (selectedIndex < leftScrollTop) leftScrollTop = selectedIndex;
+				else if (selectedIndex >= leftScrollTop + height) leftScrollTop = selectedIndex - height + 1;
+			}
+			revealLeftSelection = false;
+		}
+		const rowCount = Math.max(1, tasks.length);
+		leftScrollTop = Math.max(0, Math.min(Math.max(0, rowCount - height), leftScrollTop));
+		if (tasks.length === 0)
+			return [theme.fg("muted", t("orchestrator.pending.none")), ...Array(Math.max(0, height - 1)).fill("")];
+		return tasks.slice(leftScrollTop, leftScrollTop + height).map((task) => {
 			const selected = task.key === state.selectedKey;
 			const marker = selected ? "▌" : " ";
 			const blocking = task.blocking === "global" ? " ●" : task.blocking === "task" ? " ◐" : "";
@@ -421,23 +510,41 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		});
 	}
 
-	function renderConversation(width: number): string[] {
-		const task = selectedTask();
-		const lineWidth = Math.max(1, width - GUTTER.length);
+	function historyLines(task: PendingWindowTask, lineWidth: number): HistoryLine[] {
+		let byWidth = historyLineCache.get(task);
+		if (!byWidth) {
+			byWidth = new Map();
+			historyLineCache.set(task, byWidth);
+		}
+		let lines = byWidth.get(lineWidth);
+		if (lines) return lines;
+		lines = [];
+		for (const entry of task.history) {
+			lines.push(
+				...wrapTextWithAnsi(`Q: ${entry.question}`, lineWidth).map((text) => ({ color: "muted" as const, text })),
+			);
+			lines.push(
+				...wrapTextWithAnsi(`A: ${entry.answer}`, lineWidth).map((text) => ({ color: "accent" as const, text })),
+			);
+		}
+		byWidth.set(lineWidth, lines);
+		return lines;
+	}
+
+	function conversationSuffix(
+		task: PendingWindowTask | undefined,
+		lineWidth: number,
+	): { lines: string[]; focusLine?: number } {
 		const gutter = theme.fg("border", GUTTER);
 		const guttered = (line: string): string => gutter + line;
 		const wrapped = (text: string): string[] => wrapTextWithAnsi(text, lineWidth).map(guttered);
 		const lines: string[] = [];
-		for (const entry of task?.history ?? []) {
-			lines.push(...wrapped(theme.fg("muted", `Q: ${entry.question}`)));
-			lines.push(...wrapped(theme.fg("accent", `A: ${entry.answer}`)));
-		}
 		const question = task?.open;
 		if (!question) {
 			lines.push(
 				guttered(theme.fg("muted", t(task ? "orchestrator.pending.noneForTask" : "orchestrator.pending.none"))),
 			);
-			return lines;
+			return { lines };
 		}
 		lines.push(...wrapped(question.question));
 		if (question.blocksWhat.length > 0) {
@@ -446,9 +553,12 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 			);
 		}
 		const cursorOn = (index: number): boolean => state.focus === "conversation" && state.optionIndex === index;
+		let focusLine: number | undefined;
 		for (const [index, option] of question.options.entries()) {
 			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${option.label}${option.effect ? ` — ${option.effect}` : ""}`;
-			for (const line of wrapTextWithAnsi(label, lineWidth)) {
+			const optionLines = wrapTextWithAnsi(label, lineWidth);
+			if (cursorOn(index)) focusLine = lines.length;
+			for (const line of optionLines) {
 				lines.push(guttered(cursorOn(index) ? theme.fg("accent", line) : line));
 			}
 			if (option.branch)
@@ -460,50 +570,100 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 		if (previous !== undefined) {
 			const index = question.options.length;
 			const label = `${cursorOn(index) ? "›" : " "} ${index + 1}) ${t("orchestrator.pending.sameAsPrevious", { answer: previous })}`;
+			if (cursorOn(index)) focusLine = lines.length;
 			lines.push(guttered(cursorOn(index) ? theme.fg("accent", label) : theme.fg("muted", label)));
 		}
 		const supplementIndex = optionCount(question);
 		const supplementLabel = `${cursorOn(supplementIndex) ? "›" : " "} ${supplementIndex + 1}) ${t("orchestrator.pending.supplement")}`;
+		if (cursorOn(supplementIndex)) focusLine = lines.length;
 		lines.push(
 			guttered(cursorOn(supplementIndex) ? theme.fg("accent", supplementLabel) : theme.fg("muted", supplementLabel)),
 		);
 		// Inline editing: the list stays and the single-line field is appended below it.
 		if (state.focus === "input") {
-			for (const line of input.render(lineWidth)) lines.push(guttered(line));
+			const inputLines = input.render(lineWidth);
+			focusLine = lines.length;
+			for (const line of inputLines) lines.push(guttered(line));
 		}
-		return lines;
+		return focusLine === undefined ? { lines } : { lines, focusLine };
 	}
 
-	function body(): Component {
-		// The columns read the live state on every render, so invalidation is a no-op here; the
-		// surrounding view drives when the body redraws.
-		const columnsComponent = (render: (width: number) => string[]): Component => ({
-			render,
-			invalidate: () => {},
-		});
-		return {
-			render: (width: number): string[] => {
-				// A one-cell margin on both sides, so the columns line up with the title and hints.
-				const inner = Math.max(1, width - 2);
-				const left = Math.max(LEFT_MIN_WIDTH, Math.min(LEFT_MAX_WIDTH, Math.floor(inner / 3)));
-				// The columns are rebuilt per render: the stack is cheap and the split tracks the width.
-				const columns = new HStack(
-					[
-						{
-							component: columnsComponent(renderTaskList),
-							basis: left,
-							grow: 0,
-							shrink: 1,
-							minSize: LEFT_MIN_WIDTH,
-						},
-						{ component: columnsComponent(renderConversation), basis: 0, grow: 1, shrink: 1, minSize: 4 },
-					],
-					{ gap: 1 },
-				);
-				return columns.render(inner).map((line) => ` ${line}`);
-			},
-			invalidate: () => {},
-		};
+	function columnWidths(width: number): { inner: number; left: number; right: number } {
+		const inner = Math.max(1, width - 2);
+		const left = Math.max(LEFT_MIN_WIDTH, Math.min(LEFT_MAX_WIDTH, Math.floor(inner / 3)));
+		return { inner, left, right: Math.max(4, inner - left - 1) };
+	}
+
+	function renderConversation(width: number, height: number): string[] {
+		if (height <= 0) return [];
+		const task = selectedTask();
+		const key = task?.key ?? "";
+		const lineWidth = Math.max(1, width - GUTTER.length);
+		const history = task ? historyLines(task, lineWidth) : [];
+		const suffix = conversationSuffix(task, lineWidth);
+		const totalLines = history.length + suffix.lines.length;
+		const maxTop = Math.max(0, totalLines - height);
+		let scrollTop = Math.max(0, Math.min(maxTop, rightScrollTops.get(key) ?? 0));
+		if (revealRightFocus && suffix.focusLine !== undefined) {
+			const focusLine = history.length + suffix.focusLine;
+			if (focusLine < scrollTop) scrollTop = focusLine;
+			else if (focusLine >= scrollTop + height) scrollTop = focusLine - height + 1;
+			scrollTop = Math.max(0, Math.min(maxTop, scrollTop));
+		}
+		revealRightFocus = false;
+		rightScrollTops.set(key, scrollTop);
+		const start = scrollTop;
+		const end = start + height;
+		const gutter = theme.fg("border", GUTTER);
+		const visible = history
+			.slice(start, Math.min(end, history.length))
+			.map(({ color, text }) => gutter + theme.fg(color, text));
+		if (end > history.length)
+			visible.push(...suffix.lines.slice(Math.max(0, start - history.length), end - history.length));
+		while (visible.length < height) visible.push("");
+		return visible;
+	}
+
+	function renderBody(width: number, height: number): string[] {
+		if (height <= 0) return [];
+		const { inner, left, right } = columnWidths(width);
+		const leftLines = renderTaskList(left, height);
+		while (leftLines.length < height) leftLines.push("");
+		const rightLines = renderConversation(right, height);
+		while (rightLines.length < height) rightLines.push("");
+		const fixed = (lines: string[]): Component => ({ render: () => lines, invalidate: () => {} });
+		const columns = new HStack(
+			[
+				{ component: fixed(leftLines), basis: left, grow: 0, shrink: 1, minSize: LEFT_MIN_WIDTH },
+				{ component: fixed(rightLines), basis: 0, grow: 1, shrink: 1, minSize: 4 },
+			],
+			{ gap: 1 },
+		);
+		return columns.render(inner).map((line) => ` ${line}`);
+	}
+
+	function handleBodyMouse(event: TuiMouseEvent, headerHeight: number): TuiMouseEventResult | undefined {
+		const delta = event.wheelDelta ?? 0;
+		if (delta === 0) return undefined;
+		const height = Math.max(0, event.height - headerHeight);
+		if (height === 0) return { handled: true };
+		const { left, right } = columnWidths(event.width);
+		if (event.x < 1 + left) {
+			const rowCount = Math.max(1, tasks.length);
+			leftScrollTop = Math.max(0, Math.min(Math.max(0, rowCount - height), leftScrollTop + delta));
+			revealLeftSelection = false;
+		} else {
+			const task = selectedTask();
+			const key = task?.key ?? "";
+			const lineWidth = Math.max(1, right - GUTTER.length);
+			const totalLines =
+				(task ? historyLines(task, lineWidth).length : 0) + conversationSuffix(task, lineWidth).lines.length;
+			const maxTop = Math.max(0, totalLines - height);
+			rightScrollTops.set(key, Math.max(0, Math.min(maxTop, (rightScrollTops.get(key) ?? 0) + delta)));
+			revealRightFocus = false;
+		}
+		update();
+		return { handled: true };
 	}
 
 	function hintLine(): string {
@@ -570,13 +730,17 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 			}
 			state.focus = "input";
 			input.focused = true;
+			revealRightFocus = true;
 			loadDraft();
 			update();
 			return;
 		}
 		if (data.length === 1 && data >= "1" && data <= "9") {
 			const index = Number(data) - 1;
-			if (question && index < optionCount(question)) state.optionIndex = index;
+			if (question && index < optionCount(question)) {
+				state.optionIndex = index;
+				revealRightFocus = true;
+			}
 			update();
 		}
 	}
@@ -584,7 +748,9 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	const view = new PendingWindowView(
 		() => theme.bold(theme.fg("accent", t("orchestrator.pending.title"))),
 		hintLine,
-		body(),
+		options.viewportHeight ?? (() => 24),
+		renderBody,
+		handleBodyMouse,
 		// Function declarations hoist, so both closures are defined even though the factory calls
 		// `refresh` and `handleInput` only after construction.
 		{
@@ -601,6 +767,8 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	function refreshView(): void {
 		tasks = options.load();
 		reconcile();
+		revealLeftSelection = true;
+		revealRightFocus = true;
 		update();
 	}
 
@@ -608,6 +776,7 @@ export function createPendingWindow(options: PendingWindowOptions): PendingWindo
 	// Escape inside the field returns to the option list; escape in the list closes the view.
 	input.onEscape = () => {
 		state.focus = "conversation";
+		revealRightFocus = true;
 		update();
 	};
 
