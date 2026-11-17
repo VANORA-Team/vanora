@@ -647,7 +647,100 @@ pub(crate) async fn execute(
     }
 }
 
-async fn authorize(
+/// Execute a built-in tool after the agent loop has completed its permission
+/// check. This subset has no mutable agent-session state, so independent calls
+/// can run concurrently while their output events are forwarded by the caller.
+pub(crate) async fn execute_parallel_builtin(
+    call: &ToolCall,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> ToolResult {
+    if let Some(message) = call.arguments_error_message() {
+        return error_result(message);
+    }
+
+    match call.name.as_str() {
+        "read" => match read_file(&call.input, workspace, model_image_resize, cancellation).await {
+            Ok(output) => finalize_tool_result(ToolResult {
+                content: output.content,
+                is_error: false,
+                content_blocks: output.content_blocks,
+                details: output.details,
+            }),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "grep" => match grep_files(&call.input, workspace, cancellation).await {
+            Ok((content, details)) => finalize_tool_result(ToolResult {
+                content,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details,
+            }),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "find" => match find_files(&call.input, workspace, cancellation).await {
+            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "ls" => match list_directory(&call.input, workspace, cancellation).await {
+            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "write" => match write_file(&call.input, workspace).await {
+            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "edit" => match edit_file(&call.input, workspace).await {
+            Ok(output) => finalize_tool_result(ToolResult {
+                content: output.content,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: Some(output.details),
+            }),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "bash" => match run_shell(
+            &call.input,
+            root,
+            command_executor.as_ref(),
+            cancellation,
+            &call.id,
+            emit_event,
+        )
+        .await
+        {
+            Ok(result) => finalize_tool_result(result),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "process" => match run_process(
+            &call.input,
+            root,
+            command_executor.as_ref(),
+            &call.id,
+            emit_event,
+        )
+        .await
+        {
+            Ok(result) => finalize_tool_result(result),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        "ask" => match ask_user(&call.input, interaction).await {
+            Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        },
+        _ => error_result(format!(
+            "tool error: unsupported parallel tool: {}",
+            call.name
+        )),
+    }
+}
+
+pub(crate) async fn authorize(
     call: &ToolCall,
     mode: PermissionMode,
     interaction: Option<&InteractionClient>,

@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 
 use crate::codemode::{CodeModeStore, StoreWrites};
@@ -1034,250 +1035,300 @@ where
         }
 
         let mut tool_result_values = Vec::new();
-        for (index, call) in tool_calls.iter().enumerate() {
-            if cancellation.is_cancelled() {
-                finish_cancelled_tool_batch(
+        let parallel_builtin_batch = stop_reason.as_deref() != Some("length")
+            && tool_calls.iter().all(|call| {
+                matches!(
+                    call.name.as_str(),
+                    "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
+                )
+            });
+        if parallel_builtin_batch {
+            let cancelled = execute_parallel_builtin_batch(
+                &tool_calls,
+                &request_tool_names,
+                tool_dir,
+                tool_workspace,
+                command_executor,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                cancellation,
+                provider.model_image_resize(),
+                messages,
+                &mut tool_result_values,
+                persist,
+                sink,
+            )
+            .await?;
+            if cancelled {
+                finish_cancelled_after_tool_turn(
                     messages,
-                    &tool_calls,
-                    index,
-                    false,
-                    None,
                     turn,
-                    provider,
                     call_count,
-                    usage.clone(),
-                    stop_reason.clone(),
-                    response_id.clone(),
-                    error_message.clone(),
-                    assistant_event_value.clone(),
-                    &mut tool_result_values,
+                    provider,
+                    usage,
+                    stop_reason,
+                    response_id,
+                    error_message,
+                    assistant_event_value,
+                    tool_result_values,
                     persist,
                     sink,
                 )?;
                 return Ok(true);
             }
-
-            sink(AgentEvent::ToolCallStart {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                input: call.input.clone(),
-                arguments_error: call.arguments_error.clone(),
-            })?;
-
-            // Pi rejects every tool call in a length-truncated assistant
-            // response, even when the final argument text parses as an object.
-            if stop_reason.as_deref() == Some("length") {
-                let content = format!(
-                    "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                    call.name
-                );
-                sink(AgentEvent::ToolCallEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: content.clone(),
-                    is_error: true,
-                    details: None,
-                    duration_ms: None,
-                })?;
-                let value = append_tool_result_message(
-                    messages,
-                    tool_result_message(call, content, true, None),
-                    persist,
-                    sink,
-                )?;
-                tool_result_values.push(value);
-                continue;
-            }
-
-            if !request_tool_names.contains(&call.name) {
-                let content = format!("Tool \"{}\" not found", call.name);
-                sink(AgentEvent::ToolCallEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: content.clone(),
-                    is_error: true,
-                    details: None,
-                    duration_ms: None,
-                })?;
-                let value = append_tool_result_message(
-                    messages,
-                    tool_result_message(call, content, true, None),
-                    persist,
-                    sink,
-                )?;
-                tool_result_values.push(value);
-                continue;
-            }
-
-            if let Some(content) = call.arguments_error_message() {
-                sink(AgentEvent::ToolCallEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: content.clone(),
-                    is_error: true,
-                    details: None,
-                    duration_ms: None,
-                })?;
-                let value = append_tool_result_message(
-                    messages,
-                    tool_result_message(call, content, true, None),
-                    persist,
-                    sink,
-                )?;
-                tool_result_values.push(value);
-                continue;
-            }
-
-            if call.name == "tool_search" {
-                let started_at = Instant::now();
-                let (content, loaded, is_error) =
-                    match load_deferred_tools(&call.input, &mut tool_specs, mcp, allowed_tools) {
-                        Ok((content, loaded)) => (content, loaded, false),
-                        Err(error) => (format!("tool error: {error}"), Vec::new(), true),
-                    };
-                let duration_ms =
-                    Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                let details = serde_json::json!({"loaded": loaded});
-                sink(AgentEvent::ToolCallEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: content.clone(),
-                    is_error,
-                    details: Some(details.clone()),
-                    duration_ms,
-                })?;
-                let message =
-                    tool_result_message_with_details(call, content, is_error, duration_ms, details);
-                let value = append_tool_result_message(messages, message, persist, sink)?;
-                tool_result_values.push(value);
-                continue;
-            }
-
-            let previous_goal = goal.clone();
-            let previous_todos = todos.clone();
-            let mut tool_execution_started_at = None;
-            let is_bash = call.name == "bash";
-            let result = {
-                let tool_execution = tools::execute(
-                    call,
-                    tool_dir,
-                    tool_workspace,
-                    command_executor,
-                    permission_mode,
-                    interaction,
-                    session_allowed_tools,
-                    mcp,
-                    goal,
-                    todos,
-                    persist_goal,
-                    persist_todos,
-                    sink,
-                    codemode_store,
-                    persist_codemode_store,
-                    subagent_config,
-                    background_subagents,
-                    cancellation,
-                    allowed_tools,
-                    provider.model_image_resize(),
-                    &mut tool_execution_started_at,
-                );
-                tokio::pin!(tool_execution);
-                if is_bash {
-                    // The Bash tool owns its cancellation boundary so it can return
-                    // the bounded output collected before Abort. Other tools keep
-                    // the agent-loop cancellation race, including permission waits.
-                    Some(tool_execution.await)
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => None,
-                        result = &mut tool_execution => Some(result),
-                    }
+        } else {
+            for (index, call) in tool_calls.iter().enumerate() {
+                if cancellation.is_cancelled() {
+                    finish_cancelled_tool_batch(
+                        messages,
+                        &tool_calls,
+                        index,
+                        false,
+                        None,
+                        turn,
+                        provider,
+                        call_count,
+                        usage.clone(),
+                        stop_reason.clone(),
+                        response_id.clone(),
+                        error_message.clone(),
+                        assistant_event_value.clone(),
+                        &mut tool_result_values,
+                        persist,
+                        sink,
+                    )?;
+                    return Ok(true);
                 }
-            };
-            let Some(mut result) = result else {
+
+                sink(AgentEvent::ToolCallStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                    arguments_error: call.arguments_error.clone(),
+                })?;
+
+                // Pi rejects every tool call in a length-truncated assistant
+                // response, even when the final argument text parses as an object.
+                if stop_reason.as_deref() == Some("length") {
+                    let content = format!(
+                        "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                        call.name
+                    );
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                        details: None,
+                        duration_ms: None,
+                    })?;
+                    let value = append_tool_result_message(
+                        messages,
+                        tool_result_message(call, content, true, None),
+                        persist,
+                        sink,
+                    )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if !request_tool_names.contains(&call.name) {
+                    let content = format!("Tool \"{}\" not found", call.name);
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                        details: None,
+                        duration_ms: None,
+                    })?;
+                    let value = append_tool_result_message(
+                        messages,
+                        tool_result_message(call, content, true, None),
+                        persist,
+                        sink,
+                    )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if let Some(content) = call.arguments_error_message() {
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                        details: None,
+                        duration_ms: None,
+                    })?;
+                    let value = append_tool_result_message(
+                        messages,
+                        tool_result_message(call, content, true, None),
+                        persist,
+                        sink,
+                    )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if call.name == "tool_search" {
+                    let started_at = Instant::now();
+                    let (content, loaded, is_error) =
+                        match load_deferred_tools(&call.input, &mut tool_specs, mcp, allowed_tools)
+                        {
+                            Ok((content, loaded)) => (content, loaded, false),
+                            Err(error) => (format!("tool error: {error}"), Vec::new(), true),
+                        };
+                    let duration_ms =
+                        Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                    let details = serde_json::json!({"loaded": loaded});
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error,
+                        details: Some(details.clone()),
+                        duration_ms,
+                    })?;
+                    let message = tool_result_message_with_details(
+                        call,
+                        content,
+                        is_error,
+                        duration_ms,
+                        details,
+                    );
+                    let value = append_tool_result_message(messages, message, persist, sink)?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                let previous_goal = goal.clone();
+                let previous_todos = todos.clone();
+                let mut tool_execution_started_at = None;
+                let is_bash = call.name == "bash";
+                let result = {
+                    let tool_execution = tools::execute(
+                        call,
+                        tool_dir,
+                        tool_workspace,
+                        command_executor,
+                        permission_mode,
+                        interaction,
+                        session_allowed_tools,
+                        mcp,
+                        goal,
+                        todos,
+                        persist_goal,
+                        persist_todos,
+                        sink,
+                        codemode_store,
+                        persist_codemode_store,
+                        subagent_config,
+                        background_subagents,
+                        cancellation,
+                        allowed_tools,
+                        provider.model_image_resize(),
+                        &mut tool_execution_started_at,
+                    );
+                    tokio::pin!(tool_execution);
+                    if is_bash {
+                        // The Bash tool owns its cancellation boundary so it can return
+                        // the bounded output collected before Abort. Other tools keep
+                        // the agent-loop cancellation race, including permission waits.
+                        Some(tool_execution.await)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => None,
+                            result = &mut tool_execution => Some(result),
+                        }
+                    }
+                };
+                let Some(mut result) = result else {
+                    let duration_ms = tool_execution_started_at.map(|started_at| {
+                        started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+                    });
+                    finish_cancelled_tool_batch(
+                        messages,
+                        &tool_calls,
+                        index,
+                        true,
+                        duration_ms,
+                        turn,
+                        provider,
+                        call_count,
+                        usage.clone(),
+                        stop_reason.clone(),
+                        response_id.clone(),
+                        error_message.clone(),
+                        assistant_event_value.clone(),
+                        &mut tool_result_values,
+                        persist,
+                        sink,
+                    )?;
+                    return Ok(true);
+                };
                 let duration_ms = tool_execution_started_at.map(|started_at| {
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                 });
-                finish_cancelled_tool_batch(
-                    messages,
-                    &tool_calls,
-                    index,
-                    true,
+
+                // Goal state is independent session data rather than conversation
+                // text. Roll back an in-memory update if the durable append fails,
+                // then report the failure to the model as the tool result.
+                let mut state_persisted = false;
+                if call.name == "goal" && *goal != previous_goal {
+                    match persist_goal(goal) {
+                        Ok(()) => state_persisted = true,
+                        Err(error) => {
+                            *goal = previous_goal;
+                            result.content =
+                                format!("tool error: could not persist goal state: {error:#}");
+                            result.is_error = true;
+                        }
+                    }
+                }
+                if call.name == "todo" && *todos != previous_todos {
+                    match persist_todos(todos) {
+                        Ok(()) => state_persisted = true,
+                        Err(error) => {
+                            *todos = previous_todos;
+                            result.content =
+                                format!("tool error: could not persist TODO state: {error:#}");
+                            result.is_error = true;
+                        }
+                    }
+                }
+                if state_persisted {
+                    sink(AgentEvent::GoalTodoStateChanged {
+                        goal: goal.clone(),
+                        todos: todos.clone(),
+                    })?;
+                }
+
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: result.content.clone(),
+                    is_error: result.is_error,
+                    details: result.details.clone(),
                     duration_ms,
-                    turn,
-                    provider,
-                    call_count,
-                    usage.clone(),
-                    stop_reason.clone(),
-                    response_id.clone(),
-                    error_message.clone(),
-                    assistant_event_value.clone(),
-                    &mut tool_result_values,
+                })?;
+                let value = append_tool_result_message(
+                    messages,
+                    tool_result_message_with_blocks_and_details(
+                        call,
+                        result.content,
+                        result.is_error,
+                        duration_ms,
+                        result.content_blocks,
+                        result.details,
+                    ),
                     persist,
                     sink,
                 )?;
-                return Ok(true);
-            };
-            let duration_ms = tool_execution_started_at.map(|started_at| {
-                started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-            });
-
-            // Goal state is independent session data rather than conversation
-            // text. Roll back an in-memory update if the durable append fails,
-            // then report the failure to the model as the tool result.
-            let mut state_persisted = false;
-            if call.name == "goal" && *goal != previous_goal {
-                match persist_goal(goal) {
-                    Ok(()) => state_persisted = true,
-                    Err(error) => {
-                        *goal = previous_goal;
-                        result.content =
-                            format!("tool error: could not persist goal state: {error:#}");
-                        result.is_error = true;
-                    }
-                }
+                tool_result_values.push(value);
             }
-            if call.name == "todo" && *todos != previous_todos {
-                match persist_todos(todos) {
-                    Ok(()) => state_persisted = true,
-                    Err(error) => {
-                        *todos = previous_todos;
-                        result.content =
-                            format!("tool error: could not persist TODO state: {error:#}");
-                        result.is_error = true;
-                    }
-                }
-            }
-            if state_persisted {
-                sink(AgentEvent::GoalTodoStateChanged {
-                    goal: goal.clone(),
-                    todos: todos.clone(),
-                })?;
-            }
-
-            sink(AgentEvent::ToolCallEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                content: result.content.clone(),
-                is_error: result.is_error,
-                details: result.details.clone(),
-                duration_ms,
-            })?;
-            let value = append_tool_result_message(
-                messages,
-                tool_result_message_with_blocks_and_details(
-                    call,
-                    result.content,
-                    result.is_error,
-                    duration_ms,
-                    result.content_blocks,
-                    result.details,
-                ),
-                persist,
-                sink,
-            )?;
-            tool_result_values.push(value);
         }
 
         if cancellation.is_cancelled() {
@@ -1637,6 +1688,232 @@ where
         message: message.clone(),
     })?;
     sink(AgentEvent::MessageEnd { message })
+}
+
+/// Prepare a batch of session-independent built-ins, execute the authorized
+/// calls concurrently, forward streaming output as it arrives, then append
+/// results in provider call order.
+#[allow(clippy::too_many_arguments)]
+async fn execute_parallel_builtin_batch<F>(
+    calls: &[ToolCall],
+    request_tool_names: &HashSet<String>,
+    tool_dir: &Path,
+    tool_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    messages: &mut Vec<Message>,
+    tool_result_values: &mut Vec<Value>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    sink: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    let mut outcomes = (0..calls.len())
+        .map(|_| None)
+        .collect::<Vec<Option<(tools::ToolResult, Option<u64>)>>>();
+
+    for call in calls {
+        sink(AgentEvent::ToolCallStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: call.input.clone(),
+            arguments_error: call.arguments_error.clone(),
+        })?;
+    }
+
+    let mut authorized = Vec::new();
+    let mut cancelled_before_dispatch = false;
+    for (index, call) in calls.iter().enumerate() {
+        let error = if !request_tool_names.contains(&call.name) {
+            Some(format!("Tool \"{}\" not found", call.name))
+        } else {
+            call.arguments_error_message()
+        };
+        if let Some(content) = error {
+            let result = tools::finalize_tool_result(tools::ToolResult::text(content, true));
+            sink(AgentEvent::ToolCallEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: result.content.clone(),
+                is_error: true,
+                details: result.details.clone(),
+                duration_ms: None,
+            })?;
+            outcomes[index] = Some((result, None));
+            continue;
+        }
+
+        let authorization = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = tools::authorize(
+                call,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                cancellation,
+            ) => Some(result),
+        };
+        match authorization {
+            None => {
+                cancelled_before_dispatch = true;
+                break;
+            }
+            Some(Ok(())) => authorized.push(index),
+            Some(Err(error)) => {
+                let content = format!("tool permission error: {error:#}");
+                let result = tools::finalize_tool_result(tools::ToolResult::text(content, true));
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: result.content.clone(),
+                    is_error: true,
+                    details: result.details.clone(),
+                    duration_ms: None,
+                })?;
+                outcomes[index] = Some((result, None));
+            }
+        }
+    }
+
+    if cancelled_before_dispatch {
+        for (index, call) in calls.iter().enumerate() {
+            if outcomes[index].is_some() {
+                continue;
+            }
+            let result = tools::finalize_tool_result(tools::ToolResult::text(
+                "tool was not executed because the agent was cancelled".to_owned(),
+                true,
+            ));
+            sink(AgentEvent::ToolCallEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: result.content.clone(),
+                is_error: true,
+                details: result.details.clone(),
+                duration_ms: None,
+            })?;
+            outcomes[index] = Some((result, None));
+        }
+    } else {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut running = FuturesUnordered::new();
+        for index in authorized {
+            let call = calls[index].clone();
+            let event_tx = event_tx.clone();
+            let task_cancellation = cancellation.clone();
+            running.push(async move {
+                let started_at = Instant::now();
+                let mut emit_event = |event| {
+                    event_tx
+                        .send(event)
+                        .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
+                };
+                let (result, interrupted) = if call.name == "bash" {
+                    (
+                        tools::execute_parallel_builtin(
+                            &call,
+                            tool_dir,
+                            tool_workspace,
+                            command_executor,
+                            interaction,
+                            &task_cancellation,
+                            model_image_resize,
+                            &mut emit_event,
+                        )
+                        .await,
+                        false,
+                    )
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancellation.cancelled() => (
+                            tools::finalize_tool_result(tools::ToolResult::text(
+                                "tool execution interrupted by cancellation; side effects may have completed".to_owned(),
+                                true,
+                            )),
+                            true,
+                        ),
+                        result = tools::execute_parallel_builtin(
+                            &call,
+                            tool_dir,
+                            tool_workspace,
+                            command_executor,
+                            interaction,
+                            &task_cancellation,
+                            model_image_resize,
+                            &mut emit_event,
+                        ) => (result, false),
+                    }
+                };
+                let duration_ms = started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                (index, result, duration_ms, interrupted)
+            });
+        }
+        drop(event_tx);
+
+        let mut event_channel_open = true;
+        while !running.is_empty() {
+            tokio::select! {
+                event = event_rx.recv(), if event_channel_open => match event {
+                    Some(event) => sink(event)?,
+                    None => event_channel_open = false,
+                },
+                completed = running.next() => {
+                    if let Some((index, result, duration_ms, interrupted)) = completed {
+                        while let Ok(event) = event_rx.try_recv() {
+                            sink(event)?;
+                        }
+                        let call = &calls[index];
+                        sink(AgentEvent::ToolCallEnd {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: result.content.clone(),
+                            is_error: result.is_error,
+                            details: result.details.clone(),
+                            duration_ms: Some(duration_ms),
+                        })?;
+                        outcomes[index] = Some((result, Some(duration_ms)));
+                        if interrupted {
+                            cancelled_before_dispatch = true;
+                        }
+                    }
+                }
+            }
+        }
+        while let Ok(event) = event_rx.try_recv() {
+            sink(event)?;
+        }
+    }
+
+    let cancelled = cancelled_before_dispatch || cancellation.is_cancelled();
+    for (call, outcome) in calls.iter().zip(outcomes) {
+        let (result, duration_ms) = outcome.context("parallel tool call has no outcome")?;
+        let value = append_tool_result_message(
+            messages,
+            tool_result_message_with_blocks_and_details(
+                call,
+                result.content,
+                result.is_error,
+                duration_ms,
+                result.content_blocks,
+                result.details,
+            ),
+            persist,
+            sink,
+        )?;
+        tool_result_values.push(value);
+    }
+
+    Ok(cancelled)
 }
 
 fn finish_cancelled_tool_batch<F>(
