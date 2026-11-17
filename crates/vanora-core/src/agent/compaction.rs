@@ -47,6 +47,9 @@ struct CompactionCheckpoint {
     summary: String,
     tokens_before: u64,
     retained_messages: usize,
+    /// Raw message offset in the branch before this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_source_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<crate::ProviderUsage>,
 }
@@ -247,16 +250,10 @@ async fn compact_context(
         return Ok(CompactionOutcome::Unchanged);
     }
 
-    let projected_context = project_context_with_source_indices(messages, identity)
-        .into_iter()
-        .filter(|(_, source_index)| {
-            source_index.is_none_or(|index| !excluded_messages.contains(&index))
-        })
-        .collect::<Vec<_>>();
-    let context = projected_context
-        .iter()
-        .map(|(message, _)| message.clone())
-        .collect::<Vec<_>>();
+    let (context, context_sources): (Vec<_>, Vec<_>) =
+        project_context_with_source_indices(messages, identity, excluded_messages)
+            .into_iter()
+            .unzip();
     let tokens_before = estimate_context_tokens(messages, &context, identity, excluded_messages);
     let reserve_tokens = COMPACTION_RESERVE_TOKENS.min(context_window / 2);
     let threshold = context_window.saturating_sub(reserve_tokens);
@@ -306,9 +303,7 @@ async fn compact_context(
             retained_message_count_from(&context, cut)
         };
         let retained_source_start = if retained_messages > 0 {
-            projected_context
-                .get(cut)
-                .and_then(|(_, source_index)| *source_index)
+            context_sources.get(cut).copied().flatten()
         } else {
             None
         };
@@ -358,16 +353,10 @@ async fn compact_context(
     // If the Codex server call failed, fall back to a Pi-style local summary
     // over the original transcript (or the latest local checkpoint), omitting
     // opaque remote records that another provider cannot interpret.
-    let local_projected_context = project_context_with_source_indices(messages, ("", "", ""))
-        .into_iter()
-        .filter(|(_, source_index)| {
-            source_index.is_none_or(|index| !excluded_messages.contains(&index))
-        })
-        .collect::<Vec<_>>();
-    let local_context = local_projected_context
-        .iter()
-        .map(|(message, _)| message.clone())
-        .collect::<Vec<_>>();
+    let (local_context, local_sources): (Vec<_>, Vec<_>) =
+        project_context_with_source_indices(messages, ("", "", ""), excluded_messages)
+            .into_iter()
+            .unzip();
     let previous_summary =
         latest_checkpoint(messages, ("", "", "")).and_then(|(_, checkpoint)| match checkpoint {
             Checkpoint::Local(checkpoint) => Some(checkpoint.summary),
@@ -387,9 +376,7 @@ async fn compact_context(
         .map(|turn_start| &local_context[turn_start..cut.first_kept])
         .unwrap_or(&local_context[0..0]);
     let retained_messages = retained_message_count_from(&local_context, cut.first_kept);
-    let first_kept_message_index = local_projected_context
-        .get(cut.first_kept)
-        .and_then(|(_, source_index)| *source_index);
+    let first_kept_message_index = local_sources.get(cut.first_kept).copied().flatten();
     if history_to_summarize.is_empty() && turn_prefix.is_empty() {
         return Ok(CompactionOutcome::Unchanged);
     }
@@ -473,6 +460,7 @@ async fn compact_context(
             summary.clone(),
             tokens_before,
             retained_messages,
+            first_kept_message_index,
             usage.clone(),
         )?,
         persist,
@@ -544,11 +532,8 @@ pub(super) fn project_context_excluding(
     identity: (&str, &str, &str),
     excluded_messages: &HashSet<usize>,
 ) -> Vec<Message> {
-    project_context_with_source_indices(messages, identity)
+    project_context_with_source_indices(messages, identity, excluded_messages)
         .into_iter()
-        .filter(|(_, source_index)| {
-            source_index.is_none_or(|index| !excluded_messages.contains(&index))
-        })
         .map(|(message, _)| message)
         .collect()
 }
@@ -556,89 +541,101 @@ pub(super) fn project_context_excluding(
 fn project_context_with_source_indices(
     messages: &[Message],
     identity: (&str, &str, &str),
+    excluded_messages: &HashSet<usize>,
 ) -> Vec<(Message, Option<usize>)> {
-    let checkpoint = latest_checkpoint(messages, identity);
-    let Some((index, checkpoint)) = checkpoint else {
-        return messages
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| codex_server_compaction_checkpoint(message).is_none())
-            .map(|(index, message)| (message.clone(), Some(index)))
-            .collect();
+    let Some((index, checkpoint)) = latest_checkpoint(messages, identity) else {
+        let mut context = Vec::new();
+        extend_visible_context(&mut context, messages, 0, messages.len(), excluded_messages);
+        return context;
     };
 
-    let retained_messages = match &checkpoint {
-        Checkpoint::Local(checkpoint) => checkpoint.retained_messages,
-        Checkpoint::Codex(checkpoint) => checkpoint.retained_messages,
+    let (retained_count, source_start) = match &checkpoint {
+        Checkpoint::Local(checkpoint) => (
+            checkpoint.retained_messages,
+            checkpoint.retained_source_start,
+        ),
+        Checkpoint::Codex(checkpoint) => (
+            checkpoint.retained_messages,
+            checkpoint.retained_source_start,
+        ),
     };
-    let codex_source_start = match &checkpoint {
-        Checkpoint::Local(_) => None,
-        Checkpoint::Codex(checkpoint) => codex_retained_source_start(messages, index, checkpoint),
+    let retained_start = if retained_count == 0 {
+        None
+    } else if let Some(start) = source_start {
+        validated_retained_start(messages, start, index, retained_count, excluded_messages)
+    } else if matches!(checkpoint, Checkpoint::Local(_)) {
+        Some(legacy_retained_start(
+            messages,
+            index,
+            retained_count,
+            excluded_messages,
+        ))
+    } else {
+        None
     };
-    let mut context = Vec::with_capacity(retained_messages.saturating_add(messages.len() - index));
-    match checkpoint {
-        Checkpoint::Local(checkpoint) => {
-            context.push((
-                Message::User(format!(
-                    "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
-                    checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
-                )),
-                None,
-            ));
-            if retained_messages > 0 {
-                let retained_start = retained_start(messages, index, retained_messages);
-                context.extend(
-                    messages[retained_start..index]
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, message)| !is_any_checkpoint_message(message))
-                        .map(|(offset, message)| (message.clone(), Some(retained_start + offset))),
-                );
-            }
-        }
-        Checkpoint::Codex(_) => {
-            if retained_messages > 0
-                && let Some(retained_start) = codex_source_start
-            {
-                let retained_end = index;
-                let source_count =
-                    retained_message_count_from(&messages[retained_start..retained_end], 0);
-                if source_count == retained_messages {
-                    context.extend(
-                        messages[retained_start..retained_end]
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, message)| !is_any_checkpoint_message(message))
-                            .map(|(offset, message)| {
-                                (message.clone(), Some(retained_start + offset))
-                            }),
-                    );
-                }
-            }
-            context.push((messages[index].clone(), Some(index)));
-        }
+
+    let mut context = Vec::with_capacity(retained_count.min(index) + messages.len() - index);
+    if let Checkpoint::Local(checkpoint) = &checkpoint {
+        context.push((
+            Message::User(format!(
+                "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
+                checkpoint.tokens_before, checkpoint.summary, COMPACTION_SUMMARY_SUFFIX,
+            )),
+            None,
+        ));
     }
-    context.extend(
-        messages[index + 1..]
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| !is_any_checkpoint_message(message))
-            .map(|(offset, message)| (message.clone(), Some(index + 1 + offset))),
+    if let Some(start) = retained_start {
+        extend_visible_context(&mut context, messages, start, index, excluded_messages);
+    }
+    if matches!(checkpoint, Checkpoint::Codex(_)) && !excluded_messages.contains(&index) {
+        context.push((messages[index].clone(), Some(index)));
+    }
+    extend_visible_context(
+        &mut context,
+        messages,
+        index + 1,
+        messages.len(),
+        excluded_messages,
     );
     context
 }
 
-fn codex_retained_source_start(
+fn extend_visible_context(
+    context: &mut Vec<(Message, Option<usize>)>,
     messages: &[Message],
+    start: usize,
+    end: usize,
+    excluded_messages: &HashSet<usize>,
+) {
+    for (offset, message) in messages[start..end].iter().enumerate() {
+        let index = start + offset;
+        if !excluded_messages.contains(&index) && !is_any_checkpoint_message(message) {
+            context.push((message.clone(), Some(index)));
+        }
+    }
+}
+
+fn validated_retained_start(
+    messages: &[Message],
+    source_start: usize,
     checkpoint_index: usize,
-    checkpoint: &CodexServerCompactionCheckpoint,
+    retained_count: usize,
+    excluded_messages: &HashSet<usize>,
 ) -> Option<usize> {
-    let source_start = checkpoint.retained_source_start?;
     if source_start >= checkpoint_index || is_any_checkpoint_message(&messages[source_start]) {
         return None;
     }
-    let retained_count = retained_message_count_from(&messages[source_start..checkpoint_index], 0);
-    (retained_count == checkpoint.retained_messages).then_some(source_start)
+    let mut raw_count = 0;
+    let mut visible_count = 0;
+    for (offset, message) in messages[source_start..checkpoint_index].iter().enumerate() {
+        if !is_any_checkpoint_message(message) {
+            raw_count += 1;
+            visible_count += usize::from(!excluded_messages.contains(&(source_start + offset)));
+        }
+    }
+    // Omissions can reduce the visible suffix after writing a checkpoint.
+    // The saved boundary still prevents bringing summarized history back.
+    (visible_count <= retained_count && retained_count <= raw_count).then_some(source_start)
 }
 
 /// Check whether the newest stored agent record is a compaction checkpoint.
@@ -666,7 +663,9 @@ fn estimate_context_tokens(
                 usage: Some(usage),
                 stop_reason,
                 ..
-            } if !matches!(stop_reason.as_deref(), Some("aborted" | "error")) => {
+            } if !excluded_messages.contains(&index)
+                && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
+            {
                 let tokens = if usage.total_tokens > 0 {
                     usage.total_tokens
                 } else {
@@ -734,14 +733,16 @@ fn latest_checkpoint(
         })
 }
 
-fn retained_start(messages: &[Message], checkpoint_index: usize, count: usize) -> usize {
-    if count == 0 {
-        return checkpoint_index;
-    }
+fn legacy_retained_start(
+    messages: &[Message],
+    checkpoint_index: usize,
+    count: usize,
+    excluded_messages: &HashSet<usize>,
+) -> usize {
     let mut retained_start = checkpoint_index;
     let mut retained_count = 0usize;
     for (candidate, message) in messages[..checkpoint_index].iter().enumerate().rev() {
-        if is_any_checkpoint_message(message) {
+        if excluded_messages.contains(&candidate) || is_any_checkpoint_message(message) {
             continue;
         }
         retained_start = candidate;
@@ -1040,6 +1041,7 @@ fn checkpoint_message(
     summary: String,
     tokens_before: u64,
     retained_messages: usize,
+    retained_source_start: Option<usize>,
     usage: Option<crate::ProviderUsage>,
 ) -> Result<Message> {
     // Provider adapters match Message exhaustively, so persist the checkpoint
@@ -1049,6 +1051,7 @@ fn checkpoint_message(
         summary,
         tokens_before,
         retained_messages,
+        retained_source_start,
         usage,
     })
     .context("encode context compaction checkpoint")?;
