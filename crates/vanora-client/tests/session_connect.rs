@@ -13,13 +13,13 @@ use tokio_tungstenite::{
     tungstenite::{Message, handshake::derive_accept_key, protocol::Role},
 };
 use vanora_client::{
-    RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteForkPosition, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };
 use vanora_protocol::{
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome,
-    SessionRunSummary,
+    MAX_RPC_REQUEST_ID_BYTES, PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    SessionRunOutcome, SessionRunSummary,
 };
 
 const SESSION_ID: &str = "session-id";
@@ -56,6 +56,23 @@ async fn accept_session_request(listener: &TcpListener) -> (TcpStream, String) {
         )
         .await;
     }
+}
+
+async fn read_json_request_body(stream: &mut TcpStream, headers: &str) -> Option<Value> {
+    let length = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or_default();
+    if length == 0 {
+        return None;
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.unwrap();
+    Some(serde_json::from_slice(&body).unwrap())
 }
 
 async fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
@@ -348,6 +365,187 @@ async fn archived_session_stops_the_coordinator_during_snapshot_and_websocket_re
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn session_request_methods_preserve_fork_data_and_legacy_routes() {
+    let (listener, client) = listener_and_client().await;
+    let images = vec![json!({"type": "image", "mimeType": "image/png", "data": "AA=="})];
+    let forked = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "sourceSessionId": SESSION_ID,
+        "sessionId": "fork-id",
+        "selectedText": "continue from here",
+        "selectedImages": images
+    });
+    let created = json!({"protocolVersion": PROTOCOL_VERSION, "sessionId": SESSION_ID});
+    let replies = [
+        (
+            "POST /v2/session-requests ",
+            Some(json!({"type": "create", "requestId": "create-key"})),
+            created.clone(),
+        ),
+        (
+            "POST /v2/session-requests ",
+            Some(json!({
+                "type": "fork",
+                "requestId": "fork-key",
+                "sourceSessionId": SESSION_ID,
+                "entryId": "selected-entry",
+                "position": "before"
+            })),
+            forked.clone(),
+        ),
+        ("POST /v2/sessions ", None, created),
+        (
+            "POST /v2/sessions/session-id/fork ",
+            Some(json!({"entryId": "selected-entry", "position": "before"})),
+            forked,
+        ),
+    ];
+    let server = tokio::spawn(async move {
+        for (expected_path, expected_body, response) in replies {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with(expected_path), "{request}");
+            assert_eq!(
+                read_json_request_body(&mut stream, &request).await,
+                expected_body
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &response.to_string(),
+            )
+            .await;
+        }
+    });
+
+    assert_eq!(
+        client
+            .create_session_with_request_id("create-key")
+            .await
+            .unwrap(),
+        SESSION_ID
+    );
+    let forked = client
+        .fork_session_with_request_id(
+            SESSION_ID,
+            Some("selected-entry"),
+            Some(RemoteForkPosition::Before),
+            "fork-key",
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked.source_session_id, SESSION_ID);
+    assert_eq!(forked.session_id, "fork-id");
+    assert_eq!(forked.selected_text.as_deref(), Some("continue from here"));
+    assert_eq!(forked.selected_images, images);
+
+    assert_eq!(client.create_session().await.unwrap(), SESSION_ID);
+    let legacy = client
+        .fork_session(
+            SESSION_ID,
+            Some("selected-entry"),
+            Some(RemoteForkPosition::Before),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.session_id, forked.session_id);
+    assert_eq!(legacy.selected_text, forked.selected_text);
+    assert_eq!(legacy.selected_images, forked.selected_images);
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn session_request_methods_return_conflicts_and_stop_on_unsupported_endpoints() {
+    let (listener, client) = listener_and_client().await;
+    let (finished, completed) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(
+            request.starts_with("POST /v2/session-requests "),
+            "{request}"
+        );
+        assert_eq!(
+            read_json_request_body(&mut stream, &request).await,
+            Some(json!({"type": "create", "requestId": "occupied-key"}))
+        );
+        respond(
+            &mut stream,
+            "409 Conflict",
+            "x-vanora-error-code: request_id_conflict\r\n",
+            "",
+        )
+        .await;
+
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(
+            request.starts_with("POST /v2/session-requests "),
+            "{request}"
+        );
+        assert_eq!(
+            read_json_request_body(&mut stream, &request).await,
+            Some(json!({"type": "fork", "requestId": "fork-key", "sourceSessionId": SESSION_ID}))
+        );
+        respond(&mut stream, "404 Not Found", "", "").await;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected follow-up request after HTTP 404"),
+            result = completed => result.unwrap(),
+        }
+    });
+
+    let error = client
+        .create_session_with_request_id("occupied-key")
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<RemoteServerHttpError>().unwrap();
+    assert_eq!(error.status(), 409);
+    assert_eq!(
+        error.code(),
+        Some(RemoteServerHttpErrorCode::RequestIdConflict)
+    );
+    assert_eq!(error.code().unwrap().as_str(), "request_id_conflict");
+    let error = client
+        .fork_session_with_request_id(SESSION_ID, None, None, "fork-key")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .unwrap()
+            .status(),
+        404
+    );
+    finished.send(()).unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn session_request_methods_validate_request_ids_before_sending() {
+    let client = RemoteServerClient::new("http://127.0.0.1:0", "test-token").unwrap();
+    let oversized = "é".repeat(MAX_RPC_REQUEST_ID_BYTES / 2 + 1);
+    let expected =
+        format!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
+    for request_id in ["", " \u{2003}", oversized.as_str()] {
+        let error = client
+            .create_session_with_request_id(request_id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.root_cause().to_string(), expected);
+        let error = client
+            .fork_session_with_request_id(SESSION_ID, None, None, request_id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.root_cause().to_string(), expected);
     }
 }
 

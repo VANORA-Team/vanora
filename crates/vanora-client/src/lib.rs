@@ -106,6 +106,7 @@ pub enum RemoteServerHttpErrorCode {
     SessionNotFound,
     SessionArchived,
     SessionRestoreFailed,
+    RequestIdConflict,
 }
 
 impl RemoteServerHttpErrorCode {
@@ -113,6 +114,7 @@ impl RemoteServerHttpErrorCode {
         match (status, code) {
             (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
             (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
+            (StatusCode::CONFLICT, "request_id_conflict") => Some(Self::RequestIdConflict),
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
                 Some(Self::SessionRestoreFailed)
             }
@@ -126,6 +128,7 @@ impl RemoteServerHttpErrorCode {
             Self::SessionNotFound => "session_not_found",
             Self::SessionArchived => "session_archived",
             Self::SessionRestoreFailed => "session_restore_failed",
+            Self::RequestIdConflict => "request_id_conflict",
         }
     }
 }
@@ -431,11 +434,18 @@ impl RemoteServerClient {
             .get_json(self.http.post(url))
             .await
             .context("create Vanora server session")?;
-        check_protocol_version(response.protocol_version)?;
-        if response.session_id.is_empty() {
-            bail!("Vanora server returned an empty session ID");
-        }
-        Ok(response.session_id)
+        response.into_session_id()
+    }
+
+    /// Create a session using the server's runtime and a stable request ID.
+    /// Repeat the same request ID to recover the original session on a retry.
+    /// The owner bearer token is required.
+    pub async fn create_session_with_request_id(&self, request_id: &str) -> Result<String> {
+        let response: CreatedSessionResponse = self
+            .post_session_request(request_id, SessionRequestOperation::Create)
+            .await
+            .context("create Vanora server session with a request ID")?;
+        response.into_session_id()
     }
 
     /// Fork a session through an optional persisted entry. With no entry, the
@@ -455,19 +465,29 @@ impl RemoteServerClient {
             )
             .await
             .context("fork Vanora server session")?;
-        check_protocol_version(response.protocol_version)?;
-        if response.source_session_id != session_id
-            || response.session_id.is_empty()
-            || response.session_id == session_id
-        {
-            bail!("Vanora server returned a fork with unexpected session IDs");
-        }
-        Ok(RemoteForkedSession {
-            source_session_id: response.source_session_id,
-            session_id: response.session_id,
-            selected_text: response.selected_text,
-            selected_images: response.selected_images,
-        })
+        response.into_forked_session(session_id)
+    }
+
+    /// Fork a session using a stable request ID. Keep the source, entry, and
+    /// position the same when retrying. The owner bearer token is required.
+    pub async fn fork_session_with_request_id(
+        &self,
+        session_id: &str,
+        entry_id: Option<&str>,
+        position: Option<RemoteForkPosition>,
+        request_id: &str,
+    ) -> Result<RemoteForkedSession> {
+        let response: ForkedSessionResponse = self
+            .post_session_request(
+                request_id,
+                SessionRequestOperation::Fork {
+                    source_session_id: session_id,
+                    selection: ForkSessionRequest { entry_id, position },
+                },
+            )
+            .await
+            .context("fork Vanora server session with a request ID")?;
+        response.into_forked_session(session_id)
     }
 
     /// Read session state and persisted entries at one event cursor.
@@ -605,6 +625,23 @@ impl RemoteServerClient {
             .context("decode Vanora server response")
     }
 
+    async fn post_session_request<T>(
+        &self,
+        request_id: &str,
+        operation: SessionRequestOperation<'_>,
+    ) -> Result<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        validate_request_id(request_id)?;
+        let url = self.endpoint(&["v2", "session-requests"])?;
+        self.get_json(self.http.post(url).json(&SessionRequest {
+            request_id,
+            operation,
+        }))
+        .await
+    }
+
     async fn set_session_archived(
         &self,
         session_id: &str,
@@ -740,6 +777,16 @@ struct SessionListResponse {
 struct CreatedSessionResponse {
     protocol_version: u32,
     session_id: String,
+}
+
+impl CreatedSessionResponse {
+    fn into_session_id(self) -> Result<String> {
+        check_protocol_version(self.protocol_version)?;
+        if self.session_id.is_empty() {
+            bail!("Vanora server returned an empty session ID");
+        }
+        Ok(self.session_id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -918,6 +965,29 @@ struct ForkSessionRequest<'a> {
     position: Option<RemoteForkPosition>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRequest<'a> {
+    request_id: &'a str,
+    #[serde(flatten)]
+    operation: SessionRequestOperation<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum SessionRequestOperation<'a> {
+    Create,
+    Fork {
+        source_session_id: &'a str,
+        #[serde(flatten)]
+        selection: ForkSessionRequest<'a>,
+    },
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ForkedSessionResponse {
@@ -929,12 +999,37 @@ struct ForkedSessionResponse {
     selected_images: Vec<serde_json::Value>,
 }
 
+impl ForkedSessionResponse {
+    fn into_forked_session(self, source_session_id: &str) -> Result<RemoteForkedSession> {
+        check_protocol_version(self.protocol_version)?;
+        if self.source_session_id != source_session_id
+            || self.session_id.is_empty()
+            || self.session_id == source_session_id
+        {
+            bail!("Vanora server returned a fork with unexpected session IDs");
+        }
+        Ok(RemoteForkedSession {
+            source_session_id: self.source_session_id,
+            session_id: self.session_id,
+            selected_text: self.selected_text,
+            selected_images: self.selected_images,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevokeSessionGrantResponse {
     protocol_version: u32,
     grant_id: String,
     revoked: bool,
+}
+
+fn validate_request_id(request_id: &str) -> Result<()> {
+    if request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
+        bail!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
+    }
+    Ok(())
 }
 
 fn check_protocol_version(version: u32) -> Result<()> {
@@ -1003,9 +1098,7 @@ impl RemoteSessionWriter {
         command: RpcCommand,
     ) -> Result<()> {
         let request_id = request_id.into();
-        if request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
-            bail!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
-        }
+        validate_request_id(&request_id)?;
         let envelope = RpcRequestEnvelope::new(request_id, command);
         let size =
             serialized_json_size(&envelope).context("measure Vanora idempotent RPC request")?;
