@@ -287,7 +287,10 @@ impl SessionEventHub {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             events,
-            journal: Arc::new(Mutex::new(EventJournal::default())),
+            journal: Arc::new(Mutex::new(EventJournal {
+                cursor: Uuid::new_v4().as_u128() as u64 & ((1_u64 << 52) - 1),
+                ..EventJournal::default()
+            })),
         }
     }
 

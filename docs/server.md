@@ -326,7 +326,10 @@ Each replayed or live event is wrapped as
 `{"type":"session_event","sessionId":"…","cursor":N,"event":{…}}`.
 The cursor is monotonic within one in-memory session worker and is never shared
 between sessions. A new connection without `after` starts at the current live
-tail. A `server_event_stream_ready` envelope announces the starting cursor.
+tail. Each worker starts from a randomized cursor base rather than zero, so a
+reconnected client can detect a replacement worker even when the old stream had
+not emitted any cursor-bearing events. Treat cursor values as opaque. A
+`server_event_stream_ready` envelope announces the starting cursor.
 
 The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,
