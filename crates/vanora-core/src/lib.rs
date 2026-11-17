@@ -2220,8 +2220,7 @@ impl SessionNameHandle {
     }
 }
 
-/// A consistent view of the active conversation and complete entry tree at
-/// the time [`SessionReadHandle::load`] captured the session state.
+/// A consistent view of the active conversation and its recorded entries.
 #[derive(Clone, Debug)]
 pub struct SessionReadSnapshot {
     pub session_id: Option<SessionId>,
@@ -2241,6 +2240,8 @@ pub struct SessionReadSnapshot {
     pub messages: Vec<Value>,
     pub fork_messages: Vec<Value>,
     pub entries: Vec<Value>,
+    /// Nested projection of the entries. Empty when loaded with
+    /// [`SessionReadHandle::load_flat`].
     pub tree: Vec<Value>,
     pub active_leaf: Option<String>,
     pub last_assistant_text: Option<String>,
@@ -2456,8 +2457,16 @@ impl SessionReadHandle {
         Ok(path)
     }
 
-    /// Load and decode a consistent snapshot of the current session state.
+    /// Load a consistent snapshot, including the nested entry tree.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
+        let mut snapshot = self.load_flat()?;
+        snapshot.tree = build_session_tree(&snapshot.entries);
+        Ok(snapshot)
+    }
+
+    /// Load a consistent snapshot with entries in append order and their parent IDs.
+    /// The `tree` field is empty. Use [`Self::load`] for the nested projection.
+    pub fn load_flat(&self) -> Result<SessionReadSnapshot> {
         let snapshot = self.load_session_snapshot()?;
         let session_id = match &self.source {
             SessionReadSource::Persistent { id, .. } => Some(*id),
@@ -2584,30 +2593,6 @@ impl SessionReadHandle {
                 }));
             }
         }
-        let mut entry_indices = HashMap::with_capacity(entries.len());
-        for (index, entry) in entries.iter().enumerate() {
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                entry_indices.insert(id.to_owned(), index);
-            }
-        }
-        let mut children = vec![Vec::new(); entries.len()];
-        let mut roots = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            let parent_id = entry.get("parent_id").and_then(Value::as_str);
-            let entry_id = entry.get("id").and_then(Value::as_str);
-            match parent_id
-                .filter(|parent| Some(*parent) != entry_id)
-                .and_then(|parent| entry_indices.get(parent).copied())
-                .filter(|parent| *parent < index)
-            {
-                Some(parent) => children[parent].push(index),
-                None => roots.push(index),
-            }
-        }
-        let tree = roots
-            .into_iter()
-            .map(|root| build_session_tree_node(root, &entries, &children))
-            .collect();
         Ok(SessionReadSnapshot {
             session_id,
             session_name: snapshot.display_name().map(str::to_owned),
@@ -2622,7 +2607,7 @@ impl SessionReadHandle {
             messages,
             fork_messages,
             entries,
-            tree,
+            tree: Vec::new(),
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
             last_assistant_text,
         })
@@ -2667,6 +2652,33 @@ fn home_directory() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+fn build_session_tree(entries: &[Value]) -> Vec<Value> {
+    let mut entry_indices = HashMap::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            entry_indices.insert(id, index);
+        }
+    }
+    let mut children = vec![Vec::new(); entries.len()];
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let parent_id = entry.get("parent_id").and_then(Value::as_str);
+        let entry_id = entry.get("id").and_then(Value::as_str);
+        match parent_id
+            .filter(|parent| Some(*parent) != entry_id)
+            .and_then(|parent| entry_indices.get(parent).copied())
+            .filter(|parent| *parent < index)
+        {
+            Some(parent) => children[parent].push(index),
+            None => roots.push(index),
+        }
+    }
+    roots
+        .into_iter()
+        .map(|root| build_session_tree_node(root, entries, &children))
+        .collect()
 }
 
 fn build_session_tree_node(index: usize, entries: &[Value], children: &[Vec<usize>]) -> Value {
