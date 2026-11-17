@@ -1281,7 +1281,7 @@ fn session_read_response(
                     model: snapshot.model,
                     thinking_level: rpc_thinking_level(snapshot.thinking_selection)
                         .unwrap_or(RpcThinkingLevel::Medium),
-                    is_streaming: queue.is_some_and(|queue| queue.running) && !is_compacting,
+                    is_streaming: queue.is_some_and(|queue| queue.running),
                     is_compacting,
                     steering_mode: queue
                         .map(|queue| rpc_queue_mode(queue.steering_mode))
