@@ -4,6 +4,8 @@
 //! prompts, streams agent events into a scrollable transcript, and keeps the
 //! conversation open until the user closes the screen.
 
+mod theme;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
@@ -91,6 +93,10 @@ struct Args {
     /// Provider reasoning effort. `off` clears provider-configured reasoning.
     #[arg(long, value_enum)]
     thinking: Option<ThinkingArg>,
+
+    /// Choose the initial TUI theme without changing the saved preference.
+    #[arg(long = "use-theme")]
+    use_theme: Option<String>,
 
     /// Provider credential. Falls back to the provider-specific environment variables.
     #[arg(long)]
@@ -615,6 +621,11 @@ struct ToolCallDetails {
     duration_ms: Option<u64>,
 }
 
+struct ThemePicker {
+    items: Vec<String>,
+    selected: usize,
+}
+
 #[derive(Default)]
 struct Transcript {
     text: String,
@@ -629,6 +640,8 @@ const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
 const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";
 const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
 const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
+const TRANSCRIPT_THEME_STYLE_MARKER_PREFIX: &str = "\u{e000}vanora-theme-style:";
+const TRANSCRIPT_THEME_STYLE_END_MARKER: &str = "\u{e000}vanora-theme-style:end\u{e001}";
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
@@ -658,6 +671,7 @@ impl Transcript {
         value
             .replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:")
             .replace(MARKDOWN_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(TRANSCRIPT_THEME_STYLE_MARKER_PREFIX, "\u{e000}vanora-text:")
     }
 
     fn push(&mut self, value: char) {
@@ -670,6 +684,17 @@ impl Transcript {
 
     fn end_markdown(&mut self) {
         self.text.push_str(MARKDOWN_END_MARKER);
+    }
+
+    fn begin_theme_style(&mut self, foreground: &str, background: Option<&str>) {
+        self.text.push_str(&format!(
+            "{TRANSCRIPT_THEME_STYLE_MARKER_PREFIX}start:{foreground}:{}\u{e001}",
+            background.unwrap_or_default()
+        ));
+    }
+
+    fn end_theme_style(&mut self) {
+        self.text.push_str(TRANSCRIPT_THEME_STYLE_END_MARKER);
     }
 
     fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
@@ -921,6 +946,10 @@ impl Transcript {
                 (TOOL_DETAIL_MARKER_PREFIX, TranscriptMarkerKind::Tool),
                 (MARKDOWN_START_MARKER, TranscriptMarkerKind::MarkdownStart),
                 (MARKDOWN_END_MARKER, TranscriptMarkerKind::MarkdownEnd),
+                (
+                    TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
+                    TranscriptMarkerKind::ThemeStyle,
+                ),
             ] {
                 if let Some(position) = rest.find(marker)
                     && next_position.is_none_or(|(best, _)| position < best)
@@ -981,6 +1010,28 @@ impl Transcript {
                     }
                     rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
                 }
+                TranscriptMarkerKind::ThemeStyle => {
+                    if rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
+                        rendered.push_str("\x1b[0m");
+                        rest = &rest[TRANSCRIPT_THEME_STYLE_END_MARKER.len()..];
+                        continue;
+                    }
+                    let marker_body = &rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                        break;
+                    };
+                    if let Some(styles) = marker_body[..marker_end].strip_prefix("start:")
+                        && let Some((foreground, background)) = styles.split_once(':')
+                        && let Some(sequence) = theme::style_start(
+                            Some(foreground),
+                            (!background.is_empty()).then_some(background),
+                        )
+                    {
+                        rendered.push_str(&sequence);
+                    }
+                    rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+                }
             }
         }
         if in_markdown {
@@ -1034,6 +1085,12 @@ impl Deref for Transcript {
 
 fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image_marker: &str) {
+    transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
+    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+    transcript.end_theme_style();
 }
 
 fn render_image_preview(image: &Value) -> String {
@@ -1154,6 +1211,106 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     app.prompt.clear();
     app.cursor = 0;
     app.reset_prompt_undo_after_submit();
+    true
+}
+
+enum ThemeCommand {
+    Show,
+    Open,
+    Reload,
+    Set(String),
+}
+
+fn parse_tui_theme_command(prompt: &str) -> Option<std::result::Result<ThemeCommand, String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/theme")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Some(Ok(ThemeCommand::Open));
+    }
+    if argument.eq_ignore_ascii_case("current") {
+        return Some(Ok(ThemeCommand::Show));
+    }
+    if argument.eq_ignore_ascii_case("reload") {
+        return Some(Ok(ThemeCommand::Reload));
+    }
+    if argument.eq_ignore_ascii_case("help") {
+        return Some(Err(
+            "Use /theme to choose a theme, /theme <name> to set one, or /theme reload to rescan files"
+                .to_owned(),
+        ));
+    }
+    Some(Ok(ThemeCommand::Set(argument.to_owned())))
+}
+
+fn clear_submitted_command(app: &mut App, command: &str) {
+    if app.prompt.trim() == command.trim() {
+        app.prompt.clear();
+        app.cursor = 0;
+        app.exit_prompt_history_browsing();
+        app.reset_prompt_undo_after_submit();
+    }
+}
+
+fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
+    let Some(parsed) = parse_tui_theme_command(prompt) else {
+        return false;
+    };
+    match parsed {
+        Err(message) => {
+            app.status = message;
+            clear_submitted_command(app, prompt);
+        }
+        Ok(ThemeCommand::Show) => {
+            app.status = format!(
+                "Theme: {} · active palette: {}",
+                theme::active_setting(),
+                theme::active_name()
+            );
+            clear_submitted_command(app, prompt);
+        }
+        Ok(ThemeCommand::Open) => {
+            let items = theme::available_settings();
+            let current_setting = theme::active_setting();
+            let current_name = theme::active_name();
+            let selected = items
+                .iter()
+                .position(|item| item == &current_setting)
+                .or_else(|| items.iter().position(|item| item == &current_name))
+                .unwrap_or(0);
+            app.theme_picker = Some(ThemePicker { items, selected });
+            app.scroll_from_bottom = 0;
+            app.status = "Choose a theme · ↑/↓ preview · Enter save · Esc cancel".to_owned();
+            clear_submitted_command(app, prompt);
+        }
+        Ok(ThemeCommand::Reload) => match theme::reload_custom_themes() {
+            Ok(count) => {
+                app.status = format!("Reloaded {count} custom theme(s)");
+                clear_submitted_command(app, prompt);
+            }
+            Err(error) => {
+                app.status = format!(
+                    "Could not reload themes: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+            }
+        },
+        Ok(ThemeCommand::Set(setting)) => match theme::save_setting(&setting) {
+            Ok(name) => {
+                app.status = format!("Theme set to {name}");
+                clear_submitted_command(app, prompt);
+            }
+            Err(error) => {
+                app.status = format!(
+                    "Could not set theme: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+            }
+        },
+    }
     true
 }
 
@@ -1324,6 +1481,18 @@ fn thinking_selection_label(selection: ThinkingSelection) -> &'static str {
         ThinkingSelection::Level(ThinkingLevel::High) => "high",
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => "xhigh",
         ThinkingSelection::Level(ThinkingLevel::Max) => "max",
+    }
+}
+
+fn thinking_theme_token(selection: ThinkingSelection) -> &'static str {
+    match selection {
+        ThinkingSelection::Unspecified | ThinkingSelection::Off => "thinkingOff",
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => "thinkingMinimal",
+        ThinkingSelection::Level(ThinkingLevel::Low) => "thinkingLow",
+        ThinkingSelection::Level(ThinkingLevel::Medium) => "thinkingMedium",
+        ThinkingSelection::Level(ThinkingLevel::High) => "thinkingHigh",
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => "thinkingXhigh",
+        ThinkingSelection::Level(ThinkingLevel::Max) => "thinkingMax",
     }
 }
 
@@ -1851,10 +2020,10 @@ fn read_output_end_line(output: &str, offset: u64) -> Option<u64> {
 }
 
 fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
-    let status = match (detail.finished, detail.is_error) {
-        (false, _) => "running",
-        (true, true) => "failed",
-        (true, false) => "completed",
+    let (status, status_color, background) = match (detail.finished, detail.is_error) {
+        (false, _) => ("running", "warning", "toolPendingBg"),
+        (true, true) => ("failed", "error", "toolErrorBg"),
+        (true, false) => ("completed", "success", "toolSuccessBg"),
     };
     let duration = detail
         .duration_ms
@@ -1873,40 +2042,77 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         } else {
             output_lines.iter().take(3).copied().collect::<Vec<_>>()
         };
-        let mut collapsed = format!(
-            "{}{} · {status}{duration} · + Show details",
+        let title = format!(
+            "{}{}",
             if focused { "› " } else { "  " },
             tool_call_summary(detail)
+        );
+        let mut collapsed = format!(
+            "{}{}",
+            theme::styled(Some("toolTitle"), Some(background), &title),
+            theme::styled(
+                Some(status_color),
+                Some(background),
+                &format!(" · {status}{duration} · + Show details")
+            )
         );
         if !preview_lines.is_empty() {
             collapsed.push('\n');
             collapsed.push_str(
                 &preview_lines
                     .iter()
-                    .map(|line| sanitize_terminal_text(line))
+                    .map(|line| {
+                        theme::styled(
+                            Some(if detail.is_error {
+                                "error"
+                            } else {
+                                "toolOutput"
+                            }),
+                            Some(background),
+                            &sanitize_terminal_text(line),
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
             if remaining_lines > 0 {
-                if detail.name == "bash" {
-                    collapsed.push_str(&format!("\n… {remaining_lines} earlier lines"));
+                let earlier = if detail.name == "bash" {
+                    format!("… {remaining_lines} earlier lines")
                 } else {
-                    collapsed.push_str(&format!("\n+{remaining_lines} more lines"));
-                }
+                    format!("+{remaining_lines} more lines")
+                };
+                collapsed.push_str(&format!("\n{}", theme::foreground("muted", &earlier)));
             }
         }
         if detail.output_truncated {
-            collapsed.push_str("\n… earlier live output omitted");
+            collapsed.push_str(&format!(
+                "\n{}",
+                theme::foreground("muted", "… earlier live output omitted")
+            ));
         }
         return collapsed;
     }
 
     let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
-    let mut expanded = format!(
-        "{}{} · {status}{duration} · − Hide details\nInput:\n{}\n",
+    let title = format!(
+        "{}{}",
         if focused { "› " } else { "  " },
-        sanitize_single_line(&detail.name),
-        sanitize_terminal_text(&input)
+        sanitize_single_line(&detail.name)
+    );
+    let mut expanded = format!(
+        "{}{}\n{}\n{}\n",
+        theme::styled(Some("toolTitle"), Some(background), &title),
+        theme::styled(
+            Some(status_color),
+            Some(background),
+            &format!(" · {status}{duration} · − Hide details")
+        ),
+        theme::styled(Some("muted"), Some(background), "Input:"),
+        theme::styled(
+            Some("toolOutput"),
+            Some(background),
+            &sanitize_terminal_text(&input)
+        )
     );
     if let Some(output) = detail.output.as_deref() {
         let label = if detail.is_error {
@@ -1914,10 +2120,26 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         } else {
             "tool result"
         };
+        let label_color = if detail.is_error { "error" } else { "success" };
         expanded.push_str(&format!(
-            "[{label}: {}{duration}]\n{}\n",
-            sanitize_single_line(&detail.name),
-            sanitize_terminal_text(output)
+            "{}\n{}\n",
+            theme::styled(
+                Some(label_color),
+                Some(background),
+                &format!(
+                    "[{label}: {}{duration}]",
+                    sanitize_single_line(&detail.name)
+                )
+            ),
+            theme::styled(
+                Some(if detail.is_error {
+                    "error"
+                } else {
+                    "toolOutput"
+                }),
+                Some(background),
+                &sanitize_terminal_text(output)
+            )
         ));
     }
     if let Some(result_details) = detail.result_details.as_ref() {
@@ -1927,7 +2149,11 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         }
     }
     if detail.output_truncated {
-        expanded.push_str("[Earlier live output omitted from this preview.]\n");
+        expanded.push_str(&theme::foreground(
+            "muted",
+            "[Earlier live output omitted from this preview.]",
+        ));
+        expanded.push('\n');
     }
     for image_preview in &detail.image_previews {
         expanded.push_str(image_preview);
@@ -1991,8 +2217,18 @@ fn render_tool_result_details(details: &Value) -> Vec<String> {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         lines.push(format!(
-            "[Edit: {} · {replacements} replacement(s) · +{added}/−{removed} lines]",
-            sanitize_single_line(path)
+            "{}{}{}{}{}",
+            theme::foreground(
+                "muted",
+                &format!(
+                    "[Edit: {} · {replacements} replacement(s) · ",
+                    sanitize_single_line(path)
+                )
+            ),
+            theme::foreground("toolDiffAdded", &format!("+{added}")),
+            theme::foreground("muted", "/"),
+            theme::foreground("toolDiffRemoved", &format!("−{removed}")),
+            theme::foreground("muted", " lines]")
         ));
     }
 
@@ -2065,6 +2301,7 @@ struct App {
     interaction_choice: usize,
     remote_access: Option<RemoteAccess>,
     access_panel: Option<AccessPanel>,
+    theme_picker: Option<ThemePicker>,
 }
 
 struct AccessPanel {
@@ -2447,7 +2684,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · /name · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · /name · /model · /think · /theme · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -2472,6 +2709,7 @@ impl App {
             interaction_choice: 0,
             remote_access: None,
             access_panel: None,
+            theme_picker: None,
         }
     }
 
@@ -3083,10 +3321,11 @@ impl App {
     }
 
     fn open_streaming_thinking(&mut self) {
-        self.start_assistant_markdown();
+        self.finish_assistant_markdown();
         if !self.transcript.is_empty() && !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
         }
+        self.transcript.begin_theme_style("thinkingText", None);
         self.transcript.push_str("[thinking]\n");
     }
 
@@ -3132,6 +3371,7 @@ impl App {
             self.transcript.push('\n');
         }
         self.transcript.push_str("[/thinking]\n\n");
+        self.transcript.end_theme_style();
         self.finish_assistant_markdown();
     }
 
@@ -3584,7 +3824,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · /model · /think · /theme · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -4532,6 +4772,7 @@ fn next_terminal_event(deferred: &mut VecDeque<Event>) -> Result<Option<Event>> 
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
+    theme::initialize(args.use_theme.as_deref())?;
     let prompt = args.prompt.join(" ");
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
     let (mode, initial_tab, resumed_transcript) = if let Some(server_url) = args.server.as_deref() {
@@ -4854,6 +5095,10 @@ async fn main() -> Result<()> {
             dispatch_worker_event(&mut tabs, tab_id, event);
         }
 
+        if let Some(message) = theme::reload_if_changed() {
+            tabs[active_tab].app.status = message;
+        }
+
         let (width, height) = terminal::size().context("read terminal size")?;
         let tool_detail_rows = draw(
             &tabs[active_tab].app,
@@ -4876,7 +5121,9 @@ async fn main() -> Result<()> {
                         Action::Submit(prompt) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_tx = tabs[active_tab].queue_tx.clone();
-                            if tabs[active_tab].app.has_pending_session_operation() {
+                            if handle_tui_theme_command(&mut tabs[active_tab].app, &prompt) {
+                                tabs[active_tab].app.follow_output();
+                            } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
                                         .to_owned();
@@ -4999,11 +5246,11 @@ async fn main() -> Result<()> {
                                     } else {
                                         format!(" [{} image(s) attached]", pending_images.len())
                                     };
-                                    tabs[active_tab].app.transcript.push_str(&format!(
-                                        "> {}{}\n\n",
-                                        sanitize_terminal_text(&prompt),
-                                        attached
-                                    ));
+                                    append_user_transcript_message(
+                                        &mut tabs[active_tab].app.transcript,
+                                        &sanitize_terminal_text(&prompt),
+                                        &attached,
+                                    );
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;
                                     if !prompt.is_empty()
@@ -5577,7 +5824,19 @@ fn render_tab_strip(tabs: &[Tab], active_tab: usize, width: usize) -> String {
             break;
         }
     }
-    compose_tab_window(&labels, first, last)
+    let rendered = compose_tab_window(&labels, first, last);
+    let selected_label = &labels[selected];
+    if let Some(start) = rendered.find(selected_label) {
+        let end = start.saturating_add(selected_label.len());
+        format!(
+            "{}{}{}",
+            &rendered[..start],
+            theme::styled(Some("text"), Some("selectedBg"), selected_label),
+            &rendered[end..]
+        )
+    } else {
+        rendered
+    }
 }
 
 fn compose_tab_window(labels: &[String], first: usize, last: usize) -> String {
@@ -5622,7 +5881,7 @@ fn transcript_from_session(
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+                    append_user_transcript_message(transcript, &text, image_marker);
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -5768,15 +6027,19 @@ fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
     if thinking.trim().is_empty() {
         return;
     }
+    transcript.end_markdown();
     if !transcript.is_empty() && !transcript.ends_with('\n') {
         transcript.push('\n');
     }
+    transcript.begin_theme_style("thinkingText", None);
     transcript.push_str("[thinking]\n");
     transcript.push_str(&thinking);
     if !transcript.ends_with('\n') {
         transcript.push('\n');
     }
     transcript.push_str("[/thinking]\n");
+    transcript.end_theme_style();
+    transcript.begin_markdown();
 }
 
 fn user_agent_dir() -> Result<PathBuf> {
@@ -7260,7 +7523,7 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    transcript.push_str(&format!("> {text}{image_marker}\n\n"));
+                    append_user_transcript_message(transcript, &text, image_marker);
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -8349,6 +8612,80 @@ fn prompt_editor_active(app: &App) -> bool {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
+    if let Some(mut picker) = app.theme_picker.take() {
+        let changed = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+                true
+            }
+            KeyCode::Home => {
+                picker.selected = 0;
+                true
+            }
+            KeyCode::End => {
+                picker.selected = picker.items.len().saturating_sub(1);
+                true
+            }
+            KeyCode::Enter => {
+                if let Some(setting) = picker.items.get(picker.selected) {
+                    match theme::save_setting(setting) {
+                        Ok(name) => {
+                            app.status = format!("Theme set to {name}");
+                            app.scroll_from_bottom = 0;
+                        }
+                        Err(error) => {
+                            app.status = format!(
+                                "Could not save theme: {}",
+                                sanitize_terminal_text(&format!("{error:#}"))
+                            );
+                            app.theme_picker = Some(picker);
+                        }
+                    }
+                }
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                match theme::restore_active_setting() {
+                    Ok(name) => app.status = format!("Theme selection cancelled · restored {name}"),
+                    Err(error) => {
+                        app.status = format!(
+                            "Could not restore theme: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        );
+                    }
+                }
+                app.scroll_from_bottom = 0;
+                return Action::None;
+            }
+            _ => {
+                app.theme_picker = Some(picker);
+                return Action::None;
+            }
+        };
+        if changed && let Some(setting) = picker.items.get(picker.selected) {
+            match theme::preview_setting(setting) {
+                Ok(name) => {
+                    app.status = format!(
+                        "Previewing {name} · Enter save · Esc cancel · /theme reload rescans files"
+                    );
+                }
+                Err(error) => {
+                    app.status = format!(
+                        "Could not preview theme: {}",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    );
+                }
+            }
+            app.scroll_from_bottom = 0;
+        }
+        app.theme_picker = Some(picker);
+        return Action::None;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
@@ -8483,6 +8820,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 let prompt = app.prompt.trim().to_owned();
                 if parse_tui_session_name_command(&prompt).is_some()
                     || parse_tui_model_command(&prompt).is_some()
+                    || parse_tui_theme_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
                     || parse_tui_manual_compaction_command(&prompt).is_some()
@@ -9129,6 +9467,7 @@ fn draw(
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
+        && app.theme_picker.is_none()
         && !app.is_view_only()
         && !app.has_pending_session_operation();
     let input_label_width = display_width("> ");
@@ -9147,14 +9486,18 @@ fn draw(
     let api = app
         .api_label
         .as_deref()
-        .map(|api| format!(" · {api}"))
+        .map(|api| theme::foreground("muted", &format!(" · {api}")))
         .unwrap_or_default();
     let header = format!(
-        " Vanora · {}{} · {} · think {} ",
-        app.provider_label,
+        " {} · {}{} · {} · think {} ",
+        theme::foreground("accent", "Vanora"),
+        theme::foreground("text", &app.provider_label),
         api,
-        app.model_label,
-        thinking_selection_label(app.thinking_selection)
+        theme::foreground("text", &app.model_label),
+        theme::foreground(
+            thinking_theme_token(app.thinking_selection),
+            thinking_selection_label(app.thinking_selection)
+        )
     );
     queue!(
         stdout,
@@ -9168,7 +9511,10 @@ fn draw(
         MoveTo(0, 1),
         Print(clip_width(&tab_strip, safe_width)),
         MoveTo(0, 2),
-        Print(clip_width(&render_progress_summary(app), safe_width)),
+        Print(clip_width(
+            &theme::foreground("muted", &render_progress_summary(app)),
+            safe_width
+        )),
         MoveTo(0, 3),
         Print("─".repeat(safe_width))
     )?;
@@ -9211,14 +9557,32 @@ fn draw(
             if app.show_streaming_tool_details {
                 let arguments = streaming_arguments_preview(&call.arguments);
                 display_text.push_str(&format!(
-                    "\n[preparing tool] {} · Hide details (Ctrl+T)\n{}\n",
-                    sanitize_terminal_text(&call.name),
-                    sanitize_terminal_text(&arguments)
+                    "\n{}\n{}\n",
+                    theme::styled(
+                        Some("toolTitle"),
+                        Some("toolPendingBg"),
+                        &format!(
+                            "[preparing tool] {} · Hide details (Ctrl+T)",
+                            sanitize_terminal_text(&call.name)
+                        )
+                    ),
+                    theme::styled(
+                        Some("toolOutput"),
+                        Some("toolPendingBg"),
+                        &sanitize_terminal_text(&arguments)
+                    )
                 ));
             } else {
                 display_text.push_str(&format!(
-                    "\n[preparing tool] {} · Show details (Ctrl+T)\n",
-                    sanitize_terminal_text(&call.name)
+                    "\n{}\n",
+                    theme::styled(
+                        Some("toolTitle"),
+                        Some("toolPendingBg"),
+                        &format!(
+                            "[preparing tool] {} · Show details (Ctrl+T)",
+                            sanitize_terminal_text(&call.name)
+                        )
+                    )
                 ));
             }
         }
@@ -9262,6 +9626,35 @@ fn draw(
                 }
                 display_text.push_str("Press a/s/d or ↑/↓ and Enter.\n");
             }
+        }
+    }
+    if let Some(picker) = &app.theme_picker {
+        display_text.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
+        for (index, setting) in picker.items.iter().enumerate() {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let current = if setting == &theme::active_setting() {
+                " · saved"
+            } else {
+                ""
+            };
+            let item = format!(
+                "{marker} {setting}{current} · {}",
+                theme::describe_setting(setting)
+            );
+            if index == picker.selected {
+                let item_width = display_width(&item);
+                let item = format!(
+                    "{item}{}",
+                    " ".repeat(safe_width.saturating_sub(item_width))
+                );
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &item),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &item));
+            }
+            display_text.push('\n');
         }
     }
     let lines = wrap_text(&display_text, safe_width);
@@ -9330,7 +9723,9 @@ fn draw(
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
-    let editor_hint = if app.tool_detail_focus.is_some() {
+    let editor_hint = if app.theme_picker.is_some() {
+        " · ↑/↓ preview · Enter save · Esc cancel"
+    } else if app.tool_detail_focus.is_some() {
         " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
     } else if app.manual_compaction_pending {
         " · Esc interrupt compaction"
@@ -9341,7 +9736,7 @@ fn draw(
     } else {
         ""
     };
-    let tool_detail_hint = if app.tool_detail_focus.is_some() {
+    let tool_detail_hint = if app.theme_picker.is_some() || app.tool_detail_focus.is_some() {
         ""
     } else {
         " · click tool details · Ctrl+T latest tool · F4 browse tools"
@@ -9382,11 +9777,49 @@ fn draw(
             app_status
         )
     };
+    let status_lower = app_status.to_ascii_lowercase();
+    let status_token = if status_lower.contains("error")
+        || status_lower.contains("failed")
+        || status_lower.contains("denied")
+        || status_lower.contains("unavailable")
+        || status_lower.contains("could not")
+        || status_lower.contains("cannot")
+    {
+        "error"
+    } else if status_lower.contains("uncertain")
+        || status_lower.contains("waiting")
+        || status_lower.contains("interrupt")
+    {
+        "warning"
+    } else if status_lower.contains("complete")
+        || status_lower.contains("reloaded")
+        || status_lower.contains("set to")
+        || status_lower.contains("attached")
+        || status_lower.contains("cleared")
+        || status_lower.contains("saved")
+        || status_lower.contains("created")
+        || status_lower.contains("revoked")
+    {
+        "success"
+    } else {
+        "text"
+    };
+    let status_background = match status_token {
+        "error" => Some("toolErrorBg"),
+        "warning" => Some("toolPendingBg"),
+        "success" => Some("toolSuccessBg"),
+        _ => None,
+    };
+    let status_padding = safe_width.saturating_sub(display_width(&status));
+    let status = format!("{status}{}", " ".repeat(status_padding));
     queue!(
         stdout,
         MoveTo(0, status_row.min(usize::from(u16::MAX)) as u16),
         Clear(ClearType::CurrentLine),
-        Print(clip_width(&status, safe_width))
+        Print(clip_width(
+            &theme::styled(Some(status_token), status_background, &status),
+            safe_width
+        ))
     )?;
 
     let input_row = input_start_row.min(usize::from(u16::MAX)) as u16;
@@ -9407,6 +9840,15 @@ fn draw(
             stdout,
             MoveTo(0, input_row),
             Print(access_panel_controls(panel))
+        )?;
+    } else if app.theme_picker.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " ↑/↓ or j/k preview · Enter save · Esc cancel "
+            ))
         )?;
     } else if app.is_view_only() {
         queue!(
@@ -9433,6 +9875,12 @@ fn draw(
                         } else {
                             "  "
                         };
+                        let line = sanitize_single_line(line);
+                        let padding =
+                            safe_width.saturating_sub(display_width(label) + display_width(&line));
+                        let content = format!("{label}{line}{}", " ".repeat(padding));
+                        let content =
+                            theme::styled(Some("userMessageText"), Some("userMessageBg"), &content);
                         queue!(
                             stdout,
                             MoveTo(
@@ -9442,8 +9890,7 @@ fn draw(
                                     .min(usize::from(u16::MAX))
                                     as u16
                             ),
-                            Print(label),
-                            Print(sanitize_single_line(line))
+                            Print(clip_width(&content, safe_width))
                         )?;
                     }
                     let cursor_row = layout.cursor_row.saturating_sub(scroll);
@@ -9520,6 +9967,7 @@ enum TranscriptMarkerKind {
     Tool,
     MarkdownStart,
     MarkdownEnd,
+    ThemeStyle,
 }
 
 fn append_transcript_segment(
@@ -9569,10 +10017,10 @@ fn append_markdown_line(
         .as_ref()
         .is_some_and(|fence| is_closing_fence(line, fence.character, fence.minimum_length))
     {
-        output.push_str("└─");
+        output.push_str(&theme::foreground("mdCodeBlockBorder", "└─"));
         layout.fence = None;
     } else if let Some(fence) = layout.fence.as_mut() {
-        output.push_str("│ ");
+        output.push_str(&theme::foreground("mdCodeBlockBorder", "│ "));
         output.push_str(&highlight_code_line(
             line,
             &fence.language,
@@ -9580,10 +10028,10 @@ fn append_markdown_line(
         ));
     } else if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
         if language.is_empty() {
-            output.push_str("┌─ code");
+            output.push_str(&theme::foreground("mdCodeBlockBorder", "┌─ code"));
         } else {
-            output.push_str("┌─ ");
-            output.push_str(language);
+            output.push_str(&theme::foreground("mdCodeBlockBorder", "┌─ "));
+            output.push_str(&theme::foreground("mdCodeBlockBorder", language));
         }
         layout.fence = Some(MarkdownFenceLayout {
             character: fence_char,
@@ -9608,7 +10056,7 @@ fn close_markdown_layout(output: &mut String, layout: &MarkdownLayout) {
         if !output.ends_with('\n') {
             output.push('\n');
         }
-        output.push_str("└─");
+        output.push_str(&theme::foreground("mdCodeBlockBorder", "└─"));
     }
 }
 
@@ -9637,7 +10085,7 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
             | "yml"
     );
     if !supported {
-        return line.to_owned();
+        return theme::foreground("mdCodeBlock", line);
     }
 
     let hash_comments = matches!(
@@ -9656,28 +10104,28 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
         if *in_block_comment {
             if let Some(end) = rest.find("*/") {
                 let token_end = cursor + end + 2;
-                append_code_color(&mut output, &line[cursor..token_end], 244);
+                append_code_color(&mut output, &line[cursor..token_end], "syntaxComment");
                 cursor = token_end;
                 *in_block_comment = false;
             } else {
-                append_code_color(&mut output, rest, 244);
+                append_code_color(&mut output, rest, "syntaxComment");
                 break;
             }
             continue;
         }
 
         if (slash_comments && rest.starts_with("//")) || (hash_comments && rest.starts_with('#')) {
-            append_code_color(&mut output, rest, 244);
+            append_code_color(&mut output, rest, "syntaxComment");
             break;
         }
 
         if slash_comments && rest.starts_with("/*") {
             if let Some(end) = rest[2..].find("*/") {
                 let token_end = cursor + 2 + end + 2;
-                append_code_color(&mut output, &line[cursor..token_end], 244);
+                append_code_color(&mut output, &line[cursor..token_end], "syntaxComment");
                 cursor = token_end;
             } else {
-                append_code_color(&mut output, rest, 244);
+                append_code_color(&mut output, rest, "syntaxComment");
                 *in_block_comment = true;
                 break;
             }
@@ -9690,7 +10138,7 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
             .expect("cursor points to a non-empty code suffix");
         if matches!(character, '\'' | '"' | '`') {
             let end = code_string_end(line, cursor, character);
-            append_code_color(&mut output, &line[cursor..end], 114);
+            append_code_color(&mut output, &line[cursor..end], "syntaxString");
             cursor = end;
             continue;
         }
@@ -9703,7 +10151,7 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
                     })
                     .map(|(_, character)| character.len_utf8())
                     .sum::<usize>();
-            append_code_color(&mut output, &line[cursor..end], 81);
+            append_code_color(&mut output, &line[cursor..end], "syntaxNumber");
             cursor = end;
             continue;
         }
@@ -9716,24 +10164,34 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
                     .sum::<usize>();
             let token = &line[cursor..end];
             let color = if code_literal(language, token) {
-                Some(179)
+                "syntaxNumber"
             } else if code_keyword(language, token) {
-                Some(176)
+                "syntaxKeyword"
             } else if token.chars().next().is_some_and(char::is_uppercase) {
-                Some(75)
+                "syntaxType"
             } else {
-                None
+                let suffix = rest[end - cursor..].trim_start();
+                if suffix.starts_with('(') {
+                    "syntaxFunction"
+                } else {
+                    "syntaxVariable"
+                }
             };
-            if let Some(color) = color {
-                append_code_color(&mut output, token, color);
-            } else {
-                output.push_str(token);
-            }
+            append_code_color(&mut output, token, color);
             cursor = end;
             continue;
         }
 
-        output.push(character);
+        if matches!(
+            character,
+            '=' | '+' | '-' | '*' | '/' | '%' | '!' | '<' | '>' | '&' | '|' | '^' | '~'
+        ) {
+            append_code_color(&mut output, &character.to_string(), "syntaxOperator");
+        } else if character.is_ascii_punctuation() {
+            append_code_color(&mut output, &character.to_string(), "syntaxPunctuation");
+        } else {
+            append_code_color(&mut output, &character.to_string(), "mdCodeBlock");
+        }
         cursor += character.len_utf8();
     }
 
@@ -9862,19 +10320,8 @@ fn code_literal(language: &str, token: &str) -> bool {
     }
 }
 
-fn append_code_color(output: &mut String, token: &str, color: u8) {
-    let sequence = match color {
-        244 => "\x1b[38;5;244m",
-        114 => "\x1b[38;5;114m",
-        81 => "\x1b[38;5;81m",
-        179 => "\x1b[38;5;179m",
-        176 => "\x1b[38;5;176m",
-        75 => "\x1b[38;5;75m",
-        _ => return output.push_str(token),
-    };
-    output.push_str(sequence);
-    output.push_str(token);
-    output.push_str("\x1b[0m");
+fn append_code_color(output: &mut String, text: &str, token: &str) {
+    output.push_str(&theme::foreground(token, text));
 }
 
 fn parse_markdown_fence(line: &str) -> Option<(char, usize, &str)> {
@@ -9906,19 +10353,28 @@ fn render_markdown_block_line(line: &str) -> String {
             3 => ("  ", "▸"),
             _ => ("    ", "·"),
         };
-        return format!("{indent}{marker} {}", render_inline_markdown(heading));
+        let prefix = theme::foreground("mdHeading", &format!("{indent}{marker}"));
+        return format!(
+            "{prefix} {}",
+            render_inline_markdown_with_style(heading, INLINE_HEADING | INLINE_TEXT)
+        );
     }
 
     if let Some((indent, quote)) = markdown_quote(line) {
-        return format!("{indent}│ {}", render_inline_markdown(quote));
+        let prefix = theme::foreground("mdQuoteBorder", &format!("{indent}│"));
+        return format!(
+            "{prefix} {}",
+            render_inline_markdown_with_style(quote, INLINE_QUOTE | INLINE_TEXT)
+        );
     }
 
     if let Some((indent, marker, item)) = markdown_list_item(line) {
-        return format!("{indent}{marker} {}", render_inline_markdown(item));
+        let prefix = theme::foreground("mdListBullet", &format!("{indent}{marker}"));
+        return format!("{prefix} {}", render_inline_markdown(item));
     }
 
     if is_markdown_rule(line) {
-        return "────────".to_owned();
+        return theme::foreground("mdHr", "────────");
     }
 
     render_inline_markdown(line)
@@ -9929,9 +10385,13 @@ const INLINE_ITALIC: u8 = 1 << 1;
 const INLINE_STRIKETHROUGH: u8 = 1 << 2;
 const INLINE_CODE: u8 = 1 << 3;
 const INLINE_LINK: u8 = 1 << 4;
+const INLINE_HEADING: u8 = 1 << 5;
+const INLINE_QUOTE: u8 = 1 << 6;
+const INLINE_LINK_URL: u8 = 1 << 7;
+const INLINE_TEXT: u8 = 1 << 8;
 
 fn render_inline_markdown(text: &str) -> String {
-    render_inline_markdown_with_style(text, 0)
+    render_inline_markdown_with_style(text, INLINE_TEXT)
 }
 
 fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
@@ -9987,7 +10447,7 @@ fn render_inline_markdown_with_style(text: &str, style: u8) -> String {
             let comparable_href = href.strip_prefix("mailto:").unwrap_or(&href);
             if label != href && label != comparable_href {
                 append_inline_styled_text(&mut rendered, " (", style);
-                append_inline_styled_text(&mut rendered, &href, style);
+                append_inline_styled_text(&mut rendered, &href, style | INLINE_LINK_URL);
                 append_inline_styled_text(&mut rendered, ")", style);
             }
             cursor = end;
@@ -10051,33 +10511,57 @@ fn append_inline_styled_text(output: &mut String, text: &str, style: u8) {
         return;
     }
 
-    let mut parameters = Vec::with_capacity(5);
-    if style & INLINE_CODE != 0 {
-        parameters.push("7");
+    let mut parameters = Vec::with_capacity(6);
+    let color_token = if style & INLINE_CODE != 0 {
+        Some("mdCode")
+    } else if style & INLINE_LINK_URL != 0 {
+        Some("mdLinkUrl")
+    } else if style & INLINE_LINK != 0 {
+        Some("mdLink")
+    } else if style & INLINE_HEADING != 0 {
+        Some("mdHeading")
+    } else if style & INLINE_QUOTE != 0 {
+        Some("mdQuote")
+    } else if style & INLINE_TEXT != 0 {
+        Some("text")
+    } else {
+        None
+    };
+    if let Some(color_token) = color_token
+        && let Some(color) = theme::foreground_parameters(color_token)
+    {
+        parameters.push(color);
     }
     if style & INLINE_BOLD != 0 {
-        parameters.push("1");
+        parameters.push("1".to_owned());
     }
     if style & INLINE_ITALIC != 0 {
-        parameters.push("3");
+        parameters.push("3".to_owned());
     }
     if style & INLINE_STRIKETHROUGH != 0 {
-        parameters.push("9");
+        parameters.push("9".to_owned());
     }
     if style & INLINE_LINK != 0 {
-        parameters.push("36");
-        parameters.push("4");
+        parameters.push("4".to_owned());
     }
-    let start = format!("\x1b[{}m", parameters.join(";"));
+    let start = if parameters.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[{}m", parameters.join(";"))
+    };
 
     for line in text.split_inclusive('\n') {
         let (line_text, has_newline) = line
             .strip_suffix('\n')
             .map_or((line, false), |line_text| (line_text, true));
         if !line_text.is_empty() {
-            output.push_str(&start);
+            if !start.is_empty() {
+                output.push_str(&start);
+            }
             output.push_str(line_text);
-            output.push_str("\x1b[0m");
+            if !start.is_empty() {
+                output.push_str("\x1b[0m");
+            }
         }
         if has_newline {
             output.push('\n');
