@@ -49,8 +49,8 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
     GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
     ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore,
-    ThinkingLevel, ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath,
+    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
+    ToolFileSystem, ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -12586,7 +12586,7 @@ fn render_progress_summary(app: &App) -> String {
         "Ctrl+O details"
     };
     format!(
-        " {goal} · TODO {completed}/{} done · {details} ",
+        " {goal} · Plan {completed}/{} · {details} ",
         app.todo_state.items().len()
     )
 }
@@ -12773,18 +12773,53 @@ fn streaming_arguments_preview(arguments: &str) -> String {
     }
 }
 
+fn plan_step_line(first: bool, item: &TodoItem) -> String {
+    let prefix = if first {
+        theme::foreground("dim", "  └ ")
+    } else {
+        "    ".to_owned()
+    };
+    let (marker, marker_token, text_token) = match item.status {
+        TodoStatus::Completed => ("✔", "success", "dim"),
+        TodoStatus::InProgress => ("□", "accent", "text"),
+        TodoStatus::Pending => ("□", "dim", "dim"),
+        TodoStatus::Blocked => ("!", "error", "text"),
+    };
+    let mut line = format!(
+        "{prefix}{} {}",
+        theme::foreground(marker_token, marker),
+        theme::foreground(text_token, &sanitize_single_line(&item.title))
+    );
+    if let Some(details) = item
+        .details
+        .as_deref()
+        .filter(|details| !details.is_empty())
+    {
+        line.push_str(&format!(
+            " · {}",
+            theme::foreground("dim", &sanitize_single_line(details))
+        ));
+    }
+    line
+}
+
 fn render_progress_panel(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(goal) = app.goal_state.current() {
         let status = match goal.status {
-            GoalStatus::Active => "active",
-            GoalStatus::Paused => "paused",
-            GoalStatus::Completed => "completed",
+            GoalStatus::Active => theme::foreground("accent", "active"),
+            GoalStatus::Paused => theme::foreground("warning", "paused"),
+            GoalStatus::Completed => theme::foreground("success", "completed"),
         };
         lines.push(format!(
-            "Goal #{} [{status}]: {}",
-            goal.id,
-            sanitize_single_line(&goal.title)
+            "{} {}  {status}",
+            theme::foreground("dim", "•"),
+            theme::foreground("text", "Goal")
+        ));
+        lines.push(format!(
+            "  {} {}",
+            theme::foreground("dim", "└"),
+            theme::foreground("text", &sanitize_single_line(&goal.title))
         ));
         for (label, value) in [
             ("Description", goal.description.as_deref()),
@@ -12796,11 +12831,20 @@ fn render_progress_panel(app: &App) -> Vec<String> {
             ("Summary", goal.summary.as_deref()),
         ] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
-                lines.push(format!("  {label}: {}", sanitize_single_line(value)));
+                lines.push(format!(
+                    "    {}: {}",
+                    theme::foreground("dim", label),
+                    theme::foreground("text", &sanitize_single_line(value))
+                ));
             }
         }
     } else {
-        lines.push("Goal: none".to_owned());
+        lines.push(format!(
+            "{} {}",
+            theme::foreground("dim", "•"),
+            theme::foreground("text", "Goal")
+        ));
+        lines.push(format!("  {} none", theme::foreground("dim", "└")));
     }
 
     let items = app.todo_state.items();
@@ -12808,34 +12852,26 @@ fn render_progress_panel(app: &App) -> Vec<String> {
         .iter()
         .filter(|item| item.status == TodoStatus::Completed)
         .count();
-    lines.push(format!("TODO: {completed}/{} completed", items.len()));
+    lines.push(format!(
+        "{} {}  {completed}/{} completed",
+        theme::foreground("dim", "•"),
+        theme::foreground("text", "Plan"),
+        items.len()
+    ));
     const MAX_VISIBLE_TODO_ITEMS: usize = 6;
-    for item in items.iter().take(MAX_VISIBLE_TODO_ITEMS) {
-        let marker = match item.status {
-            TodoStatus::Pending => ' ',
-            TodoStatus::InProgress => '~',
-            TodoStatus::Completed => 'x',
-            TodoStatus::Blocked => '!',
-        };
-        let mut line = format!(
-            "  [{marker}] #{} {}",
-            item.id,
-            sanitize_single_line(&item.title)
-        );
-        if let Some(details) = item
-            .details
-            .as_deref()
-            .filter(|details| !details.is_empty())
-        {
-            line.push_str(" · ");
-            line.push_str(&sanitize_single_line(details));
-        }
-        lines.push(line);
+    for (index, item) in items.iter().take(MAX_VISIBLE_TODO_ITEMS).enumerate() {
+        lines.push(plan_step_line(index == 0, item));
     }
     if items.len() > MAX_VISIBLE_TODO_ITEMS {
         lines.push(format!(
-            "  … {} more TODO item(s)",
-            items.len() - MAX_VISIBLE_TODO_ITEMS
+            "    {}",
+            theme::foreground(
+                "dim",
+                &format!(
+                    "… {} more plan step(s)",
+                    items.len() - MAX_VISIBLE_TODO_ITEMS
+                )
+            )
         ));
     }
     lines
@@ -12847,32 +12883,20 @@ fn render_todos_panel(app: &App) -> String {
         .iter()
         .filter(|item| item.status == TodoStatus::Completed)
         .count();
-    let mut lines = vec![
-        "TODO list".to_owned(),
-        format!("{completed}/{} completed", items.len()),
-    ];
+    let mut lines = vec![format!(
+        "{} {}  {completed}/{} completed",
+        theme::foreground("dim", "•"),
+        theme::foreground("text", "Plan"),
+        items.len()
+    )];
     if items.is_empty() {
-        lines.push("No TODO items yet.".to_owned());
+        lines.push(format!(
+            "  {} (no steps provided)",
+            theme::foreground("dim", "└")
+        ));
     } else {
-        for item in items {
-            let marker = match item.status {
-                TodoStatus::Pending => ' ',
-                TodoStatus::InProgress => '~',
-                TodoStatus::Completed => 'x',
-                TodoStatus::Blocked => '!',
-            };
-            lines.push(format!(
-                "[{marker}] #{} {}",
-                item.id,
-                sanitize_single_line(&item.title)
-            ));
-            if let Some(details) = item
-                .details
-                .as_deref()
-                .filter(|details| !details.is_empty())
-            {
-                lines.push(format!("    {}", sanitize_single_line(details)));
-            }
+        for (index, item) in items.iter().enumerate() {
+            lines.push(plan_step_line(index == 0, item));
         }
     }
     lines.join("\n")
