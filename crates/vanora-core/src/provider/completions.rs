@@ -37,21 +37,6 @@ pub(crate) struct OpenAiCompletionsProvider {
 }
 
 impl OpenAiCompletionsProvider {
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
-            .await
-    }
-
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],

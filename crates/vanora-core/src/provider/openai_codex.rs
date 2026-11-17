@@ -156,21 +156,6 @@ pub(crate) struct OpenAiCodexResponsesProvider {
 }
 
 impl OpenAiCodexResponsesProvider {
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
-            .await
-    }
-
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
@@ -886,7 +871,6 @@ impl OpenAiCodexResponsesProvider {
                 Err(error) => {
                     // Pi treats malformed WebSocket JSON as a protocol error and does
                     // not try SSE, even when it was the first received frame.
-                    saw_event = true;
                     finish_stream_error!(
                         anyhow::Error::from(error).context("parse OpenAI Codex WebSocket event")
                     );

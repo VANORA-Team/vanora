@@ -116,7 +116,7 @@ fn set_anthropic_thread_state(session_id: &str, state: AnthropicThreadState) {
     let mut states = anthropic_thread_state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    states.remove(session_id);
+    states.shift_remove(session_id);
     states.insert(session_id.to_owned(), state);
     if states.len() > MAX_THREAD_STATE_ENTRIES {
         states.shift_remove_index(0);
@@ -159,7 +159,7 @@ fn prepare_anthropic_thread_request(
         {
             // Anthropic consumes a continuation exactly once. Remove it before sending so
             // simultaneous requests cannot both continue the same server-side reply.
-            states.remove(session_id);
+            states.shift_remove(session_id);
             let mut body = full_body.clone();
             let object = body
                 .as_object_mut()
@@ -570,21 +570,6 @@ impl AnthropicProvider {
             })
             .and_then(|fallback| fallback.get("cost"))
             .and_then(|cost| serde_json::from_value(cost.clone()).ok())
-    }
-
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
-            .await
     }
 
     pub(crate) async fn complete_with_stream_events<F, E>(

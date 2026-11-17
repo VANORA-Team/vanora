@@ -104,21 +104,6 @@ impl GoogleVertexProvider {
         })
     }
 
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
-            .await
-    }
-
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
@@ -1516,23 +1501,6 @@ fn requires_tool_call_id(model: &str) -> bool {
         .is_some_and(|major| major >= 3)
 }
 
-fn normalize_tool_call_id(id: &str) -> String {
-    // Pi's regex and subsequent slice operate on UTF-16 code units. Replacing
-    // each unit before truncating keeps IDs consistent for non-BMP characters.
-    id.encode_utf16()
-        .take(64)
-        .map(|unit| {
-            if unit <= 0x7f {
-                let character = unit as u8 as char;
-                if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                    return character;
-                }
-            }
-            '_'
-        })
-        .collect()
-}
-
 fn fresh_tool_call_id(name: &str) -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1540,71 +1508,4 @@ fn fresh_tool_call_id(name: &str) -> String {
         .unwrap_or_default();
     let sequence = TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     format!("{name}_{timestamp}_{sequence}")
-}
-
-const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
-    "properties",
-    "patternProperties",
-    "$defs",
-    "definitions",
-    "dependentSchemas",
-    "dependencies",
-];
-
-const JSON_SCHEMA_SUBSCHEMAS: &[&str] = &[
-    "additionalProperties",
-    "unevaluatedProperties",
-    "propertyNames",
-    "items",
-    "prefixItems",
-    "additionalItems",
-    "unevaluatedItems",
-    "contains",
-    "allOf",
-    "anyOf",
-    "oneOf",
-    "not",
-    "if",
-    "then",
-    "else",
-    "contentSchema",
-];
-
-fn rewrite_const_as_enum(schema: &Value) -> Value {
-    rewrite_schema(schema, false)
-}
-
-fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
-    match schema {
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| rewrite_schema(item, false))
-                .collect(),
-        ),
-        Value::Object(object) => {
-            let mut result = Map::new();
-            for (key, value) in object {
-                let rewritten = if JSON_SCHEMA_SUBSCHEMAS.contains(&key.as_str()) {
-                    rewrite_schema(value, false)
-                } else if JSON_SCHEMA_NAME_MAPS.contains(&key.as_str()) {
-                    rewrite_schema(value, true)
-                } else if is_name_map {
-                    rewrite_schema(value, false)
-                } else {
-                    value.clone()
-                };
-                result.insert(key.clone(), rewritten);
-            }
-            if !is_name_map
-                && !result.contains_key("enum")
-                && let Some(constant @ (Value::String(_) | Value::Number(_))) =
-                    result.remove("const")
-            {
-                result.insert("enum".to_owned(), Value::Array(vec![constant]));
-            }
-            Value::Object(result)
-        }
-        other => other.clone(),
-    }
 }

@@ -933,12 +933,4 @@ impl ProviderRequestOptions {
         }
         names
     }
-
-    /// Names of non-default options that are not implemented by Responses.
-    pub(crate) fn unsupported_responses_option_names(&self) -> Vec<&'static str> {
-        self.non_default_option_names()
-            .into_iter()
-            .filter(|name| !matches!(*name, "temperature" | "max_tokens" | "tool_choice"))
-            .collect()
-    }
 }

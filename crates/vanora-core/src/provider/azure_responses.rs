@@ -52,21 +52,6 @@ pub(crate) struct AzureOpenAiResponsesProvider {
 }
 
 impl AzureOpenAiResponsesProvider {
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
-            .await
-    }
-
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
@@ -2368,15 +2353,6 @@ fn normalize_responses_id(id: &str) -> String {
         .collect::<String>()
         .trim_end_matches('_')
         .to_owned()
-}
-
-fn normalize_responses_item_id(id: &str) -> String {
-    let id = normalize_responses_id(id);
-    if id.starts_with("fc_") {
-        id
-    } else {
-        format!("fc_{id}").chars().take(64).collect()
-    }
 }
 
 fn response_error(response: &Value) -> String {

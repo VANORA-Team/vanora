@@ -35,28 +35,6 @@ pub(crate) struct PiMessagesProvider {
 }
 
 impl PiMessagesProvider {
-    pub(crate) async fn complete<F>(
-        &self,
-        messages: &[Message],
-        system: &str,
-        tools: &[ToolSpec],
-        request_options: &ProviderRequestOptions,
-        on_text: &mut F,
-    ) -> Result<Completion>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.complete_with_stream_events(
-            messages,
-            system,
-            tools,
-            request_options,
-            on_text,
-            &mut |_| Ok(()),
-        )
-        .await
-    }
-
     pub(crate) async fn complete_with_stream_events<F, E>(
         &self,
         messages: &[Message],
