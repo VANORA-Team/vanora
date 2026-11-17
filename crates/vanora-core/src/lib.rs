@@ -1011,6 +1011,64 @@ pub enum ThinkingSelection {
     Level(ThinkingLevel),
 }
 
+#[derive(Clone, Debug, Default)]
+struct RuntimeProviderOverrides {
+    api_key: Option<String>,
+    base_url: Option<String>,
+    google_cloud_project: Option<String>,
+    google_cloud_location: Option<String>,
+}
+
+const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn supported_thinking_levels(model: &ModelRecord) -> Vec<&'static str> {
+    if !model.capabilities.reasoning {
+        return vec!["off"];
+    }
+
+    PI_THINKING_LEVELS
+        .into_iter()
+        .filter(|level| {
+            let mapped = model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|levels| levels.get(*level));
+            if matches!(mapped, Some(None)) {
+                return false;
+            }
+            if matches!(*level, "xhigh" | "max") {
+                return matches!(mapped, Some(Some(_)));
+            }
+            true
+        })
+        .collect()
+}
+
+fn clamp_thinking_level<'a>(requested: &str, available: &'a [&'a str]) -> &'a str {
+    if let Some(level) = available.iter().find(|level| **level == requested) {
+        return level;
+    }
+    let Some(index) = PI_THINKING_LEVELS
+        .iter()
+        .position(|candidate| *candidate == requested)
+    else {
+        return available.first().copied().unwrap_or("off");
+    };
+    PI_THINKING_LEVELS[index..]
+        .iter()
+        .copied()
+        .find(|candidate| available.contains(candidate))
+        .or_else(|| {
+            PI_THINKING_LEVELS[..index]
+                .iter()
+                .rev()
+                .copied()
+                .find(|candidate| available.contains(candidate))
+        })
+        .or_else(|| available.first().copied())
+        .unwrap_or("off")
+}
+
 /// Model identity selected by the active session branch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersistedModelSelection {
@@ -1741,6 +1799,8 @@ pub struct AgentSession {
     session_name: Arc<Mutex<SessionNameState>>,
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
+    /// Runtime overrides are scoped by provider and never persisted to sessions.
+    runtime_provider_overrides: HashMap<String, RuntimeProviderOverrides>,
     background_subagents: BackgroundSubagentManager,
     /// Prompt and tool loadout declared on the previous turn, used to emit
     /// mid-conversation updates when either changes.
@@ -2610,6 +2670,15 @@ impl AgentSession {
             "api": api,
             "model": model_id,
         }))));
+        let runtime_provider_overrides = HashMap::from([(
+            config.provider.id().to_owned(),
+            RuntimeProviderOverrides {
+                api_key: config.api_key_override.clone(),
+                base_url: config.base_url_override.clone(),
+                google_cloud_project: config.google_cloud_project.clone(),
+                google_cloud_location: config.google_cloud_location.clone(),
+            },
+        )]);
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
         let session = Self {
             provider,
@@ -2631,6 +2700,7 @@ impl AgentSession {
             session_name: Arc::new(Mutex::new(SessionNameState::default())),
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
+            runtime_provider_overrides,
             background_subagents: BackgroundSubagentManager::new(),
             mid_convo_state: agent::MidConvoState::default(),
             request_options: config.request_options,
@@ -2755,6 +2825,179 @@ impl AgentSession {
         Ok(())
     }
 
+    async fn configured_model_snapshot(&self) -> Result<Vec<ConfiguredProviderModels>> {
+        let model_config = ModelConfig::load_default()?;
+        let mut providers =
+            configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+
+        for (provider_id, overrides) in &self.runtime_provider_overrides {
+            if overrides.api_key.is_none() && overrides.base_url.is_none() {
+                continue;
+            }
+            let Some(provider) = model_config.provider_kind(provider_id)? else {
+                continue;
+            };
+            let configured = configured_chat_models_with_config(
+                Some(provider),
+                None,
+                overrides.api_key.clone(),
+                overrides.base_url.as_deref(),
+                Some(&model_config),
+            )
+            .await?;
+            let configured = configured
+                .into_iter()
+                .find(|configured| configured.provider.id() == provider_id);
+            if let Some(configured) = configured {
+                if let Some(existing) = providers
+                    .iter_mut()
+                    .find(|existing| existing.provider.id() == provider_id)
+                {
+                    *existing = configured;
+                } else {
+                    providers.push(configured);
+                }
+            } else {
+                providers.retain(|existing| existing.provider.id() != provider_id);
+            }
+        }
+
+        let provider_rank = |provider_id: &str| {
+            all_providers()
+                .iter()
+                .position(|spec| spec.id == provider_id)
+                .or_else(|| {
+                    model_config
+                        .provider_ids()
+                        .position(|configured_id| configured_id == provider_id)
+                        .map(|index| all_providers().len() + index)
+                })
+                .unwrap_or(usize::MAX)
+        };
+        providers.sort_by_key(|configured| provider_rank(configured.provider.id()));
+        Ok(providers)
+    }
+
+    /// List the Pi-shaped chat models available to this session's credential
+    /// snapshot, in provider registry order.
+    pub async fn available_models(&self) -> Result<Vec<Value>> {
+        self.configured_model_snapshot()
+            .await?
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .map(|model| model.to_pi_model_value().map_err(anyhow::Error::from))
+            .collect()
+    }
+
+    /// Cycle to the next authenticated model in Pi provider/model order.
+    /// Returns the RPC payload, or `None` when there is no next model.
+    pub async fn cycle_model(&mut self) -> Result<Option<Value>> {
+        let providers = self.configured_model_snapshot().await?;
+        let models: Vec<_> = providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .map(move |model| (provider.provider.id(), model))
+            })
+            .collect();
+        let (current_provider, _, current_model) = self.provider.history_identity();
+        let current_index = models.iter().position(|(provider, model)| {
+            *provider == current_provider && model.id == current_model
+        });
+        let next_index = match (models.len(), current_index) {
+            (0, _) => return Ok(None),
+            (1, Some(_)) => return Ok(None),
+            (_, Some(index)) => (index + 1) % models.len(),
+            (_, None) => 0,
+        };
+        let (provider_id, next_model) = models[next_index];
+        let model = self.set_model(provider_id, &next_model.id).await?;
+
+        let levels = self.available_thinking_levels()?;
+        let requested_level = self
+            .request_options
+            .reasoning
+            .map(thinking_level_name)
+            .unwrap_or("off");
+        let available: Vec<_> = levels.iter().map(String::as_str).collect();
+        let thinking_level = clamp_thinking_level(requested_level, &available);
+        if thinking_level != requested_level {
+            self.set_thinking_selection(match thinking_level {
+                "off" => ThinkingSelection::Off,
+                "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+                "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+                "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+                "high" => ThinkingSelection::Level(ThinkingLevel::High),
+                "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+                "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+                _ => unreachable!("Pi thinking level helper returned a known level"),
+            })?;
+        }
+        Ok(Some(serde_json::json!({
+            "model": model,
+            "thinkingLevel": thinking_level,
+            "isScoped": false,
+        })))
+    }
+
+    /// Return supported Pi thinking levels for the active model.
+    pub fn available_thinking_levels(&self) -> Result<Vec<String>> {
+        let levels = self
+            .current_model_record()?
+            .map(|model| supported_thinking_levels(&model))
+            .unwrap_or_else(|| vec!["off"]);
+        Ok(levels.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Advance the active model's thinking level in Pi's supported-level order.
+    /// Returns `None` when the model does not advertise reasoning support.
+    pub fn cycle_thinking_level(&mut self) -> Result<Option<String>> {
+        let Some(model) = self.current_model_record()? else {
+            return Ok(None);
+        };
+        if !model.capabilities.reasoning {
+            return Ok(None);
+        }
+        let levels = supported_thinking_levels(&model);
+        if levels.is_empty() {
+            return Ok(None);
+        }
+        let current = self
+            .request_options
+            .reasoning
+            .map(thinking_level_name)
+            .unwrap_or("off");
+        let current_index = levels.iter().position(|level| *level == current);
+        let next_index = current_index.map_or(0, |index| (index + 1) % levels.len());
+        let next_level = levels[next_index];
+        self.set_thinking_selection(match next_level {
+            "off" => ThinkingSelection::Off,
+            "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+            "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+            "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+            "high" => ThinkingSelection::Level(ThinkingLevel::High),
+            "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+            "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+            _ => unreachable!("Pi thinking level helper returned a known level"),
+        })?;
+        Ok(Some(next_level.to_owned()))
+    }
+
+    fn current_model_record(&self) -> Result<Option<ModelRecord>> {
+        let (provider_id, _, model_id) = self.provider.history_identity();
+        let model_config = ModelConfig::load_default()?;
+        if let Some(model) = model_config
+            .chat_models(provider_id)?
+            .into_iter()
+            .find(|model| model.id == model_id)
+        {
+            return Ok(Some(model));
+        }
+        Ok(model_catalog::find_model(provider_id, model_id))
+    }
+
     /// Switch subsequent requests to a configured chat model.
     ///
     /// The credential is resolved from the current Vanora/Pi provider auth
@@ -2767,14 +3010,10 @@ impl AgentSession {
             anyhow::bail!("cannot set model while the session is running");
         }
 
-        let current_provider_id = self.provider.history_identity().0;
-        let same_provider = current_provider_id == provider_id;
-        let explicit_api_key = same_provider
-            .then(|| self.subagent_config.api_key_override.clone())
-            .flatten();
-        let base_url_override = same_provider
-            .then_some(self.subagent_config.base_url_override.as_deref())
-            .flatten();
+        let runtime_overrides = self.runtime_provider_overrides.get(provider_id);
+        let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
+        let base_url_override =
+            runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
         let model_config = ModelConfig::load_default()?;
         let (provider, model, auth) = configured_model_for_selection(
             &model_config,
@@ -2788,14 +3027,9 @@ impl AgentSession {
         if !provider.chat_apis().contains(&api) {
             anyhow::bail!("provider {} does not use chat API {api}", provider.id());
         }
-        let base_url = if same_provider {
-            self.subagent_config
-                .base_url_override
-                .clone()
-                .or(auth.base_url.clone())
-        } else {
-            auth.base_url.clone()
-        };
+        let base_url = base_url_override
+            .map(str::to_owned)
+            .or(auth.base_url.clone());
         let configured_reasoning = auth.request_options.reasoning;
         let mut request_options =
             merge_provider_request_options(&self.request_options, auth.request_options);
@@ -2809,25 +3043,15 @@ impl AgentSession {
             &["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"],
         );
         let location_from_auth = provider_env_value(&request_options, &["GOOGLE_CLOUD_LOCATION"]);
-        let google_cloud_project = if same_provider {
-            self.subagent_config
-                .google_cloud_project
-                .clone()
-                .or(project_from_auth)
-        } else {
-            project_from_auth
-        }
-        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
-        .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
-        let google_cloud_location = if same_provider {
-            self.subagent_config
-                .google_cloud_location
-                .clone()
-                .or(location_from_auth)
-        } else {
-            location_from_auth
-        }
-        .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+        let google_cloud_project = runtime_overrides
+            .and_then(|overrides| overrides.google_cloud_project.clone())
+            .or(project_from_auth)
+            .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+            .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+        let google_cloud_location = runtime_overrides
+            .and_then(|overrides| overrides.google_cloud_location.clone())
+            .or(location_from_auth)
+            .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
         let provider_client = provider::ProviderClient::new(
             provider.clone(),
             Some(api),
@@ -2855,15 +3079,11 @@ impl AgentSession {
         subagent_config.api = Some(api);
         subagent_config.model = model_id.to_owned();
         subagent_config.api_key = auth.api_key;
-        if !same_provider {
-            subagent_config.api_key_override = None;
-        }
+        subagent_config.api_key_override =
+            runtime_overrides.and_then(|overrides| overrides.api_key.clone());
         subagent_config.base_url = base_url;
-        subagent_config.base_url_override = if same_provider {
-            self.subagent_config.base_url_override.clone()
-        } else {
-            None
-        };
+        subagent_config.base_url_override =
+            runtime_overrides.and_then(|overrides| overrides.base_url.clone());
         subagent_config.google_cloud_project = google_cloud_project;
         subagent_config.google_cloud_location = google_cloud_location;
         subagent_config.request_options = request_options.clone();
