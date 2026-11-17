@@ -124,6 +124,10 @@ struct Args {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
+    /// Set the session display name.
+    #[arg(short = 'n', long = "name")]
+    name: Option<String>,
+
     /// Attach a local raster image to the initial prompt. May be repeated.
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
@@ -149,6 +153,10 @@ struct Args {
 struct ServeArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
+
+    /// Set the session display name.
+    #[arg(short = 'n', long = "name")]
+    name: Option<String>,
 
     /// Numeric address for the server. Non-loopback addresses require --tls-cert and --tls-key.
     #[arg(long, default_value = "127.0.0.1:7717")]
@@ -187,6 +195,7 @@ async fn run_cli() -> Result<()> {
 }
 
 async fn run_agent(mut args: Args) -> Result<()> {
+    validate_session_name(args.name.as_deref())?;
     let _print_mode = args.print;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
@@ -220,6 +229,9 @@ async fn run_agent(mut args: Args) -> Result<()> {
     } else {
         AgentSession::create(config, session_store)?
     };
+    if let Some(name) = args.name.as_deref() {
+        agent.set_session_name(name)?;
+    }
     if rpc_mode {
         return rpc::run(&mut agent).await;
     }
@@ -375,6 +387,7 @@ fn write_json_line(output: &mut impl Write, value: &impl serde::Serialize) -> Re
 }
 
 async fn run_server(mut args: ServeArgs) -> Result<()> {
+    validate_session_name(args.name.as_deref())?;
     if args.runtime.no_session {
         bail!("server mode requires a persistent session and cannot use --no-session");
     }
@@ -419,6 +432,9 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     } else {
         sessions.create_session()?
     };
+    if let Some(name) = args.name.as_deref() {
+        session.set_session_name(name)?;
+    }
     let session_id = session.session_id();
 
     let address = listener
@@ -481,6 +497,13 @@ fn restore_session_model_selection(
         .as_deref()
         .map(|api| api.parse::<ProviderApi>())
         .transpose()?;
+    Ok(())
+}
+
+fn validate_session_name(name: Option<&str>) -> Result<()> {
+    if name.is_some_and(|name| name.trim().is_empty()) {
+        bail!("Session name cannot be empty");
+    }
     Ok(())
 }
 
