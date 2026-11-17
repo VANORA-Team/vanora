@@ -18,9 +18,9 @@ use reqwest::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, UserAgentMode,
+    AssistantStreamEvent, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, StandardUserAgent, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessage, PiInputContent, PiTextContent,
         PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
@@ -56,6 +56,23 @@ impl GoogleGenAiProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let api_key = options
             .api_key
@@ -180,6 +197,7 @@ impl GoogleGenAiProvider {
         let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
         let mut text_callback_error = None;
+        let mut stream_started = false;
         let stream_result: Result<()> = async {
             while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
@@ -190,6 +208,10 @@ impl GoogleGenAiProvider {
                 check_google_stream_error(&payload)?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
+                }
+                if !stream_started {
+                    on_stream_event(AssistantStreamEvent::Start)?;
+                    stream_started = true;
                 }
                 if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_genai_usage) {
                     usage = Some(raw_usage);
@@ -230,6 +252,15 @@ impl GoogleGenAiProvider {
                             .filter(|signature| !signature.is_empty())
                             .map(str::to_owned);
                         if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                            let open_index = google_open_stream_block(&content, is_thought);
+                            let content_index = open_index.unwrap_or(content.len());
+                            if open_index.is_none() {
+                                on_stream_event(if is_thought {
+                                    AssistantStreamEvent::ThinkingStart { content_index }
+                                } else {
+                                    AssistantStreamEvent::TextStart { content_index }
+                                })?;
+                            }
                             append_google_text_content(
                                 &mut content,
                                 is_thought,
@@ -243,12 +274,26 @@ impl GoogleGenAiProvider {
                                     bail!("Google Generative AI text callback failed");
                                 }
                             }
+                            on_stream_event(if is_thought {
+                                AssistantStreamEvent::ThinkingDelta {
+                                    content_index,
+                                    delta: fragment.to_owned(),
+                                }
+                            } else {
+                                AssistantStreamEvent::TextDelta {
+                                    content_index,
+                                    delta: fragment.to_owned(),
+                                }
+                            })?;
                         }
 
                         if let Some(function_call) = part
                             .get("functionCall")
                             .filter(|function_call| !function_call.is_null())
                         {
+                            // Pi closes the open text or thinking block before it
+                            // appends the function call block.
+                            emit_google_stream_block_end(&content, on_stream_event)?;
                             let name = function_call
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -268,6 +313,7 @@ impl GoogleGenAiProvider {
                                 .unwrap_or_else(|| json!({}));
                             let (input, arguments_error) = normalize_tool_call_arguments(value);
                             let arguments = input.as_object().cloned().unwrap_or_default();
+                            let content_index = content.len();
                             content.push(PiAssistantContent::ToolCall(PiToolCall {
                                 id: id.clone(),
                                 name: name.to_owned(),
@@ -276,6 +322,25 @@ impl GoogleGenAiProvider {
                                 namespace: None,
                                 arguments_error: arguments_error.clone(),
                             }));
+                            on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                content_index,
+                                id: id.clone(),
+                                name: name.to_owned(),
+                                arguments: String::new(),
+                            })?;
+                            // Google sends the whole argument object in one part, so
+                            // the single delta carries the serialized object.
+                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                content_index,
+                                delta: input.to_string(),
+                            })?;
+                            on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                content_index,
+                                id: id.clone(),
+                                name: name.to_owned(),
+                                arguments: input.clone(),
+                                arguments_error: arguments_error.clone(),
+                            })?;
                             calls.push(ToolCall {
                                 id,
                                 name: name.to_owned(),
@@ -318,6 +383,9 @@ impl GoogleGenAiProvider {
                 aborted,
             ));
         }
+
+        // Pi reports the final text or thinking block once the stream ends.
+        emit_google_stream_block_end(&content, on_stream_event)?;
 
         // The stream reader stops polling once it observes EOF, so a signal
         // cancelled after the final read would otherwise be missed here. Pi
@@ -437,6 +505,41 @@ fn google_genai_stream_error_completion(
         raw_stop_reason,
         error_message: Some(error.to_string()),
         end_turn: None,
+    }
+}
+
+/// Index of the text or thinking block that a streamed fragment extends, or
+/// `None` when the fragment opens a new block at `content.len()`.
+fn google_open_stream_block(content: &[PiAssistantContent], is_thought: bool) -> Option<usize> {
+    match (content.last(), is_thought) {
+        (Some(PiAssistantContent::Thinking(_)), true)
+        | (Some(PiAssistantContent::Text(_)), false) => Some(content.len() - 1),
+        _ => None,
+    }
+}
+
+/// Close the text or thinking block a stream ended on, so its end event carries
+/// the final content. Tool blocks are complete when they are pushed.
+fn emit_google_stream_block_end<E>(
+    content: &[PiAssistantContent],
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    let Some(content_index) = content.len().checked_sub(1) else {
+        return Ok(());
+    };
+    match &content[content_index] {
+        PiAssistantContent::Text(block) => on_stream_event(AssistantStreamEvent::TextEnd {
+            content_index,
+            content: block.text.clone(),
+        }),
+        PiAssistantContent::Thinking(block) => on_stream_event(AssistantStreamEvent::ThinkingEnd {
+            content_index,
+            content: block.thinking.clone(),
+        }),
+        _ => Ok(()),
     }
 }
 
