@@ -89,6 +89,46 @@ struct PendingNewSession {
     parent_session: Option<String>,
 }
 
+#[derive(Clone)]
+struct QueueUpdateEmitter {
+    queue: AgentQueueHandle,
+    last_contents: Arc<Mutex<(Vec<String>, Vec<String>)>>,
+}
+
+impl QueueUpdateEmitter {
+    fn new(queue: AgentQueueHandle) -> Self {
+        let snapshot = queue.snapshot();
+        Self {
+            queue,
+            last_contents: Arc::new(Mutex::new((snapshot.steering, snapshot.follow_up))),
+        }
+    }
+
+    fn emit_if_changed(&self, output: &Output, force: bool) -> Result<()> {
+        let snapshot = self.queue.snapshot();
+        let event = {
+            let mut last_contents = lock(&self.last_contents);
+            if !force
+                && last_contents.0 == snapshot.steering
+                && last_contents.1 == snapshot.follow_up
+            {
+                None
+            } else {
+                *last_contents = (snapshot.steering.clone(), snapshot.follow_up.clone());
+                Some(json!({
+                    "type": "queue_update",
+                    "steering": snapshot.steering,
+                    "followUp": snapshot.follow_up,
+                }))
+            }
+        };
+        if let Some(event) = event {
+            write_record(output, &RpcOutputRecord::Event(event))?;
+        }
+        Ok(())
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -373,8 +413,11 @@ fn respond_new_session(
     output: &Output,
     id: Option<String>,
     parent_session: Option<String>,
+    queue_updates: &QueueUpdateEmitter,
 ) -> Result<()> {
-    match agent.new_session(parent_session.as_deref()) {
+    let result = agent.new_session(parent_session.as_deref());
+    queue_updates.emit_if_changed(output, false)?;
+    match result {
         Ok(_) => write_response(
             output,
             RpcResponse::success(
@@ -393,6 +436,7 @@ fn respond_new_session(
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession) -> Result<()> {
     let queue = agent.queue_handle();
+    let queue_updates = QueueUpdateEmitter::new(queue.clone());
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
     let bash_executor = agent.rpc_bash_execution_handle();
@@ -474,6 +518,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     let prompt_result = run_prompt(
                         agent,
                         queue.clone(),
+                        &queue_updates,
                         message,
                         images,
                         id,
@@ -497,6 +542,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                             &output,
                             new_session.id,
                             new_session.parent_session,
+                            &queue_updates,
                         )?;
                     }
                     if eof {
@@ -505,7 +551,7 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     flush_rpc_bash_results(agent, &output)?;
                     session_reader = agent.session_read_handle();
                 } else {
-                    handle_idle_command(command, agent, &queue, &output).await?;
+                    handle_idle_command(command, agent, &queue, &queue_updates, &output).await?;
                     session_reader = agent.session_read_handle();
                 }
             }
@@ -760,6 +806,7 @@ async fn handle_idle_command(
     command: RpcCommand,
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
     output: &Output,
 ) -> Result<()> {
     match command {
@@ -776,6 +823,7 @@ async fn handle_idle_command(
                 Ok(disposition) => disposition,
                 Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
             };
+            queue_updates.emit_if_changed(output, false)?;
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "steer", Some(data)))
         }
@@ -796,6 +844,7 @@ async fn handle_idle_command(
                     return write_failure(output, id, "follow_up", format!("{error:#}"));
                 }
             };
+            queue_updates.emit_if_changed(output, false)?;
             let data = json!({ "disposition": disposition });
             write_response(output, RpcResponse::success(id, "follow_up", Some(data)))
         }
@@ -805,6 +854,7 @@ async fn handle_idle_command(
         }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
+            queue_updates.emit_if_changed(output, true)?;
             write_response(
                 output,
                 RpcResponse::success(
@@ -874,7 +924,7 @@ async fn handle_idle_command(
             RpcResponse::success(id, "get_commands", Some(json!({ "commands": [] }))),
         ),
         RpcCommand::NewSession { id, parent_session } => {
-            respond_new_session(agent, output, id, parent_session)
+            respond_new_session(agent, output, id, parent_session, queue_updates)
         }
         RpcCommand::Fork { id, entry_id } => {
             let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
@@ -943,6 +993,7 @@ async fn handle_idle_command(
 async fn run_prompt(
     agent: &mut AgentSession,
     queue: AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
     prompt: String,
     images: Vec<RawImageContent>,
     id: Option<String>,
@@ -963,6 +1014,10 @@ async fn run_prompt(
         let prompt_id = id.clone();
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
+            if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+            {
+                queue_updates.emit_if_changed(&output, false)?;
+            }
             if !accepted && matches!(&event, AgentEvent::AgentStart) {
                 write_response(
                     &output,
@@ -998,6 +1053,7 @@ async fn run_prompt(
                                 handle_running_command(
                                     command,
                                     &queue,
+                                    queue_updates,
                                     &output,
                                     &pending,
                                     session_reader.as_ref(),
@@ -1057,6 +1113,7 @@ async fn run_prompt(
 async fn handle_running_command(
     command: RpcCommand,
     queue: &AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
     output: &Output,
     pending: &PendingInteractions,
     session_reader: Option<&SessionReadHandle>,
@@ -1086,10 +1143,17 @@ async fn handle_running_command(
                 .prompt_with_raw_images(message, images, behavior)
                 .await
             {
-                Ok(disposition) => write_response(
-                    output,
-                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
-                ),
+                Ok(disposition) => {
+                    queue_updates.emit_if_changed(output, false)?;
+                    write_response(
+                        output,
+                        RpcResponse::success(
+                            id,
+                            "prompt",
+                            Some(json!({ "disposition": disposition })),
+                        ),
+                    )
+                }
                 Err(error) => write_failure(output, id, "prompt", format!("{error:#}")),
             }
         }
@@ -1106,6 +1170,7 @@ async fn handle_running_command(
                 Ok(disposition) => disposition,
                 Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
             };
+            queue_updates.emit_if_changed(output, false)?;
             write_response(
                 output,
                 RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
@@ -1128,6 +1193,7 @@ async fn handle_running_command(
                     return write_failure(output, id, "follow_up", format!("{error:#}"));
                 }
             };
+            queue_updates.emit_if_changed(output, false)?;
             write_response(
                 output,
                 RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),
@@ -1179,6 +1245,7 @@ async fn handle_running_command(
         }
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
+            queue_updates.emit_if_changed(output, true)?;
             write_response(
                 output,
                 RpcResponse::success(
