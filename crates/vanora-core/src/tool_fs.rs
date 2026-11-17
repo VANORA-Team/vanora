@@ -160,6 +160,23 @@ pub trait ToolFileSystem: Send + Sync {
         })
     }
 
+    /// Recheck a resolved write destination without creating directories.
+    ///
+    /// In-place edits call this under the destination's per-path lock so a
+    /// symlink or directory swapped in after path resolution cannot redirect
+    /// the write outside the workspace or recreate a vanished parent. Backends
+    /// that cannot recheck keep the default no-op.
+    fn verify_write<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = (root, path);
+            Ok(())
+        })
+    }
+
     /// Open a file as a bounded stream.
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile>;
 
@@ -556,6 +573,48 @@ impl ToolFileSystem for LocalToolFileSystem {
                 }
             }
 
+            match fs::symlink_metadata(&path).await {
+                Ok(_) => {
+                    let canonical_target = fs::canonicalize(&path)
+                        .await
+                        .with_context(|| format!("resolve {}", path.display()))?;
+                    if canonical_target != path || !canonical_target.starts_with(&root) {
+                        bail!(
+                            "path changed or escapes the working directory: {}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspect {}", path.display()));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn verify_write<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let root = local_path(root);
+            let path = local_path(path);
+            if !path.starts_with(&root) {
+                bail!("path escapes the working directory: {}", path.display());
+            }
+            let parent = path.parent().context("file path has no parent directory")?;
+            let canonical_parent = fs::canonicalize(parent)
+                .await
+                .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+            if canonical_parent != parent || !canonical_parent.starts_with(&root) {
+                bail!(
+                    "path changed or escapes the working directory: {}",
+                    path.display()
+                );
+            }
             match fs::symlink_metadata(&path).await {
                 Ok(_) => {
                     let canonical_target = fs::canonicalize(&path)

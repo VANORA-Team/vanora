@@ -3423,9 +3423,13 @@ async fn write_file_with_guard(
         }
         if create_parent_directories {
             file_system.prepare_write(&root, &path).await?;
-            if cancellation.is_cancelled() {
-                bail!("Operation aborted");
-            }
+        } else {
+            // In-place edits must not recreate a vanished parent or follow a
+            // symlink swapped in after path resolution.
+            file_system.verify_write(&root, &path).await?;
+        }
+        if cancellation.is_cancelled() {
+            bail!("Operation aborted");
         }
         file_system
             .write(&path, contents)
