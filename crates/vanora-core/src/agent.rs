@@ -1248,14 +1248,69 @@ where
             .any(|call| tool_requires_sequential_execution(&call.name));
         let parallel_tool_batch = tool_execution_mode == ToolExecutionMode::Parallel
             && !has_sequential_tool
-            && stop_reason.as_deref() != Some("length")
             && tool_calls.iter().all(|call| {
                 matches!(
                     call.name.as_str(),
                     "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
                 ) || call.name.starts_with("mcp__")
             });
-        if parallel_tool_batch {
+        if stop_reason.as_deref() == Some("length") {
+            // Reject the entire truncated call batch before dispatch selection.
+            // Streaming parsers can salvage a complete-looking call from a
+            // length-stopped response, but Pi never executes those calls.
+            for (index, call) in tool_calls.iter().enumerate() {
+                if cancellation.is_cancelled() {
+                    finish_cancelled_tool_batch(
+                        messages,
+                        &tool_calls,
+                        index,
+                        false,
+                        None,
+                        turn,
+                        provider,
+                        call_count,
+                        usage.clone(),
+                        stop_reason.clone(),
+                        response_id.clone(),
+                        error_message.clone(),
+                        assistant_event_value.clone(),
+                        &mut tool_result_values,
+                        persist,
+                        sink,
+                    )?;
+                    return Ok(true);
+                }
+
+                sink(AgentEvent::ToolCallStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                    arguments_error: call.arguments_error.clone(),
+                })?;
+                let content = format!(
+                    "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                    call.name
+                );
+                sink(AgentEvent::ToolCallEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: content.clone(),
+                    is_error: true,
+                    details: None,
+                    duration_ms: None,
+                })?;
+                let value = append_tool_result_message(
+                    messages,
+                    tool_result_message(call, content, true, None),
+                    persist,
+                    sink,
+                )?;
+                tool_result_values.push(value);
+                if recoverable_length {
+                    overflow_recovery_indices.push(messages.len().saturating_sub(1));
+                }
+            }
+        } else if parallel_tool_batch {
             let cancelled = execute_parallel_tool_batch(
                 &tool_calls,
                 &request_tool_names,
@@ -1321,32 +1376,6 @@ where
                     input: call.input.clone(),
                     arguments_error: call.arguments_error.clone(),
                 })?;
-
-                // Pi rejects every tool call in a length-truncated assistant
-                // response, even when the final argument text parses as an object.
-                if stop_reason.as_deref() == Some("length") {
-                    let content = format!(
-                        "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                        call.name
-                    );
-                    sink(AgentEvent::ToolCallEnd {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        content: content.clone(),
-                        is_error: true,
-                        details: None,
-                        duration_ms: None,
-                    })?;
-                    let value = append_tool_result_message(
-                        messages,
-                        tool_result_message(call, content, true, None),
-                        persist,
-                        sink,
-                    )?;
-                    tool_result_values.push(value);
-                    overflow_recovery_indices.push(messages.len().saturating_sub(1));
-                    continue;
-                }
 
                 if !request_tool_names.contains(&call.name) {
                     let content = format!("Tool \"{}\" not found", call.name);
