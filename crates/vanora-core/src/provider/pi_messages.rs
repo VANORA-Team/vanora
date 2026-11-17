@@ -1156,7 +1156,7 @@ fn pi_context(
     Ok(json!({"messages": transcript}))
 }
 
-fn pi_tool_definition(tool: &ToolSpec) -> Value {
+pub(crate) fn pi_tool_definition(tool: &ToolSpec) -> Value {
     let mut definition = json!({
         "name": tool.name,
         "description": tool.description,

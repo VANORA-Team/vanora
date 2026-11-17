@@ -1735,6 +1735,7 @@ async fn run_one_subagent(
     let mut child_goal = GoalState::default();
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
+    let mut child_mid_convo = crate::agent::MidConvoState::default();
     let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
     let mut no_persist_message = |_message: &crate::model::Message| Ok(());
     let mut no_persist_goal = |_goal: &GoalState| Ok(());
@@ -1755,6 +1756,7 @@ async fn run_one_subagent(
         &mut child_todos,
         config,
         None,
+        &mut child_mid_convo,
         task.task,
         cancellation,
         &system_prompt,

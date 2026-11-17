@@ -2149,7 +2149,7 @@ pub(crate) fn append_mid_convo_items(
                     input.push(json!({
                         "type": "additional_tools",
                         "role": "developer",
-                        "tools": update.tools_added
+                        "tools": responses_tool_declarations(&update.tools_added)
                     }));
                 }
                 ResponsesToolSupport::Additions => {
@@ -2170,7 +2170,7 @@ pub(crate) fn append_mid_convo_items(
                         "call_id": call_id,
                         "execution": "client",
                         "status": "completed",
-                        "tools": update.tools_added
+                        "tools": responses_tool_declarations(&update.tools_added)
                     }));
                 }
                 ResponsesToolSupport::None => {}
@@ -2194,6 +2194,21 @@ pub(crate) fn append_mid_convo_items(
             input.push(json!({"role": instruction_role, "content": text}));
         }
     }
+}
+
+/// Convert neutral Pi tool declarations into the Responses tool shape.
+fn responses_tool_declarations(declarations: &[Value]) -> Vec<Value> {
+    declarations
+        .iter()
+        .map(|declaration| {
+            json!({
+                "type": "function",
+                "name": declaration.get("name").cloned().unwrap_or(Value::Null),
+                "description": declaration.get("description").cloned().unwrap_or(Value::Null),
+                "parameters": declaration.get("parameters").cloned().unwrap_or(Value::Null)
+            })
+        })
+        .collect()
 }
 
 /// How the target model accepts mid-conversation tool additions,

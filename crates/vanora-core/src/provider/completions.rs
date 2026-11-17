@@ -561,7 +561,21 @@ impl OpenAiCompletionsProvider {
                 .unwrap_or(false);
             for update in updates {
                 if sends_tool_additions && !update.tools_added.is_empty() {
-                    transcript.push(json!({"role": "system", "tools": update.tools_added}));
+                    let definitions = update
+                        .tools_added
+                        .iter()
+                        .map(|declaration| {
+                            json!({
+                                "type": "function",
+                                "function": {
+                                    "name": declaration.get("name").cloned().unwrap_or(Value::Null),
+                                    "description": declaration.get("description").cloned().unwrap_or(Value::Null),
+                                    "parameters": declaration.get("parameters").cloned().unwrap_or(Value::Null)
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    transcript.push(json!({"role": "system", "tools": definitions}));
                 }
                 let text = super::render_mid_convo_update(update);
                 if !text.is_empty() {

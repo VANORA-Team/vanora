@@ -1738,6 +1738,9 @@ pub struct AgentSession {
     session_allowed_tools: std::collections::HashSet<String>,
     subagent_config: SubagentConfig,
     background_subagents: BackgroundSubagentManager,
+    /// Prompt and tool loadout declared on the previous turn, used to emit
+    /// mid-conversation updates when either changes.
+    mid_convo_state: agent::MidConvoState,
     request_options: ProviderRequestOptions,
     configured_reasoning: Option<ThinkingLevel>,
     thinking_selection: ThinkingSelection,
@@ -2625,6 +2628,7 @@ impl AgentSession {
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
             background_subagents: BackgroundSubagentManager::new(),
+            mid_convo_state: agent::MidConvoState::default(),
             request_options: config.request_options,
             configured_reasoning,
             thinking_selection: config.thinking_selection,
@@ -3588,6 +3592,7 @@ impl AgentSession {
                     todos,
                     subagent_config,
                     Some(&*background_subagents),
+                    &mut self.mid_convo_state,
                     next_prompt.take(),
                     cancellation,
                     &self.system_prompt,

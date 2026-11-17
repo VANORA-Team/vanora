@@ -22,9 +22,9 @@ use crate::{
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
-        PiToolResultMessage, ToolCall, UserInput, pending_pi_assistant_event_value,
+        PiToolResultMessage, ToolCall, ToolSpec, UserInput, pending_pi_assistant_event_value,
     },
-    provider::ProviderClient,
+    provider::{MidConvoUpdate, ProviderClient, pi_tool_definition},
     subagent_runtime::BackgroundSubagentManager,
     tools,
 };
@@ -547,6 +547,83 @@ pub(super) async fn compact_manually(
     })
 }
 
+/// Prompt and tool loadout declared to the provider on the previous turn.
+///
+/// pi-ai derives this from the transcript's system messages; Vanora keeps it on the
+/// session instead, so a resumed session starts without a previous declaration and
+/// emits no update on its first turn.
+#[derive(Default)]
+pub(crate) struct MidConvoState {
+    system_prompt: Option<String>,
+    tools: Vec<Value>,
+}
+
+/// Compare the current prompt and tool loadout with the previous declaration and
+/// return the update to send at this point in the conversation, if anything changed.
+fn mid_convo_updates(
+    state: &mut MidConvoState,
+    system_prompt: &str,
+    tools: &[ToolSpec],
+) -> Option<Vec<MidConvoUpdate>> {
+    let declarations = tools.iter().map(pi_tool_definition).collect::<Vec<_>>();
+    let prompt_changed = state
+        .system_prompt
+        .as_ref()
+        .is_some_and(|previous| previous != system_prompt);
+    let previous_tools = std::mem::replace(&mut state.tools, declarations.clone());
+    let previous_prompt = state.system_prompt.replace(system_prompt.to_owned());
+
+    // Nothing was declared before this turn: the first turn carries the full prompt and
+    // tool list in the request itself, so there is nothing to update.
+    if previous_prompt.is_none() {
+        return None;
+    }
+    if !prompt_changed && previous_tools == declarations {
+        return None;
+    }
+
+    let mut update = MidConvoUpdate::default();
+    if prompt_changed {
+        update.text = system_prompt.to_owned();
+    }
+    let name_of = |declaration: &Value| {
+        declaration
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let previous_names = previous_tools
+        .iter()
+        .filter_map(name_of)
+        .collect::<Vec<_>>();
+    let current_names = declarations.iter().filter_map(name_of).collect::<Vec<_>>();
+    for declaration in &declarations {
+        let Some(name) = name_of(declaration) else {
+            continue;
+        };
+        let unchanged = previous_tools.iter().any(|previous| {
+            name_of(previous).as_deref() == Some(name.as_str()) && previous == declaration
+        });
+        if !unchanged {
+            update.tools_added.push(declaration.clone());
+        }
+    }
+    for name in previous_names {
+        let still_current = current_names.contains(&name);
+        let redefined = update
+            .tools_added
+            .iter()
+            .any(|added| name_of(added).as_deref() == Some(name.as_str()));
+        if !still_current || redefined {
+            update.tools_removed.push(name);
+        }
+    }
+    if update.text.is_empty() && update.tools_added.is_empty() && update.tools_removed.is_empty() {
+        return None;
+    }
+    Some(vec![update])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
@@ -563,6 +640,7 @@ pub(crate) async fn run_prompt<F>(
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
+    mid_convo_state: &mut MidConvoState,
     prompt: String,
     cancellation: &CancellationToken,
     system_prompt: &str,
@@ -597,6 +675,7 @@ where
         todos,
         subagent_config,
         background_subagents,
+        mid_convo_state,
         Some(UserInput::text(prompt)),
         cancellation,
         system_prompt,
@@ -635,6 +714,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
+    mid_convo_state: &mut MidConvoState,
     prompt: Option<UserInput>,
     cancellation: &CancellationToken,
     system_prompt: &str,
@@ -672,6 +752,7 @@ where
         todos,
         subagent_config,
         background_subagents,
+        mid_convo_state,
         prompt,
         cancellation,
         system_prompt,
@@ -710,6 +791,7 @@ async fn run_prompt_inner<F>(
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
     background_subagents: Option<&BackgroundSubagentManager>,
+    mid_convo_state: &mut MidConvoState,
     prompt: Option<UserInput>,
     cancellation: &CancellationToken,
     system_prompt: &str,
@@ -747,8 +829,12 @@ where
         append_message(messages, message.clone(), persist)?;
         pending_wire_messages.push(message);
     }
+    // Computed once per turn so a retried request resends the same update instead of
+    // losing it, and cleared when the turn advances.
+    let mut pending_mid_convo: Option<Vec<MidConvoUpdate>> = None;
     let mut turn = 1;
     loop {
+        pending_mid_convo = None;
         // Pi drains steering at the initial request boundary and after every
         // completed assistant/tool turn, but never aborts the in-flight model
         // request merely because new steering arrived.
@@ -845,8 +931,12 @@ where
         let stream_started = AtomicBool::new(false);
         let stream_terminal = AtomicBool::new(false);
         let retry_response = RetryResponseObserver::default();
-        let observed_request_options =
+        if pending_mid_convo.is_none() {
+            pending_mid_convo = mid_convo_updates(mid_convo_state, system_prompt, &tool_specs);
+        }
+        let mut observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());
+        observed_request_options.mid_convo = pending_mid_convo.clone();
         let completion = {
             let mut on_text = |text: &str| {
                 streamed_text.push_str(text);

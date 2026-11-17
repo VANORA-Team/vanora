@@ -708,7 +708,13 @@ impl AnthropicProvider {
                             "tool": {"type": "tool_reference", "name": name}
                         }));
                     }
-                    for definition in &update.tools_added {
+                    for declaration in &update.tools_added {
+                        // Pi's tool definition carries the schema under `input_schema`.
+                        let definition = json!({
+                            "name": declaration.get("name").cloned().unwrap_or(Value::Null),
+                            "description": declaration.get("description").cloned().unwrap_or(Value::Null),
+                            "input_schema": declaration.get("parameters").cloned().unwrap_or(Value::Null)
+                        });
                         blocks.push(json!({
                             "type": "tool_addition",
                             "tool": {"type": "tool_definition", "definition": definition}

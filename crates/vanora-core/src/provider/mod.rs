@@ -65,6 +65,7 @@ pub use default_model::{
     ConfiguredProviderModels, configured_chat_models, configured_chat_models_with_config,
     select_configured_chat_model,
 };
+pub(crate) use pi_messages::pi_tool_definition;
 pub use radius_config::{
     RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config, radius_gateway_models,
     radius_models_store_entry,
@@ -72,13 +73,13 @@ pub use radius_config::{
 pub use request::{
     AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
     ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
-    GoogleThinkingOptions, MistralPromptMode, MistralReasoningEffort, OnPayloadHook,
-    OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook, PreferredTransport,
-    ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders, ProviderHookFuture,
-    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
-    ProviderResponse, ProviderResponseBody, ProviderTransport, ProviderTransportError,
-    SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent, StreamOptions,
-    ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    GoogleThinkingOptions, MidConvoUpdate, MistralPromptMode, MistralReasoningEffort,
+    OnPayloadHook, OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook,
+    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
+    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
+    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
+    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
 
 pub fn all_providers() -> &'static [ProviderSpec] {
