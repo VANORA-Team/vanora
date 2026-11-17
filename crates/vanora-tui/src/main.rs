@@ -646,6 +646,7 @@ struct ToolCallDetails {
     name: String,
     input: Value,
     output: Option<String>,
+    preview_details: Option<Value>,
     result_details: Option<Value>,
     finished: bool,
     output_truncated: bool,
@@ -744,6 +745,7 @@ impl Transcript {
                         name: name.clone(),
                         input: input.clone(),
                         output: None,
+                        preview_details: None,
                         result_details: None,
                         finished: false,
                         output_truncated: false,
@@ -767,6 +769,20 @@ impl Transcript {
         }
     }
 
+    fn record_tool_preview(&mut self, call_id: &str, details: Value) -> bool {
+        let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
+            return false;
+        };
+        let Some(detail) = self.tool_details.get_mut(&detail_id) else {
+            return false;
+        };
+        if detail.name != "edit" || detail.finished {
+            return false;
+        }
+        detail.preview_details = Some(details);
+        true
+    }
+
     fn record_tool_end(
         &mut self,
         call_id: &str,
@@ -782,7 +798,18 @@ impl Transcript {
             return false;
         };
         detail.output = Some(output);
-        detail.result_details = result_details;
+        if detail.name == "edit" {
+            if result_details
+                .as_ref()
+                .is_some_and(|details| details.get("diff").and_then(Value::as_str).is_some())
+            {
+                detail.preview_details = result_details;
+            }
+            detail.result_details = None;
+        } else {
+            detail.preview_details = None;
+            detail.result_details = result_details;
+        }
         detail.finished = true;
         detail.output_truncated = false;
         detail.is_error = is_error;
@@ -2130,6 +2157,12 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                 theme::foreground("muted", "… earlier live output omitted")
             ));
         }
+        if let Some(preview_details) = detail.preview_details.as_ref() {
+            for line in render_tool_result_details(preview_details) {
+                collapsed.push('\n');
+                collapsed.push_str(&line);
+            }
+        }
         return collapsed;
     }
 
@@ -2184,6 +2217,12 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
     }
     if let Some(result_details) = detail.result_details.as_ref() {
         for line in render_tool_result_details(result_details) {
+            expanded.push_str(&line);
+            expanded.push('\n');
+        }
+    }
+    if let Some(preview_details) = detail.preview_details.as_ref() {
+        for line in render_tool_result_details(preview_details) {
             expanded.push_str(&line);
             expanded.push('\n');
         }
@@ -3205,6 +3244,11 @@ impl App {
                 truncated,
             } => {
                 if self.transcript.record_tool_output(&id, &delta, truncated) {
+                    self.follow_output();
+                }
+            }
+            AgentEvent::ToolCallPreview { id, details } => {
+                if self.transcript.record_tool_preview(&id, details) {
                     self.follow_output();
                 }
             }

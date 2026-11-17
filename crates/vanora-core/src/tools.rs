@@ -547,7 +547,8 @@ pub(crate) async fn execute(
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace, cancellation).await,
         "edit" => {
-            return match edit_file(&call.input, workspace, cancellation).await {
+            return match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await
+            {
                 Ok(output) => finalize_tool_result(ToolResult {
                     content: output.content,
                     is_error: false,
@@ -698,7 +699,8 @@ pub(crate) async fn execute_parallel_tool(
             Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
-        "edit" => match edit_file(&call.input, workspace, cancellation).await {
+        "edit" => match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await
+        {
             Ok(output) => finalize_tool_result(ToolResult {
                 content: output.content,
                 is_error: false,
@@ -3198,8 +3200,10 @@ struct EditFileOutput {
 
 async fn edit_file(
     input: &Value,
+    call_id: &str,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<EditFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let path = workspace
@@ -3317,6 +3321,21 @@ async fn edit_file(
         bail!("No changes made to {path_arg}. The replacements produced identical content.");
     }
     let diff = generate_edit_diff(path_arg, content, &new_content, &base_replacements);
+    let details = json!({
+        "diff": diff.diff,
+        "patch": diff.patch,
+        "firstChangedLine": diff.first_changed_line,
+        "editDiff": {
+            "path": path_arg,
+            "replacementCount": edits.len(),
+            "addedLines": diff.added_lines,
+            "removedLines": diff.removed_lines,
+        }
+    });
+    emit_event(AgentEvent::ToolCallPreview {
+        id: call_id.to_owned(),
+        details: details.clone(),
+    })?;
     let updated_content = format!(
         "{bom}{}",
         apply_edit_replacements_to_original(edit_content, &normalized, &base_replacements)
@@ -3341,17 +3360,7 @@ async fn edit_file(
             "Successfully replaced {} block(s) in {path_arg}.",
             edits.len()
         ),
-        details: json!({
-            "diff": diff.diff,
-            "patch": diff.patch,
-            "firstChangedLine": diff.first_changed_line,
-            "editDiff": {
-                "path": path_arg,
-                "replacementCount": edits.len(),
-                "addedLines": diff.added_lines,
-                "removedLines": diff.removed_lines,
-            }
-        }),
+        details,
     })
 }
 
@@ -3405,6 +3414,7 @@ struct EditDiffWindow {
 
 const EDIT_DIFF_CONTEXT_LINES: usize = 4;
 const MAX_EDIT_DIFF_LCS_CELLS: usize = 1_000_000;
+const MAX_EDIT_DIFF_MYERS_TRACE_CELLS: usize = 2_000_000;
 
 fn generate_edit_diff(
     path: &str,
@@ -3593,6 +3603,12 @@ fn edit_diff_operations(
     let cells = old_count.saturating_mul(new_count);
 
     if cells > MAX_EDIT_DIFF_LCS_CELLS {
+        if let Some(operations) =
+            edit_diff_myers_operations(old_content, new_content, old_lines, new_lines, window)
+        {
+            return operations;
+        }
+
         operations.extend((0..old_count).map(|index| EditDiffOp {
             kind: EditDiffOpKind::Removed,
             old_line: window.old_lines.start + index,
@@ -3660,6 +3676,232 @@ fn edit_diff_operations(
         }
     }
     operations
+}
+
+fn edit_diff_myers_operations(
+    old_content: &str,
+    new_content: &str,
+    old_lines: &[DiffLineSpan],
+    new_lines: &[DiffLineSpan],
+    window: &EditDiffWindow,
+) -> Option<Vec<EditDiffOp>> {
+    let old_count = old_lines.len();
+    let new_count = new_lines.len();
+    let max_distance = old_count.checked_add(new_count)?;
+    let mut trace = vec![vec![Some(0)]];
+    let mut trace_cells = 1usize;
+    let mut common_prefix = 0usize;
+    while common_prefix < old_count
+        && common_prefix < new_count
+        && edit_diff_lines_equal(
+            old_content,
+            new_content,
+            old_lines,
+            new_lines,
+            common_prefix,
+            common_prefix,
+        )
+    {
+        common_prefix += 1;
+    }
+    trace[0][0] = Some(common_prefix);
+    if common_prefix == old_count && common_prefix == new_count {
+        return Some(
+            (0..common_prefix)
+                .map(|index| EditDiffOp {
+                    kind: EditDiffOpKind::Context,
+                    old_line: window.old_lines.start + index,
+                    new_line: window.new_lines.start + index,
+                })
+                .collect(),
+        );
+    }
+
+    for distance in 1..=max_distance {
+        let level_cells = distance.checked_add(1)?;
+        trace_cells = trace_cells.checked_add(level_cells)?;
+        if trace_cells > MAX_EDIT_DIFF_MYERS_TRACE_CELLS {
+            return None;
+        }
+
+        let distance_signed = isize::try_from(distance).ok()?;
+        let previous = trace.last()?;
+        let mut current = Vec::with_capacity(level_cells);
+        let mut diagonal = -distance_signed;
+        while diagonal <= distance_signed {
+            let remove_x = edit_diff_myers_frontier_x(previous, distance - 1, diagonal - 1)
+                .filter(|x| *x < old_count);
+            let add_x =
+                edit_diff_myers_frontier_x(previous, distance - 1, diagonal + 1).and_then(|x| {
+                    let previous_y = isize::try_from(x).ok()? - (diagonal + 1);
+                    let new_count = isize::try_from(new_count).ok()?;
+                    (previous_y >= 0 && previous_y < new_count).then_some(x)
+                });
+
+            let use_add = match (remove_x, add_x) {
+                (None, None) => {
+                    current.push(None);
+                    diagonal += 2;
+                    continue;
+                }
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (Some(remove), Some(add)) => remove < add,
+            };
+            let (mut x, y) = if use_add {
+                let x = add_x?;
+                let y = isize::try_from(x).ok()? - diagonal;
+                (x, y)
+            } else {
+                let x = remove_x?.checked_add(1)?;
+                let y = isize::try_from(x).ok()? - diagonal;
+                (x, y)
+            };
+            if y < 0 {
+                current.push(None);
+                diagonal += 2;
+                continue;
+            }
+            let mut y = usize::try_from(y).ok()?;
+
+            while x < old_count
+                && y < new_count
+                && edit_diff_lines_equal(old_content, new_content, old_lines, new_lines, x, y)
+            {
+                x += 1;
+                y += 1;
+            }
+
+            if x > old_count || y > new_count {
+                current.push(None);
+                diagonal += 2;
+                continue;
+            }
+
+            if x == old_count && y == new_count {
+                return Some(edit_diff_myers_backtrack(
+                    old_lines, new_lines, window, &trace, distance, x, y,
+                ));
+            }
+
+            current.push(Some(x));
+            diagonal += 2;
+        }
+        trace.push(current);
+    }
+
+    None
+}
+
+fn edit_diff_myers_frontier_x(
+    frontier: &[Option<usize>],
+    distance: usize,
+    diagonal: isize,
+) -> Option<usize> {
+    let distance = isize::try_from(distance).ok()?;
+    if diagonal < -distance || diagonal > distance || (distance - diagonal).rem_euclid(2) != 0 {
+        return None;
+    }
+    let index = usize::try_from((diagonal + distance) / 2).ok()?;
+    frontier.get(index).copied().flatten()
+}
+
+fn edit_diff_lines_equal(
+    old_content: &str,
+    new_content: &str,
+    old_lines: &[DiffLineSpan],
+    new_lines: &[DiffLineSpan],
+    old_index: usize,
+    new_index: usize,
+) -> bool {
+    old_content[old_lines[old_index].text.clone()] == new_content[new_lines[new_index].text.clone()]
+        && old_lines[old_index].terminated == new_lines[new_index].terminated
+}
+
+fn edit_diff_myers_backtrack(
+    old_lines: &[DiffLineSpan],
+    new_lines: &[DiffLineSpan],
+    window: &EditDiffWindow,
+    trace: &[Vec<Option<usize>>],
+    distance: usize,
+    mut x: usize,
+    mut y: usize,
+) -> Vec<EditDiffOp> {
+    let mut reversed = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for current_distance in (1..=distance).rev() {
+        let previous_distance = current_distance - 1;
+        let diagonal =
+            isize::try_from(x).unwrap_or(isize::MAX) - isize::try_from(y).unwrap_or(isize::MAX);
+        let previous = &trace[previous_distance];
+        let remove_x = edit_diff_myers_frontier_x(previous, previous_distance, diagonal - 1)
+            .filter(|old_x| *old_x < old_lines.len());
+        let add_x =
+            edit_diff_myers_frontier_x(previous, previous_distance, diagonal + 1).filter(|old_x| {
+                let previous_y = isize::try_from(*old_x).unwrap_or(isize::MAX) - (diagonal + 1);
+                previous_y >= 0
+                    && previous_y < isize::try_from(new_lines.len()).unwrap_or(isize::MAX)
+            });
+        let use_add = match (remove_x, add_x) {
+            (None, Some(_)) => true,
+            (Some(_), None) | (None, None) => false,
+            (Some(remove), Some(add)) => remove < add,
+        };
+        if use_add {
+            let previous_x = add_x.expect("selected an available add frontier");
+            let previous_y =
+                usize::try_from(isize::try_from(previous_x).unwrap_or(isize::MAX) - (diagonal + 1))
+                    .expect("add frontier has a nonnegative new position");
+            while x > previous_x && y > previous_y + 1 {
+                x -= 1;
+                y -= 1;
+                reversed.push(EditDiffOp {
+                    kind: EditDiffOpKind::Context,
+                    old_line: window.old_lines.start + x,
+                    new_line: window.new_lines.start + y,
+                });
+            }
+            reversed.push(EditDiffOp {
+                kind: EditDiffOpKind::Added,
+                old_line: window.old_lines.start + previous_x,
+                new_line: window.new_lines.start + previous_y,
+            });
+            x = previous_x;
+            y = previous_y;
+        } else {
+            let previous_x = remove_x.expect("selected an available remove frontier");
+            let previous_y =
+                usize::try_from(isize::try_from(previous_x).unwrap_or(isize::MAX) - (diagonal - 1))
+                    .expect("remove frontier has a nonnegative new position");
+            while x > previous_x + 1 && y > previous_y {
+                x -= 1;
+                y -= 1;
+                reversed.push(EditDiffOp {
+                    kind: EditDiffOpKind::Context,
+                    old_line: window.old_lines.start + x,
+                    new_line: window.new_lines.start + y,
+                });
+            }
+            reversed.push(EditDiffOp {
+                kind: EditDiffOpKind::Removed,
+                old_line: window.old_lines.start + previous_x,
+                new_line: window.new_lines.start + previous_y,
+            });
+            x = previous_x;
+            y = previous_y;
+        }
+    }
+
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        reversed.push(EditDiffOp {
+            kind: EditDiffOpKind::Context,
+            old_line: window.old_lines.start + x,
+            new_line: window.new_lines.start + y,
+        });
+    }
+    reversed.reverse();
+    reversed
 }
 
 impl NormalizedFileContent {

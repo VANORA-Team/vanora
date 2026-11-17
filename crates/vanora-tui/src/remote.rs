@@ -22,7 +22,7 @@ use vanora_protocol::{
     RpcInputRecord, RpcOutputRecord, serialized_json_size,
 };
 
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;

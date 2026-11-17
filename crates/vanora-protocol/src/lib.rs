@@ -34,7 +34,7 @@ use std::io;
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
 /// `protocolVersion` reject clients that do not understand session event
 /// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Maximum encoded Vanora JSON record accepted in one WebSocket message.
 /// Keep the server and TUI client message and frame limits aligned.

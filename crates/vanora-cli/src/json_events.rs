@@ -167,6 +167,8 @@ impl PiJsonEventMapper {
                     arguments_error,
                 })?);
             }
+            // Edit previews are a TUI/server presentation event, not a Pi JSONL event.
+            AgentEvent::ToolCallPreview { .. } => {}
             AgentEvent::ToolCallOutput {
                 id,
                 delta,

@@ -1506,6 +1506,11 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arguments_error: Option<String>,
     },
+    /// Read-only edit preview emitted after authorization and before the file write.
+    ToolCallPreview {
+        id: String,
+        details: Value,
+    },
     /// A bounded incremental chunk emitted while a Bash or Process tool runs.
     ToolCallOutput {
         id: String,

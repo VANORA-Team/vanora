@@ -72,7 +72,7 @@ const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
 const COMMAND_CAPACITY: usize = 128;
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v3";
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
@@ -841,7 +841,7 @@ enum AuthenticatedPrincipal {
 ///
 /// The listener must be loopback-only. Use [`serve_tls`] for a remote listener.
 /// Every session route requires the configured bearer token. Browser-origin
-/// WebSocket upgrades are rejected; native clients negotiate `vanora.v3`.
+/// WebSocket upgrades are rejected; native clients negotiate `vanora.v4`.
 pub async fn serve(
     listener: TcpListener,
     sessions: SessionManager,

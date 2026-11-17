@@ -46,10 +46,11 @@ Supplying `--tls-cert` and `--tls-key` also enables HTTPS on loopback; that
 listener then serves HTTPS only.
 
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
-the `vanora.v3` WebSocket subprotocol. The numeric protocol version is
-3; older v2 clients and servers are rejected because they do not understand
-cursor-wrapped events or the reconnect-ready control record. The TUI checks the
-HTTP protocol version before each WebSocket connection, including reconnects.
+the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
+4; older v2 and v3 clients and servers are rejected because they do not understand
+cursor-wrapped events, the reconnect-ready control record, or edit preview events.
+The TUI checks the HTTP protocol version before each WebSocket connection,
+including reconnects.
 
 Set `VANORA_SERVER_TOKEN` to choose the owner bearer token. It must contain at
 least 32 visible ASCII characters. If it is unset, the server generates a
