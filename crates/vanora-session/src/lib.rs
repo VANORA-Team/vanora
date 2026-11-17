@@ -4,7 +4,7 @@
 //! below `~/.vanora/sessions/`. This crate intentionally does not inspect or
 //! import any legacy Pi data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -220,9 +220,13 @@ impl SessionSnapshot {
             },
         );
         let mut path = Vec::new();
+        let mut visited = HashSet::with_capacity(self.entries.len());
         let mut cursor = Some(end);
 
         while let Some(id) = cursor {
+            if !visited.insert(id) {
+                return Err(SessionError::EntryCycle(id));
+            }
             let entry = entries_by_id
                 .get(&id)
                 .copied()
@@ -860,6 +864,8 @@ pub enum SessionError {
     EntryNotFound(EntryId),
     #[error("entry {0} is not a current branch leaf")]
     NotBranchLeaf(EntryId),
+    #[error("session entry chain contains a cycle at entry {0}")]
+    EntryCycle(EntryId),
     #[error("unsupported session schema version {version} in {path}, line {line}")]
     UnsupportedVersion {
         path: PathBuf,
