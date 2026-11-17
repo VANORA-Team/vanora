@@ -1,0 +1,345 @@
+mod common;
+
+use std::{collections::HashSet, fs, net::Ipv4Addr, path::Path, time::Duration};
+
+use common::test_config;
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use vanora_client::{
+    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
+    RemoteServerHttpError, RemoteServerHttpErrorCode,
+};
+use vanora_core::{
+    RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection,
+};
+use vanora_protocol::RpcThinkingLevel;
+use vanora_server::{DurableManager, SessionManager, serve};
+
+const OWNER_TOKEN: &str = "loopback-only-vanora-session-requests-token";
+const CREATE_REQUEST: &str = "create-once";
+const FORK_REQUEST: &str = "fork-once";
+const MODEL: &str = "chat-latest";
+const SELECTED_TEXT: &str = "Explain the selected draft.";
+const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn replays_session_requests_across_connections_and_restart() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let config = test_config(
+        directory.path(),
+        MODEL,
+        ThinkingSelection::Level(ThinkingLevel::Low),
+    );
+    let source = store
+        .create(SessionMetadata::new(json!({
+            "provider": "openai", "model": MODEL,
+        })))
+        .expect("create source")
+        .id;
+    let prefix = json!({"type": "user", "payload": "Keep this history."});
+    let prefix_entry = store
+        .append(source, "message", prefix.clone())
+        .expect("append history prefix");
+    let image = json!({
+        "type": "image", "mimeType": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO++++8AAAAASUVORK5CYII="
+    });
+    let selected_entry = store
+        .append(
+            source,
+            "message",
+            json!({
+                "type": "user_with_images",
+                "payload": { "text": SELECTED_TEXT, "images": [image.clone()] }
+            }),
+        )
+        .expect("append prompt to select");
+    let source_id = source.to_string();
+    let entry_id = selected_entry.id.to_string();
+
+    let server = TestServer::start(directory.path(), config.clone()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let grant = owner
+        .create_session_grant(&source_id, RemoteGrantPermission::Full)
+        .await
+        .expect("grant access to source");
+    let guest = server.client(&grant.bearer_token);
+    expect_http(
+        guest
+            .fork_session_with_request_id(&source_id, Some(&entry_id), None, CREATE_REQUEST)
+            .await,
+        401,
+        None,
+    );
+
+    let second_owner = server.client(OWNER_TOKEN);
+    let (created, retried_create) = timeout(WAIT, async {
+        tokio::join!(
+            owner.create_session_with_request_id(CREATE_REQUEST),
+            second_owner.create_session_with_request_id(CREATE_REQUEST),
+        )
+    })
+    .await
+    .expect("concurrent create requests finish");
+    let created = created.expect("create session with stable request ID");
+    assert_eq!(retried_create.expect("replay concurrent create"), created);
+    expect_conflict(
+        owner
+            .fork_session_with_request_id(&source_id, Some(&entry_id), None, CREATE_REQUEST)
+            .await,
+    );
+
+    let (forked, retried_fork) = timeout(WAIT, async {
+        tokio::join!(
+            owner.fork_session_with_request_id(&source_id, Some(&entry_id), None, FORK_REQUEST),
+            second_owner.fork_session_with_request_id(
+                &source_id,
+                Some(&entry_id),
+                Some(RemoteForkPosition::Before),
+                FORK_REQUEST,
+            ),
+        )
+    })
+    .await
+    .expect("concurrent fork requests finish");
+    let forked = forked.expect("fork session with stable request ID");
+    let retried_fork = retried_fork.expect("replay concurrent fork with equivalent position");
+    assert_eq!(forked.source_session_id, source_id);
+    assert_eq!(forked.selected_text.as_deref(), Some(SELECTED_TEXT));
+    assert_eq!(forked.selected_images, [image]);
+    assert_same_fork(&retried_fork, &forked);
+    expect_conflict(
+        owner
+            .fork_session_with_request_id(
+                &source_id,
+                Some(&entry_id),
+                Some(RemoteForkPosition::At),
+                FORK_REQUEST,
+            )
+            .await,
+    );
+
+    let created_id = created.parse().expect("created session ID");
+    let fork_id = forked.session_id.parse().expect("forked session ID");
+    assert_persisted_sessions(&store, [source, created_id, fork_id]);
+    let fork = store.load(fork_id).expect("read persisted fork");
+    assert_eq!(fork.metadata.0["parentSession"], source_id);
+    assert_eq!(
+        fork.metadata.0["forkedFromEntry"],
+        prefix_entry.id.to_string()
+    );
+    let messages: Vec<_> = fork
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "message")
+        .map(|entry| &entry.data)
+        .collect();
+    assert_eq!(messages, [&prefix]);
+    for id in [&created, &forked.session_id] {
+        let snapshot = owner
+            .session_snapshot(id)
+            .await
+            .expect("read initialized session");
+        assert_eq!(snapshot.state.thinking_level, Some(RpcThinkingLevel::Low));
+    }
+
+    let fork_path = store.sessions_dir().join(format!("{fork_id}.jsonl"));
+    let saved_fork = fs::read(&fork_path).expect("read fork bytes before restart");
+    owner
+        .archive_session(&source_id)
+        .await
+        .expect("archive source");
+    server.stop().await;
+
+    let server = TestServer::start(directory.path(), config).await;
+    let owner = server.client(OWNER_TOKEN);
+    assert_eq!(
+        owner
+            .create_session_with_request_id(CREATE_REQUEST)
+            .await
+            .expect("replay create after restart"),
+        created
+    );
+    let replayed_fork = owner
+        .fork_session_with_request_id(&source_id, Some(&entry_id), None, FORK_REQUEST)
+        .await
+        .expect("replay fork after restart with archived source");
+    assert_same_fork(&replayed_fork, &forked);
+    expect_conflict(owner.create_session_with_request_id(FORK_REQUEST).await);
+    expect_http(
+        owner
+            .fork_session_with_request_id(
+                &source_id,
+                Some(&entry_id),
+                None,
+                "new-fork-of-archived-source",
+            )
+            .await,
+        409,
+        Some(RemoteServerHttpErrorCode::SessionArchived),
+    );
+    assert_persisted_sessions(&store, [source, created_id, fork_id]);
+    assert_eq!(
+        fs::read(fork_path).expect("read fork bytes after replay"),
+        saved_fork
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn retry_finishes_a_reserved_session_after_restart() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let selection = ThinkingSelection::Level(ThinkingLevel::Low);
+    let missing_tool_dir = directory.path().join("missing-tool-dir");
+    let server = TestServer::start(
+        directory.path(),
+        test_config(&missing_tool_dir, MODEL, selection),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    expect_http(
+        owner.create_session_with_request_id(CREATE_REQUEST).await,
+        500,
+        None,
+    );
+    assert_persisted_sessions(&store, []);
+    server.stop().await;
+
+    // Check the state between reservation and session-file creation.
+    let reserved = {
+        let database = Connection::open_with_flags(
+            directory.path().join(".vanora/rpc-requests.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open persisted request store");
+        let key: [u8; 32] = Sha256::digest(CREATE_REQUEST.as_bytes()).into();
+        database
+            .query_row(
+                "SELECT session_id FROM session_requests WHERE request_key = ?1",
+                params![key.as_slice()],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read destination reserved by the failed request")
+    };
+
+    let server = TestServer::start(
+        directory.path(),
+        test_config(directory.path(), MODEL, selection),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    let created = owner
+        .create_session_with_request_id(CREATE_REQUEST)
+        .await
+        .expect("finish creating the reserved session");
+    assert_eq!(created, reserved);
+    assert_persisted_sessions(&store, [reserved.parse().expect("reserved session ID")]);
+    let snapshot = owner
+        .session_snapshot(&reserved)
+        .await
+        .expect("read initialized session");
+    assert_eq!(snapshot.state.thinking_level, Some(RpcThinkingLevel::Low));
+    server.stop().await;
+}
+
+fn assert_same_fork(actual: &RemoteForkedSession, expected: &RemoteForkedSession) {
+    assert_eq!(actual.source_session_id, expected.source_session_id);
+    assert_eq!(actual.session_id, expected.session_id);
+    assert_eq!(actual.selected_text, expected.selected_text);
+    assert_eq!(actual.selected_images, expected.selected_images);
+}
+
+fn assert_persisted_sessions<const N: usize>(store: &SessionStore, expected: [SessionId; N]) {
+    let summaries = store.list_sessions().expect("list persisted sessions");
+    let actual = summaries
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect::<HashSet<_>>();
+    assert_eq!(actual, HashSet::from(expected));
+}
+
+fn expect_conflict<T>(result: anyhow::Result<T>) {
+    expect_http(
+        result,
+        409,
+        Some(RemoteServerHttpErrorCode::RequestIdConflict),
+    );
+}
+
+fn expect_http<T>(result: anyhow::Result<T>, status: u16, code: Option<RemoteServerHttpErrorCode>) {
+    let Err(error) = result else {
+        panic!("expected HTTP {status}");
+    };
+    let http_error = error
+        .downcast_ref::<RemoteServerHttpError>()
+        .expect("HTTP error");
+    assert_eq!(http_error.status(), status, "{error:#}");
+    assert_eq!(http_error.code(), code, "{error:#}");
+}
+
+struct TestServer {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(directory: &Path, config: RunConfig) -> Self {
+        let directory = directory.to_path_buf();
+        let (ready, address) = oneshot::channel();
+        let (shutdown, stopping) = oneshot::channel();
+        // Dropping the dedicated runtime closes the listener and its database handles.
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build server runtime")
+                .block_on(async move {
+                    let sessions = SessionManager::new(SessionStore::project(&directory), config);
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("bind server");
+                    let url = format!("http://{}", listener.local_addr().expect("local address"));
+                    let durable = DurableManager::open(directory.join("durable.sqlite"))
+                        .expect("open Durable database");
+                    ready.send(url).expect("report server address");
+                    tokio::select! {
+                        result = serve(
+                            listener,
+                            sessions.clone(),
+                            durable,
+                            OWNER_TOKEN.to_owned(),
+                            directory.join("grants.sqlite"),
+                        ) => panic!("test server stopped early: {result:?}"),
+                        _ = stopping => {},
+                    }
+                    sessions.shutdown_workers().await.expect("stop workers");
+                });
+        });
+        let url = timeout(WAIT, address)
+            .await
+            .expect("server startup timeout")
+            .expect("server address");
+        Self {
+            url,
+            shutdown,
+            task,
+        }
+    }
+
+    fn client(&self, token: &str) -> RemoteServerClient {
+        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).expect("stop server");
+        timeout(WAIT, self.task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server runtime");
+    }
+}
