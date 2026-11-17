@@ -1944,28 +1944,7 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
                 .and_then(Value::as_str)
                 .map(compact_tool_summary)
                 .unwrap_or_else(|| "?".to_owned());
-            let offset = detail
-                .input
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1);
-            let end_line = detail
-                .output
-                .as_deref()
-                .filter(|_| !detail.is_error)
-                .and_then(|output| read_output_end_line(output, offset))
-                .or_else(|| {
-                    detail
-                        .input
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .map(|limit| offset.saturating_add(limit.max(1).saturating_sub(1)))
-                });
-            match end_line {
-                Some(end_line) => format!("read: {path} · lines {offset}–{end_line}"),
-                None => format!("read: {path} · from line {offset}"),
-            }
+            format!("read: {path}{}", read_line_range_suffix(&detail.input))
         }
         "edit" => detail
             .input
@@ -2011,19 +1990,41 @@ fn trim_tool_output_tail(output: &mut String) -> bool {
     removed_output
 }
 
-fn read_output_end_line(output: &str, offset: u64) -> Option<u64> {
-    if let Some(range) = output
-        .lines()
-        .last()
-        .and_then(|line| line.strip_prefix("[Showing lines "))
-        .and_then(|line| line.split_whitespace().next())
-        && let Some((_, end_line)) = range.split_once('-')
-    {
-        return end_line.parse().ok();
+fn read_line_range_suffix(input: &Value) -> String {
+    let offset_arg = input.get("offset").filter(|value| !value.is_null());
+    let limit_arg = input.get("limit").filter(|value| !value.is_null());
+    let offset = offset_arg.and_then(parse_render_number);
+    let limit = limit_arg.and_then(parse_render_number);
+    if offset_arg.is_some() && offset.is_none() || limit_arg.is_some() && limit.is_none() {
+        return String::new();
     }
+    if offset_arg.is_none() && limit_arg.is_none() {
+        return String::new();
+    }
+    let start = offset.unwrap_or(1.0);
+    if !start.is_finite() {
+        return String::new();
+    }
+    let Some(limit) = limit else {
+        return format!(":{start}");
+    };
+    if !limit.is_finite() {
+        return String::new();
+    }
+    let end = start + limit - 1.0;
+    if end == 0.0 {
+        format!(":{start}")
+    } else {
+        format!(":{start}-{end}")
+    }
+}
 
-    let line_count = output.lines().count();
-    (line_count > 0).then(|| offset.saturating_add(line_count as u64 - 1))
+fn parse_render_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(value) if !value.trim().is_empty() => value.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
