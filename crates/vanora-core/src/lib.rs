@@ -1534,6 +1534,10 @@ pub enum AgentEvent {
         goal: GoalState,
         todos: TodoState,
     },
+    /// The session display name changed.
+    SessionInfoChanged {
+        name: Option<String>,
+    },
     TurnEnd {
         turn: usize,
         tool_calls: usize,

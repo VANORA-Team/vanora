@@ -3127,6 +3127,10 @@ fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<()> {
     events.publish(RpcOutputRecord::Event(value))
 }
 
+fn emit_session_info_changed(events: &SessionEventHub, name: Option<String>) {
+    let _ = emit(events, AgentEvent::SessionInfoChanged { name });
+}
+
 fn emit_prompt_event<T: Serialize>(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
@@ -3409,6 +3413,7 @@ async fn run_worker(
                         custom_instructions,
                         request.response,
                         &mut commands,
+                        &events,
                         session_reader.as_ref(),
                         &session_name,
                         &mut shutdown,
@@ -3500,10 +3505,13 @@ async fn run_bash(
                         }
                         RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                             match session_name.set(&name) {
-                                Ok(()) => send_response(
-                                    request.response,
-                                    RpcResponse::success(id, "set_session_name", None),
-                                ),
+                                Ok(()) => {
+                                    emit_session_info_changed(events, session_name.get());
+                                    send_response(
+                                        request.response,
+                                        RpcResponse::success(id, "set_session_name", None),
+                                    );
+                                }
                                 Err(error) => send_failure(
                                     request.response,
                                     id,
@@ -3568,6 +3576,7 @@ async fn run_compact(
     custom_instructions: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     commands: &mut mpsc::Receiver<WorkerRequest>,
+    events: &SessionEventHub,
     session_reader: Option<&SessionReadHandle>,
     session_name: &SessionNameHandle,
     shutdown: &mut watch::Receiver<bool>,
@@ -3619,10 +3628,13 @@ async fn run_compact(
                     ),
                     RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                         match session_name.set(&name) {
-                            Ok(()) => send_response(
-                                request.response,
-                                RpcResponse::success(id, "set_session_name", None),
-                            ),
+                            Ok(()) => {
+                                emit_session_info_changed(events, session_name.get());
+                                send_response(
+                                    request.response,
+                                    RpcResponse::success(id, "set_session_name", None),
+                                );
+                            }
                             Err(error) => send_failure(
                                 request.response,
                                 id,
@@ -3912,7 +3924,10 @@ async fn handle_idle_command(
             Ok(Some(success(id, "abort_bash", None)))
         }
         RpcCommand::SetSessionName { id, name } => match agent.set_session_name(&name) {
-            Ok(()) => Ok(Some(success(id, "set_session_name", None))),
+            Ok(()) => {
+                emit_session_info_changed(events, agent.session_name());
+                Ok(Some(success(id, "set_session_name", None)))
+            }
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
         RpcCommand::ExportHtml { id, output_path } => {
@@ -4240,7 +4255,10 @@ async fn handle_running_command(
             send_response(response, RpcResponse::success(id, "abort_bash", None));
         }
         RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
-            Ok(()) => send_response(response, RpcResponse::success(id, "set_session_name", None)),
+            Ok(()) => {
+                emit_session_info_changed(events, session_name.get());
+                send_response(response, RpcResponse::success(id, "set_session_name", None));
+            }
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
         RpcCommand::ExportHtml { id, output_path } => {

@@ -639,6 +639,14 @@ fn write_bash_result(
     }
 }
 
+fn write_session_info_changed(output: &Output, name: Option<String>) -> Result<()> {
+    let mut mapper = PiJsonEventMapper::default();
+    for event in mapper.map(AgentEvent::SessionInfoChanged { name })? {
+        write_record(output, &RpcOutputRecord::Event(event))?;
+    }
+    Ok(())
+}
+
 fn flush_rpc_bash_results(agent: &mut AgentSession, output: &Output) -> Result<()> {
     let mut event_mapper = PiJsonEventMapper::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -709,7 +717,10 @@ async fn run_compact(
                     }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }))) => {
                         match session_name.set(&name) {
-                            Ok(()) => write_response(output, RpcResponse::success(id, "set_session_name", None))?,
+                            Ok(()) => {
+                                write_session_info_changed(output, session_name.get())?;
+                                write_response(output, RpcResponse::success(id, "set_session_name", None))?;
+                            }
                             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}"))?,
                         }
                     }
@@ -912,7 +923,10 @@ async fn handle_idle_command(
             write_response(output, RpcResponse::success(id, "abort_bash", None))
         }
         RpcCommand::SetSessionName { id, name } => match agent.set_session_name(&name) {
-            Ok(()) => write_response(output, RpcResponse::success(id, "set_session_name", None)),
+            Ok(()) => {
+                write_session_info_changed(output, agent.session_name())?;
+                write_response(output, RpcResponse::success(id, "set_session_name", None))
+            }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
         RpcCommand::ExportHtml { id, output_path } => {
@@ -1237,7 +1251,10 @@ async fn handle_running_command(
             Ok(())
         }
         RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
-            Ok(()) => write_response(output, RpcResponse::success(id, "set_session_name", None)),
+            Ok(()) => {
+                write_session_info_changed(output, session_name.get())?;
+                write_response(output, RpcResponse::success(id, "set_session_name", None))
+            }
             Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
         },
         RpcCommand::ExportHtml { id, output_path } => {

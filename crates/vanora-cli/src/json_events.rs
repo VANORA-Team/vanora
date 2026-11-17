@@ -237,6 +237,9 @@ impl PiJsonEventMapper {
                     todos,
                 })?);
             }
+            AgentEvent::SessionInfoChanged { name } => {
+                records.push(json!({"type": "session_info_changed", "name": name}));
+            }
             AgentEvent::TurnEnd {
                 message,
                 tool_results,
