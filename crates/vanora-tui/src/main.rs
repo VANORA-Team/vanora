@@ -5135,7 +5135,9 @@ async fn main() -> Result<()> {
 
         if let Some(terminal_event) = next_terminal_event(&mut deferred_terminal_events)? {
             match terminal_event {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     let input_width = usize::from(width.max(1))
                         .saturating_sub(display_width("> "))
                         .max(1);
