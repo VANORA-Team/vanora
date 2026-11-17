@@ -500,7 +500,7 @@ pub(crate) async fn execute(
             };
         }
         name if name.starts_with("mcp__") => {
-            let mut result = mcp.call_tool(name, &call.input).await;
+            let mut result = mcp.call_tool(name, &call.input, cancellation).await;
             result.content = limit_output(result.content);
             return result;
         }

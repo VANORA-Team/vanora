@@ -25,7 +25,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ConstrainedSampling, model::ToolSpec, tools::ToolResult};
+use crate::{CancellationToken, ConstrainedSampling, model::ToolSpec, tools::ToolResult};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,6 +151,7 @@ pub(crate) struct McpClientManager {
     config: McpConfig,
     working_directory: PathBuf,
     clients: Vec<McpClient>,
+    client_configs: Vec<(String, McpServerConfig)>,
     definitions: Vec<ToolSpec>,
     exposures: HashMap<String, McpToolExposure>,
     routes: HashMap<String, (usize, String)>,
@@ -164,6 +165,7 @@ impl McpClientManager {
             config,
             working_directory,
             clients: Vec::new(),
+            client_configs: Vec::new(),
             definitions: Vec::new(),
             exposures: HashMap::new(),
             routes: HashMap::new(),
@@ -181,6 +183,7 @@ impl McpClientManager {
             return Ok(());
         }
         let mut clients = Vec::new();
+        let mut client_configs = Vec::new();
         let mut definitions = Vec::new();
         let mut exposures = HashMap::new();
         let mut routes = HashMap::new();
@@ -277,9 +280,11 @@ impl McpClientManager {
                 routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
             }
             clients.push(client);
+            client_configs.push((server_name.clone(), config.clone()));
         }
 
         self.clients = clients;
+        self.client_configs = client_configs;
         self.definitions = definitions;
         self.exposures = exposures;
         self.routes = routes;
@@ -327,17 +332,53 @@ impl McpClientManager {
             .any(|exposure| *exposure == McpToolExposure::Deferred)
     }
 
-    pub(crate) async fn call_tool(&mut self, exposed_name: &str, arguments: &Value) -> ToolResult {
+    pub(crate) async fn call_tool(
+        &mut self,
+        exposed_name: &str,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
         let Some((client_index, server_tool_name)) = self.routes.get(exposed_name).cloned() else {
             return ToolResult::text(format!("unknown MCP tool {exposed_name:?}"), true);
         };
         let Some(arguments) = arguments.as_object() else {
             return ToolResult::text("MCP tool arguments must be a JSON object".to_owned(), true);
         };
-        match self.clients[client_index]
-            .call_tool(&server_tool_name, Value::Object(arguments.clone()))
-            .await
-        {
+        if cancellation.is_cancelled() {
+            return ToolResult::text("MCP tool call aborted", true);
+        }
+
+        if self.clients[client_index].is_poisoned() {
+            let (server_name, config) = self.client_configs[client_index].clone();
+            let reconnect = McpClient::connect(&server_name, &config, &self.working_directory);
+            let reconnect = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    return ToolResult::text("MCP tool call aborted", true);
+                }
+                result = reconnect => result.with_context(|| {
+                    format!("reconnect MCP server {server_name:?}")
+                }),
+            };
+            match reconnect {
+                Ok(client) => self.clients[client_index] = client,
+                Err(error) => {
+                    return ToolResult::text(format!("MCP reconnect failed: {error:#}"), true);
+                }
+            }
+        }
+
+        let call = self.clients[client_index]
+            .call_tool(&server_tool_name, Value::Object(arguments.clone()));
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = call => Some(result),
+        };
+        let Some(result) = result else {
+            return ToolResult::text("MCP tool call aborted", true);
+        };
+        match result {
             Ok(result) => {
                 let content = mcp_result_content(&result);
                 ToolResult::text(
@@ -394,6 +435,13 @@ impl McpClient {
         match self {
             Self::Stdio(client) => client.request(method, params).await,
             Self::Http(client) => client.request(method, params).await,
+        }
+    }
+
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Stdio(client) => client.poisoned.load(Ordering::Acquire),
+            Self::Http(_) => false,
         }
     }
 
