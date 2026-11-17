@@ -48,9 +48,9 @@ use vanora_client::{
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, CancellationToken, GoalState,
     GoalStatus, LocalToolFileSystem, ModelConfig, PermissionMode, ProviderApi, ProviderKind,
-    ProviderRequestOptions, ProviderUsage, RawImageContent, RunConfig, SessionId,
-    SessionReadHandle, SessionStore, ThinkingLevel, ThinkingSelection, TodoState, TodoStatus,
-    ToolExecutionMode, ToolFileSystem, ToolPath,
+    ProviderRequestOptions, RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore,
+    ThinkingLevel, ThinkingSelection, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath,
     interaction::{
         InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
         InteractionResponse, PermissionDecision,
@@ -2701,8 +2701,10 @@ struct App {
     pending_image_source_bytes: usize,
     transcript: Transcript,
     status: String,
-    last_response_usage: Option<String>,
+    last_cache_hit_rate: Option<f64>,
+    context_window: Option<u64>,
     session_usage: Option<String>,
+    spinner_frame: usize,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
     streaming_text_content: Option<StreamingTextContent>,
@@ -2746,6 +2748,7 @@ struct Tab {
     title: String,
     app: App,
     autocomplete_root: Option<PathBuf>,
+    git_branch: Option<String>,
     session_reader: Option<SessionReadHandle>,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
@@ -2783,6 +2786,7 @@ impl Tab {
             event_tx,
         } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
+        let git_branch = read_git_branch(&settings.tool_dir);
         let session_reader = session.session_read_handle();
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
@@ -2831,6 +2835,7 @@ impl Tab {
                 .unwrap_or_else(|| format!("Session {id}")),
             app,
             autocomplete_root,
+            git_branch,
             session_reader,
             remote_session_id: None,
             prompt_tx,
@@ -2888,6 +2893,7 @@ impl Tab {
             title: format!("Session {id}"),
             app,
             autocomplete_root: None,
+            git_branch: None,
             session_reader: None,
             remote_session_id: Some(session_id),
             prompt_tx,
@@ -3154,8 +3160,10 @@ impl App {
             prompt,
             transcript,
             status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
-            last_response_usage: None,
+            last_cache_hit_rate: None,
+            context_window: None,
             session_usage: None,
+            spinner_frame: 0,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
@@ -3237,6 +3245,9 @@ impl App {
             .get("api")
             .and_then(serde_json::Value::as_str)
             .map(sanitize_single_line);
+        self.context_window = model_info
+            .get("contextWindow")
+            .and_then(serde_json::Value::as_u64);
     }
 
     fn update_thinking_selection(&mut self, selection: ThinkingSelection) {
@@ -3730,7 +3741,12 @@ impl App {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
-                self.last_response_usage = usage.as_ref().and_then(response_usage_summary);
+                self.last_cache_hit_rate = usage.as_ref().and_then(|usage| {
+                    let prompt_tokens =
+                        usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+                    (prompt_tokens > 0)
+                        .then(|| usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0)
+                });
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {
                         "request aborted"
@@ -6579,7 +6595,6 @@ async fn main() -> Result<()> {
                                     if !prompt.is_empty() {
                                         tabs[active_tab].app.add_prompt_history(&prompt);
                                     }
-                                    tabs[active_tab].app.last_response_usage = None;
                                     if matches!(&mode, SessionMode::Remote(_)) {
                                         tabs[active_tab].app.pending_remote_prompt =
                                             Some(PendingRemotePrompt {
@@ -6887,7 +6902,10 @@ async fn main() -> Result<()> {
         }
 
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                tabs[active_tab].app.spinner_frame =
+                    tabs[active_tab].app.spinner_frame.wrapping_add(1);
+            }
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     dispatch_worker_event(&mut tabs, tab_id, event);
@@ -7109,6 +7127,27 @@ async fn handle_access_action(
             panel.status = "Token dismissed · create another share grant when ready".to_owned();
         }
     }
+}
+
+fn read_git_branch(dir: &Path) -> Option<String> {
+    let git = dir.join(".git");
+    let head = if git.is_dir() {
+        git.join("HEAD")
+    } else {
+        let contents = std::fs::read_to_string(&git).ok()?;
+        let gitdir = contents.strip_prefix("gitdir:")?.trim();
+        let gitdir = Path::new(gitdir);
+        let gitdir = if gitdir.is_absolute() {
+            gitdir.to_path_buf()
+        } else {
+            dir.join(gitdir)
+        };
+        gitdir.join("HEAD")
+    };
+    let head = std::fs::read_to_string(head).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_owned)
 }
 
 fn tab_title(prompt: &str, id: usize) -> String {
@@ -9525,6 +9564,35 @@ fn handle_remote_record(
                 }
                 return Ok(());
             }
+            if event_type == "session_thinking_level_changed" {
+                let level = event.get("level").and_then(serde_json::Value::as_str);
+                match level {
+                    Some(level) => {
+                        let level = serde_json::from_value::<RpcThinkingLevel>(
+                            serde_json::Value::String(level.to_owned()),
+                        )
+                        .context("decode remote thinking level change")?;
+                        event_tx
+                            .send((
+                                tab_id,
+                                UiEvent::ThinkingInfo(rpc_thinking_selection(Some(level))),
+                            ))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    None => {
+                        event_tx
+                            .send((
+                                tab_id,
+                                UiEvent::RemoteProtocolError(
+                                    "session_thinking_level_changed event is missing a level"
+                                        .to_owned(),
+                                ),
+                            ))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                }
+                return Ok(());
+            }
             if event_type == "session_settled" {
                 if event
                     .get("promptId")
@@ -10429,6 +10497,11 @@ fn send_agent_state(
             },
         ))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    if let Ok(model_info) = session.model_info() {
+        event_tx
+            .send((tab_id, UiEvent::ModelInfo(model_info)))
+            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+    }
     let stats = session
         .session_read_handle()
         .and_then(|reader| reader.load().ok())
@@ -12228,42 +12301,20 @@ fn render_progress_summary(app: &App) -> String {
     )
 }
 
-fn response_usage_summary(usage: &ProviderUsage) -> Option<String> {
-    let mut parts = Vec::new();
-    if usage.input_tokens > 0 {
-        parts.push(format!("↑{}", format_token_count(usage.input_tokens)));
-    }
-    if usage.output_tokens > 0 {
-        parts.push(format!("↓{}", format_token_count(usage.output_tokens)));
-    }
-    if usage.cache_read_tokens > 0 {
-        parts.push(format!("R{}", format_token_count(usage.cache_read_tokens)));
-    }
-    if usage.cache_write_tokens > 0 {
-        parts.push(format!("W{}", format_token_count(usage.cache_write_tokens)));
-    }
-    if let Some(cost) = usage
-        .cost
-        .as_ref()
-        .filter(|cost| cost.total.is_finite() && cost.total > 0.0)
-    {
-        parts.push(format!("${:.3}", cost.total));
-    }
-    (!parts.is_empty()).then(|| parts.join(" "))
-}
-
 fn session_usage_summary(stats: &vanora_core::SessionStatsSnapshot) -> String {
-    let mut parts = vec![
-        format!("↑{}", format_token_count(stats.tokens.input)),
-        format!("↓{}", format_token_count(stats.tokens.output)),
-    ];
+    let mut parts = Vec::new();
+    if stats.tokens.input > 0 {
+        parts.push(format!("↑{}", format_token_count(stats.tokens.input)));
+    }
+    if stats.tokens.output > 0 {
+        parts.push(format!("↓{}", format_token_count(stats.tokens.output)));
+    }
     if stats.tokens.cache_read > 0 {
         parts.push(format!("R{}", format_token_count(stats.tokens.cache_read)));
     }
     if stats.tokens.cache_write > 0 {
         parts.push(format!("W{}", format_token_count(stats.tokens.cache_write)));
     }
-    parts.push(format!("Σ{}", format_token_count(stats.tokens.total)));
     if stats.cost.is_finite() && stats.cost > 0.0 {
         parts.push(format!("${:.3}", stats.cost));
     }
@@ -12647,10 +12698,11 @@ fn draw(
         && !app.show_todos
         && !app.is_view_only()
         && !app.has_pending_session_operation();
-    let input_label_width = display_width("> ");
-    let input_width = safe_width.saturating_sub(input_label_width).max(1);
+    let prompt_input_width = safe_width.max(1);
+    let interaction_label_width = display_width("? ");
+    let interaction_input_width = safe_width.saturating_sub(interaction_label_width).max(1);
     let prompt_layout =
-        editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, input_width));
+        editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
         && app.access_panel.is_none()
         && app.theme_picker.is_none()
@@ -12659,41 +12711,56 @@ fn draw(
         && app
             .current_interaction()
             .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. })))
-    .then(|| layout_prompt_input(&app.interaction_input, app.interaction_cursor, input_width));
-    let max_input_rows = (usize::from(safe_height) / 3)
-        .max(1)
-        .min(usize::from(safe_height).saturating_sub(5).max(1));
-    let input_rows = prompt_layout
+    .then(|| {
+        layout_prompt_input(
+            &app.interaction_input,
+            app.interaction_cursor,
+            interaction_input_width,
+        )
+    });
+    let footer_rows = if safe_height >= 16 {
+        2
+    } else if safe_height >= 12 {
+        1
+    } else {
+        0
+    };
+    let footer_start_row = usize::from(safe_height).saturating_sub(footer_rows);
+    let editor_bottom_row = footer_start_row.saturating_sub(1);
+    let max_editor_content = usize::from(safe_height)
+        .saturating_sub(4 + 1 + 2 + footer_rows + 3)
+        .max(1);
+    let max_input_rows = (usize::from(safe_height) / 3).max(1);
+    let requested_input_rows = prompt_layout
         .as_ref()
         .or(interaction_layout.as_ref())
-        .map_or(1, |layout| layout.lines.len().min(max_input_rows));
-    let autocomplete_rows = if editing_prompt {
+        .map_or(1, |layout| layout.lines.len());
+    let input_rows = requested_input_rows
+        .min(max_input_rows)
+        .min(max_editor_content);
+    let requested_autocomplete_rows = if editing_prompt {
         app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
             let visible_items = menu.items.len().min(5);
             let scroll_row = usize::from(menu.items.len() > visible_items);
-            (visible_items + scroll_row)
-                .min(usize::from(safe_height).saturating_sub(input_rows + 5))
+            visible_items + scroll_row
         })
     } else {
         0
     };
-    let input_start_row = usize::from(safe_height).saturating_sub(input_rows + autocomplete_rows);
-    let status_row = input_start_row.saturating_sub(1);
+    let autocomplete_rows =
+        requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
+    let editor_top_row = editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1);
+    let editor_content_start = editor_top_row.saturating_add(1);
+    let status_row = editor_top_row.saturating_sub(1);
     let mut transcript_start = 4usize;
-    let api = app
-        .api_label
-        .as_deref()
-        .map(|api| theme::foreground("muted", &format!(" · {api}")))
-        .unwrap_or_default();
+    let version = env!("CARGO_PKG_VERSION");
     let header = format!(
-        " {} · {}{} · {} · think {} ",
+        " {} {}  {} ",
         theme::foreground("accent", "Vanora"),
-        theme::foreground("text", &app.provider_label),
-        api,
-        theme::foreground("text", &app.model_label),
+        theme::foreground("dim", &format!("v{version}")),
         theme::foreground(
-            thinking_theme_token(app.thinking_selection),
-            thinking_selection_label(app.thinking_selection)
+            "muted",
+            "ctrl+c clear · ctrl+d exit · shift+tab thinking · ctrl+p model"
         )
     );
     queue!(
@@ -12713,7 +12780,7 @@ fn draw(
             safe_width
         )),
         MoveTo(0, 3),
-        Print("─".repeat(safe_width))
+        Print(theme::foreground("border", &"─".repeat(safe_width)))
     )?;
 
     if app.show_progress_details && !app.show_todos {
@@ -12735,7 +12802,7 @@ fn draw(
             queue!(
                 stdout,
                 MoveTo(0, transcript_start.min(usize::from(u16::MAX)) as u16),
-                Print("─".repeat(safe_width))
+                Print(theme::foreground("border", &"─".repeat(safe_width)))
             )?;
             transcript_start += 1;
         }
@@ -12950,7 +13017,7 @@ fn draw(
     } else {
         " · click tool details · Ctrl+T latest tool · F4 browse tools"
     };
-    let mut app_status = if let Some(panel) = &app.access_panel {
+    let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
         format!(
@@ -12965,18 +13032,6 @@ fn draw(
     } else {
         format!("{}{editor_hint}{tool_detail_hint}", app.status)
     };
-    if app.access_panel.is_none() {
-        let mut usage_status = Vec::new();
-        if let Some(usage) = &app.session_usage {
-            usage_status.push(format!("Session total tokens {usage}"));
-        }
-        if let Some(usage) = &app.last_response_usage {
-            usage_status.push(format!("Last response tokens {usage}"));
-        }
-        if !usage_status.is_empty() {
-            app_status = format!("{} · {app_status}", usage_status.join(" · "));
-        }
-    }
     let status = if pending_other_tabs.is_empty() {
         format!(" {}", app_status)
     } else {
@@ -13013,31 +13068,62 @@ fn draw(
     } else {
         "text"
     };
-    let status_background = match status_token {
-        "error" => Some("toolErrorBg"),
-        "warning" => Some("toolPendingBg"),
-        "success" => Some("toolSuccessBg"),
-        _ => None,
-    };
     let status_padding = safe_width.saturating_sub(display_width(&status));
     let status = format!("{status}{}", " ".repeat(status_padding));
+    if status_row > transcript_start {
+        queue!(
+            stdout,
+            MoveTo(0, status_row.min(usize::from(u16::MAX)) as u16),
+            Clear(ClearType::CurrentLine),
+            Print(clip_width(
+                &theme::foreground(status_token, &status),
+                safe_width
+            ))
+        )?;
+    }
+
+    let border_token = thinking_theme_token(app.thinking_selection);
+    let border = |text: &str| theme::foreground(border_token, text);
+    let working_status = match app.state {
+        RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
+        RunState::Running => Some("Working…"),
+        RunState::Cancelling => Some("Cancelling…"),
+        RunState::AwaitingInteraction => Some("Waiting for your reply…"),
+        RunState::Connecting => Some("Connecting…"),
+        RunState::Uncertain => Some("Turn state uncertain…"),
+        _ => None,
+    };
+    let top_border = if let Some(working_status) = working_status {
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spinner = SPINNER[app.spinner_frame % SPINNER.len()];
+        let fill = safe_width.saturating_sub(6 + display_width(working_status));
+        format!(
+            "{}{}{}{}",
+            border("── "),
+            border(spinner),
+            theme::foreground("muted", &format!(" {working_status} ")),
+            border(&"─".repeat(fill))
+        )
+    } else {
+        border(&"─".repeat(safe_width))
+    };
     queue!(
         stdout,
-        MoveTo(0, status_row.min(usize::from(u16::MAX)) as u16),
+        MoveTo(0, editor_top_row.min(usize::from(u16::MAX)) as u16),
         Clear(ClearType::CurrentLine),
-        Print(clip_width(
-            &theme::styled(Some(status_token), status_background, &status),
-            safe_width
-        ))
+        Print(clip_width(&top_border, safe_width)),
+        MoveTo(0, editor_bottom_row.min(usize::from(u16::MAX)) as u16),
+        Clear(ClearType::CurrentLine),
+        Print(clip_width(&border(&"─".repeat(safe_width)), safe_width))
     )?;
 
-    let input_row = input_start_row.min(usize::from(u16::MAX)) as u16;
+    let input_row = editor_content_start.min(usize::from(u16::MAX)) as u16;
     for row in 0..input_rows {
         queue!(
             stdout,
             MoveTo(
                 0,
-                input_start_row
+                editor_content_start
                     .saturating_add(row)
                     .min(usize::from(u16::MAX)) as u16
             ),
@@ -13077,12 +13163,10 @@ fn draw(
                         let Some(line) = layout.lines.get(line_index) else {
                             break;
                         };
-                        let label = if line_index == 0 {
-                            "> "
-                        } else if visible_row == 0 && scroll > 0 {
+                        let label = if visible_row == 0 && scroll > 0 {
                             "↑ "
                         } else {
-                            "  "
+                            ""
                         };
                         let line = sanitize_single_line(line);
                         let line_width = display_width(&line);
@@ -13094,13 +13178,12 @@ fn draw(
                         let padding = safe_width
                             .saturating_sub(display_width(label) + line_width + cursor_width);
                         let content = format!("{label}{line}{}", " ".repeat(padding));
-                        let content =
-                            theme::styled(Some("userMessageText"), Some("userMessageBg"), &content);
+                        let content = theme::foreground("text", &content);
                         queue!(
                             stdout,
                             MoveTo(
                                 0,
-                                input_start_row
+                                editor_content_start
                                     .saturating_add(visible_row)
                                     .min(usize::from(u16::MAX))
                                     as u16
@@ -13109,12 +13192,10 @@ fn draw(
                         )?;
                     }
                     let cursor_row = layout.cursor_row.saturating_sub(scroll);
-                    let cursor_label = if layout.cursor_row == 0 {
-                        display_width("> ")
-                    } else if cursor_row == 0 && scroll > 0 {
+                    let cursor_label = if cursor_row == 0 && scroll > 0 {
                         display_width("↑ ")
                     } else {
-                        display_width("  ")
+                        0
                     };
                     queue!(
                         stdout,
@@ -13123,7 +13204,7 @@ fn draw(
                                 .saturating_add(layout.cursor_column)
                                 .min(safe_width.saturating_sub(1))
                                 as u16,
-                            input_start_row
+                            editor_content_start
                                 .saturating_add(cursor_row)
                                 .min(usize::from(u16::MAX)) as u16
                         )
@@ -13163,7 +13244,7 @@ fn draw(
                                     stdout,
                                     MoveTo(
                                         0,
-                                        input_start_row
+                                        editor_content_start
                                             .saturating_add(visible_row)
                                             .min(usize::from(u16::MAX))
                                             as u16
@@ -13181,7 +13262,7 @@ fn draw(
                                         .saturating_add(layout.cursor_column)
                                         .min(safe_width.saturating_sub(1))
                                         as u16,
-                                    input_start_row
+                                    editor_content_start
                                         .saturating_add(cursor_row)
                                         .min(usize::from(u16::MAX))
                                         as u16
@@ -13240,7 +13321,7 @@ fn draw(
                 stdout,
                 MoveTo(
                     0,
-                    input_start_row
+                    editor_content_start
                         .saturating_add(input_rows)
                         .saturating_add(row)
                         .min(usize::from(u16::MAX)) as u16
@@ -13255,13 +13336,95 @@ fn draw(
                 stdout,
                 MoveTo(
                     0,
-                    input_start_row
+                    editor_content_start
                         .saturating_add(input_rows)
                         .saturating_add(visible_items)
                         .min(usize::from(u16::MAX)) as u16
                 ),
                 Clear(ClearType::CurrentLine),
                 Print(clip_width(&theme::foreground("muted", &line), safe_width))
+            )?;
+        }
+    }
+    if footer_rows > 0 {
+        let mut pwd = tabs[active_tab]
+            .autocomplete_root
+            .as_deref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "remote session".to_owned());
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from)
+            && let Some(root) = tabs[active_tab].autocomplete_root.as_deref()
+            && let Ok(relative) = root.strip_prefix(&home)
+        {
+            pwd = if relative.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", relative.display())
+            };
+        }
+        if let Some(branch) = &tabs[active_tab].git_branch {
+            pwd = format!("{pwd} ({branch})");
+        }
+        if let Some(name) = &app.session_name {
+            pwd = format!("{pwd} • {}", sanitize_single_line(name));
+        }
+        let mut stats_parts = Vec::new();
+        if let Some(usage) = &app.session_usage {
+            stats_parts.push(usage.clone());
+        }
+        if let Some(rate) = app.last_cache_hit_rate {
+            stats_parts.push(format!("CH{rate:.1}%"));
+        }
+        let window = app.context_window.unwrap_or(0);
+        let auto = if app.auto_compaction_enabled {
+            " (auto)"
+        } else {
+            ""
+        };
+        if window > 0 {
+            stats_parts.push(format!("?/{}{auto}", format_token_count(window)));
+        } else {
+            stats_parts.push(format!("?/?{auto}"));
+        }
+        let stats_left = stats_parts.join(" ");
+        let thinking = match app.thinking_selection {
+            ThinkingSelection::Unspecified => String::new(),
+            ThinkingSelection::Off => " • thinking off".to_owned(),
+            selection => format!(" • {}", thinking_selection_label(selection)),
+        };
+        let model_right = format!("{}{thinking}", sanitize_single_line(&app.model_label));
+        let stats_left_width = display_width(&stats_left);
+        let model_width = display_width(&model_right);
+        let stats_line = if stats_left_width + 2 + model_width <= safe_width {
+            let padding = safe_width - stats_left_width - model_width;
+            format!("{stats_left}{}{model_right}", " ".repeat(padding))
+        } else if stats_left_width + 2 < safe_width {
+            let available = safe_width - stats_left_width - 2;
+            let truncated = clip_width(&model_right, available);
+            let padding = safe_width.saturating_sub(stats_left_width + display_width(&truncated));
+            format!("{stats_left}{}{truncated}", " ".repeat(padding))
+        } else {
+            clip_width(&stats_left, safe_width)
+        };
+        let footer_lines = if footer_rows >= 2 {
+            vec![
+                theme::foreground("dim", &clip_width(&pwd, safe_width)),
+                theme::foreground("dim", &stats_line),
+            ]
+        } else {
+            vec![theme::foreground("dim", &stats_line)]
+        };
+        for (offset, line) in footer_lines.iter().enumerate() {
+            queue!(
+                stdout,
+                MoveTo(
+                    0,
+                    footer_start_row
+                        .saturating_add(offset)
+                        .min(usize::from(u16::MAX)) as u16
+                ),
+                Clear(ClearType::CurrentLine),
+                Print(clip_width(line, safe_width))
             )?;
         }
     }
