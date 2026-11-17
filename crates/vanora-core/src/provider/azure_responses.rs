@@ -22,9 +22,9 @@ use crate::tool_sampling::{
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::{
-    ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, ClientAttribution, ClientIdentity, ProviderCallContext,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
         ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
@@ -62,6 +62,23 @@ impl AzureOpenAiResponsesProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let supports_openai_grammar_tools = crate::model_catalog::find_model("azure", &self.model)
             .and_then(|record| record.compat)
@@ -279,6 +296,7 @@ impl AzureOpenAiResponsesProvider {
         let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
+        let mut started_tool_indexes = BTreeSet::<usize>::new();
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
@@ -286,6 +304,7 @@ impl AzureOpenAiResponsesProvider {
         let mut response_model = None;
         let mut raw_stop_reason = None;
         let mut error_message = None;
+        let mut stream_started = false;
         let stream_result = async {
             let mut event_stream = AzureResponsesSseReader::new(response);
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -296,6 +315,10 @@ impl AzureOpenAiResponsesProvider {
                     .context("parse Azure OpenAI Responses stream event")?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
+                }
+                if payload.get("type").and_then(Value::as_str).is_some() && !stream_started {
+                    on_stream_event(AssistantStreamEvent::Start)?;
+                    stream_started = true;
                 }
                 match payload.get("type").and_then(Value::as_str) {
                     Some("response.created") => {
@@ -316,6 +339,9 @@ impl AzureOpenAiResponsesProvider {
                             if output_type == Some("message") {
                                 let index = event_index(&payload)?;
                                 active_text_indexes.insert(index);
+                                on_stream_event(AssistantStreamEvent::TextStart {
+                                    content_index: index,
+                                })?;
                                 content_by_index.entry(index).or_insert_with(|| {
                                     PiAssistantContent::Text(PiTextContent {
                                         text: String::new(),
@@ -327,13 +353,23 @@ impl AzureOpenAiResponsesProvider {
                                 Some("function_call" | "custom_tool_call")
                             ) {
                                 let index = event_index(&payload)?;
+                                let partial = partial_calls.entry(index).or_default();
                                 merge_partial_tool_call(
-                                    partial_calls.entry(index).or_default(),
+                                    partial,
                                     item,
                                     &grammar_tool_input_properties,
                                 )?;
+                                emit_tool_call_start(
+                                    index,
+                                    partial,
+                                    &mut started_tool_indexes,
+                                    on_stream_event,
+                                )?;
                             } else if output_type == Some("reasoning") {
                                 let index = event_index(&payload)?;
+                                on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                    content_index: index,
+                                })?;
                                 content_by_index.entry(index).or_insert_with(|| {
                                     PiAssistantContent::Thinking(PiThinkingContent {
                                         thinking: String::new(),
@@ -352,6 +388,12 @@ impl AzureOpenAiResponsesProvider {
                             content_by_index.get_mut(&index),
                         ) {
                             block.thinking.push_str(delta);
+                            if !delta.is_empty() {
+                                on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                    content_index: index,
+                                    delta: delta.to_owned(),
+                                })?;
+                            }
                         }
                     }
                     Some("response.reasoning_summary_part.done") => {
@@ -360,6 +402,10 @@ impl AzureOpenAiResponsesProvider {
                             content_by_index.get_mut(&index)
                         {
                             block.thinking.push_str("\n\n");
+                            on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                content_index: index,
+                                delta: "\n\n".to_owned(),
+                            })?;
                         }
                     }
                     Some("response.output_text.delta") | Some("response.refusal.delta") => {
@@ -378,6 +424,10 @@ impl AzureOpenAiResponsesProvider {
                                 block.text.push_str(delta);
                             }
                             on_text(delta)?;
+                            on_stream_event(AssistantStreamEvent::TextDelta {
+                                content_index: index,
+                                delta: delta.to_owned(),
+                            })?;
                         }
                     }
                     Some("response.function_call_arguments.delta") => {
@@ -389,7 +439,17 @@ impl AzureOpenAiResponsesProvider {
                         if let Some(partial) = partial_calls.get_mut(&index)
                             && !partial.is_custom
                         {
+                            emit_tool_call_start(
+                                index,
+                                partial,
+                                &mut started_tool_indexes,
+                                on_stream_event,
+                            )?;
                             partial.arguments.push_str(delta);
+                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                content_index: index,
+                                delta: delta.to_owned(),
+                            })?;
                         }
                     }
                     Some("response.function_call_arguments.done") => {
@@ -421,7 +481,17 @@ impl AzureOpenAiResponsesProvider {
                             if let Some(json_delta) =
                                 append_grammar_tool_input_json_delta(buffer, input_property, delta)?
                             {
+                                emit_tool_call_start(
+                                    index,
+                                    partial,
+                                    &mut started_tool_indexes,
+                                    on_stream_event,
+                                )?;
                                 partial.arguments.push_str(&json_delta);
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: index,
+                                    delta: json_delta,
+                                })?;
                             }
                         }
                     }
@@ -446,7 +516,17 @@ impl AzureOpenAiResponsesProvider {
                             if let Some(json_delta) =
                                 close_grammar_tool_input_json(buffer, input_property, final_input)?
                             {
+                                emit_tool_call_start(
+                                    index,
+                                    partial,
+                                    &mut started_tool_indexes,
+                                    on_stream_event,
+                                )?;
                                 partial.arguments.push_str(&json_delta);
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: index,
+                                    delta: json_delta,
+                                })?;
                             }
                         }
                     }
@@ -469,6 +549,24 @@ impl AzureOpenAiResponsesProvider {
                                             return Err(error);
                                         }
                                     };
+                                    emit_tool_call_start(
+                                        index,
+                                        &PartialToolCall {
+                                            call_id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            arguments: String::new(),
+                                            ..PartialToolCall::default()
+                                        },
+                                        &mut started_tool_indexes,
+                                        on_stream_event,
+                                    )?;
+                                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                        content_index: index,
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        arguments: call.input.clone(),
+                                        arguments_error: call.arguments_error.clone(),
+                                    })?;
                                     content_by_index.insert(
                                         index,
                                         super::openai::response_tool_content(&call, item),
@@ -486,6 +584,10 @@ impl AzureOpenAiResponsesProvider {
                                         &mut finalized_text_indexes,
                                         on_text,
                                     )?;
+                                    on_stream_event(AssistantStreamEvent::TextEnd {
+                                        content_index: index,
+                                        content: final_text.clone(),
+                                    })?;
                                     content_by_index.insert(
                                         index,
                                         super::openai::response_text_content(item, final_text),
@@ -502,6 +604,14 @@ impl AzureOpenAiResponsesProvider {
                                         index,
                                         super::openai::response_thinking_content(item, fallback)?,
                                     );
+                                    if let Some(PiAssistantContent::Thinking(block)) =
+                                        content_by_index.get(&index)
+                                    {
+                                        on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                                            content_index: index,
+                                            content: block.thinking.clone(),
+                                        })?;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1860,6 +1970,40 @@ struct PartialToolCall {
     arguments: String,
     is_custom: bool,
     grammar_input: Option<GrammarToolInputBuffer>,
+}
+
+fn partial_tool_identity(partial: &PartialToolCall) -> Option<(String, String)> {
+    if partial.call_id.is_empty() || partial.name.is_empty() {
+        return None;
+    }
+    let id = if partial.item_id.is_empty() {
+        partial.call_id.clone()
+    } else {
+        format!("{}|{}", partial.call_id, partial.item_id)
+    };
+    Some((id, partial.name.clone()))
+}
+
+fn emit_tool_call_start<E>(
+    content_index: usize,
+    partial: &PartialToolCall,
+    started_indexes: &mut BTreeSet<usize>,
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
+    if let Some((id, name)) = partial_tool_identity(partial)
+        && started_indexes.insert(content_index)
+    {
+        on_stream_event(AssistantStreamEvent::ToolCallStart {
+            content_index,
+            id,
+            name,
+            arguments: partial.arguments.clone(),
+        })?;
+    }
+    Ok(())
 }
 
 fn event_index(payload: &Value) -> Result<usize> {
