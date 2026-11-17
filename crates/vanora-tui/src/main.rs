@@ -638,6 +638,7 @@ struct PromptAutocompleteKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PromptAutocompleteContext {
     Path,
+    FilePath,
     SlashCommand,
     CommandArgument { command: String },
 }
@@ -6027,14 +6028,17 @@ async fn main() -> Result<()> {
                         && key.modifiers.is_empty()
                         && prompt_editor_active(&tabs[active_tab].app)
                         && tabs[active_tab].app.theme_picker.is_none()
-                        && extract_prompt_autocomplete_key(
+                        && extract_prompt_tab_autocomplete_key(
                             &tabs[active_tab].app.prompt,
                             tabs[active_tab].app.prompt_cursor_byte(),
                             tabs[active_tab].app.state,
                         )
                         .is_some_and(|key| {
-                            !matches!(&key.context, PromptAutocompleteContext::Path)
-                                || autocomplete_root.is_some()
+                            !matches!(
+                                &key.context,
+                                PromptAutocompleteContext::Path
+                                    | PromptAutocompleteContext::FilePath
+                            ) || autocomplete_root.is_some()
                         });
                     let action = if let Some(action) = autocomplete_action {
                         action
@@ -10236,6 +10240,67 @@ fn extract_prompt_autocomplete_key(
         .or_else(|| extract_prompt_at_prefix(prompt, cursor_byte))
 }
 
+fn extract_prompt_tab_autocomplete_key(
+    prompt: &str,
+    cursor_byte: usize,
+    state: RunState,
+) -> Option<PromptAutocompleteKey> {
+    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, state) {
+        return Some(key);
+    }
+
+    let prompt_before_cursor = prompt.get(..cursor_byte)?;
+    let line_start = prompt_before_cursor
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let text = &prompt_before_cursor[line_start..];
+    if text.trim_start().starts_with('/') {
+        return None;
+    }
+
+    let mut open_quote = None;
+    for (byte, ch) in text.char_indices() {
+        if matches!(ch, '"' | '\'') {
+            match open_quote {
+                Some((_, quote)) if quote == ch => open_quote = None,
+                None => open_quote = Some((byte, ch)),
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some((quote_byte, _)) = open_quote
+        && prompt_autocomplete_token_start(text, quote_byte)
+    {
+        return Some(PromptAutocompleteKey {
+            prefix: text[quote_byte..].to_owned(),
+            replacement_start: line_start + quote_byte,
+            cursor_byte,
+            context: PromptAutocompleteContext::FilePath,
+        });
+    }
+
+    let mut token_start = 0;
+    for (byte, ch) in text.char_indices() {
+        if prompt_path_delimiter(ch) {
+            token_start = byte + ch.len_utf8();
+        }
+    }
+    while text[token_start..]
+        .chars()
+        .next()
+        .is_some_and(prompt_is_wrapper)
+    {
+        token_start += text[token_start..].chars().next()?.len_utf8();
+    }
+
+    Some(PromptAutocompleteKey {
+        prefix: text[token_start..].to_owned(),
+        replacement_start: line_start + token_start,
+        cursor_byte,
+        context: PromptAutocompleteContext::FilePath,
+    })
+}
+
 fn autocomplete_fuzzy_score(candidate: &str, query: &str) -> Option<usize> {
     let candidate_lower = candidate.to_lowercase();
     let query_lower = query.to_lowercase();
@@ -10380,7 +10445,11 @@ fn schedule_prompt_autocomplete(
     explicit_tab: bool,
 ) {
     let key = if prompt_editor_active(app) && app.theme_picker.is_none() {
-        extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+        if explicit_tab {
+            extract_prompt_tab_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+        } else {
+            extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+        }
     } else {
         None
     };
@@ -10393,7 +10462,11 @@ fn schedule_prompt_autocomplete(
         }
         return;
     };
-    if matches!(&key.context, PromptAutocompleteContext::Path) && root.is_none() {
+    if matches!(
+        &key.context,
+        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath
+    ) && root.is_none()
+    {
         app.cancel_prompt_autocomplete();
         return;
     }
@@ -10413,10 +10486,12 @@ fn schedule_prompt_autocomplete(
             time::sleep(Duration::from_millis(20)).await;
         }
         let items = match &key.context {
-            PromptAutocompleteContext::Path => match root.as_ref() {
-                Some(root) => prompt_path_suggestions(root, &key).await,
-                None => Vec::new(),
-            },
+            PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
+                match root.as_ref() {
+                    Some(root) => prompt_path_suggestions(root, &key).await,
+                    None => Vec::new(),
+                }
+            }
             PromptAutocompleteContext::SlashCommand => {
                 prompt_command_suggestions(&key.prefix, state)
             }
@@ -10449,12 +10524,27 @@ async fn prompt_path_suggestions(
     const MAX_WALK_ENTRIES: usize = 20_000;
     const MAX_SUGGESTIONS: usize = 20;
 
-    let (raw_query, is_quoted) = if let Some(query) = key.prefix.strip_prefix("@\"") {
-        (query, true)
-    } else if let Some(query) = key.prefix.strip_prefix('@') {
-        (query, false)
-    } else {
-        return Vec::new();
+    let (raw_query, is_quoted, at_prefix, quote) = match &key.context {
+        PromptAutocompleteContext::Path => {
+            if let Some(query) = key.prefix.strip_prefix("@\"") {
+                (query, true, true, '"')
+            } else if let Some(query) = key.prefix.strip_prefix('@') {
+                (query, false, true, '"')
+            } else {
+                return Vec::new();
+            }
+        }
+        PromptAutocompleteContext::FilePath => {
+            if let Some(query) = key.prefix.strip_prefix('"') {
+                (query, true, false, '"')
+            } else if let Some(query) = key.prefix.strip_prefix('\'') {
+                (query, true, false, '\'')
+            } else {
+                (key.prefix.as_str(), false, false, '"')
+            }
+        }
+        PromptAutocompleteContext::SlashCommand
+        | PromptAutocompleteContext::CommandArgument { .. } => return Vec::new(),
     };
     if raw_query.starts_with('/') || raw_query.starts_with('~') {
         return Vec::new();
@@ -10559,10 +10649,15 @@ async fn prompt_path_suggestions(
             };
             let needs_quotes =
                 is_quoted || completion_path.chars().any(prompt_autocomplete_separator);
-            let value = if needs_quotes {
-                format!("@\"{completion_path}\"")
+            let path_value = if needs_quotes {
+                format!("{quote}{completion_path}{quote}")
             } else {
-                format!("@{completion_path}")
+                completion_path
+            };
+            let value = if at_prefix {
+                format!("@{path_value}")
+            } else {
+                path_value
             };
             PromptAutocompleteItem {
                 value,
@@ -10662,20 +10757,27 @@ fn apply_prompt_autocomplete(
     let cursor_byte = key.cursor_byte.min(app.prompt.len());
     let after_cursor = &app.prompt[cursor_byte..];
     let (replacement, cursor_offset) = match &key.context {
-        PromptAutocompleteContext::Path => {
-            let is_quoted = key.prefix.starts_with("@\"");
-            let after_cursor =
-                if is_quoted && item.value.ends_with('"') && after_cursor.starts_with('"') {
-                    &after_cursor[1..]
-                } else {
-                    after_cursor
-                };
-            let suffix = if item.is_directory { "" } else { " " };
-            let cursor_offset = if item.is_directory && item.value.ends_with('"') {
-                item.value.len().saturating_sub(1)
+        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
+            let quote = match &key.context {
+                PromptAutocompleteContext::Path if item.value.starts_with("@\"") => Some('"'),
+                PromptAutocompleteContext::FilePath if item.value.starts_with('"') => Some('"'),
+                PromptAutocompleteContext::FilePath if item.value.starts_with('\'') => Some('\''),
+                _ => None,
+            };
+            let after_cursor = if quote
+                .is_some_and(|quote| item.value.ends_with(quote) && after_cursor.starts_with(quote))
+            {
+                &after_cursor[1..]
             } else {
-                item.value.len()
-            } + suffix.len();
+                after_cursor
+            };
+            let suffix = if item.is_directory { "" } else { " " };
+            let cursor_offset =
+                if item.is_directory && quote.is_some_and(|quote| item.value.ends_with(quote)) {
+                    item.value.len().saturating_sub(1)
+                } else {
+                    item.value.len()
+                } + suffix.len();
             (
                 format!("{}{suffix}{after_cursor}", item.value),
                 cursor_offset,
