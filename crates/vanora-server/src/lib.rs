@@ -1099,19 +1099,39 @@ async fn serve_inner(
             }
         }),
     };
-    tokio::pin!(server);
+    let mut server = tokio::spawn(server);
     let scheduler = durable.run_forever(durable_shutdown_rx);
     tokio::pin!(scheduler);
-    let server_result = tokio::select! {
-        result = &mut server => result,
-        result = &mut scheduler => match result {
-            Ok(()) => Err(anyhow::anyhow!("server Durable scheduler stopped before server shutdown")),
-            Err(error) => Err(error).context("run server Durable scheduler"),
+    enum ServerExit {
+        Api(std::result::Result<Result<()>, tokio::task::JoinError>),
+        Scheduler(Result<()>),
+    }
+    let exit = tokio::select! {
+        result = &mut server => ServerExit::Api(result),
+        result = &mut scheduler => ServerExit::Scheduler(result),
+    };
+    let (server_result, completed_scheduler) = match exit {
+        ServerExit::Api(Ok(result)) => (result, None),
+        ServerExit::Api(Err(error)) => {
+            (Err(error).context("join Vanora server listener task"), None)
+        }
+        ServerExit::Scheduler(result) => {
+            server.abort();
+            let _ = server.await;
+            (
+                Err(anyhow::anyhow!(
+                    "server Durable scheduler stopped before server shutdown"
+                )),
+                Some(result.context("run server Durable scheduler")),
+            )
         }
     };
     let worker_shutdown = sessions_for_shutdown.shutdown_workers().await;
     durable_shutdown.send_replace(true);
-    let scheduler_shutdown = scheduler.await.context("run server Durable scheduler");
+    let scheduler_shutdown = match completed_scheduler {
+        Some(result) => result,
+        None => scheduler.await.context("run server Durable scheduler"),
+    };
     worker_shutdown.context("stop Vanora session workers")?;
     scheduler_shutdown?;
     server_result
