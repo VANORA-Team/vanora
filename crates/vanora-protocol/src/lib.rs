@@ -598,7 +598,24 @@ pub struct GetEntriesResult {
     pub leaf_id: Option<String>,
 }
 
-/// Persisted session state and history captured at one point in its event stream.
+/// Transient activity of a prompt run captured at the session snapshot cursor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActiveRun {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
+    /// Runtime event payloads in emission order for rebuilding active output.
+    #[serde(default)]
+    pub events: Vec<RpcEvent>,
+    /// Whether the server omitted transient activity to bound the snapshot.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Session state, history, and active output captured at one event cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotResponse {
@@ -606,6 +623,9 @@ pub struct SessionSnapshotResponse {
     /// Pass this cursor as `after` when opening the session's event stream.
     pub cursor: u64,
     pub state: RpcSessionState,
+    /// Prompt run activity to display alongside the persisted entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<SessionActiveRun>,
     /// Entries in append order and the ID of the active leaf.
     #[serde(flatten)]
     pub entries: GetEntriesResult,
