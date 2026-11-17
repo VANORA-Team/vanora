@@ -19,12 +19,12 @@ use vanora_core::{
     SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
-    CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
-    GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
-    InteractionKind, InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponseMessage, RpcBashExecutionHandle, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
-    SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
+    CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
+    GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionRequestMessage,
+    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
+    InteractionResponseMessage, RpcBashExecutionHandle, RpcCommand, RpcInputRecord,
+    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel, SessionStatsTokens,
+    StreamingBehavior, parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -1326,20 +1326,20 @@ fn session_read_response(
             id.clone(),
             "get_entries",
             session_read_value(reader, |snapshot| {
-                Ok(serde_json::to_value(GetEntriesResult {
-                    entries: snapshot.entries_since(since.as_deref())?,
-                    leaf_id: snapshot.active_leaf,
-                })?)
+                Ok(json!({
+                    "entries": snapshot.entries_since(since.as_deref())?,
+                    "leafId": snapshot.active_leaf,
+                }))
             }),
         ),
         RpcCommand::GetTree { id } => (
             id.clone(),
             "get_tree",
             session_read_value(reader, |snapshot| {
-                Ok(serde_json::to_value(GetTreeResult {
-                    tree: snapshot.tree,
-                    leaf_id: snapshot.active_leaf,
-                })?)
+                Ok(json!({
+                    "tree": snapshot.tree,
+                    "leafId": snapshot.active_leaf,
+                }))
             }),
         ),
         RpcCommand::GetLastAssistantText { id } => (
