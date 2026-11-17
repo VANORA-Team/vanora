@@ -449,7 +449,15 @@ async fn model_reply(
     let mut traffic = traffic.lock().expect("model traffic");
     traffic.requests.push(request);
     match traffic.replies.pop_front() {
-        Some(reply) => ([(header::CONTENT_TYPE, "text/event-stream")], reply).into_response(),
+        // Exercise connection setup for summary requests as well as prompts.
+        Some(reply) => (
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CONNECTION, "close"),
+            ],
+            reply,
+        )
+            .into_response(),
         None => (StatusCode::BAD_REQUEST, "unexpected request to model stub").into_response(),
     }
 }
@@ -465,9 +473,11 @@ impl TestServer {
         let directory = directory.to_path_buf();
         let (ready, address) = oneshot::channel();
         let (shutdown, stopping) = oneshot::channel();
-        // The spawned listener and its database handles belong to this runtime.
+        // The listener and its database handles belong to this runtime. Run the
+        // server on a worker with the default Tokio stack size, as in the CLI.
         let task = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
                 .enable_all()
                 .build()
                 .expect("build server runtime")
