@@ -216,7 +216,11 @@ impl PiJsonEventMapper {
                 })?);
             }
             AgentEvent::SessionInfoChanged { name } => {
-                records.push(json!({"type": "session_info_changed", "name": name}));
+                let mut record = json!({"type": "session_info_changed"});
+                if let Some(name) = name {
+                    record["name"] = json!(name);
+                }
+                records.push(record);
             }
             AgentEvent::TurnEnd {
                 message,
@@ -448,6 +452,26 @@ mod tests {
                 .map(AgentEvent::AgentSettled { aborted: true })
                 .unwrap(),
             vec![json!({"type": "agent_settled", "aborted": true})],
+        );
+    }
+
+    #[test]
+    fn session_info_event_omits_an_unset_name() {
+        let mut mapper = PiJsonEventMapper::default();
+
+        assert_eq!(
+            mapper
+                .map(AgentEvent::SessionInfoChanged { name: None })
+                .unwrap(),
+            vec![json!({"type": "session_info_changed"})],
+        );
+        assert_eq!(
+            mapper
+                .map(AgentEvent::SessionInfoChanged {
+                    name: Some("work".to_owned()),
+                })
+                .unwrap(),
+            vec![json!({"type": "session_info_changed", "name": "work"})],
         );
     }
 }
