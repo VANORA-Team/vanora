@@ -200,12 +200,20 @@ impl DurableManager {
         })
     }
 
-    pub(super) fn validate_submission(&self, kind: &str, input: &Value) -> Result<()> {
+    pub(super) fn validate_submission(
+        &self,
+        kind: &str,
+        input: &Value,
+        background: bool,
+    ) -> Result<()> {
         match kind {
             WAIT_FOR_SIGNAL_TASK_KIND => WaitForSignalInput::parse(input).map(|_| ()),
             AGENT_TASK_KIND => {
                 if !self.agent_enabled() {
                     bail!("this server does not have the Durable agent workflow enabled");
+                }
+                if background {
+                    bail!("Durable agent tasks cannot be background tasks");
                 }
                 agent_prompt(input).map(|_| ())
             }

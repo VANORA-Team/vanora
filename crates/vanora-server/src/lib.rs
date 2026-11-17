@@ -2424,7 +2424,7 @@ async fn submit_durable_task(
     }
     state
         .durable
-        .validate_submission(&request.kind, &request.input)
+        .validate_submission(&request.kind, &request.input, request.background)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let submitted = state
         .durable
