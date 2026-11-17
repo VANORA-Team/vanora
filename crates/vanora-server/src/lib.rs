@@ -5,10 +5,12 @@
 //! all connected clients. Network transports authenticate clients and enforce
 //! session grants before calling [`SessionHandle::request`].
 
+mod active_run;
 mod durable;
 mod grants;
 mod rpc_request_store;
 
+use active_run::ActiveRun;
 pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
 use rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
@@ -71,7 +73,7 @@ use vanora_protocol::{
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    RpcWebSocketInput, SessionEventEnvelope, SessionEventType, SessionListItem,
+    RpcWebSocketInput, SessionActiveRun, SessionEventEnvelope, SessionEventType, SessionListItem,
     SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
@@ -154,6 +156,13 @@ struct EventJournal {
     cursor: u64,
     bytes: usize,
     events: VecDeque<JournaledEvent>,
+    active_run: Option<ActiveRun>,
+}
+
+enum ActiveRunUpdate<'a> {
+    Unchanged,
+    Event(&'a AgentEvent),
+    Settled,
 }
 
 struct JournaledEvent {
@@ -803,6 +812,14 @@ impl SessionEventHub {
     }
 
     fn publish(&self, record: RpcOutputRecord) -> Result<()> {
+        self.publish_with_run_update(record, ActiveRunUpdate::Unchanged)
+    }
+
+    fn publish_with_run_update(
+        &self,
+        record: RpcOutputRecord,
+        update: ActiveRunUpdate<'_>,
+    ) -> Result<()> {
         if let RpcOutputRecord::Event(event) = &record {
             let record_bytes = serde_json::to_vec(event).context("serialize server event")?;
             let mut journal = mutex_lock(&self.journal);
@@ -811,6 +828,15 @@ impl SessionEventHub {
                 .checked_add(1)
                 .context("server event cursor exhausted")?;
             let cursor = journal.cursor;
+            match update {
+                ActiveRunUpdate::Unchanged => {}
+                ActiveRunUpdate::Event(runtime_event) => {
+                    if let Some(run) = journal.active_run.as_mut() {
+                        run.observe(runtime_event, event, record_bytes.len());
+                    }
+                }
+                ActiveRunUpdate::Settled => journal.active_run = None,
+            }
             if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 while journal.events.len() >= EVENT_JOURNAL_CAPACITY
                     || journal.bytes + record_bytes.len() > EVENT_JOURNAL_MAX_BYTES
@@ -848,8 +874,16 @@ impl SessionEventHub {
         Ok(())
     }
 
-    fn cursor(&self) -> u64 {
-        mutex_lock(&self.journal).cursor
+    fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) {
+        mutex_lock(&self.journal).active_run = Some(ActiveRun::new(run_id, prompt_id));
+    }
+
+    fn snapshot_run(&self) -> (u64, Option<SessionActiveRun>) {
+        let journal = mutex_lock(&self.journal);
+        (
+            journal.cursor,
+            journal.active_run.as_ref().map(ActiveRun::snapshot),
+        )
     }
 
     fn snapshot(&self, after: Option<u64>) -> EventJournalSnapshot {
@@ -3423,18 +3457,21 @@ fn emit_session_thinking_level_changed(events: &SessionEventHub, level: &str) {
     })));
 }
 
-fn emit_prompt_event<T: Serialize>(
+fn emit_prompt_event(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
     run_id: &str,
-    value: T,
+    event: AgentEvent,
 ) -> Result<()> {
-    let mut value = serde_json::to_value(value).context("serialize server event")?;
+    let mut value = serde_json::to_value(&event).context("serialize server event")?;
     if let Some(object) = value.as_object_mut() {
         object.insert("promptId".to_owned(), json!(prompt_id));
         object.insert("runId".to_owned(), json!(run_id));
     }
-    events.publish(RpcOutputRecord::Event(value))
+    events.publish_with_run_update(
+        RpcOutputRecord::Event(value),
+        ActiveRunUpdate::Event(&event),
+    )
 }
 
 /// Remove server-side provider configuration from model data sent to remote
@@ -4586,6 +4623,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let mut pending_compaction = None;
     let prompt_id = id.clone();
     let run_id = Uuid::new_v4().to_string();
+    events.begin_run(&run_id, prompt_id.as_deref());
     let mut sink = |event: AgentEvent| -> Result<()> {
         if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
             send_response(
@@ -4679,13 +4717,16 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     }
 
     queue.wait_for_idle().await;
-    let _ = events.publish(RpcOutputRecord::Event(json!({
-        "type": "session_settled",
-        "promptId": settled_prompt_id,
-        "runId": run_id,
-        "success": prompt_succeeded,
-        "error": settled_error,
-    })));
+    let _ = events.publish_with_run_update(
+        RpcOutputRecord::Event(json!({
+            "type": "session_settled",
+            "promptId": settled_prompt_id,
+            "runId": run_id,
+            "success": prompt_succeeded,
+            "error": settled_error,
+        })),
+        ActiveRunUpdate::Settled,
+    );
     for (id, response) in abort_responses {
         send_response(response, RpcResponse::success(id, "abort", None));
     }
@@ -4971,14 +5012,16 @@ fn capture_session_snapshot(
         .context("session snapshot requires a persistent session")?
         .load_flat()?;
     let state = session_state_from_snapshot(&snapshot, Some(&queue.snapshot()));
+    let (cursor, active_run) = events.snapshot_run();
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
-        cursor: events.cursor(),
+        cursor,
         state,
         entries: GetEntriesResult {
             entries: snapshot.entries,
             leaf_id: snapshot.active_leaf,
         },
+        active_run,
     })
 }
 
