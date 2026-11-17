@@ -575,9 +575,7 @@ fn mid_convo_updates(
 
     // Nothing was declared before this turn: the first turn carries the full prompt and
     // tool list in the request itself, so there is nothing to update.
-    if previous_prompt.is_none() {
-        return None;
-    }
+    previous_prompt.as_ref()?;
     if !prompt_changed && previous_tools == declarations {
         return None;
     }

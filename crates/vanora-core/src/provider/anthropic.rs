@@ -695,7 +695,7 @@ impl AnthropicProvider {
                         .collect::<Vec<_>>();
                     for removed in &update.tools_removed {
                         // A new definition under the same name replaces the old one.
-                        if redefined.iter().any(|name| *name == removed.as_str()) {
+                        if redefined.contains(&removed.as_str()) {
                             continue;
                         }
                         let name = if is_oauth_token {
