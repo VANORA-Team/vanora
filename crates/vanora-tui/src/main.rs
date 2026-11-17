@@ -15,7 +15,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -2604,6 +2604,7 @@ struct App {
     last_prompt_action: PromptAction,
     prompt_yank_byte_range: Option<(usize, usize)>,
     prompt_jump: Option<PromptJumpDirection>,
+    last_ctrl_c: Option<Instant>,
     prompt_history: VecDeque<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<PromptHistoryDraft>,
@@ -3055,6 +3056,7 @@ impl App {
             last_prompt_action: PromptAction::Other,
             prompt_yank_byte_range: None,
             prompt_jump: None,
+            last_ctrl_c: None,
             prompt_history: VecDeque::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -3068,7 +3070,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -3316,6 +3318,30 @@ impl App {
         self.prompt_paste_counter = 0;
         self.prompt_jump = None;
         self.exit_prompt_history_browsing();
+    }
+
+    /// Pi clears the prompt editor on Ctrl+C. Text and pastes stay undoable;
+    /// pending image attachments are part of the draft and are dropped too.
+    fn clear_prompt_draft(&mut self) -> bool {
+        let had_text = !self.prompt.is_empty() || !self.prompt_pastes.is_empty();
+        let had_draft = had_text || !self.pending_images.is_empty();
+        if had_text {
+            self.record_prompt_atomic_edit();
+        }
+        self.prompt_redo.clear();
+        self.cancel_prompt_autocomplete();
+        self.prompt.clear();
+        self.cursor = 0;
+        self.prompt_pastes.clear();
+        self.prompt_paste_counter = 0;
+        self.prompt_jump = None;
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.reset_prompt_action();
+        self.exit_prompt_history_browsing();
+        self.pending_images.clear();
+        self.pending_image_source_bytes = 0;
+        had_draft
     }
 
     fn expanded_prompt(&self) -> String {
@@ -4466,7 +4492,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -11385,11 +11411,32 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
 
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match app.state {
-            RunState::Running | RunState::AwaitingInteraction | RunState::Uncertain => {
-                Action::Cancel
-            }
+            // Pi routes Ctrl+C to the active selection; a pending interaction
+            // is the closest equivalent and keeps Esc's cancel path.
+            RunState::AwaitingInteraction | RunState::Uncertain => Action::Cancel,
+            // Session operations such as manual compaction advertise Ctrl+C
+            // as an interrupt alongside Esc, so keep that path.
+            RunState::Running if app.has_pending_session_operation() => Action::Cancel,
             RunState::Cancelling => Action::None,
-            _ => Action::Quit,
+            _ => {
+                let now = Instant::now();
+                if app
+                    .last_ctrl_c
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+                {
+                    app.last_ctrl_c = None;
+                    Action::Quit
+                } else {
+                    app.last_ctrl_c = Some(now);
+                    let had_draft = app.clear_prompt_draft();
+                    app.status = if had_draft {
+                        "Draft cleared · Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
+                    } else {
+                        "Press Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
+                    };
+                    Action::None
+                }
+            }
         };
     }
 
@@ -11460,8 +11507,12 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.delete_at_cursor();
-                Action::None
+                if app.prompt.is_empty() && app.pending_images.is_empty() {
+                    Action::Quit
+                } else {
+                    app.delete_at_cursor();
+                    Action::None
+                }
             }
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.move_prompt_cursor_to_line_start();
@@ -11611,7 +11662,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Esc if app.state == RunState::Running => Action::Cancel,
-            KeyCode::Esc => Action::Quit,
+            KeyCode::Esc => Action::None,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 Action::None
@@ -12543,11 +12594,11 @@ fn draw(
     } else if app.tool_detail_focus.is_some() {
         " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
     } else if app.manual_compaction_pending {
-        " · Esc interrupt compaction"
+        " · Esc/Ctrl+C interrupt compaction"
     } else if app.state == RunState::Editing {
-        " · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
+        " · Ctrl+C clear · Ctrl+D exit · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
     } else if app.state == RunState::Running {
-        " · while running: /steer or /follow-up · Esc interrupt"
+        " · Ctrl+C clear · Ctrl+D exit · while running: /steer or /follow-up · Esc interrupt"
     } else {
         ""
     };
