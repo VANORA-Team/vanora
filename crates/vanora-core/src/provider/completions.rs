@@ -391,24 +391,33 @@ impl OpenAiCompletionsProvider {
                         let text = replay.as_ref().map_or_else(
                             || content.clone(),
                             |message| {
-                                message
-                                    .content
-                                    .iter()
-                                    .filter_map(|block| match block {
+                                let mut parts = Vec::with_capacity(message.content.len());
+                                for block in &message.content {
+                                    match block {
                                         crate::model::PiInputContent::Text(text) => {
-                                            Some(text.text.as_str())
+                                            parts.push(text.text.as_str());
                                         }
-                                        crate::model::PiInputContent::Image(_) => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
+                                        crate::model::PiInputContent::Image(_) if supports_images => {}
+                                        crate::model::PiInputContent::Image(_) => {
+                                            // Pi replaces each tool-result image with this text
+                                            // before conversion (transform-messages.ts:13).
+                                            let placeholder =
+                                                "(tool image omitted: model does not support images)";
+                                            if parts.last().copied() != Some(placeholder) {
+                                                parts.push(placeholder);
+                                            }
+                                        }
+                                    }
+                                }
+                                parts.join("\n")
                             },
                         );
-                        let has_images = replay.as_ref().is_some_and(|message| {
-                            message.content.iter().any(|block| {
-                                matches!(block, crate::model::PiInputContent::Image(_))
-                            })
-                        });
+                        let has_images = supports_images
+                            && replay.as_ref().is_some_and(|message| {
+                                message.content.iter().any(|block| {
+                                    matches!(block, crate::model::PiInputContent::Image(_))
+                                })
+                            });
                         let has_text = !text.trim().is_empty();
                         let mut tool_result = json!({
                             "role": "tool",
@@ -2671,20 +2680,31 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
             tool_calls, replay, ..
         } = message
         {
-            for call in tool_calls {
-                let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
-                if normalized_id != call.id {
-                    normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
-                    call.id = normalized_id;
+            // Pi rewrites tool-call IDs only for turns produced by another model
+            // (packages/ai/src/api/transform-messages.ts:157).
+            let same_source = replay.as_ref().is_some_and(|replay| {
+                replay.provider == provider
+                    && replay.api == "openai-completions"
+                    && replay.model == model
+            });
+            if !same_source {
+                for call in tool_calls {
+                    let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
+                    if normalized_id != call.id {
+                        normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
+                        call.id = normalized_id;
+                    }
                 }
-            }
-            if let Some(replay) = replay {
-                for block in &mut replay.content {
-                    if let PiAssistantContent::ToolCall(call) = block {
-                        let normalized_id = normalize_completions_tool_call_id(&call.id, provider);
-                        if normalized_id != call.id {
-                            normalized_tool_call_ids.insert(call.id.clone(), normalized_id.clone());
-                            call.id = normalized_id;
+                if let Some(replay) = replay {
+                    for block in &mut replay.content {
+                        if let PiAssistantContent::ToolCall(call) = block {
+                            let normalized_id =
+                                normalize_completions_tool_call_id(&call.id, provider);
+                            if normalized_id != call.id {
+                                normalized_tool_call_ids
+                                    .insert(call.id.clone(), normalized_id.clone());
+                                call.id = normalized_id;
+                            }
                         }
                     }
                 }
