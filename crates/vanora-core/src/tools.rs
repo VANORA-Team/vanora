@@ -44,6 +44,7 @@ const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
+const MAX_LS_SCAN_ENTRIES: usize = 100_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
 const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
@@ -101,7 +102,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ls".to_owned(),
-            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB.".to_owned(),
+            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; at most 100000 directory entries are scanned, so very large directories may return a partial sorted listing.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}),
             constrained_sampling: None,
         },
@@ -1496,11 +1497,21 @@ async fn list_directory(
         bail!("Not a directory: {input_path}");
     }
     let effective_limit = integer_arg(input, "limit")?.unwrap_or(500).max(1) as usize;
-    let mut entries = workspace.file_system.read_directory(&path).await?;
+    let (mut entries, mut scan_truncated) = workspace
+        .file_system
+        .read_directory(&path, MAX_LS_SCAN_ENTRIES, cancellation)
+        .await?;
+    if entries.len() > MAX_LS_SCAN_ENTRIES {
+        scan_truncated = true;
+        entries.truncate(MAX_LS_SCAN_ENTRIES);
+    }
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
 
     let mut results = Vec::new();
     let mut entry_limit_reached = false;
@@ -1523,6 +1534,11 @@ async fn list_directory(
         results.push(name);
     }
     if results.is_empty() {
+        if scan_truncated {
+            return Ok(format!(
+                "No listable entries found among the first {MAX_LS_SCAN_ENTRIES} directory entries\n\n[listing stopped after scanning {MAX_LS_SCAN_ENTRIES} entries; the directory may contain additional entries]"
+            ));
+        }
         return Ok("(empty directory)".to_owned());
     }
 
@@ -1534,6 +1550,11 @@ async fn list_directory(
         notices.push(format!(
             "{effective_limit} entries limit reached. Use limit={} for more",
             effective_limit.saturating_mul(2)
+        ));
+    }
+    if scan_truncated {
+        notices.push(format!(
+            "listing stopped after scanning {MAX_LS_SCAN_ENTRIES} entries; results are sorted among scanned entries and may be incomplete, narrow the path"
         ));
     }
     if byte_truncated {

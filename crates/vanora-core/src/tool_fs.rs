@@ -16,6 +16,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use tokio::{fs, io::AsyncRead};
 
+use crate::CancellationToken;
+
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -127,14 +129,22 @@ pub trait ToolFileSystem: Send + Sync {
         })
     }
 
-    /// List the direct children of a resolved directory. Implementations may
-    /// skip children whose metadata cannot be read, matching Pi's `ls` tool.
+    /// List at most `max_entries` direct children of a resolved directory.
+    /// Implementations must bound both returned entries and filesystem work,
+    /// observe cancellation during traversal, and return `truncated = true`
+    /// when additional children exist. One lookahead entry may be read solely
+    /// to determine whether the result was truncated. Implementations may skip
+    /// children whose metadata cannot be read, matching Pi's `ls` tool.
     fn read_directory<'a>(
         &'a self,
         path: &'a ToolPath,
-    ) -> ToolFileSystemFuture<'a, Vec<ToolDirectoryEntry>> {
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, (Vec<ToolDirectoryEntry>, bool)> {
         Box::pin(async move {
             let _ = path;
+            let _ = max_entries;
+            let _ = cancellation;
             bail!("this tool filesystem does not support directory listing")
         })
     }
@@ -353,28 +363,44 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn read_directory<'a>(
         &'a self,
         path: &'a ToolPath,
-    ) -> ToolFileSystemFuture<'a, Vec<ToolDirectoryEntry>> {
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, (Vec<ToolDirectoryEntry>, bool)> {
         Box::pin(async move {
             let path = local_path(path);
-            let mut reader = fs::read_dir(&path)
-                .await
-                .with_context(|| format!("read directory {}", path.display()))?;
+            let mut reader = tokio::select! {
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = fs::read_dir(&path) => result
+                    .with_context(|| format!("read directory {}", path.display()))?,
+            };
             let mut entries = Vec::new();
-            while let Some(entry) = reader
-                .next_entry()
-                .await
-                .with_context(|| format!("read directory {}", path.display()))?
-            {
+            let mut scanned = 0usize;
+            loop {
+                let entry = tokio::select! {
+                    _ = cancellation.cancelled() => bail!("Operation aborted"),
+                    result = reader.next_entry() => result
+                        .with_context(|| format!("read directory {}", path.display()))?,
+                };
+                let Some(entry) = entry else {
+                    return Ok((entries, false));
+                };
+                if scanned >= max_entries {
+                    return Ok((entries, true));
+                }
+                scanned = scanned.saturating_add(1);
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // Pi's `ls` stats each child (following symlinks) to decide whether to append `/`.
                 // DirEntry::metadata is symlink-aware and reports the link itself as non-directory.
-                let is_directory = match fs::metadata(entry.path()).await {
+                let metadata = tokio::select! {
+                    _ = cancellation.cancelled() => bail!("Operation aborted"),
+                    result = fs::metadata(entry.path()) => result,
+                };
+                let is_directory = match metadata {
                     Ok(metadata) => metadata.is_dir(),
                     Err(_) => continue,
                 };
                 entries.push(ToolDirectoryEntry { name, is_directory });
             }
-            Ok(entries)
         })
     }
 
