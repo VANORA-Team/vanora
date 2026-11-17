@@ -14,12 +14,24 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream, stream::BoxStream};
 use tokio::{fs, io::AsyncRead};
 
 use crate::CancellationToken;
 
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Incremental recursive search events. `Finished` is sent after all entries
+/// have been visited and reports whether the configured walk cap was exceeded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolWalkStreamEvent {
+    Entry(ToolWalkEntry),
+    Finished { truncated: bool },
+}
+
+/// Boxed stream used to consume recursive search entries incrementally.
+pub type ToolWalkStream<'a> = BoxStream<'a, Result<ToolWalkStreamEvent>>;
 
 /// A path understood by the selected tool filesystem.
 ///
@@ -210,6 +222,41 @@ pub trait ToolFileSystem: Send + Sync {
             }
             Ok(result)
         })
+    }
+
+    /// Stream recursive search entries so consumers can stop filesystem work
+    /// as soon as their own result limit is reached. The default backend
+    /// buffers its bounded walk; local filesystems override this method.
+    fn walk_entries_stream<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolWalkStream<'a> {
+        let events = async move {
+            if cancellation.is_cancelled() {
+                return vec![Err(anyhow::anyhow!("Operation aborted"))];
+            }
+            let walk = self.walk_entries(root, max_entries).await;
+            if cancellation.is_cancelled() {
+                return vec![Err(anyhow::anyhow!("Operation aborted"))];
+            }
+            match walk {
+                Ok(walk) => {
+                    let mut events = walk
+                        .entries
+                        .into_iter()
+                        .map(|entry| Ok(ToolWalkStreamEvent::Entry(entry)))
+                        .collect::<Vec<_>>();
+                    events.push(Ok(ToolWalkStreamEvent::Finished {
+                        truncated: walk.truncated,
+                    }));
+                    events
+                }
+                Err(error) => vec![Err(error)],
+            }
+        };
+        Box::pin(stream::once(events).flat_map(stream::iter))
     }
 
     /// Read an existing UTF-8 text file for exact-match editing.
@@ -474,66 +521,118 @@ impl ToolFileSystem for LocalToolFileSystem {
         mut visitor: Box<dyn FnMut(&ToolWalkEntry) -> ToolWalkAction + Send + 'static>,
     ) -> ToolFileSystemFuture<'a, ToolWalkVisitResult> {
         Box::pin(async move {
-            let root = local_path(root);
-            let walk_root = root.clone();
-            tokio::task::spawn_blocking(move || -> Result<ToolWalkVisitResult> {
-                let walker = ignore::WalkBuilder::new(&walk_root)
-                    .hidden(false)
-                    .git_ignore(true)
-                    .git_global(true)
-                    .git_exclude(true)
-                    .ignore(true)
-                    .parents(true)
-                    .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
-                    .build();
-                let mut result = ToolWalkVisitResult::default();
-                let mut scanned_entries = 0usize;
-                for entry in walker {
-                    let entry = entry.with_context(|| {
-                        format!("walk workspace search root {}", walk_root.display())
-                    })?;
-                    if entry.path() == walk_root {
-                        continue;
-                    }
-                    let Some(file_type) = entry.file_type() else {
-                        continue;
-                    };
-                    // Do not follow or expose symlinks during recursive search:
-                    // a link can point outside the configured workspace.
-                    if !file_type.is_file() && !file_type.is_dir() {
-                        continue;
-                    }
-                    if scanned_entries >= max_entries {
-                        result.truncated = true;
-                        break;
-                    }
-                    scanned_entries = scanned_entries.saturating_add(1);
-                    let is_directory = file_type.is_dir();
-                    let relative_path = entry
-                        .path()
-                        .strip_prefix(&walk_root)
-                        .unwrap_or(entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let walk_entry = ToolWalkEntry {
-                        path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
-                        relative_path,
-                        is_directory,
-                    };
-                    match visitor(&walk_entry) {
+            let walk_cancellation = CancellationToken::new();
+            let mut stream = self.walk_entries_stream(root, max_entries, &walk_cancellation);
+            let mut result = ToolWalkVisitResult::default();
+            while let Some(event) = stream.next().await {
+                match event? {
+                    ToolWalkStreamEvent::Entry(entry) => match visitor(&entry) {
                         ToolWalkAction::Skip => {}
-                        ToolWalkAction::Include => result.entries.push(walk_entry),
+                        ToolWalkAction::Include => result.entries.push(entry),
                         ToolWalkAction::Stop => {
                             result.visitor_stopped = true;
                             break;
                         }
+                    },
+                    ToolWalkStreamEvent::Finished { truncated } => {
+                        result.truncated = truncated;
+                        break;
                     }
                 }
-                Ok(result)
-            })
-            .await
-            .context("workspace search worker failed")?
+            }
+            Ok(result)
         })
+    }
+
+    fn walk_entries_stream<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        max_entries: usize,
+        cancellation: &'a CancellationToken,
+    ) -> ToolWalkStream<'a> {
+        let root = local_path(root);
+        let walk_root = root.clone();
+        let cancellation = cancellation.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<ToolWalkStreamEvent>>(1);
+        let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let walker = ignore::WalkBuilder::new(&walk_root)
+                .hidden(false)
+                .git_ignore(true)
+                .git_global(true)
+                .git_exclude(true)
+                .ignore(true)
+                .parents(true)
+                .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+                .build();
+            let mut scanned_entries = 0usize;
+            let mut truncated = false;
+            for entry in walker {
+                if sender.is_closed() {
+                    return Ok(false);
+                }
+                if cancellation.is_cancelled() {
+                    bail!("Operation aborted");
+                }
+                let entry = entry.with_context(|| {
+                    format!("walk workspace search root {}", walk_root.display())
+                })?;
+                if entry.path() == walk_root {
+                    continue;
+                }
+                let Some(file_type) = entry.file_type() else {
+                    continue;
+                };
+                // Do not follow or expose symlinks during recursive search:
+                // a link can point outside the configured workspace.
+                if !file_type.is_file() && !file_type.is_dir() {
+                    continue;
+                }
+                if scanned_entries >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                scanned_entries = scanned_entries.saturating_add(1);
+                let relative_path = entry
+                    .path()
+                    .strip_prefix(&walk_root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let walk_entry = ToolWalkEntry {
+                    path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
+                    relative_path,
+                    is_directory: file_type.is_dir(),
+                };
+                if sender
+                    .blocking_send(Ok(ToolWalkStreamEvent::Entry(walk_entry)))
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            }
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+            Ok(truncated)
+        });
+        let stream = stream::unfold(
+            (receiver, Some(worker)),
+            |(mut receiver, worker)| async move {
+                if let Some(event) = receiver.recv().await {
+                    return Some((event, (receiver, worker)));
+                }
+                let Some(worker) = worker else {
+                    return None;
+                };
+                let event = worker
+                    .await
+                    .context("workspace search worker failed")
+                    .and_then(|result| result)
+                    .map(|truncated| ToolWalkStreamEvent::Finished { truncated });
+                Some((event, (receiver, None)))
+            },
+        );
+        Box::pin(stream)
     }
 
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {

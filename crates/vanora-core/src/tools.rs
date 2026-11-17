@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream, stream::BoxStream};
 use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ use crate::{
         ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
     },
-    tool_fs::{ToolWalkAction, ToolWorkspace},
+    tool_fs::{ToolWalkAction, ToolWalkStreamEvent, ToolWorkspace},
 };
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -2209,32 +2210,44 @@ async fn grep_files(
         .resolve_existing(&workspace.root, input_path)
         .await?;
     let path_is_directory = workspace.file_system.is_directory(&search_path).await?;
-    let (files, walk_truncated) = if path_is_directory {
-        let walk = workspace
-            .file_system
-            .walk_entries(&search_path, MAX_SEARCH_WALK_ENTRIES)
-            .await?;
-        let files = walk
-            .entries
-            .into_iter()
-            .filter(|entry| !entry.is_directory)
-            .filter(|entry| {
-                glob.as_ref().is_none_or(|glob| {
-                    let candidate = if glob.match_basename {
-                        entry
-                            .relative_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&entry.relative_path)
+    let mut walk_truncated = false;
+    let mut files: BoxStream<'_, Result<GrepWalkEvent>> = if path_is_directory {
+        let glob = glob.as_ref();
+        let walk = workspace.file_system.walk_entries_stream(
+            &search_path,
+            MAX_SEARCH_WALK_ENTRIES,
+            cancellation,
+        );
+        Box::pin(walk.map(move |event| {
+            event.map(|event| match event {
+                ToolWalkStreamEvent::Entry(entry) if !entry.is_directory => {
+                    let matches_glob = glob.is_none_or(|glob| {
+                        let candidate = if glob.match_basename {
+                            entry
+                                .relative_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&entry.relative_path)
+                        } else {
+                            &entry.relative_path
+                        };
+                        glob.matcher.is_match(candidate) != glob.negated
+                    });
+                    if matches_glob {
+                        GrepWalkEvent::File {
+                            path: entry.path,
+                            display: entry.relative_path,
+                        }
                     } else {
-                        &entry.relative_path
-                    };
-                    glob.matcher.is_match(candidate) != glob.negated
-                })
+                        GrepWalkEvent::Skip
+                    }
+                }
+                ToolWalkStreamEvent::Entry(_) => GrepWalkEvent::Skip,
+                ToolWalkStreamEvent::Finished { truncated } => {
+                    GrepWalkEvent::Finished { truncated }
+                }
             })
-            .map(|entry| (entry.path, entry.relative_path))
-            .collect::<Vec<_>>();
-        (files, walk.truncated)
+        }))
     } else {
         let display = workspace
             .file_system
@@ -2244,14 +2257,21 @@ async fn grep_files(
             .next()
             .unwrap_or(&display)
             .to_owned();
-        if glob
+        let event = if glob
             .as_ref()
             .is_some_and(|glob| glob.matcher.is_match(&basename) == glob.negated)
         {
-            (Vec::new(), false)
+            GrepWalkEvent::Skip
         } else {
-            (vec![(search_path, basename)], false)
-        }
+            GrepWalkEvent::File {
+                path: search_path,
+                display: basename,
+            }
+        };
+        Box::pin(stream::iter(vec![
+            Ok(event),
+            Ok(GrepWalkEvent::Finished { truncated: false }),
+        ]))
     };
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
@@ -2265,7 +2285,15 @@ async fn grep_files(
     let mut last_match_path = String::new();
     let mut last_match_trailing_end = 0u64;
 
-    'files: for (file_path, display_path) in files {
+    'files: while let Some(event) = files.next().await {
+        let (file_path, display_path) = match event? {
+            GrepWalkEvent::File { path, display } => (path, display),
+            GrepWalkEvent::Skip => continue,
+            GrepWalkEvent::Finished { truncated } => {
+                walk_truncated = truncated;
+                break;
+            }
+        };
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
         }
@@ -2549,6 +2577,17 @@ struct SearchGlob {
     matcher: GlobMatcher,
     match_basename: bool,
     negated: bool,
+}
+
+enum GrepWalkEvent {
+    File {
+        path: crate::tool_fs::ToolPath,
+        display: String,
+    },
+    Skip,
+    Finished {
+        truncated: bool,
+    },
 }
 
 fn compile_grep_glob(pattern: &str) -> Result<SearchGlob> {
