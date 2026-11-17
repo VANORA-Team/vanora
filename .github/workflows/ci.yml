@@ -1,0 +1,110 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-checks:
+    name: Linux x64 checks (${{ matrix.name }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            runner: [self-hosted, linux, x64, docker-ubuntu2404]
+          - name: Debian 13
+            runner: [self-hosted, linux, x64, docker-debian13]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  cross-build-linux:
+    name: Linux cross build (${{ matrix.target }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, docker-ubuntu2404]
+    env:
+      CROSS_CONTAINER_IN_CONTAINER: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - loongarch64-unknown-linux-gnu
+          - riscv64gc-unknown-linux-gnu
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: Build Linux release binaries
+        run: cross build --release --locked --package vanora-cli --package vanora-tui --target ${{ matrix.target }}
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/vanora
+            target/${{ matrix.target }}/release/vanora-tui
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-checks:
+    name: Windows x64 checks and binaries
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, windows, x64, windows-2025]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build Windows release binaries
+        run: cargo build --release --locked --package vanora-cli --package vanora-tui
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-x86_64-pc-windows-msvc
+          path: |
+            target/release/vanora.exe
+            target/release/vanora-tui.exe
+          if-no-files-found: error
+          retention-days: 14
