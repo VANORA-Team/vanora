@@ -15,7 +15,7 @@ use reqwest::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::AnthropicThinkingDisplay;
+use super::{AnthropicThinkingDisplay, estimate};
 
 use crate::{
     CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
@@ -694,9 +694,23 @@ impl AnthropicProvider {
         if let Some(fallbacks) = &allowed_fallbacks {
             request_body["fallbacks"] = json!(fallbacks);
         }
+        // Pi fits the thinking-adjusted ceiling into the context window a second time
+        // (anthropic-messages.ts:1244), so the clamp needs the window and the input
+        // estimate the base options were already fitted with. A window of 0 means the
+        // catalog has no record for the model, where Pi's `model.contextWindow <= 0`
+        // branch makes the clamp a no-op.
+        let model_context_window = crate::model_catalog::find_model(&self.provider, &self.model)
+            .map_or(0, |model| model.context_window);
+        let context_tokens = if model_context_window > 0 {
+            estimate::estimate_context_tokens(messages, system, tools)
+        } else {
+            0
+        };
         apply_generation_options(
             &mut request_body,
             model_max_tokens,
+            model_context_window,
+            context_tokens,
             self.compat.as_ref(),
             self.thinking_level_map.as_ref(),
             model_supports_reasoning,
@@ -2053,6 +2067,8 @@ fn anthropic_federation_config(
 fn apply_generation_options(
     request_body: &mut Value,
     model_max_tokens: u64,
+    model_context_window: u64,
+    context_tokens: u64,
     compat: Option<&Value>,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     model_supports_reasoning: bool,
@@ -2126,6 +2142,12 @@ fn apply_generation_options(
     } else {
         budget
     };
+    // Pi re-clamps the thinking-adjusted ceiling to the context window
+    // (anthropic-messages.ts:1244) and caps the budget with the answer room the
+    // clamped ceiling leaves (anthropic-messages.ts:1251).
+    let max_tokens =
+        estimate::clamp_max_tokens_to_context(model_context_window, context_tokens, max_tokens);
+    let budget = budget.min(max_tokens.saturating_sub(1024));
     request_body["max_tokens"] = json!(max_tokens);
     request_body["thinking"] = json!({
         "type": "enabled",
