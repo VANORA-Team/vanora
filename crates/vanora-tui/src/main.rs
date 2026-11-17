@@ -1718,37 +1718,55 @@ fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Opt
             return;
         }
     };
+    let mut children: HashMap<Option<EntryId>, Vec<EntryId>> = HashMap::new();
+    let mut by_id = HashMap::new();
+    for entry in &snapshot.entries {
+        children.entry(entry.parent_id).or_default().push(entry.id);
+        by_id.insert(entry.id, entry);
+    }
     let mut items = Vec::new();
-    for leaf in snapshot.branch_leaves() {
-        let preview = snapshot
-            .branch_to(leaf)
-            .ok()
-            .and_then(|branch| {
-                branch.iter().rev().find_map(|entry| {
-                    if entry.kind != "message" {
-                        return None;
-                    }
-                    let payload = entry.data.get("payload")?;
-                    let text = payload
-                        .as_str()
-                        .or_else(|| payload.get("text").and_then(serde_json::Value::as_str))?;
-                    Some(
-                        sanitize_single_line(text)
-                            .chars()
-                            .take(80)
-                            .collect::<String>(),
-                    )
-                })
-            })
-            .unwrap_or_else(|| "(empty branch)".to_owned());
-        items.push(BranchPickerItem {
-            point: BranchPoint::At(Some(leaf)),
-            label: format!("{preview} · {leaf}"),
-            prompt: None,
-        });
+    let mut stack = vec![(None, 0usize)];
+    while let Some((parent, depth)) = stack.pop() {
+        let Some(child_ids) = children.get(&parent) else {
+            continue;
+        };
+        for id in child_ids.iter().rev() {
+            let Some(entry) = by_id.get(id) else {
+                continue;
+            };
+            let preview = if entry.kind == "message" {
+                let role = entry
+                    .data
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("message");
+                let payload = entry.data.get("payload");
+                let text = payload
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("text"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or_default();
+                let text = sanitize_single_line(text)
+                    .chars()
+                    .take(60)
+                    .collect::<String>();
+                format!("{role}: {text}")
+            } else {
+                entry.kind.to_string()
+            };
+            items.push(BranchPickerItem {
+                point: BranchPoint::At(Some(*id)),
+                label: format!("{}{}", "  ".repeat(depth), preview),
+                prompt: None,
+            });
+            stack.push((Some(*id), depth + 1));
+        }
     }
     if items.is_empty() {
-        app.status = "No session branches to show".to_owned();
+        app.status = "No session entries to show".to_owned();
         return;
     }
     app.branch_picker = Some(BranchPicker {
@@ -13884,7 +13902,18 @@ fn draw(
     }
     if let Some(picker) = &app.session_picker {
         display_text.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
-        for (index, item) in picker.items.iter().enumerate() {
+        const VISIBLE_PICKER_ITEMS: usize = 10;
+        let start = picker
+            .selected
+            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+        for (index, item) in picker
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_PICKER_ITEMS)
+        {
             let marker = if index == picker.selected { "›" } else { " " };
             let line = format!(
                 "{marker} {} · {} entries · {}",
@@ -13904,6 +13933,13 @@ fn draw(
             }
             display_text.push('\n');
         }
+        if picker.items.len() > VISIBLE_PICKER_ITEMS {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+            ));
+            display_text.push('\n');
+        }
     }
     if let Some(picker) = &app.branch_picker {
         let title = match picker.kind {
@@ -13911,7 +13947,18 @@ fn draw(
             BranchPickerKind::Tree => "Session tree",
         };
         display_text.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
-        for (index, item) in picker.items.iter().enumerate() {
+        const VISIBLE_PICKER_ITEMS: usize = 10;
+        let start = picker
+            .selected
+            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+        for (index, item) in picker
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_PICKER_ITEMS)
+        {
             let marker = if index == picker.selected { "›" } else { " " };
             let line = format!("{marker} {}", item.label);
             if index == picker.selected {
@@ -13924,6 +13971,13 @@ fn draw(
             } else {
                 display_text.push_str(&theme::foreground("muted", &line));
             }
+            display_text.push('\n');
+        }
+        if picker.items.len() > VISIBLE_PICKER_ITEMS {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+            ));
             display_text.push('\n');
         }
     }
