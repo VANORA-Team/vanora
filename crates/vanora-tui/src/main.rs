@@ -13527,6 +13527,8 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
     }
 }
 
+type DrawnRows = (Vec<(u64, u16)>, Vec<(usize, u16, u16)>);
+
 fn draw(
     app: &App,
     tabs: &[Tab],
@@ -13534,7 +13536,7 @@ fn draw(
     width: u16,
     height: u16,
     terminal_io: &TerminalIo,
-) -> Result<(Vec<(u64, u16)>, Vec<(usize, u16, u16)>)> {
+) -> Result<DrawnRows> {
     let terminal_state = terminal_io.lock();
     if terminal_state.restored {
         return Ok((Vec::new(), Vec::new()));
@@ -13896,9 +13898,7 @@ fn draw(
         .collect::<Vec<_>>();
     let editor_hint = if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
-    } else if app.session_picker.is_some() {
-        " · ↑/↓ select · Enter open · Esc cancel"
-    } else if app.branch_picker.is_some() {
+    } else if app.session_picker.is_some() || app.branch_picker.is_some() {
         " · ↑/↓ select · Enter open · Esc cancel"
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
