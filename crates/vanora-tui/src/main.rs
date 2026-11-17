@@ -256,6 +256,7 @@ enum SessionMode {
         api: Option<ProviderApi>,
         model: String,
         model_autocomplete_items: Vec<PromptAutocompleteItem>,
+        thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     },
     Remote {
         client: RemoteServerClient,
@@ -276,6 +277,7 @@ impl SessionMode {
                 api,
                 model,
                 model_autocomplete_items,
+                thinking_autocomplete_items,
             } => Ok(Tab::new(
                 id,
                 settings.create_session()?,
@@ -284,6 +286,7 @@ impl SessionMode {
                 *api,
                 model.clone(),
                 model_autocomplete_items.clone(),
+                thinking_autocomplete_items.clone(),
                 event_tx,
             )),
             Self::Remote { client, access } => {
@@ -2507,6 +2510,7 @@ struct App {
     prompt_autocomplete_task: Option<tokio::task::AbortHandle>,
     prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -2573,6 +2577,7 @@ impl Tab {
         api: Option<ProviderApi>,
         model: String,
         model_autocomplete_items: Vec<PromptAutocompleteItem>,
+        thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
@@ -2589,6 +2594,7 @@ impl Tab {
             session_id,
         );
         app.model_autocomplete_items = model_autocomplete_items;
+        app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.session_name = session_name.clone();
         app.update_thinking_selection(session.thinking_selection());
         app.update_agent_settings(
@@ -2937,6 +2943,7 @@ impl App {
             prompt_autocomplete_task: None,
             prompt_autocomplete_menu: None,
             model_autocomplete_items: Vec::new(),
+            thinking_autocomplete_items: Vec::new(),
             pending_images: Vec::new(),
             pending_image_source_bytes: 0,
             prompt,
@@ -2981,6 +2988,16 @@ impl App {
             .get("provider")
             .and_then(serde_json::Value::as_str);
         let model = model_info.get("id").and_then(serde_json::Value::as_str);
+        let thinking_level_map = model_info.get("thinkingLevelMap").and_then(|value| {
+            serde_json::from_value::<BTreeMap<String, Option<String>>>(value.clone()).ok()
+        });
+        self.thinking_autocomplete_items = prompt_model_thinking_items(
+            model_info
+                .get("reasoning")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            thinking_level_map.as_ref(),
+        );
         if let (Some(provider), Some(model)) = (provider, model) {
             let name = model_info.get("name").and_then(serde_json::Value::as_str);
             let item = prompt_model_autocomplete_item(provider, model, name);
@@ -5741,7 +5758,20 @@ async fn main() -> Result<()> {
                 autocomplete_models,
             )
         };
-        let model_record = vanora_core::model_catalog::find_model(provider.id(), &model);
+        let model_record = autocomplete_models
+            .iter()
+            .find(|record| record.provider == provider.id() && record.id == model)
+            .cloned()
+            .or_else(|| vanora_core::model_catalog::find_model(provider.id(), &model));
+        let thinking_autocomplete_items = model_record.as_ref().map_or_else(
+            || prompt_model_thinking_items(false, None),
+            |record| {
+                prompt_model_thinking_items(
+                    record.capabilities.reasoning,
+                    record.thinking_level_map.as_ref(),
+                )
+            },
+        );
         let mut model_autocomplete_items = autocomplete_models
             .iter()
             .map(|record| {
@@ -5850,6 +5880,7 @@ async fn main() -> Result<()> {
             display_api,
             model.clone(),
             model_autocomplete_items.clone(),
+            thinking_autocomplete_items.clone(),
             event_tx.clone(),
         );
         (
@@ -5859,6 +5890,7 @@ async fn main() -> Result<()> {
                 api: display_api,
                 model,
                 model_autocomplete_items,
+                thinking_autocomplete_items,
             },
             tab,
             resumed_transcript,
@@ -10097,10 +10129,44 @@ fn prompt_model_autocomplete_item(
     }
 }
 
+fn prompt_model_thinking_items(
+    reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Vec<PromptAutocompleteItem> {
+    const LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    if !reasoning {
+        return vec![PromptAutocompleteItem {
+            value: "off".to_owned(),
+            label: "off".to_owned(),
+            description: String::new(),
+            is_directory: false,
+        }];
+    }
+
+    LEVELS
+        .iter()
+        .filter_map(|level| {
+            let mapped = thinking_level_map.and_then(|levels| levels.get(*level));
+            let explicitly_unavailable = mapped.is_some_and(|value| value.is_none());
+            let requires_explicit_mapping = matches!(*level, "xhigh" | "max");
+            if explicitly_unavailable || (requires_explicit_mapping && mapped.is_none()) {
+                return None;
+            }
+
+            Some(PromptAutocompleteItem {
+                value: (*level).to_owned(),
+                label: (*level).to_owned(),
+                description: String::new(),
+                is_directory: false,
+            })
+        })
+        .collect()
+}
+
 fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
     match command {
         "model" => Some(&[]),
-        "think" | "thinking" => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        "think" | "thinking" => Some(&[]),
         "auto-compact" | "auto-retry" => Some(&["on", "off"]),
         _ => None,
     }
@@ -10284,9 +10350,13 @@ fn prompt_command_argument_suggestions(
     command: &str,
     prefix: &str,
     model_items: &[PromptAutocompleteItem],
+    thinking_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
     if command == "model" {
         return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
+    }
+    if matches!(command, "think" | "thinking") {
+        return rank_prompt_autocomplete_items(prefix, thinking_items.iter().cloned());
     }
     let Some(values) = prompt_command_argument_values(command) else {
         return Vec::new();
@@ -10335,6 +10405,7 @@ fn schedule_prompt_autocomplete(
     let request_id = app.prompt_autocomplete_request_id;
     let state = app.state;
     let model_items = app.model_autocomplete_items.clone();
+    let thinking_items = app.thinking_autocomplete_items.clone();
     app.prompt_autocomplete_request = Some(key.clone());
     let event_tx = event_tx.clone();
     let task = tokio::spawn(async move {
@@ -10350,7 +10421,12 @@ fn schedule_prompt_autocomplete(
                 prompt_command_suggestions(&key.prefix, state)
             }
             PromptAutocompleteContext::CommandArgument { command } => {
-                prompt_command_argument_suggestions(command, &key.prefix, &model_items)
+                prompt_command_argument_suggestions(
+                    command,
+                    &key.prefix,
+                    &model_items,
+                    &thinking_items,
+                )
             }
         };
         let _ = event_tx.send((
