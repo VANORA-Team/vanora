@@ -162,8 +162,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".to_owned(),
-            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Lines longer than 1 MiB stop the search rather than being buffered without bound; shorter output lines are shortened.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1}},"required":["pattern"],"additionalProperties":false}),
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB stop the search rather than being buffered without bound; shorter output lines are shortened.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Search pattern (regex or literal string)."},
+                    "path": {"type": "string", "description": "File or directory to search; defaults to the working directory."},
+                    "glob": {"type": "string", "description": "Filter files by glob relative to path. A pattern without `/` matches file names at any depth."},
+                    "ignoreCase": {"type": "boolean", "description": "Search without case sensitivity; defaults to false."},
+                    "literal": {"type": "boolean", "description": "Treat pattern as literal text instead of a regular expression; defaults to false."},
+                    "context": {"type": "number", "description": "Number of lines before and after each match; defaults to 0."},
+                    "limit": {"type": "number", "description": "Maximum number of matches to return; defaults to 100."}
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
             constrained_sampling: None,
         },
         ToolSpec {
@@ -513,8 +526,19 @@ pub(crate) async fn execute(
         };
     }
 
+    if call.name == "grep" {
+        return match grep_files(&call.input, workspace, cancellation).await {
+            Ok((content, details)) => finalize_tool_result(ToolResult {
+                content,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details,
+            }),
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        };
+    }
+
     let result = match call.name.as_str() {
-        "grep" => grep_files(&call.input, workspace, cancellation).await,
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => write_file(&call.input, workspace).await,
@@ -1881,7 +1905,8 @@ async fn grep_files(
     input: &Value,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
-) -> Result<String> {
+) -> Result<(String, Option<Value>)> {
+    validate_grep_fields(input)?;
     let raw_pattern = string_arg(input, "pattern")?;
     let literal = input
         .get("literal")
@@ -1905,8 +1930,15 @@ async fn grep_files(
         .and_then(Value::as_str)
         .map(compile_grep_glob)
         .transpose()?;
-    let context = integer_arg(input, "context")?.unwrap_or(0).min(10_000) as usize;
-    let effective_limit = integer_arg(input, "limit")?.unwrap_or(100).max(1) as usize;
+    let context = number_arg(input, "context")?
+        .unwrap_or(0.0)
+        .floor()
+        .clamp(0.0, 10_000.0) as usize;
+    let effective_limit = number_arg(input, "limit")?
+        .unwrap_or(100.0)
+        .floor()
+        .max(1.0)
+        .min(usize::MAX as f64) as usize;
     let input_path = input.get("path").and_then(Value::as_str).unwrap_or(".");
     let search_path = workspace
         .file_system
@@ -2168,13 +2200,17 @@ async fn grep_files(
 
     if match_count == 0 {
         if walk_truncated {
-            return Ok(format!(
-                "No matches found\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob]"
+            return Ok((
+                format!(
+                    "No matches found\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob]"
+                ),
+                None,
             ));
         }
-        return Ok("No matches found".to_owned());
+        return Ok(("No matches found".to_owned(), None));
     }
-    let (mut text, byte_truncated) = output.finish();
+    let (mut text, truncation) = output.finish();
+    let byte_truncated = truncation.is_some();
     let mut notices = Vec::new();
     if match_limit_reached {
         notices.push(format!(
@@ -2199,7 +2235,18 @@ async fn grep_files(
         ));
     }
     append_notices(&mut text, &notices);
-    Ok(text)
+    let mut details = json!({});
+    if let Some(truncation) = truncation {
+        details["truncation"] = truncation;
+    }
+    if match_limit_reached {
+        details["matchLimitReached"] = json!(effective_limit);
+    }
+    if lines_truncated {
+        details["linesTruncated"] = json!(true);
+    }
+    let details = (!details.as_object().is_some_and(serde_json::Map::is_empty)).then_some(details);
+    Ok((text, details))
 }
 
 async fn read_grep_line<R>(
@@ -2287,6 +2334,8 @@ fn normalize_glob_pattern(pattern: &str) -> String {
 struct SearchOutput {
     lines: Vec<String>,
     total_bytes: usize,
+    total_lines: usize,
+    first_line_bytes: Option<usize>,
 }
 
 impl SearchOutput {
@@ -2305,6 +2354,9 @@ impl SearchOutput {
     }
 
     fn push(&mut self, line: String) {
+        if self.total_lines == 0 {
+            self.first_line_bytes = Some(line.len());
+        }
         let separator_bytes = if self.lines.is_empty() { 0 } else { 1 };
         if self.total_bytes.saturating_sub(1) <= MAX_SEARCH_OUTPUT_BYTES {
             self.lines.push(line.clone());
@@ -2313,13 +2365,34 @@ impl SearchOutput {
             .total_bytes
             .saturating_add(line.len())
             .saturating_add(separator_bytes);
+        self.total_lines = self.total_lines.saturating_add(1);
     }
 
-    fn finish(self) -> (String, bool) {
+    fn finish(self) -> (String, Option<Value>) {
+        let total_bytes = self.total_bytes;
+        let total_lines = self.total_lines;
+        let first_line_exceeds_limit = self
+            .first_line_bytes
+            .is_some_and(|bytes| bytes > MAX_SEARCH_OUTPUT_BYTES);
         let mut text = self.lines.join("\n");
-        let truncated = self.total_bytes > MAX_SEARCH_OUTPUT_BYTES;
+        let truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
         truncate_to_complete_lines(&mut text, MAX_SEARCH_OUTPUT_BYTES);
-        (text, truncated)
+        let details = truncated.then(|| {
+            json!({
+                "truncated": true,
+                "truncatedBy": "bytes",
+                "totalLines": total_lines,
+                "totalBytes": total_bytes,
+                "outputLines": text.lines().count(),
+                "outputBytes": text.len(),
+                "content": text.clone(),
+                "lastLinePartial": false,
+                "firstLineExceedsLimit": first_line_exceeds_limit,
+                "maxLines": 9_007_199_254_740_991_u64,
+                "maxBytes": MAX_SEARCH_OUTPUT_BYTES,
+            })
+        });
+        (text, details)
     }
 }
 
@@ -3875,6 +3948,63 @@ fn integer_arg(input: &Value, name: &str) -> Result<Option<u64>> {
             .as_u64()
             .map(Some)
             .with_context(|| format!("tool input field {name:?} must be a positive integer")),
+    }
+}
+
+fn validate_grep_fields(input: &Value) -> Result<()> {
+    let object = input
+        .as_object()
+        .context("grep input must be a JSON object")?;
+    const ALLOWED: &[&str] = &[
+        "pattern",
+        "path",
+        "glob",
+        "ignoreCase",
+        "literal",
+        "context",
+        "limit",
+    ];
+    if let Some(field) = object
+        .keys()
+        .find(|field| !ALLOWED.contains(&field.as_str()))
+    {
+        bail!("unknown grep field {field:?}");
+    }
+    for name in ["pattern", "path", "glob"] {
+        if let Some(value) = object.get(name)
+            && !value.is_string()
+        {
+            bail!("grep field {name:?} must be a string");
+        }
+    }
+    if !object.get("pattern").is_some_and(Value::is_string) {
+        bail!("grep input requires string field \"pattern\"");
+    }
+    for name in ["ignoreCase", "literal"] {
+        if let Some(value) = object.get(name)
+            && !value.is_boolean()
+        {
+            bail!("grep field {name:?} must be a boolean");
+        }
+    }
+    for name in ["context", "limit"] {
+        if let Some(value) = object.get(name)
+            && value.as_f64().is_none()
+        {
+            bail!("grep field {name:?} must be a number");
+        }
+    }
+    Ok(())
+}
+
+fn number_arg(input: &Value, name: &str) -> Result<Option<f64>> {
+    match input.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .with_context(|| format!("tool input field {name:?} must be a number")),
     }
 }
 
