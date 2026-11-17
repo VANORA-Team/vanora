@@ -292,6 +292,14 @@ enum UiEvent {
         goal: GoalState,
         todos: TodoState,
     },
+    SessionNameInfo(Option<String>),
+    SessionNameFinished {
+        command: String,
+        name: Option<String>,
+        error: Option<String>,
+        uncertain: bool,
+        changed: bool,
+    },
     ModelInfo(serde_json::Value),
     ModelSwitchFinished {
         command: String,
@@ -571,8 +579,15 @@ struct ManualCompactionRequest {
 }
 
 #[derive(Clone)]
+struct SessionNameRequest {
+    command: String,
+    name: Option<String>,
+}
+
+#[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
+    Name(SessionNameRequest),
     Thinking(ThinkingLevelRequest),
     Agent(AgentSettingRequest),
     RefreshAgentSettings { sync_id: u64 },
@@ -1104,6 +1119,69 @@ fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     app.prompt.clear();
     app.cursor = 0;
     app.reset_prompt_undo_after_submit();
+    true
+}
+
+fn parse_tui_session_name_command(
+    prompt: &str,
+) -> Option<std::result::Result<SessionNameRequest, String>> {
+    let command = prompt.trim();
+    let argument = prompt.trim_start().strip_prefix("/name")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let name = argument.trim();
+    if !argument.is_empty() && name.is_empty() {
+        return Some(Err("Session name cannot be empty".to_owned()));
+    }
+    Some(Ok(SessionNameRequest {
+        command: command.to_owned(),
+        name: (!name.is_empty()).then(|| name.to_owned()),
+    }))
+}
+
+fn handle_tui_session_name_command(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    prompt: &str,
+) -> bool {
+    let Some(request) = parse_tui_session_name_command(prompt) else {
+        return false;
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            app.status = error;
+            return true;
+        }
+    };
+    if request.name.is_some() && app.is_view_only() {
+        app.status = "View-only guest · session name changes are disabled".to_owned();
+        return true;
+    }
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before changing its name".to_owned();
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Session names can be queried or changed after the current turn settles".to_owned();
+        return true;
+    }
+    match setting_tx.send(SessionSettingRequest::Name(request.clone())) {
+        Ok(()) => {
+            app.session_name_pending = true;
+            app.status = if request.name.is_some() {
+                "Setting session name…".to_owned()
+            } else {
+                "Reading session name…".to_owned()
+            };
+        }
+        Err(_) => {
+            app.status = "Session unavailable · session name request was not sent".to_owned();
+        }
+    }
     true
 }
 
@@ -1709,6 +1787,8 @@ struct App {
     provider_label: String,
     api_label: Option<String>,
     model_label: String,
+    session_name: Option<String>,
+    session_name_pending: bool,
     model_switch_pending: bool,
     model_switch_uncertain: bool,
     thinking_selection: ThinkingSelection,
@@ -1801,6 +1881,7 @@ impl Tab {
         let session_id = session.session_id().map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
         session.set_interaction_client(interaction_client.clone());
+        let session_name = session.session_name();
         let mut app = App::new(
             provider.name(),
             api.map(|api| api.to_string()),
@@ -1808,6 +1889,7 @@ impl Tab {
             String::new(),
             session_id,
         );
+        app.session_name = session_name.clone();
         app.update_thinking_selection(session.thinking_selection());
         app.update_agent_settings(
             session.auto_compaction_enabled(),
@@ -1835,7 +1917,10 @@ impl Tab {
         ));
         Self {
             id,
-            title: format!("Session {id}"),
+            title: session_name
+                .as_deref()
+                .map(|name| tab_title(name, id))
+                .unwrap_or_else(|| format!("Session {id}")),
             app,
             remote_session_id: None,
             prompt_tx,
@@ -1907,6 +1992,13 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         .iter()
         .find(|tab| tab.id == tab_id)
         .and_then(|tab| tab.remote_session_id.clone());
+    let session_name_update = match &event {
+        UiEvent::SessionNameInfo(name) => Some(name.clone()),
+        UiEvent::SessionNameFinished {
+            name, error: None, ..
+        } => Some(name.clone()),
+        _ => None,
+    };
     let model_info = match &event {
         UiEvent::ModelInfo(model_info) => Some(model_info.clone()),
         UiEvent::ModelSwitchFinished {
@@ -1959,6 +2051,20 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.app.handle_worker_event(event);
+    }
+
+    if let Some(name) = session_name_update {
+        for tab in tabs.iter_mut().filter(|tab| {
+            tab.id == tab_id
+                || remote_session_id
+                    .as_deref()
+                    .is_some_and(|session_id| tab.remote_session_id.as_deref() == Some(session_id))
+        }) {
+            tab.app.session_name = name.clone();
+            if let Some(name) = name.as_deref() {
+                tab.title = tab_title(name, tab.id);
+            }
+        }
     }
 
     if let (Some(session_id), Some(model_info)) = (remote_session_id.as_deref(), model_info) {
@@ -2088,6 +2194,8 @@ impl App {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
             model_label: sanitize_terminal_text(model.as_ref()),
+            session_name: None,
+            session_name_pending: false,
             model_switch_pending: false,
             model_switch_uncertain: false,
             thinking_selection: ThinkingSelection::Unspecified,
@@ -2116,7 +2224,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
+            status: "Enter to send · /name · /model · /think · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+W close".to_owned(),
             last_response_usage: None,
             session_usage: None,
             streaming_tool_calls: BTreeMap::new(),
@@ -2254,7 +2362,8 @@ impl App {
     }
 
     fn has_pending_session_operation(&self) -> bool {
-        self.model_switch_pending
+        self.session_name_pending
+            || self.model_switch_pending
             || self.thinking_switch_pending
             || self.agent_setting_pending.is_some()
             || self.manual_compaction_pending
@@ -2799,6 +2908,63 @@ impl App {
             UiEvent::AgentState { goal, todos } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
+            }
+            UiEvent::SessionNameInfo(name) => {
+                self.session_name = name;
+            }
+            UiEvent::SessionNameFinished {
+                command,
+                name,
+                error,
+                uncertain,
+                changed,
+            } => {
+                self.session_name_pending = false;
+                if let Some(name) = name {
+                    self.session_name = Some(name.clone());
+                    let safe_name = sanitize_terminal_text(&name);
+                    self.status = if changed {
+                        if self.remote_access.is_some() {
+                            format!(
+                                "Session name set to {safe_name} · other tabs on this remote session share it"
+                            )
+                        } else {
+                            format!("Session name set to {safe_name}")
+                        }
+                    } else {
+                        format!("Session name: {safe_name}")
+                    };
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else if error.is_none() {
+                    self.session_name = None;
+                    self.status =
+                        "This session has no display name · use /name <name> to set one".to_owned();
+                    if self.prompt.trim() == command {
+                        self.prompt.clear();
+                        self.cursor = 0;
+                        self.exit_prompt_history_browsing();
+                        self.reset_prompt_undo_after_submit();
+                    }
+                } else {
+                    self.status = format!(
+                        "{}: {}",
+                        if uncertain {
+                            "Session name result is uncertain"
+                        } else if changed {
+                            "Session name change failed"
+                        } else {
+                            "Could not read session name"
+                        },
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown session name error")
+                        )
+                    );
+                }
             }
             UiEvent::ModelInfo(model_info) => {
                 self.update_model_info(&model_info);
@@ -4407,6 +4573,12 @@ async fn main() -> Result<()> {
                                 tabs[active_tab].app.status =
                                     "Wait for the queued input to be acknowledged before submitting"
                                         .to_owned();
+                            } else if handle_tui_session_name_command(
+                                &mut tabs[active_tab].app,
+                                &setting_tx,
+                                &prompt,
+                            ) {
+                                tabs[active_tab].app.follow_output();
                             } else if handle_tui_model_command(
                                 &mut tabs[active_tab].app,
                                 &setting_tx,
@@ -4524,6 +4696,7 @@ async fn main() -> Result<()> {
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;
                                     if !prompt.is_empty()
+                                        && tabs[active_tab].app.session_name.is_none()
                                         && tabs[active_tab].title.starts_with("Session ")
                                     {
                                         tabs[active_tab].title =
@@ -5562,6 +5735,19 @@ async fn run_remote_session_worker(
                         SessionSettingRequest::RefreshAgentSettings { sync_id } => {
                             pending_agent_settings_refreshes.insert(sync_id);
                         }
+                        SessionSettingRequest::Name(request) => {
+                            let changed = request.name.is_some();
+                            let action = if changed { "setting" } else { "reading" };
+                            let _ = event_tx.send((tab_id, UiEvent::SessionNameFinished {
+                                command: request.command,
+                                name: None,
+                                error: Some(format!(
+                                    "connection was lost while {action} the session name; the current value will be refreshed after reconnect"
+                                )),
+                                uncertain: true,
+                                changed,
+                            }));
+                        }
                         SessionSettingRequest::Model(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::ModelSwitchFinished {
                                 command: request.command,
@@ -5909,6 +6095,20 @@ async fn run_remote_session_connection(
                             )
                             .await?;
                         }
+                        SessionSettingRequest::Name(request) => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::Name(request.clone()));
+                            let command = match request.name {
+                                Some(name) => RpcCommand::SetSessionName {
+                                    id: Some(id),
+                                    name,
+                                },
+                                None => RpcCommand::GetState { id: Some(id) },
+                            };
+                            writer
+                                .send_record(RpcInputRecord::Command(command))
+                                .await?;
+                        }
                         SessionSettingRequest::Model(request) => {
                             pending_settings.insert(id.clone(), SessionSettingRequest::Model(request.clone()));
                             writer
@@ -6205,6 +6405,19 @@ async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
+                        let name_request = response.id.as_deref().and_then(|id| {
+                            if matches!(
+                                pending_settings.get(id),
+                                Some(SessionSettingRequest::Name(_))
+                            ) {
+                                match pending_settings.remove(id) {
+                                    Some(SessionSettingRequest::Name(request)) => Some(request),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        });
                         let refresh_sync_id = response
                             .id
                             .as_deref()
@@ -6237,6 +6450,24 @@ async fn run_remote_session_connection(
                             let data = response.data.as_ref().context(
                                 "server returned get_state without session state",
                             )?;
+                            let session_name = data
+                                .get("sessionName")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            event_tx
+                                .send((tab_id, UiEvent::SessionNameInfo(session_name.clone())))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if let Some(request) = name_request {
+                                event_tx
+                                    .send((tab_id, UiEvent::SessionNameFinished {
+                                        command: request.command,
+                                        name: session_name,
+                                        error: None,
+                                        uncertain: false,
+                                        changed: false,
+                                    }))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
                             if let Some(model_info) = data.get("model").cloned() {
                                 event_tx
                                     .send((tab_id, UiEvent::ModelInfo(model_info)))
@@ -6319,14 +6550,56 @@ async fn run_remote_session_connection(
                                     .await?;
                             }
                         } else {
+                            let error = response
+                                .error
+                                .unwrap_or_else(|| "unknown error".into());
+                            if let Some(request) = name_request {
+                                event_tx
+                                    .send((tab_id, UiEvent::SessionNameFinished {
+                                        command: request.command,
+                                        name: None,
+                                        error: Some(error),
+                                        uncertain: false,
+                                        changed: false,
+                                    }))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            } else {
+                                event_tx
+                                    .send((
+                                        tab_id,
+                                        UiEvent::RemoteProtocolError(format!(
+                                            "server could not load session state: {error}"
+                                        )),
+                                    ))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_session_name" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Name(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let name = if response.success {
+                                request.name.clone()
+                            } else {
+                                None
+                            };
+                            let error = (!response.success).then(|| {
+                                response
+                                    .error
+                                    .unwrap_or_else(|| "unknown remote session name error".into())
+                            });
                             event_tx
-                                .send((
-                                    tab_id,
-                                    UiEvent::RemoteProtocolError(format!(
-                                        "server could not load session state: {}",
-                                        response.error.unwrap_or_else(|| "unknown error".into())
-                                    )),
-                                ))
+                                .send((tab_id, UiEvent::SessionNameFinished {
+                                    command: request.command,
+                                    name,
+                                    error,
+                                    uncertain: false,
+                                    changed: true,
+                                }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -7197,6 +7470,29 @@ async fn run_session_worker(
             request = setting_rx.recv(), if setting_channel_open => {
                 if let Some(request) = request {
                     match request {
+                        SessionSettingRequest::Name(request) => {
+                            let changed = request.name.is_some();
+                            let result = if let Some(name) = request.name.as_deref() {
+                                session
+                                    .set_session_name(name)
+                                    .map(|()| Some(name.to_owned()))
+                            } else {
+                                Ok(session.session_name())
+                            };
+                            let (name, error) = match result {
+                                Ok(name) => (name, None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::SessionNameFinished {
+                                    command: request.command,
+                                    name,
+                                    error,
+                                    uncertain: false,
+                                    changed,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::Model(request) => {
                             let command = request.command.clone();
                             let result = session.set_model(&request.provider, &request.model_id).await;
@@ -7700,6 +7996,18 @@ enum AccessAction {
     AcknowledgeToken,
 }
 
+fn submitted_prompt(app: &App) -> String {
+    let prompt = app.prompt.trim_start();
+    let is_session_name_command = prompt.strip_prefix("/name").is_some_and(|argument| {
+        argument.is_empty() || argument.chars().next().is_some_and(char::is_whitespace)
+    });
+    if is_session_name_command {
+        prompt.to_owned()
+    } else {
+        app.prompt.trim().to_owned()
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -7828,8 +8136,9 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
             ) => Action::CloseTab,
             (RunState::Editing, KeyCode::Enter) => {
-                let prompt = app.prompt.trim().to_owned();
-                if parse_tui_model_command(&prompt).is_some()
+                let prompt = submitted_prompt(app);
+                if parse_tui_session_name_command(&prompt).is_some()
+                    || parse_tui_model_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
                     || parse_tui_manual_compaction_command(&prompt).is_some()
@@ -7876,7 +8185,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 Action::None
             }
             KeyCode::Enter => {
-                let prompt = app.prompt.trim().to_owned();
+                let prompt = submitted_prompt(app);
                 if app.state == RunState::Running {
                     Action::Submit(prompt)
                 } else if prompt.is_empty() && app.pending_images.is_empty() {
