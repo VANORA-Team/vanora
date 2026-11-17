@@ -3462,22 +3462,22 @@ async fn run_worker(
                 command,
                 exclude_from_context,
             }) => {
-                run_bash(
-                    &mut agent,
+                run_bash(RunBashParams {
+                    agent: &mut agent,
                     id,
                     command,
                     exclude_from_context,
-                    request.response,
-                    &mut commands,
-                    &events,
-                    session_reader.as_ref(),
-                    &queue,
-                    &bash_control,
-                    &session_name,
-                    &mut shutdown,
-                    &operation_gate,
-                    &model_snapshot,
-                )
+                    response: request.response,
+                    commands: &mut commands,
+                    events: &events,
+                    session_reader: session_reader.as_ref(),
+                    queue: &queue,
+                    bash_control: &bash_control,
+                    session_name: &session_name,
+                    shutdown: &mut shutdown,
+                    operation_gate: &operation_gate,
+                    model_snapshot: &model_snapshot,
+                })
                 .await;
             }
             RpcInputRecord::Command(RpcCommand::Prompt {
@@ -3493,24 +3493,24 @@ async fn run_worker(
                         continue;
                     }
                 };
-                run_prompt(
-                    &mut agent,
-                    &queue,
-                    message,
+                run_prompt(RunPromptParams {
+                    agent: &mut agent,
+                    queue: &queue,
+                    prompt: message,
                     images,
                     id,
-                    request.response,
-                    &mut commands,
-                    &events,
-                    &pending,
-                    &interaction_ids,
-                    session_reader.as_ref(),
-                    &retry_control,
-                    &session_name,
-                    &mut shutdown,
-                    &operation_gate,
-                    &model_snapshot,
-                )
+                    response: request.response,
+                    commands: &mut commands,
+                    events: &events,
+                    pending_router: &pending,
+                    interaction_ids: &interaction_ids,
+                    session_reader: session_reader.as_ref(),
+                    retry_control: &retry_control,
+                    session_name: &session_name,
+                    shutdown: &mut shutdown,
+                    operation_gate: &operation_gate,
+                    model_snapshot: &model_snapshot,
+                })
                 .await;
             }
             RpcInputRecord::Command(command) => {
@@ -3519,20 +3519,20 @@ async fn run_worker(
                     custom_instructions,
                 } = command
                 {
-                    run_compact(
-                        &mut agent,
-                        &queue,
+                    run_compact(RunCompactParams {
+                        agent: &mut agent,
+                        queue: &queue,
                         id,
                         custom_instructions,
-                        request.response,
-                        &mut commands,
-                        &events,
-                        session_reader.as_ref(),
-                        &session_name,
-                        &mut shutdown,
-                        &operation_gate,
-                        &model_snapshot,
-                    )
+                        response: request.response,
+                        commands: &mut commands,
+                        events: &events,
+                        session_reader: session_reader.as_ref(),
+                        session_name: &session_name,
+                        shutdown: &mut shutdown,
+                        operation_gate: &operation_gate,
+                        model_snapshot: &model_snapshot,
+                    })
                     .await;
                 } else {
                     let _operation_guard = operation_gate.lock().await;
@@ -3556,22 +3556,40 @@ async fn run_worker(
     agent.clear_interaction_client();
 }
 
-async fn run_bash(
-    agent: &mut AgentSession,
+struct RunBashParams<'a> {
+    agent: &'a mut AgentSession,
     id: Option<String>,
     command: String,
     exclude_from_context: bool,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    commands: &mut mpsc::Receiver<WorkerRequest>,
-    events: &SessionEventHub,
-    session_reader: Option<&SessionReadHandle>,
-    queue: &AgentQueueHandle,
-    bash_control: &BashControlHandle,
-    session_name: &SessionNameHandle,
-    shutdown: &mut watch::Receiver<bool>,
-    operation_gate: &Arc<AsyncMutex<()>>,
-    model_snapshot: &RpcModelSnapshot,
-) {
+    commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    events: &'a SessionEventHub,
+    session_reader: Option<&'a SessionReadHandle>,
+    queue: &'a AgentQueueHandle,
+    bash_control: &'a BashControlHandle,
+    session_name: &'a SessionNameHandle,
+    shutdown: &'a mut watch::Receiver<bool>,
+    operation_gate: &'a Arc<AsyncMutex<()>>,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn run_bash(params: RunBashParams<'_>) {
+    let RunBashParams {
+        agent,
+        id,
+        command,
+        exclude_from_context,
+        response,
+        commands,
+        events,
+        session_reader,
+        queue,
+        bash_control,
+        session_name,
+        shutdown,
+        operation_gate,
+        model_snapshot,
+    } = params;
     let _operation_guard = operation_gate.lock().await;
     let command_id = id.clone();
     let result = {
@@ -3688,20 +3706,36 @@ fn send_response(
     let _ = response.send(Ok(Some(RpcOutputRecord::Response(value))));
 }
 
-async fn run_compact(
-    agent: &mut AgentSession,
-    queue: &AgentQueueHandle,
+struct RunCompactParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: &'a AgentQueueHandle,
     id: Option<String>,
     custom_instructions: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    commands: &mut mpsc::Receiver<WorkerRequest>,
-    events: &SessionEventHub,
-    session_reader: Option<&SessionReadHandle>,
-    session_name: &SessionNameHandle,
-    shutdown: &mut watch::Receiver<bool>,
-    operation_gate: &Arc<AsyncMutex<()>>,
-    model_snapshot: &RpcModelSnapshot,
-) {
+    commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    events: &'a SessionEventHub,
+    session_reader: Option<&'a SessionReadHandle>,
+    session_name: &'a SessionNameHandle,
+    shutdown: &'a mut watch::Receiver<bool>,
+    operation_gate: &'a Arc<AsyncMutex<()>>,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn run_compact(params: RunCompactParams<'_>) {
+    let RunCompactParams {
+        agent,
+        queue,
+        id,
+        custom_instructions,
+        response,
+        commands,
+        events,
+        session_reader,
+        session_name,
+        shutdown,
+        operation_gate,
+        model_snapshot,
+    } = params;
     let _operation_guard = operation_gate.lock().await;
     let compact_future = agent.compact(custom_instructions.as_deref());
     tokio::pin!(compact_future);
@@ -4023,44 +4057,32 @@ async fn handle_idle_command(
                 ))),
             }
         }
-        RpcCommand::CycleThinkingLevel { id } => {
-            let previous = agent.thinking_selection();
-            match agent.cycle_thinking_level() {
-                Ok(Some(level)) => {
-                    if previous != agent.thinking_selection() {
-                        emit_session_thinking_level_changed(events, &level);
-                    }
-                    Ok(Some(success(
-                        id,
-                        "cycle_thinking_level",
-                        Some(json!({ "level": level })),
-                    )))
-                }
-                Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
-                Err(error) => Ok(Some(failure(
+        RpcCommand::CycleThinkingLevel { id } => match agent.cycle_thinking_level() {
+            Ok(Some(level)) => {
+                emit_session_thinking_level_changed(events, &level);
+                Ok(Some(success(
                     id,
                     "cycle_thinking_level",
-                    format!("{error:#}"),
-                ))),
+                    Some(json!({ "level": level })),
+                )))
             }
-        }
+            Ok(None) => Ok(Some(success(id, "cycle_thinking_level", None))),
+            Err(error) => Ok(Some(failure(
+                id,
+                "cycle_thinking_level",
+                format!("{error:#}"),
+            ))),
+        },
         RpcCommand::SetModel {
             id,
             provider,
             model_id,
         } => {
             let previous = agent.model_info().ok().map(public_model_info);
-            let previous_thinking_selection = agent.thinking_selection();
             match agent.set_model(&provider, &model_id).await {
                 Ok(model) => {
                     model_snapshot.refresh(agent).await;
                     let model = public_model_info(model);
-                    let current_thinking_selection = agent.thinking_selection();
-                    if previous_thinking_selection != current_thinking_selection
-                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
-                    {
-                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
-                    }
                     if previous
                         .as_ref()
                         .is_some_and(|previous| model_identity_changed(previous, &model))
@@ -4081,12 +4103,6 @@ async fn handle_idle_command(
             match agent.cycle_model().await {
                 Ok(mut result) => {
                     model_snapshot.refresh(agent).await;
-                    let current_thinking_selection = agent.thinking_selection();
-                    if previous_thinking_selection != current_thinking_selection
-                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
-                    {
-                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
-                    }
                     if let Some(result) = result.as_mut()
                         && let Some(model) = result.get("model").cloned()
                     {
@@ -4101,6 +4117,12 @@ async fn handle_idle_command(
                                 "model": model,
                             })));
                         }
+                    }
+                    let current_thinking_selection = agent.thinking_selection();
+                    if previous_thinking_selection != current_thinking_selection
+                        && let Some(level) = rpc_thinking_level(current_thinking_selection)
+                    {
+                        emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
                     }
                     Ok(Some(success(id, "cycle_model", result)))
                 }
@@ -4215,24 +4237,44 @@ fn failure(
     RpcOutputRecord::Response(RpcResponse::failure(id, command, error))
 }
 
-async fn run_prompt(
-    agent: &mut AgentSession,
-    queue: &AgentQueueHandle,
+struct RunPromptParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: &'a AgentQueueHandle,
     prompt: String,
     images: Vec<RawImageContent>,
     id: Option<String>,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    commands: &mut mpsc::Receiver<WorkerRequest>,
-    events: &SessionEventHub,
-    pending_router: &PendingInteractionRouter,
-    interaction_ids: &InteractionIdAllocator,
-    session_reader: Option<&SessionReadHandle>,
-    retry_control: &RetryControlHandle,
-    session_name: &SessionNameHandle,
-    shutdown: &mut watch::Receiver<bool>,
-    operation_gate: &Arc<AsyncMutex<()>>,
-    model_snapshot: &RpcModelSnapshot,
-) {
+    commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    events: &'a SessionEventHub,
+    pending_router: &'a PendingInteractionRouter,
+    interaction_ids: &'a InteractionIdAllocator,
+    session_reader: Option<&'a SessionReadHandle>,
+    retry_control: &'a RetryControlHandle,
+    session_name: &'a SessionNameHandle,
+    shutdown: &'a mut watch::Receiver<bool>,
+    operation_gate: &'a Arc<AsyncMutex<()>>,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn run_prompt(params: RunPromptParams<'_>) {
+    let RunPromptParams {
+        agent,
+        queue,
+        prompt,
+        images,
+        id,
+        response,
+        commands,
+        events,
+        pending_router,
+        interaction_ids,
+        session_reader,
+        retry_control,
+        session_name,
+        shutdown,
+        operation_gate,
+        model_snapshot,
+    } = params;
     let _operation_guard = operation_gate.lock().await;
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     *write_lock(pending_router) = Arc::clone(&pending);
@@ -4296,19 +4338,19 @@ async fn run_prompt(
                             let _ = response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
-                            handle_running_command(
+                            handle_running_command(HandleRunningCommandParams {
                                 response,
                                 command,
                                 queue,
-                                &pending,
+                                pending: &pending,
                                 events,
-                                &run_id,
+                                run_id: &run_id,
                                 session_reader,
                                 retry_control,
                                 session_name,
-                                &mut abort_responses,
+                                abort_responses: &mut abort_responses,
                                 model_snapshot,
-                            )
+                            })
                             .await;
                         }
                     }
@@ -4355,19 +4397,34 @@ async fn run_prompt(
     }
 }
 
-async fn handle_running_command(
+struct HandleRunningCommandParams<'a> {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     command: RpcCommand,
-    queue: &AgentQueueHandle,
-    pending: &PendingInteractions,
-    events: &SessionEventHub,
-    run_id: &str,
-    session_reader: Option<&SessionReadHandle>,
-    retry_control: &RetryControlHandle,
-    session_name: &SessionNameHandle,
-    abort_responses: &mut AbortResponses,
-    model_snapshot: &RpcModelSnapshot,
-) {
+    queue: &'a AgentQueueHandle,
+    pending: &'a PendingInteractions,
+    events: &'a SessionEventHub,
+    run_id: &'a str,
+    session_reader: Option<&'a SessionReadHandle>,
+    retry_control: &'a RetryControlHandle,
+    session_name: &'a SessionNameHandle,
+    abort_responses: &'a mut AbortResponses,
+    model_snapshot: &'a RpcModelSnapshot,
+}
+
+async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
+    let HandleRunningCommandParams {
+        response,
+        command,
+        queue,
+        pending,
+        events,
+        run_id,
+        session_reader,
+        retry_control,
+        session_name,
+        abort_responses,
+        model_snapshot,
+    } = params;
     match command {
         RpcCommand::Prompt {
             id,
