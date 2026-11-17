@@ -5077,6 +5077,7 @@ struct TerminalIo(Arc<Mutex<TerminalState>>);
 struct TerminalState {
     restored: bool,
     keyboard_enhancement_pushed: bool,
+    modify_other_keys_active: bool,
 }
 
 impl TerminalIo {
@@ -5090,7 +5091,10 @@ impl TerminalIo {
         let mut state = self.lock();
         if !state.restored {
             state.restored = true;
-            restore_terminal(state.keyboard_enhancement_pushed);
+            restore_terminal(
+                state.keyboard_enhancement_pushed,
+                state.modify_other_keys_active,
+            );
         }
     }
 }
@@ -5103,6 +5107,10 @@ impl TerminalSession {
         let mut keyboard_enhancement_pushed = false;
         #[cfg(not(unix))]
         let keyboard_enhancement_pushed = false;
+        #[cfg(unix)]
+        let mut modify_other_keys_active = false;
+        #[cfg(not(unix))]
+        let modify_other_keys_active = false;
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
@@ -5113,7 +5121,7 @@ impl TerminalSession {
             EnableBracketedPaste,
             EnableMouseCapture
         ) {
-            restore_terminal(keyboard_enhancement_pushed);
+            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active);
             return Err(error).context("enter alternate screen");
         }
         #[cfg(unix)]
@@ -5129,20 +5137,33 @@ impl TerminalSession {
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                 )
             ) {
-                restore_terminal(false);
+                restore_terminal(false, modify_other_keys_active);
                 return Err(error).context("enable enhanced terminal keyboard input");
             }
             keyboard_enhancement_pushed = true;
+            // Crossterm's query uses the same Kitty flags reply + DA sentinel as
+            // Pi, while retaining unrelated input events in its event reader.
+            // Query after pushing so a supported terminal reports the active
+            // flags. Fall back to xterm modifyOtherKeys only when the query
+            // confirms Kitty is unsupported; a timeout leaves input mode alone.
+            if matches!(terminal::supports_keyboard_enhancement(), Ok(false)) {
+                if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
+                    restore_terminal(keyboard_enhancement_pushed, false);
+                    return Err(error).context("enable modifyOtherKeys fallback");
+                }
+                modify_other_keys_active = true;
+            }
         }
         #[cfg(unix)]
         if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
-            restore_terminal(keyboard_enhancement_pushed);
+            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active);
             return Err(error).context("limit terminal mouse events to clicks and wheel input");
         }
         Ok(Self {
             terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
                 restored: false,
                 keyboard_enhancement_pushed,
+                modify_other_keys_active,
             }))),
         })
     }
@@ -5158,7 +5179,7 @@ impl Drop for TerminalSession {
     }
 }
 
-fn restore_terminal(_keyboard_enhancement_pushed: bool) {
+fn restore_terminal(_keyboard_enhancement_pushed: bool, modify_other_keys_active: bool) {
     let mut stdout = io::stdout();
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
@@ -5169,6 +5190,9 @@ fn restore_terminal(_keyboard_enhancement_pushed: bool) {
         // Pop before leaving the alternate screen; Kitty stores these flags
         // per screen and this preserves the terminal's previous state.
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    if modify_other_keys_active {
+        let _ = execute!(stdout, Print("\x1b[>4;0m"));
     }
     let _ = execute!(stdout, ResetColor);
     let _ = execute!(stdout, Show);
