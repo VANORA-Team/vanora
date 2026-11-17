@@ -19,13 +19,12 @@
 //! Pi commands outside the core headless operations represented here.
 //!
 //! In server mode, runtime events carry the initiating RPC `promptId` and a
-//! server-generated `runId`. `session_settled` carries both IDs and is emitted
-//! after the current run and accepted queued work have ended and the queue is
-//! idle. Its `outcome` is a [`SessionRunOutcome`]. RPC IDs correlate requests and
-//! responses on a connection. The `runId` identifies a shared session execution
-//! across clients. The `agent_end` event ends one agent pass. A retry or queued
-//! work may start another pass. Use `session_settled` to detect when the run is
-//! over.
+//! server-generated `runId`. `session_settled` carries both IDs when the
+//! current run ends. Its `outcome` is a [`SessionRunOutcome`]. RPC IDs correlate
+//! requests and responses on a connection. The `runId` identifies a shared
+//! execution across clients. The `agent_end` event ends one agent pass. A
+//! retry or queued work may start another pass. Use `session_settled` to detect
+//! when the run is over.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

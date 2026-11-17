@@ -79,11 +79,11 @@ default trust stores without additional roots.
 with backoff and preserves the received event cursor. For a fresh attach or
 after a server resync, it reads a snapshot, then resumes events at that
 snapshot's cursor. The snapshot includes session state, active-branch messages,
-the branch tree, and current prompt activity. Pass `None` for a fresh view, or
-a saved cursor alongside the matching local session state and activity. For
-older v4 servers that return an unmarked 404 from the snapshot endpoint, the
-coordinator reads state, messages, and the tree separately over WebSocket and
-leaves `Snapshot.cursor` and `Snapshot.active_run` unset.
+the branch tree, current prompt activity, and the last prompt outcome. Pass
+`None` for a fresh view, or a saved cursor alongside the matching local session
+state and activity. For older v4 servers that return an unmarked 404 from the
+snapshot endpoint, the coordinator reads state, messages, and the tree
+separately over WebSocket. The cursor and run details are optional.
 
 ```rust,no_run
 use vanora_client::{
@@ -103,6 +103,7 @@ async fn read_remote_session(
                 let _messages = snapshot.messages.messages;
                 let _tree = snapshot.tree;
                 let _active_run = snapshot.active_run;
+                let _last_run = snapshot.last_run;
             }
             RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
                 eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
@@ -144,17 +145,14 @@ HTTP/WebSocket connections up to 30 seconds to close before forcing shutdown.
 It then cancels active session runs and direct Bash commands, rejects buffered
 RPC commands, clears queued steering/follow-up input, and waits up to 30 seconds
 for session workers to persist cancellation results. Workers that exceed that
-deadline are aborted. Session history remains on disk and can be reopened after
-restart; in-memory event cursors and queued input do not survive a restart, so
-clients must resynchronize state and resubmit work that was not completed.
-An abrupt process crash cannot write the graceful-cancellation boundary: after
-restart, a session resumes from the entries that reached its session file, but
-the server does not replay an unfinished prompt or infer that its external tool
-side effects did not happen. A client that did not receive `session_settled`
-must reload the session history and let the user decide whether to submit work
-again. RPC request fingerprints and lifecycle outcomes survive restart for the
-documented retention window, while response bodies and event cursors remain
-memory-only.
+deadline are aborted. After restart, clients resynchronize from entries that
+reached the session file and reload the last prompt outcome. A recovered run
+with an unfinished marker reports `interrupted`. Its external tool side
+effects are unknown. Inspect the history and outcome before submitting
+replacement work. The server restores the session at its persisted boundary.
+Event cursors, queued input, and RPC response bodies are memory-only. RPC
+request fingerprints and lifecycle states survive for the documented
+retention window.
 
 The server rejects WebSocket upgrades carrying an `Origin` header and requires
 the `vanora.v4` WebSocket subprotocol. The numeric protocol version is
@@ -177,9 +175,11 @@ server startup.
 
 Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
 are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
-hashes rather than bearer tokens. RPC request idempotency metadata is stored in
-`<tool-dir>/.vanora/rpc-requests.sqlite`. Server-owned Durable tasks use the
-separate SQLite database `<tool-dir>/.vanora/durable.sqlite`. On server startup
+hashes rather than bearer tokens. The SQLite database
+`<tool-dir>/.vanora/rpc-requests.sqlite` stores RPC idempotency metadata,
+an active prompt marker, and the most recent terminal prompt outcome for
+each session. Server-owned Durable tasks use the separate SQLite database
+`<tool-dir>/.vanora/durable.sqlite`. On server startup
 Vanora opens these databases, takes their exclusive process locks, applies
 Durable recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
 
@@ -417,10 +417,10 @@ available to the owner connection, not session grants.
 Alongside command responses, clients may receive runtime lifecycle/output
 events (`agent_start`, `turn_start`, `text_delta`, `tool_call_start`,
 `tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, `agent_end`, and
-`agent_settled`) and a `session_settled` event after the prompt and accepted
-queued work finish. `agent_settled` closes one `AgentSession` prompt
-invocation; `session_settled` also waits for the server worker's accepted
-steering and follow-up queue to become idle.
+`agent_settled`) and a `session_settled` event when the worker's prompt
+invocation finishes. Normal completion drains accepted steering and follow-up
+input. An abort or failure can leave queued input. The snapshot reports it in
+`pendingMessageCount`.
 Each runtime event carries the `promptId` of the top-level prompt RPC whose
 agent run emitted it and a server-generated `runId` for that execution. The
 worker serializes top-level runs; `steer`, `follow_up`, and prompt commands
@@ -428,10 +428,15 @@ accepted into an already-running queue are part of that run. Their RPC
 responses keep their supplied request IDs and include the active `runId`,
 while runtime events and the final settlement carry the top-level prompt ID
 and that same `runId`. A prompt accepted after the current run has settled
-gets a new `runId` when it starts. RPC request IDs only need to correlate
-requests and responses on their connection; use `runId` for attribution across
-clients. The `agent_end` event marks the end of one agent pass; use
-`session_settled` to detect that the queue is idle.
+gets a new `runId` when it starts. RPC request IDs correlate requests and
+responses on their connection. Use `runId` for attribution across clients.
+The `agent_end` event marks the end of one agent pass.
+
+Read `session_settled.outcome` for the result of the run. It is `completed`
+after normal completion, `aborted` after cancellation, or `failed` on a final
+turn or runtime error. A successful retry can recover an earlier failed turn.
+The legacy `success` field describes whether the core prompt call returned
+normally, which also happens after cancellation and some model failures.
 
 A successful `set_model` that changes the provider, model ID, or API also
 publishes a cursor-bearing `session_model_changed` event to every client on
@@ -606,6 +611,12 @@ WebSocket events after `cursor`. Assistant and tool events leave the draft as
 their corresponding messages reach the transcript. A parallel tool that has
 finished can still have a draft result while the batch is in progress. The
 server omits `activeRun` once the prompt has settled.
+
+`lastRun` contains the latest terminal run's `runId` and `outcome`. It may
+appear alongside a newer `activeRun`. Use it to reconcile a missed
+`session_settled` event for the same run ID. The summary survives a server
+restart. If the worker restarts with an active marker and no terminal result,
+`lastRun.outcome` is `interrupted`. The summary holds a single run per session.
 
 The live draft retains up to 2,048 events and 1 MiB of event payload, with a
 256 KiB limit per event. `truncated: true` means some earlier activity from the
