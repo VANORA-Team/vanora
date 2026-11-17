@@ -61,6 +61,9 @@ pub struct ToolCommandSessionStart {
     pub working_directory: ToolPath,
     /// Wait briefly after spawning before returning the first output snapshot.
     pub initial_wait: Duration,
+    /// Optional maximum runtime for the session. The process group is
+    /// terminated when it expires, and later snapshots report `timed_out`.
+    pub timeout: Option<Duration>,
 }
 
 /// Status of a persistent command session.
@@ -82,6 +85,8 @@ pub struct ToolCommandSessionSnapshot {
     pub stdout_truncated_bytes: usize,
     pub stderr_truncated_bytes: usize,
     pub status: ToolCommandSessionStatus,
+    /// Whether the session was terminated because it reached its timeout.
+    pub timed_out: bool,
 }
 
 /// Process execution backend used by the built-in shell and process tools.
@@ -247,16 +252,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         Box::pin(async move {
             let (id, session, stdout, stderr, child, terminate_rx) = {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-                sessions.retain(|_, session| match session.state.try_lock() {
-                    Ok(state) => {
-                        state.exit_code.is_none()
-                            || state.has_buffered_output()
-                            || state.readers_remaining > 0
-                    }
-                    Err(_) => true,
-                });
+                prune_sessions(&mut sessions, None);
                 if sessions.len() >= MAX_ACTIVE_SESSIONS {
-                    bail!("at most {MAX_ACTIVE_SESSIONS} command sessions can be retained at once");
+                    bail!(
+                        "at most {MAX_ACTIVE_SESSIONS} command sessions can be retained at once; read or terminate existing sessions before starting another"
+                    );
                 }
 
                 let id = format!(
@@ -300,6 +300,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 Arc::clone(&self.sessions),
             );
 
+            if let Some(timeout) = request.timeout {
+                spawn_session_deadline(Arc::clone(&session), timeout);
+            }
             wait_for_session_output(&session, request.initial_wait).await;
             let snapshot = snapshot(&id, &session).await;
             start_guard.disarm();
@@ -326,6 +329,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
             let session = self.get_session(id).await?;
+            if session.state.lock().await.exit_code.is_some() {
+                bail!("command session {id:?} has already exited");
+            }
             timeout(PROCESS_WRITE_TIMEOUT, async {
                 let mut stdin = session.stdin.lock().await;
                 let stdin = stdin
@@ -367,13 +373,32 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
 impl LocalToolCommandExecutor {
     async fn get_session(&self, id: &str) -> Result<Arc<LocalCommandSession>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .cloned()
-            .with_context(|| format!("unknown or expired command session {id:?}"))
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            prune_sessions(&mut sessions, Some(id));
+            sessions.get(id).cloned()
+        };
+        session.with_context(|| format!("unknown or expired command session {id:?}"))
     }
+}
+
+/// Drop exited sessions whose output has been fully read. `keep` protects the
+/// session a caller is about to use so a drained session can still report its
+/// final status once.
+fn prune_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>>, keep: Option<&str>) {
+    sessions.retain(|id, session| {
+        if keep == Some(id.as_str()) {
+            return true;
+        }
+        match session.state.try_lock() {
+            Ok(state) => {
+                state.exit_code.is_none()
+                    || state.has_buffered_output()
+                    || state.readers_remaining > 0
+            }
+            Err(_) => true,
+        }
+    });
 }
 
 impl Drop for LocalToolCommandExecutor {
@@ -456,6 +481,7 @@ struct LocalCommandSessionState {
     stderr_truncated_bytes: usize,
     readers_remaining: usize,
     exit_code: Option<Option<i32>>,
+    timed_out: bool,
 }
 
 impl LocalCommandSessionState {
@@ -485,6 +511,7 @@ impl LocalCommandSession {
                 stderr_truncated_bytes: 0,
                 readers_remaining: 2,
                 exit_code: None,
+                timed_out: false,
             }),
             notify: Notify::new(),
             terminate,
@@ -802,6 +829,36 @@ fn terminate_process_tree(_process_id: u32) -> bool {
     false
 }
 
+/// Terminate a session when its configured runtime expires. The task exits as
+/// soon as the process does, so completed sessions leave no timer behind.
+fn spawn_session_deadline(session: Arc<LocalCommandSession>, timeout: Duration) {
+    tokio::spawn(async move {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = session.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if session.state.lock().await.exit_code.is_some() {
+                return;
+            }
+            match timeout_at(deadline, notified).await {
+                Ok(()) => {}
+                Err(_) => {
+                    {
+                        let mut state = session.state.lock().await;
+                        if state.exit_code.is_some() {
+                            return;
+                        }
+                        state.timed_out = true;
+                    }
+                    session.terminate_process_tree();
+                    return;
+                }
+            }
+        }
+    });
+}
+
 async fn wait_for_session_output(session: &LocalCommandSession, wait: Duration) {
     if wait.is_zero() {
         return;
@@ -867,6 +924,7 @@ async fn snapshot(id: &str, session: &LocalCommandSession) -> ToolCommandSession
         stdout_truncated_bytes: std::mem::take(&mut state.stdout_truncated_bytes),
         stderr_truncated_bytes: std::mem::take(&mut state.stderr_truncated_bytes),
         status,
+        timed_out: state.timed_out,
     }
 }
 

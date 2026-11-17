@@ -53,6 +53,9 @@ const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
 const MAX_LS_SCAN_ENTRIES: usize = 100_000;
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
+const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
+const BASH_YIELD_MAX_MS: u64 = 30_000;
+const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
 const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
@@ -204,8 +207,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: "Run a shell command with the working directory as its current directory. Optionally set a timeout in seconds; no timeout is used by default. Output is limited to the last 2000 lines or 50KB; when truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; defaults to no timeout."}},"required":["command"],"additionalProperties":false}),
+            description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -213,7 +216,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "process".to_owned(),
-            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. `start` accepts an optional `timeout` in seconds that terminates the process group when it expires. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -221,14 +224,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "command": {"type": "string", "description": "Shell command to start."},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
-                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."}
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
+                    "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."}
                 },
                 "required": ["action"],
                 "oneOf": [
                     {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}]}},
-                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}]}}
+                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}]}},
+                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}]}}
                 ],
                 "additionalProperties": false
             }),
@@ -740,6 +744,7 @@ async fn dispatch_stateless(
                     command_executor.as_ref(),
                     cancellation,
                     &call.id,
+                    !call.id.starts_with("codemode-"),
                     emit_event,
                 )
                 .await
@@ -755,6 +760,7 @@ async fn dispatch_stateless(
                     &call.input,
                     root,
                     command_executor.as_ref(),
+                    cancellation,
                     &call.id,
                     emit_event,
                 )
@@ -4576,6 +4582,7 @@ async fn run_shell(
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
     call_id: &str,
+    allow_session_handoff: bool,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
     let command_text = string_arg(input, "command")?;
@@ -4585,6 +4592,43 @@ async fn run_shell(
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         result = executor.working_directory(root) => result?,
     };
+    let yield_wait = bash_yield(input)?;
+    if !allow_session_handoff {
+        return run_shell_to_completion(
+            command_text,
+            working_directory,
+            timeout,
+            executor,
+            cancellation,
+            call_id,
+            emit_event,
+        )
+        .await;
+    }
+    run_shell_with_session(
+        command_text,
+        working_directory,
+        timeout,
+        yield_wait,
+        executor,
+        cancellation,
+        call_id,
+        emit_event,
+    )
+    .await
+}
+
+/// Run a command to completion while streaming its output. CodeMode nested
+/// calls use this path because a script awaits the finished result.
+async fn run_shell_to_completion(
+    command_text: &str,
+    working_directory: crate::tool_fs::ToolPath,
+    timeout: Option<Duration>,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
     let mut output = BashOutputAccumulator::default();
     let mut decoder = LossyUtf8Stream::default();
     let mut output_events = ToolOutputEventEmitter::new(call_id);
@@ -4633,7 +4677,7 @@ async fn run_shell(
     output.push(&final_output);
     output_events.push(&final_output, emit_event)?;
     output_events.finish(emit_event)?;
-    let (mut combined, truncation, full_output_path, full_output_error) = output.finish();
+    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
@@ -4691,6 +4735,239 @@ async fn run_shell(
         details,
         codemode_value: None,
     })
+}
+
+/// Run a command in a persistent session and yield its session ID when it is
+/// still running after `yield_wait`. This keeps a long command from holding the
+/// conversation: the model can keep working and use the `process` tool to read
+/// output, write stdin, or terminate the process.
+#[allow(clippy::too_many_arguments)]
+async fn run_shell_with_session(
+    command_text: &str,
+    working_directory: crate::tool_fs::ToolPath,
+    timeout: Option<Duration>,
+    yield_wait: Duration,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
+    let mut output = BashOutputAccumulator::default();
+    let mut decoder = LossyUtf8Stream::default();
+    let mut output_events = ToolOutputEventEmitter::new(call_id);
+    let mut discarded_bytes = 0usize;
+
+    let mut snapshot = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        result = executor.start_session(ToolCommandSessionStart {
+            command: command_text.to_owned(),
+            working_directory,
+            initial_wait: Duration::ZERO,
+            timeout,
+        }) => result?,
+    };
+    let session_id = snapshot.id.clone();
+    push_session_output(
+        &mut snapshot,
+        &mut decoder,
+        &mut output,
+        &mut output_events,
+        &mut discarded_bytes,
+        emit_event,
+    )?;
+
+    let yield_deadline = Instant::now() + yield_wait;
+    let mut aborted = false;
+    while matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+        let remaining = yield_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = remaining.min(BASH_YIELD_POLL);
+        snapshot = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                aborted = true;
+                break;
+            }
+            result = executor.read_session(&session_id, wait) => result?,
+        };
+        push_session_output(
+            &mut snapshot,
+            &mut decoder,
+            &mut output,
+            &mut output_events,
+            &mut discarded_bytes,
+            emit_event,
+        )?;
+    }
+
+    if aborted {
+        // The model never received this session ID, so terminate the process
+        // group instead of leaving an unreachable background process.
+        if let Ok(mut final_snapshot) = executor.terminate_session(&session_id).await {
+            push_session_output(
+                &mut final_snapshot,
+                &mut decoder,
+                &mut output,
+                &mut output_events,
+                &mut discarded_bytes,
+                emit_event,
+            )?;
+        }
+        let final_chunk = decoder.finish();
+        output.push(&final_chunk);
+        output_events.push(&final_chunk, emit_event)?;
+        output_events.finish(emit_event)?;
+        let (mut combined, truncation, _, _) = output.finish(false);
+        if let Some(notice) = truncation.notice() {
+            combined.push_str("\n\n");
+            combined.push_str(&notice);
+        }
+        append_bash_status(&mut combined, "Command aborted");
+        return Ok(tool_error_result(
+            combined,
+            bash_output_truncation_details(
+                &truncation,
+                None,
+                "Bash output is retained as a bounded tail.",
+            ),
+        ));
+    }
+
+    let final_chunk = decoder.finish();
+    output.push(&final_chunk);
+    output_events.push(&final_chunk, emit_event)?;
+    output_events.finish(emit_event)?;
+
+    let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
+    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(!running);
+    if let Some(notice) = truncation.notice() {
+        combined.push_str("\n\n");
+        combined.push_str(&notice);
+    }
+    if truncation.truncated && !running {
+        let full_output_notice = match (full_output_path.as_deref(), full_output_error.as_deref()) {
+            (Some(path), _) => format!("[Full output: {path}]"),
+            (None, Some(error)) => format!("[Full output unavailable: {error}]"),
+            (None, None) => "[Full output unavailable]".to_owned(),
+        };
+        combined.push_str(&format!("\n\n{full_output_notice}"));
+    }
+    if discarded_bytes > 0 {
+        combined.push_str(&format!(
+            "\n[{discarded_bytes} earlier output bytes were dropped by the process session buffer]"
+        ));
+    }
+    let unavailable_reason = full_output_error
+        .as_deref()
+        .map(|error| format!("Full output could not be saved: {error}"))
+        .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
+    let mut details = bash_output_truncation_details(
+        &truncation,
+        full_output_path.as_deref(),
+        &unavailable_reason,
+    );
+
+    match snapshot.status {
+        ToolCommandSessionStatus::Running => {
+            if combined.is_empty() {
+                combined.push_str("(no output yet)");
+            }
+            combined.push_str(&format!(
+                "\n\nCommand still running as process session `{session_id}`. Use the process tool with sessionId `{session_id}` to read more output, write stdin, or terminate it."
+            ));
+            let details = details.get_or_insert_with(|| json!({}));
+            details["sessionId"] = json!(session_id);
+            details["status"] = json!("running");
+            Ok(ToolResult {
+                content: combined,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: Some(details.clone()),
+                codemode_value: None,
+            })
+        }
+        ToolCommandSessionStatus::Exited { exit_code } => {
+            if snapshot.timed_out {
+                let seconds = timeout.map_or(0.0, |timeout| timeout.as_secs_f64());
+                if combined.is_empty() {
+                    combined.push_str("(no output)");
+                }
+                append_bash_status(
+                    &mut combined,
+                    &format!("Command timed out after {seconds} seconds"),
+                );
+                return Ok(tool_error_result(combined, details));
+            }
+            if exit_code != Some(0) {
+                let status = exit_code.map_or_else(
+                    || "Command terminated without an exit code".to_owned(),
+                    |code| format!("Command exited with code {code}"),
+                );
+                if combined.is_empty() {
+                    combined.push_str("(no output)");
+                }
+                append_bash_status(&mut combined, &status);
+                return Ok(tool_error_result(combined, details));
+            }
+            if combined.is_empty() {
+                combined.push_str("(no output)");
+            }
+            Ok(ToolResult {
+                content: combined,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details,
+                codemode_value: None,
+            })
+        }
+    }
+}
+
+/// Feed one drained session snapshot into the bounded bash accumulator and the
+/// running-output event stream. Snapshots only contain output produced since
+/// the previous read, so every byte reaches the model exactly once.
+fn push_session_output(
+    snapshot: &mut ToolCommandSessionSnapshot,
+    decoder: &mut LossyUtf8Stream,
+    output: &mut BashOutputAccumulator,
+    output_events: &mut ToolOutputEventEmitter,
+    discarded_bytes: &mut usize,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<()> {
+    *discarded_bytes = discarded_bytes
+        .saturating_add(snapshot.stdout_truncated_bytes)
+        .saturating_add(snapshot.stderr_truncated_bytes);
+    snapshot.stdout_truncated_bytes = 0;
+    snapshot.stderr_truncated_bytes = 0;
+    let bytes = snapshot.combined_output.take().unwrap_or_else(|| {
+        let mut bytes = std::mem::take(&mut snapshot.stdout);
+        bytes.append(&mut snapshot.stderr);
+        bytes
+    });
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let decoded = decoder.push(&bytes);
+    output.push(&decoded);
+    output_events.push(&decoded, emit_event)
+}
+
+fn bash_yield(input: &Value) -> Result<Duration> {
+    match input.get("yieldMs") {
+        None => Ok(BASH_YIELD_DEFAULT),
+        Some(value) => {
+            let milliseconds = value
+                .as_u64()
+                .context("bash field `yieldMs` must be an integer from 0 to 30000")?;
+            if milliseconds > BASH_YIELD_MAX_MS {
+                bail!("bash field `yieldMs` must be from 0 to {BASH_YIELD_MAX_MS}");
+            }
+            Ok(Duration::from_millis(milliseconds))
+        }
+    }
 }
 
 fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
@@ -4868,7 +5145,7 @@ where
         Some(Ok(exit_code)) => (exit_code, false),
         Some(Err(error)) => return Err(error),
     };
-    let (output, truncation, full_output_path, _) = output.finish();
+    let (output, truncation, full_output_path, _) = output.finish(true);
     Ok(BashExecutionResult {
         output,
         exit_code,
@@ -5001,10 +5278,21 @@ impl BashOutputAccumulator {
         }
     }
 
-    fn finish(mut self) -> (String, BashTruncation, Option<String>, Option<String>) {
+    fn finish(
+        mut self,
+        keep_full_output: bool,
+    ) -> (String, BashTruncation, Option<String>, Option<String>) {
         let total_lines = self.total_lines();
-        let full_output_path = self.keep_full_output_file();
-        let full_output_error = self.full_output_error.clone();
+        let full_output_path = if keep_full_output {
+            self.keep_full_output_file()
+        } else {
+            None
+        };
+        let full_output_error = if keep_full_output {
+            self.full_output_error.clone()
+        } else {
+            None
+        };
         let was_truncated = self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
             || total_lines > MAX_BASH_OUTPUT_LINES as u64;
         let mut tail = self.tail;
@@ -5113,6 +5401,7 @@ async fn run_process(
     input: &Value,
     root: &Path,
     executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
@@ -5120,36 +5409,58 @@ async fn run_process(
     let wait = process_wait(input)?;
     match action {
         "start" => {
-            validate_process_fields(input, &["action", "command", "waitMs"])?;
+            validate_process_fields(input, &["action", "command", "waitMs", "timeout"])?;
             let command = string_arg(input, "command")?;
-            let working_directory = executor.working_directory(root).await?;
-            let snapshot = executor
-                .start_session(ToolCommandSessionStart {
+            let timeout = bash_timeout(input)?;
+            let working_directory = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = executor.working_directory(root) => result?,
+            };
+            let snapshot = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = executor.start_session(ToolCommandSessionStart {
                     command: command.to_owned(),
                     working_directory,
                     initial_wait: wait,
-                })
-                .await?;
+                    timeout,
+                }) => result?,
+            };
+            if cancellation.is_cancelled() {
+                let _ = executor.terminate_session(&snapshot.id).await;
+                bail!("Operation aborted");
+            }
             process_snapshot_result(snapshot, call_id, emit_event)
         }
         "read" => {
             validate_process_fields(input, &["action", "sessionId", "waitMs"])?;
             let session_id = string_arg(input, "sessionId")?;
-            let snapshot = executor.read_session(session_id, wait).await?;
+            let snapshot = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = executor.read_session(session_id, wait) => result?,
+            };
             process_snapshot_result(snapshot, call_id, emit_event)
         }
         "write" => {
             validate_process_fields(input, &["action", "sessionId", "input"])?;
             let session_id = string_arg(input, "sessionId")?;
             let text = string_arg(input, "input")?;
-            let snapshot = executor
-                .write_session(session_id, text.as_bytes().to_vec())
-                .await?;
+            let snapshot = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!(
+                    "Operation aborted; input may have been partially delivered"
+                ),
+                result = executor.write_session(session_id, text.as_bytes().to_vec()) => result?,
+            };
             process_snapshot_result(snapshot, call_id, emit_event)
         }
         "terminate" => {
             validate_process_fields(input, &["action", "sessionId"])?;
             let session_id = string_arg(input, "sessionId")?;
+            // Termination settles even when the turn is cancelled so an
+            // aborted turn cannot leave the process group running.
             let snapshot = executor.terminate_session(session_id).await?;
             process_snapshot_result(snapshot, call_id, emit_event)
         }
@@ -5241,6 +5552,15 @@ fn format_process_snapshot(
             "Process session `{}` is running. Use `process` with this sessionId to read output, write input, or terminate it.",
             snapshot.id
         )),
+        ToolCommandSessionStatus::Exited { exit_code } if snapshot.timed_out => {
+            output.push_str(&format!(
+                "Process session `{}` was terminated after reaching its timeout.",
+                snapshot.id
+            ));
+            if let Some(code) = exit_code {
+                output.push_str(&format!(" Exit code: {code}."));
+            }
+        }
         ToolCommandSessionStatus::Exited { exit_code: Some(code) } => output.push_str(&format!(
             "Process session `{}` exited with code {code}.",
             snapshot.id
