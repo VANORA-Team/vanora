@@ -13,9 +13,9 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
         ToolCall, ToolSpec, parse_tool_call_arguments,
@@ -47,6 +47,23 @@ impl OpenAiCompletionsProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         // Pi validates credentials before resolving compatibility, building
         // request parameters, or invoking the payload hook.
@@ -741,6 +758,7 @@ impl OpenAiCompletionsProvider {
         let mut response_id = None;
         let mut event_stream = CompletionsSseReader::new(response);
         let mut text_sink_error = false;
+        let mut stream_started = false;
         let stream_result: Result<()> = async {
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
@@ -753,6 +771,10 @@ impl OpenAiCompletionsProvider {
                     .context("parse OpenAI Chat Completions stream chunk")?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
+                }
+                if !stream_started {
+                    on_stream_event(AssistantStreamEvent::Start)?;
+                    stream_started = true;
                 }
                 if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                     bail!("{}", provider_error_message(error));
@@ -830,11 +852,26 @@ impl OpenAiCompletionsProvider {
                             } else {
                                 field.to_owned()
                             });
+                        on_stream_event(AssistantStreamEvent::ThinkingStart {
+                            content_index: block_content_index(
+                                &content_order,
+                                &CompletionBlockOrder::Thinking,
+                            )
+                            .expect("thinking block was created before its first delta"),
+                        })?;
                     }
                     rich_thinking
                         .as_mut()
                         .expect("thinking block was initialized")
                         .push_str(fragment);
+                    on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                        content_index: block_content_index(
+                            &content_order,
+                            &CompletionBlockOrder::Thinking,
+                        )
+                        .expect("thinking block was created before its first delta"),
+                        delta: fragment.to_owned(),
+                    })?;
                     break;
                 }
 
@@ -845,6 +882,13 @@ impl OpenAiCompletionsProvider {
                         {
                             rich_thinking = Some(String::new());
                             content_order.push(CompletionBlockOrder::Thinking);
+                            on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                content_index: block_content_index(
+                                    &content_order,
+                                    &CompletionBlockOrder::Thinking,
+                                )
+                                .expect("thinking block was created before its first delta"),
+                            })?;
                         }
                     }
                 }
@@ -856,6 +900,13 @@ impl OpenAiCompletionsProvider {
                             if rich_text.is_none() {
                                 rich_text = Some(String::new());
                                 content_order.push(CompletionBlockOrder::Text);
+                                on_stream_event(AssistantStreamEvent::TextStart {
+                                    content_index: block_content_index(
+                                        &content_order,
+                                        &CompletionBlockOrder::Text,
+                                    )
+                                    .expect("text block was created before its first delta"),
+                                })?;
                             }
                             rich_text
                                 .as_mut()
@@ -865,6 +916,14 @@ impl OpenAiCompletionsProvider {
                                 text_sink_error = true;
                                 return Err(error);
                             }
+                            on_stream_event(AssistantStreamEvent::TextDelta {
+                                content_index: block_content_index(
+                                    &content_order,
+                                    &CompletionBlockOrder::Text,
+                                )
+                                .expect("text block was created before its first delta"),
+                                delta: fragment.to_owned(),
+                            })?;
                         }
                         Value::Null => {}
                         Value::String(_) => {}
@@ -877,10 +936,32 @@ impl OpenAiCompletionsProvider {
                 if let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tool_delta in tool_deltas {
                         let previous_call_count = streamed_calls.len();
-                        merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
+                        let (call_position, appended_arguments) =
+                            merge_tool_delta(&mut streamed_calls, tool_delta, &grammar_tools)?;
                         if streamed_calls.len() > previous_call_count {
-                            content_order.push(CompletionBlockOrder::Tool(previous_call_count));
+                            content_order.push(CompletionBlockOrder::Tool(call_position));
+                            // The block starts empty and receives this delta afterward,
+                            // which is the argument state Pi reports with `toolcall_start`.
+                            let call = &streamed_calls[call_position];
+                            on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                content_index: block_content_index(
+                                    &content_order,
+                                    &CompletionBlockOrder::Tool(call_position),
+                                )
+                                .expect("tool block was created before its first delta"),
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: String::new(),
+                            })?;
                         }
+                        on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                            content_index: block_content_index(
+                                &content_order,
+                                &CompletionBlockOrder::Tool(call_position),
+                            )
+                            .expect("tool block was created before its first delta"),
+                            delta: appended_arguments,
+                        })?;
                     }
                 }
             }
@@ -971,18 +1052,28 @@ impl OpenAiCompletionsProvider {
             }
         };
         let mut content = Vec::with_capacity(content_order.len());
-        for part in content_order {
+        for (content_index, part) in content_order.into_iter().enumerate() {
             match part {
                 CompletionBlockOrder::Thinking => {
+                    let final_thinking = rich_thinking.take().unwrap_or_default();
+                    on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                        content_index,
+                        content: final_thinking.clone(),
+                    })?;
                     content.push(PiAssistantContent::Thinking(PiThinkingContent {
-                        thinking: rich_thinking.take().unwrap_or_default(),
+                        thinking: final_thinking,
                         thinking_signature: thinking_signature.clone(),
                         redacted: None,
                     }));
                 }
                 CompletionBlockOrder::Text => {
+                    let final_text = rich_text.take().unwrap_or_default();
+                    on_stream_event(AssistantStreamEvent::TextEnd {
+                        content_index,
+                        content: final_text.clone(),
+                    })?;
                     content.push(PiAssistantContent::Text(PiTextContent {
-                        text: rich_text.take().unwrap_or_default(),
+                        text: final_text,
                         text_signature: None,
                     }));
                 }
@@ -996,6 +1087,13 @@ impl OpenAiCompletionsProvider {
                         }
                         continue;
                     };
+                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                        content_index,
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.input.clone(),
+                        arguments_error: call.arguments_error.clone(),
+                    })?;
                     content.push(PiAssistantContent::ToolCall(PiToolCall {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -2910,10 +3008,21 @@ struct StreamedToolCall {
     input: StreamedToolInput,
 }
 
+#[derive(PartialEq)]
 enum CompletionBlockOrder {
     Thinking,
     Text,
     Tool(usize),
+}
+
+/// Position of a block in `content_order`, which is its assistant content index.
+fn block_content_index(
+    content_order: &[CompletionBlockOrder],
+    block: &CompletionBlockOrder,
+) -> Option<usize> {
+    content_order
+        .iter()
+        .position(|candidate| candidate == block)
 }
 
 fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> bool {
@@ -3005,7 +3114,7 @@ fn merge_tool_delta(
     calls: &mut Vec<StreamedToolCall>,
     delta: &Value,
     grammar_tools: &HashMap<String, crate::tool_sampling::GrammarSampling>,
-) -> Result<()> {
+) -> Result<(usize, String)> {
     delta
         .as_object()
         .context("OpenAI Chat Completions tool call delta is not an object")?;
@@ -3118,6 +3227,7 @@ fn merge_tool_delta(
         };
     }
 
+    let argument_start = call.arguments.len();
     match &mut call.input {
         StreamedToolInput::Function => {
             if let Some(function) = function {
@@ -3142,7 +3252,14 @@ fn merge_tool_delta(
             }
         }
     }
-    Ok(())
+    // Pi reports every tool delta with the text it appended to the block, so
+    // switching a call from function to custom reports the replaced buffer.
+    let appended = call
+        .arguments
+        .get(argument_start..)
+        .unwrap_or_default()
+        .to_owned();
+    Ok((position, appended))
 }
 
 fn append_grammar_tool_input_delta(

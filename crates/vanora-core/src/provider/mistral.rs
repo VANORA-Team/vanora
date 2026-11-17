@@ -14,10 +14,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientAttribution, ClientIdentity, MistralPromptMode, MistralReasoningEffort,
-    ProviderCallContext, ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest,
-    ProviderHttpResponse, ProviderRequestOptions, ProviderResponse, ProviderResponseBody,
-    ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientAttribution, ClientIdentity, MistralPromptMode,
+    MistralReasoningEffort, ProviderCallContext, ProviderHeaders, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    ProviderResponseBody, ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
         ToolCall, ToolSpec, parse_tool_call_arguments,
@@ -56,6 +56,23 @@ impl MistralProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let api_key = options
             .api_key
@@ -363,6 +380,9 @@ impl MistralProvider {
             total_tokens: 0,
         });
         let mut response_id = None;
+        let mut stream_started = false;
+        // Content index of each tool call block, in the order the calls were created.
+        let mut tool_block_indexes = Vec::<usize>::new();
         let mut event_stream = MistralSseReader::new(response);
         while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
             if event.trim_matches(is_ecmascript_whitespace) == "[DONE]" {
@@ -372,6 +392,10 @@ impl MistralProvider {
             let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
                 bail!("Invalid Mistral streaming event");
             };
+            if !stream_started {
+                on_stream_event(AssistantStreamEvent::Start)?;
+                stream_started = true;
+            }
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
             }
@@ -399,9 +423,13 @@ impl MistralProvider {
             };
             if let Some(content) = delta.get("content") {
                 match content {
-                    Value::String(fragment) => {
-                        append_mistral_text(fragment, &mut text, &mut content_order, on_text)?
-                    }
+                    Value::String(fragment) => append_mistral_text(
+                        fragment,
+                        &mut text,
+                        &mut content_order,
+                        on_text,
+                        on_stream_event,
+                    )?,
                     Value::Array(chunks) => {
                         for chunk in chunks {
                             if let Some(fragment) = chunk.as_str() {
@@ -410,6 +438,7 @@ impl MistralProvider {
                                     &mut text,
                                     &mut content_order,
                                     on_text,
+                                    on_stream_event,
                                 )?;
                                 continue;
                             }
@@ -423,6 +452,7 @@ impl MistralProvider {
                                             &mut text,
                                             &mut content_order,
                                             on_text,
+                                            on_stream_event,
                                         )?;
                                     }
                                 }
@@ -438,7 +468,11 @@ impl MistralProvider {
                                                 fragment.push_str(text);
                                             }
                                         }
-                                        append_mistral_thinking(&fragment, &mut content_order);
+                                        append_mistral_thinking(
+                                            &fragment,
+                                            &mut content_order,
+                                            on_stream_event,
+                                        )?;
                                     }
                                 }
                                 None | Some(_) => {}
@@ -453,10 +487,24 @@ impl MistralProvider {
             if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tool_delta in deltas {
                     let call_count = tool_calls.len();
-                    merge_tool_delta(&mut tool_calls, tool_delta)?;
-                    if tool_calls.len() > call_count {
-                        content_order.push(MistralContentBlock::ToolCall(call_count));
+                    let (call_index, argument_fragment) =
+                        merge_tool_delta(&mut tool_calls, tool_delta)?;
+                    if call_index == call_count {
+                        content_order.push(MistralContentBlock::ToolCall(call_index));
+                        let content_index = content_order.len() - 1;
+                        tool_block_indexes.push(content_index);
+                        let call = &tool_calls[call_index];
+                        on_stream_event(AssistantStreamEvent::ToolCallStart {
+                            content_index,
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: String::new(),
+                        })?;
                     }
+                    on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                        content_index: tool_block_indexes[call_index],
+                        delta: argument_fragment,
+                    })?;
                 }
             }
         }
@@ -490,6 +538,34 @@ impl MistralProvider {
             .into_iter()
             .map(StreamedToolCall::finish)
             .collect::<Result<Vec<_>>>()?;
+        // Pi closes the trailing text or thinking block, then ends every open tool call.
+        if let Some(block) = content_order.last() {
+            let content_index = content_order.len() - 1;
+            match block {
+                MistralContentBlock::Text(text) => {
+                    on_stream_event(AssistantStreamEvent::TextEnd {
+                        content_index,
+                        content: text.clone(),
+                    })?;
+                }
+                MistralContentBlock::Thinking(thinking) => {
+                    on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                        content_index,
+                        content: thinking.clone(),
+                    })?;
+                }
+                MistralContentBlock::ToolCall(_) => {}
+            }
+        }
+        for (call, content_index) in tool_calls.iter().zip(&tool_block_indexes) {
+            on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                content_index: *content_index,
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.input.clone(),
+                arguments_error: call.arguments_error.clone(),
+            })?;
+        }
         let content = content_order
             .into_iter()
             .filter_map(|block| match block {
@@ -1402,34 +1478,60 @@ enum MistralContentBlock {
     ToolCall(usize),
 }
 
-fn append_mistral_text<F>(
+fn append_mistral_text<F, E>(
     fragment: &str,
     text: &mut String,
     content: &mut Vec<MistralContentBlock>,
     on_text: &mut F,
+    on_stream_event: &mut E,
 ) -> Result<()>
 where
     F: FnMut(&str) -> Result<()>,
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
 {
     if fragment.is_empty() {
         return Ok(());
     }
+    let starts_block = !matches!(content.last(), Some(MistralContentBlock::Text(_)));
     push_text(fragment, text, on_text)?;
     match content.last_mut() {
         Some(MistralContentBlock::Text(current)) => current.push_str(fragment),
         _ => content.push(MistralContentBlock::Text(fragment.to_owned())),
     }
-    Ok(())
+    let content_index = content.len() - 1;
+    if starts_block {
+        on_stream_event(AssistantStreamEvent::TextStart { content_index })?;
+    }
+    on_stream_event(AssistantStreamEvent::TextDelta {
+        content_index,
+        delta: fragment.to_owned(),
+    })
 }
 
-fn append_mistral_thinking(fragment: &str, content: &mut Vec<MistralContentBlock>) {
+fn append_mistral_thinking<E>(
+    fragment: &str,
+    content: &mut Vec<MistralContentBlock>,
+    on_stream_event: &mut E,
+) -> Result<()>
+where
+    E: FnMut(AssistantStreamEvent) -> Result<()>,
+{
     if fragment.is_empty() {
-        return;
+        return Ok(());
     }
+    let starts_block = !matches!(content.last(), Some(MistralContentBlock::Thinking(_)));
     match content.last_mut() {
         Some(MistralContentBlock::Thinking(current)) => current.push_str(fragment),
         _ => content.push(MistralContentBlock::Thinking(fragment.to_owned())),
     }
+    let content_index = content.len() - 1;
+    if starts_block {
+        on_stream_event(AssistantStreamEvent::ThinkingStart { content_index })?;
+    }
+    on_stream_event(AssistantStreamEvent::ThinkingDelta {
+        content_index,
+        delta: fragment.to_owned(),
+    })
 }
 
 fn mistral_tool_result_content(
@@ -1622,7 +1724,9 @@ impl StreamedToolCall {
     }
 }
 
-fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<()> {
+/// Merges one tool-call delta and reports the position of the call it merged
+/// into together with the argument fragment that delta appended.
+fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<(usize, String)> {
     let index = delta.get("index").and_then(Value::as_u64);
     let wire_id = delta.get("id").and_then(Value::as_str).unwrap_or_default();
     let id = if wire_id.is_empty() || wire_id == "null" {
@@ -1666,8 +1770,9 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         });
         calls.last_mut().expect("just pushed tool call")
     };
+    let call_index = position.unwrap_or(calls.len() - 1);
     call.arguments.push_str(&argument_fragment);
-    Ok(())
+    Ok((call_index, argument_fragment))
 }
 
 fn mistral_js_truthy(value: &Value) -> bool {

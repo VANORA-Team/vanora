@@ -13,9 +13,10 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::{
-    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderUsage, ProviderUsageCost, StandardUserAgent, StrictSampling, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, ProviderUsageCost, StandardUserAgent, StrictSampling,
+    UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessage, PiAssistantMessageDiagnostic,
         PiDiagnosticErrorInfo, PiMessage, PiStopReason, PiTextContent, PiThinkingContent,
@@ -44,6 +45,30 @@ impl PiMessagesProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(
+            messages,
+            system,
+            tools,
+            request_options,
+            on_text,
+            &mut |_| Ok(()),
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        request_options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let api_key = request_options
             .api_key
@@ -231,6 +256,7 @@ impl PiMessagesProvider {
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_tools = BTreeMap::<usize, PartialToolCall>::new();
         let mut rich_content = BTreeMap::<usize, PiAssistantContent>::new();
+        let mut stream_started = false;
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
@@ -256,6 +282,10 @@ impl PiMessagesProvider {
                 .get("type")
                 .and_then(Value::as_str)
                 .context("Pi Messages event is missing type")?;
+            if !stream_started {
+                on_stream_event(AssistantStreamEvent::Start)?;
+                stream_started = true;
+            }
             if event.get("contentIndex").is_some() {
                 let index = event_index(&event)?;
                 content_indices.validate(index, kind.ends_with("_start"))?;
@@ -276,6 +306,9 @@ impl PiMessagesProvider {
                             text_signature: None,
                         }),
                     );
+                    on_stream_event(AssistantStreamEvent::TextStart {
+                        content_index: index,
+                    })?;
                 }
                 "text_delta" => {
                     let index = event_index(&event)?;
@@ -295,6 +328,10 @@ impl PiMessagesProvider {
                     if !delta.is_empty() {
                         on_text(delta)?;
                     }
+                    on_stream_event(AssistantStreamEvent::TextDelta {
+                        content_index: index,
+                        delta: delta.to_owned(),
+                    })?;
                 }
                 "text_end" => {
                     let index = event_index(&event)?;
@@ -315,6 +352,10 @@ impl PiMessagesProvider {
                         .get("contentSignature")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    on_stream_event(AssistantStreamEvent::TextEnd {
+                        content_index: index,
+                        content: block.text.clone(),
+                    })?;
                 }
                 "thinking_start" => {
                     let index = event_index(&event)?;
@@ -330,6 +371,9 @@ impl PiMessagesProvider {
                             redacted: None,
                         }),
                     );
+                    on_stream_event(AssistantStreamEvent::ThinkingStart {
+                        content_index: index,
+                    })?;
                 }
                 "thinking_delta" => {
                     let index = event_index(&event)?;
@@ -343,6 +387,10 @@ impl PiMessagesProvider {
                         bail!("Pi Messages thinking delta targets a non-thinking content block");
                     };
                     block.thinking.push_str(delta);
+                    on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                        content_index: index,
+                        delta: delta.to_owned(),
+                    })?;
                 }
                 "thinking_end" => {
                     let index = event_index(&event)?;
@@ -361,6 +409,10 @@ impl PiMessagesProvider {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     block.redacted = event.get("redacted").and_then(Value::as_bool);
+                    on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                        content_index: index,
+                        content: block.thinking.clone(),
+                    })?;
                 }
                 "toolcall_start" => {
                     let index = event_index(&event)?;
@@ -382,6 +434,12 @@ impl PiMessagesProvider {
                             arguments_error: None,
                         }),
                     );
+                    on_stream_event(AssistantStreamEvent::ToolCallStart {
+                        content_index: index,
+                        id: partial.id.clone(),
+                        name: partial.name.clone(),
+                        arguments: partial.arguments.clone(),
+                    })?;
                 }
                 "toolcall_delta" => {
                     let index = event_index(&event)?;
@@ -395,6 +453,10 @@ impl PiMessagesProvider {
                         .context("Pi Messages tool-call delta arrived before its start")?
                         .arguments
                         .push_str(delta);
+                    on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                        content_index: index,
+                        delta: delta.to_owned(),
+                    })?;
                 }
                 "toolcall_end" => {
                     let index = event_index(&event)?;
@@ -406,6 +468,13 @@ impl PiMessagesProvider {
                         .get(&index)
                         .context("Pi Messages tool-call end arrived before its start")?;
                     let parsed = parse_tool_call(call, Some(partial))?;
+                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                        content_index: index,
+                        id: parsed.id.clone(),
+                        name: parsed.name.clone(),
+                        arguments: parsed.input.clone(),
+                        arguments_error: parsed.arguments_error.clone(),
+                    })?;
                     tool_calls.insert(index, parsed.clone());
                     rich_content.insert(
                         index,

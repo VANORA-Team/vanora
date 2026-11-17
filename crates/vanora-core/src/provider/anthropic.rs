@@ -18,10 +18,10 @@ use sha2::{Digest, Sha256};
 use super::{AnthropicThinkingDisplay, estimate};
 
 use crate::{
-    CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext, ProviderHttpMethod,
-    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets, ThinkingLevel, ToolChoice,
-    UserAgentMode, make_strict_json_schema,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets,
+    ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
         PiThinkingContent, PiToolCall, ToolCall, ToolCallArgumentsStream, ToolSpec,
@@ -551,6 +551,40 @@ impl AnthropicProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
+    {
+        self.complete_request(messages, system, tools, options, on_text, on_stream_event)
+            .await
+    }
+
+    async fn complete_request<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         let api_key = options
             .api_key
@@ -1107,6 +1141,7 @@ impl AnthropicProvider {
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
+        let mut stream_started = false;
         let is_openrouter = self.provider == "openrouter"
             || self.base_url.to_ascii_lowercase().contains("openrouter.ai");
         let stream_result = stream_anthropic_sse(
@@ -1122,6 +1157,10 @@ impl AnthropicProvider {
             }
             if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
+            }
+            if !stream_started {
+                on_stream_event(AssistantStreamEvent::Start)?;
+                stream_started = true;
             }
             let event_type = payload
                 .get("type")
@@ -1208,6 +1247,12 @@ impl AnthropicProvider {
                                 }));
                                 tool_content_indices.push(content_index);
                                 open_blocks.insert(index, OpenBlock::Tool(call_index));
+                                on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                    content_index: index,
+                                    id: calls[call_index].id.clone(),
+                                    name: calls[call_index].name.clone(),
+                                    arguments: String::new(),
+                                })?;
                                 saw_output_content = true;
                             }
                             Some("text") => {
@@ -1221,6 +1266,9 @@ impl AnthropicProvider {
                                     text_signature: None,
                                 }));
                                 open_blocks.insert(index, OpenBlock::Text(content_index));
+                                on_stream_event(AssistantStreamEvent::TextStart {
+                                    content_index: index,
+                                })?;
                                 saw_output_content = true;
                                 if let Some(initial_text) =
                                     block.get("text").and_then(Value::as_str)
@@ -1248,6 +1296,9 @@ impl AnthropicProvider {
                                     redacted: None,
                                 }));
                                 open_blocks.insert(index, OpenBlock::Thinking(content_index));
+                                on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                    content_index: index,
+                                })?;
                                 saw_output_content = true;
                             }
                             Some("redacted_thinking") => {
@@ -1261,6 +1312,9 @@ impl AnthropicProvider {
                                     redacted: Some(true),
                                 }));
                                 open_blocks.insert(index, OpenBlock::Thinking(content_index));
+                                on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                    content_index: index,
+                                })?;
                                 saw_output_content = true;
                             }
                             _ => {}
@@ -1290,6 +1344,10 @@ impl AnthropicProvider {
                                     block.text.push_str(text_delta);
                                 }
                                 on_text(text_delta)?;
+                                on_stream_event(AssistantStreamEvent::TextDelta {
+                                    content_index: index,
+                                    delta: text_delta.to_owned(),
+                                })?;
                             }
                         }
                         Some("thinking_delta") => {
@@ -1302,6 +1360,10 @@ impl AnthropicProvider {
                                     content.get_mut(*content_index)
                             {
                                 block.thinking.push_str(thinking);
+                                on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                    content_index: index,
+                                    delta: thinking.to_owned(),
+                                })?;
                             }
                         }
                         Some("signature_delta") => {
@@ -1329,6 +1391,10 @@ impl AnthropicProvider {
                                 .and_then(Value::as_str)
                                 .context("Anthropic tool delta is missing partial_json")?;
                             partial.arguments.append(fragment);
+                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                content_index: index,
+                                delta: fragment.to_owned(),
+                            })?;
                         }
                         _ => {}
                     }
@@ -1339,10 +1405,41 @@ impl AnthropicProvider {
                         .and_then(Value::as_u64)
                         .context("Anthropic content block stop is missing its index")?
                         as usize;
-                    if let Some(OpenBlock::Tool(call_index)) = open_blocks.remove(&index)
-                        && let Some(call) = calls.get_mut(call_index)
-                    {
-                        call.complete = true;
+                    match open_blocks.remove(&index) {
+                        Some(OpenBlock::Text(content_index)) => {
+                            let block_content = match content.get(content_index) {
+                                Some(PiAssistantContent::Text(block)) => block.text.clone(),
+                                _ => String::new(),
+                            };
+                            on_stream_event(AssistantStreamEvent::TextEnd {
+                                content_index: index,
+                                content: block_content,
+                            })?;
+                        }
+                        Some(OpenBlock::Thinking(content_index)) => {
+                            let block_content = match content.get(content_index) {
+                                Some(PiAssistantContent::Thinking(block)) => block.thinking.clone(),
+                                _ => String::new(),
+                            };
+                            on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                                content_index: index,
+                                content: block_content,
+                            })?;
+                        }
+                        Some(OpenBlock::Tool(call_index)) => {
+                            if let Some(call) = calls.get_mut(call_index) {
+                                call.complete = true;
+                                let arguments = call.arguments.partial();
+                                on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                    content_index: index,
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments,
+                                    arguments_error: None,
+                                })?;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 "message_stop" => saw_message_stop = true,

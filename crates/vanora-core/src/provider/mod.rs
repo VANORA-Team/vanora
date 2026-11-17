@@ -964,7 +964,14 @@ impl ProviderClient {
             }
             ProviderAdapter::OpenAiCompletions(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::OpenAiCodexResponses(provider) => {
@@ -981,17 +988,38 @@ impl ProviderClient {
             }
             ProviderAdapter::AzureResponses(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::Bedrock(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::Anthropic(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::GoogleGenAi(provider) => {
@@ -1006,12 +1034,26 @@ impl ProviderClient {
             }
             ProviderAdapter::Mistral(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
             ProviderAdapter::PiMessages(provider) => {
                 provider
-                    .complete(model, system, tools, options, on_text)
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
                     .await
             }
         };

@@ -36,9 +36,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
 use crate::{
-    BedrockThinkingDisplay, CacheRetention, ClientIdentity, ConstrainedSampling, OnResponseHook,
-    ProviderCallContext, ProviderRequestOptions, ProviderResponse, ProviderUsage, StrictSampling,
-    ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
+    AssistantStreamEvent, BedrockThinkingDisplay, CacheRetention, ClientIdentity,
+    ConstrainedSampling, OnResponseHook, ProviderCallContext, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
+    make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiImageContent,
         PiInputContent, PiTextContent, PiThinkingContent, PiToolCall, ToolCall,
@@ -55,6 +56,7 @@ use super::strict_tool_limits::{
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 const NON_VISION_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
+const REDACTED_THINKING_PLACEHOLDER: &str = "[Reasoning redacted]";
 const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
     "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
 const MAX_BEDROCK_ERROR_BODY_CHARS: usize = 4_000;
@@ -108,6 +110,23 @@ impl BedrockProvider {
     ) -> Result<Completion>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.complete_with_stream_events(messages, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()>,
+        E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
         if options
             .signal
@@ -402,6 +421,7 @@ impl BedrockProvider {
                             "Unexpected assistant message start but Bedrock returned another role"
                         );
                     }
+                    on_stream_event(AssistantStreamEvent::Start)?;
                 }
                 ConverseStreamOutput::ContentBlockStart(event) => {
                     match event.start() {
@@ -425,8 +445,8 @@ impl BedrockProvider {
                             let content_index = content.len();
                             let name = tool_use.name().to_owned();
                             content.push(PiAssistantContent::ToolCall(PiToolCall {
-                                id,
-                                name,
+                                id: id.clone(),
+                                name: name.clone(),
                                 arguments: serde_json::Map::new(),
                                 thought_signature: None,
                                 namespace: None,
@@ -440,6 +460,12 @@ impl BedrockProvider {
                                     kind: BedrockOpenBlockKind::Tool,
                                 },
                             );
+                            on_stream_event(AssistantStreamEvent::ToolCallStart {
+                                content_index,
+                                id,
+                                name,
+                                arguments: String::new(),
+                            })?;
                         }
                         // Pi's Bedrock adapter ignores non-tool content-block starts.
                         Some(
@@ -468,6 +494,11 @@ impl BedrockProvider {
                                         kind: BedrockOpenBlockKind::Text,
                                     },
                                 );
+                                // Converse never starts text blocks, so Pi opens
+                                // them from the first text delta.
+                                on_stream_event(AssistantStreamEvent::TextStart {
+                                    content_index,
+                                })?;
                             }
                             if let Some(open) = open_blocks.get(&index)
                                 && matches!(&open.kind, BedrockOpenBlockKind::Text)
@@ -475,6 +506,10 @@ impl BedrockProvider {
                                     content.get_mut(open.content_index)
                             {
                                 block.text.push_str(fragment);
+                                on_stream_event(AssistantStreamEvent::TextDelta {
+                                    content_index: open.content_index,
+                                    delta: fragment.to_owned(),
+                                })?;
                             }
                             text.push_str(fragment);
                             on_text(fragment)?;
@@ -482,6 +517,14 @@ impl BedrockProvider {
                         Some(ContentBlockDelta::ToolUse(delta)) => {
                             if let Some(partial) = tool_calls.get_mut(&index) {
                                 partial.arguments.append(delta.input());
+                            }
+                            if let Some(open) = open_blocks.get(&index)
+                                && matches!(&open.kind, BedrockOpenBlockKind::Tool)
+                            {
+                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
+                                    content_index: open.content_index,
+                                    delta: delta.input().to_owned(),
+                                })?;
                             }
                         }
                         // Pi retains text, signatures, and opaque encrypted reasoning bytes.
@@ -502,6 +545,9 @@ impl BedrockProvider {
                                         },
                                     },
                                 );
+                                on_stream_event(AssistantStreamEvent::ThinkingStart {
+                                    content_index,
+                                })?;
                             }
                             let reasoning_text = reasoning.as_text().ok().map(str::to_owned);
                             let signature = reasoning.as_signature().ok().map(str::to_owned);
@@ -518,6 +564,10 @@ impl BedrockProvider {
                             {
                                 if let Some(reasoning_text) = reasoning_text {
                                     block.thinking.push_str(&reasoning_text);
+                                    on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                        content_index: open.content_index,
+                                        delta: reasoning_text,
+                                    })?;
                                 }
                                 if let Some(signature) = signature
                                     && block.redacted != Some(true)
@@ -533,7 +583,11 @@ impl BedrockProvider {
                                     if block.redacted != Some(true) {
                                         block.redacted = Some(true);
                                         block.thinking_signature = Some(String::new());
-                                        block.thinking.push_str("[Reasoning redacted]");
+                                        block.thinking.push_str(REDACTED_THINKING_PLACEHOLDER);
+                                        on_stream_event(AssistantStreamEvent::ThinkingDelta {
+                                            content_index: open.content_index,
+                                            delta: REDACTED_THINKING_PLACEHOLDER.to_owned(),
+                                        })?;
                                     }
                                     redacted_chunks.extend(redacted_content);
                                 }
@@ -601,14 +655,44 @@ impl BedrockProvider {
                 }
                 ConverseStreamOutput::ContentBlockStop(event) => {
                     if let Some(mut open) = open_blocks.remove(&event.content_block_index()) {
-                        let completed_tool_call =
-                            matches!(&open.kind, BedrockOpenBlockKind::Tool);
                         flush_bedrock_redacted_content(&mut open, &mut content);
-                        if completed_tool_call
-                            && let Some(partial) =
-                                tool_calls.get_mut(&event.content_block_index())
-                        {
-                            partial.complete = true;
+                        match &open.kind {
+                            BedrockOpenBlockKind::Text => {
+                                let block_content = match content.get(open.content_index) {
+                                    Some(PiAssistantContent::Text(block)) => block.text.clone(),
+                                    _ => String::new(),
+                                };
+                                on_stream_event(AssistantStreamEvent::TextEnd {
+                                    content_index: open.content_index,
+                                    content: block_content,
+                                })?;
+                            }
+                            BedrockOpenBlockKind::Thinking { .. } => {
+                                let block_content = match content.get(open.content_index) {
+                                    Some(PiAssistantContent::Thinking(block)) => {
+                                        block.thinking.clone()
+                                    }
+                                    _ => String::new(),
+                                };
+                                on_stream_event(AssistantStreamEvent::ThinkingEnd {
+                                    content_index: open.content_index,
+                                    content: block_content,
+                                })?;
+                            }
+                            BedrockOpenBlockKind::Tool => {
+                                if let Some(partial) =
+                                    tool_calls.get_mut(&event.content_block_index())
+                                {
+                                    partial.complete = true;
+                                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
+                                        content_index: open.content_index,
+                                        id: partial.id.clone(),
+                                        name: partial.name.clone(),
+                                        arguments: partial.arguments.partial(),
+                                        arguments_error: None,
+                                    })?;
+                                }
+                            }
                         }
                     }
                 }
