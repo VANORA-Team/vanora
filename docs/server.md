@@ -79,10 +79,11 @@ default trust stores without additional roots.
 with backoff and preserves the received event cursor. For a fresh attach or
 after a server resync, it reads a snapshot, then resumes events at that
 snapshot's cursor. The snapshot includes session state, active-branch messages,
-and the branch tree. Pass `None` for a fresh view, or a saved cursor alongside
-the matching local session state. For older v4 servers that return an unmarked
-404 from the snapshot endpoint, the coordinator reads state, messages, and the
-tree separately over WebSocket and leaves `Snapshot.cursor` unset.
+the branch tree, and current prompt activity. Pass `None` for a fresh view, or
+a saved cursor alongside the matching local session state and activity. For
+older v4 servers that return an unmarked 404 from the snapshot endpoint, the
+coordinator reads state, messages, and the tree separately over WebSocket and
+leaves `Snapshot.cursor` and `Snapshot.active_run` unset.
 
 ```rust,no_run
 use vanora_client::{
@@ -101,6 +102,7 @@ async fn read_remote_session(
                 let _state = snapshot.state;
                 let _messages = snapshot.messages.messages;
                 let _tree = snapshot.tree;
+                let _active_run = snapshot.active_run;
             }
             RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
                 eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
@@ -594,8 +596,22 @@ order. Each entry has `id`, `parent_id`, `created_at_ms`, `kind`, and `data`.
 Follow `parent_id` from `leafId` to rebuild the active branch. The worker
 captures these fields together and the response carries `Cache-Control: no-store`.
 Open the WebSocket with `after` set to the returned cursor to receive changes
-made after that capture. The snapshot includes persisted history. In-flight
-text and tool output arrive through stream events produced after the cursor.
+made after that capture.
+
+During a prompt, `activeRun` includes `runId`, optional `promptId` and `turn`,
+and `events` containing current assistant drafts and tool activity in their
+original runtime event format and order. Build the transcript from `entries`,
+replace the live activity display with `activeRun.events`, and then apply
+WebSocket events after `cursor`. Assistant and tool events leave the draft as
+their corresponding messages reach the transcript. A parallel tool that has
+finished can still have a draft result while the batch is in progress. The
+server omits `activeRun` once the prompt has settled.
+
+The live draft retains up to 2,048 events and 1 MiB of event payload, with a
+256 KiB limit per event. `truncated: true` means some earlier activity from the
+current turn was omitted. Settled messages and tool results remain available
+in the transcript. After a server restart, the snapshot starts from persisted
+history.
 
 The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,
