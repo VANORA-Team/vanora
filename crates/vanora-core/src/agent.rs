@@ -5,7 +5,7 @@ mod compaction;
 use std::{cell::Cell, cell::RefCell, path::Path};
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -462,6 +462,7 @@ async fn compact_and_retry_overflow<F>(
     tool_specs: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     retry_excluded_messages: &mut HashSet<usize>,
     failed_message_indices: &[usize],
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -480,18 +481,19 @@ where
     sink(AgentEvent::Warning {
         message: "The provider response could not fit the context window; compacting the failed attempt out of context and retrying once.".to_owned(),
     })?;
-    match compaction::compact_after_overflow(
+    let outcome = compaction::compact_after_overflow(
         provider,
         messages,
         system_prompt,
         tool_specs,
         cancellation,
         request_options,
+        compaction_active,
         retry_excluded_messages,
         persist,
     )
-    .await?
-    {
+    .await?;
+    match outcome {
         compaction::CompactionOutcome::Compacted(_) => {
             sink(AgentEvent::AgentStart)?;
             Ok(OverflowRecoveryOutcome::Retry)
@@ -516,6 +518,7 @@ pub(super) async fn compact_manually(
     system_prompt: &str,
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -528,6 +531,7 @@ pub(super) async fn compact_manually(
         &tool_specs,
         cancellation,
         request_options,
+        compaction_active,
         excluded_messages,
         custom_instructions,
         persist,
@@ -573,6 +577,7 @@ where
     let mut codemode_store = CodeModeStore::default();
     let mut retry_excluded_messages = HashSet::new();
     let retry_control = RetryControlHandle::default();
+    let compaction_active = AtomicBool::new(false);
     let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
     let mut persist_retry_exclusion = |_message_index: usize, _reason: &str| Ok(());
     run_prompt_inner(
@@ -602,6 +607,7 @@ where
         None,
         request_options,
         true,
+        &compaction_active,
         true,
         &retry_control,
         &mut retry_excluded_messages,
@@ -638,6 +644,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
     auto_compaction_enabled: bool,
+    compaction_active: &AtomicBool,
     auto_retry_enabled: bool,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
@@ -674,6 +681,7 @@ where
         Some(queue),
         request_options,
         auto_compaction_enabled,
+        compaction_active,
         auto_retry_enabled,
         retry_control,
         retry_excluded_messages,
@@ -711,6 +719,7 @@ async fn run_prompt_inner<F>(
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
     auto_compaction_enabled: bool,
+    compaction_active: &AtomicBool,
     auto_retry_enabled: bool,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
@@ -786,6 +795,7 @@ where
             &tool_specs,
             cancellation,
             request_options,
+            compaction_active,
             retry_excluded_messages,
             persist,
         )
@@ -1046,6 +1056,7 @@ where
                     &tool_specs,
                     cancellation,
                     request_options,
+                    compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
                     persist,
@@ -1175,6 +1186,7 @@ where
                     &tool_specs,
                     cancellation,
                     request_options,
+                    compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
                     persist,
@@ -1205,18 +1217,19 @@ where
                 sink(AgentEvent::Warning {
                     message: "The response reported usage above the model context window; compacting the conversation before it continues.".to_owned(),
                 })?;
-                match compaction::compact_after_overflow(
+                let outcome = compaction::compact_after_overflow(
                     provider,
                     messages,
                     system_prompt,
                     &tool_specs,
                     cancellation,
                     request_options,
+                    compaction_active,
                     retry_excluded_messages,
                     persist,
                 )
-                .await?
-                {
+                .await?;
+                match outcome {
                     compaction::CompactionOutcome::Compacted(_) => {}
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
@@ -1631,6 +1644,7 @@ where
                 &tool_specs,
                 cancellation,
                 request_options,
+                compaction_active,
                 retry_excluded_messages,
                 &overflow_recovery_indices,
                 persist,

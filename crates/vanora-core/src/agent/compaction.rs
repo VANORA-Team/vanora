@@ -6,9 +6,10 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 
 use crate::{
-    CancellationToken, ProviderRequestOptions,
+    CancellationToken, CompactionActivityGuard, ProviderRequestOptions,
     model::{
         COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Completion, Message,
         PiAssistantContent, codex_server_compaction_checkpoint,
@@ -74,6 +75,7 @@ pub(super) async fn compact_if_needed(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<CompactionOutcome> {
@@ -87,6 +89,7 @@ pub(super) async fn compact_if_needed(
         tools,
         cancellation,
         request_options,
+        compaction_active,
         excluded_messages,
         None,
         false,
@@ -104,6 +107,7 @@ pub(super) async fn compact_after_overflow(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<CompactionOutcome> {
@@ -114,6 +118,7 @@ pub(super) async fn compact_after_overflow(
         tools,
         cancellation,
         request_options,
+        compaction_active,
         excluded_messages,
         None,
         true,
@@ -130,6 +135,7 @@ pub(super) async fn compact_manually(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -149,6 +155,7 @@ pub(super) async fn compact_manually(
         tools,
         cancellation,
         request_options,
+        compaction_active,
         excluded_messages,
         custom_instructions,
         true,
@@ -170,6 +177,7 @@ async fn compact_context(
     tools: &[crate::model::ToolSpec],
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
+    compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     force: bool,
@@ -219,6 +227,8 @@ async fn compact_context(
     if cancellation.is_cancelled() {
         return Ok(CompactionOutcome::Cancelled);
     }
+
+    let _compaction_guard = CompactionActivityGuard::enter(compaction_active);
 
     // Codex's Responses V2 compaction preserves its context as an opaque
     // server-issued replay item. Keep the same local threshold and recent-tail

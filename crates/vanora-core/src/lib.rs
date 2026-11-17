@@ -32,6 +32,7 @@ pub mod tools;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, str::FromStr};
@@ -1720,6 +1721,7 @@ pub struct AgentSession {
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
     read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    compaction_active: Arc<AtomicBool>,
     retry_excluded_messages: std::collections::HashSet<usize>,
     persistence: Option<Persistence>,
     permission_mode: PermissionMode,
@@ -2019,6 +2021,25 @@ fn decode_persisted_session(
 pub struct SessionReadHandle {
     source: SessionReadSource,
     working_directory: PathBuf,
+    compaction_active: Arc<AtomicBool>,
+}
+
+pub(crate) struct CompactionActivityGuard<'a> {
+    active: &'a AtomicBool,
+    previous: bool,
+}
+
+impl<'a> CompactionActivityGuard<'a> {
+    pub(crate) fn enter(active: &'a AtomicBool) -> Self {
+        let previous = active.swap(true, Ordering::AcqRel);
+        Self { active, previous }
+    }
+}
+
+impl Drop for CompactionActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.active.store(self.previous, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -2287,6 +2308,11 @@ impl SessionReadSnapshot {
 }
 
 impl SessionReadHandle {
+    /// Whether the agent is currently running manual or automatic compaction.
+    pub fn is_compacting(&self) -> bool {
+        self.compaction_active.load(Ordering::Acquire)
+    }
+
     fn load_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
         match &self.source {
             SessionReadSource::Persistent { store, id } => Ok(store.load(*id)?),
@@ -2580,6 +2606,7 @@ impl AgentSession {
             command_executor,
             messages: Vec::new(),
             read_snapshot,
+            compaction_active: Arc::new(AtomicBool::new(false)),
             retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
             permission_mode: config.permission_mode,
@@ -3133,6 +3160,7 @@ impl AgentSession {
         Some(SessionReadHandle {
             source,
             working_directory: self.tool_dir.clone(),
+            compaction_active: Arc::clone(&self.compaction_active),
         })
     }
 
@@ -3407,6 +3435,7 @@ impl AgentSession {
                 command_executor,
                 messages,
                 read_snapshot,
+                compaction_active,
                 retry_excluded_messages,
                 persistence,
                 permission_mode,
@@ -3551,6 +3580,7 @@ impl AgentSession {
                     &queue,
                     request_options,
                     auto_compaction_enabled,
+                    compaction_active.as_ref(),
                     auto_retry_enabled,
                     &retry_control,
                     retry_excluded_messages,
@@ -3713,6 +3743,7 @@ impl AgentSession {
     ) -> Result<ManualCompactionResult> {
         let cancellation = CancellationToken::new();
         self.queue.start(cancellation.clone())?;
+        let compaction_active = Arc::clone(&self.compaction_active);
         let _run_guard = QueueRunGuard(self.queue.clone());
 
         tokio::select! {
@@ -3744,6 +3775,7 @@ impl AgentSession {
             &self.system_prompt,
             &cancellation,
             &self.request_options,
+            compaction_active.as_ref(),
             &self.retry_excluded_messages,
             custom_instructions,
             &mut persist,

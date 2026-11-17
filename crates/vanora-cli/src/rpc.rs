@@ -1263,6 +1263,7 @@ fn session_read_response(
     queue: Option<&AgentQueueSnapshot>,
     is_compacting: bool,
 ) -> Option<RpcResponse> {
+    let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => {
             (id.clone(), "get_commands", Ok(json!({ "commands": [] })))
