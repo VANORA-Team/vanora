@@ -587,6 +587,19 @@ pub struct GetEntriesResult {
     pub leaf_id: Option<String>,
 }
 
+/// Persisted session state and history captured at one point in its event stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshotResponse {
+    pub protocol_version: u32,
+    /// Pass this cursor as `after` when opening the session's event stream.
+    pub cursor: u64,
+    pub state: RpcSessionState,
+    /// Entries in append order and the ID of the active leaf.
+    #[serde(flatten)]
+    pub entries: GetEntriesResult,
+}
+
 /// Result data for `get_tree`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
