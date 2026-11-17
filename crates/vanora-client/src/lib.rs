@@ -393,6 +393,8 @@ pub enum RemoteAccess {
         #[serde(rename = "sessionId")]
         session_id: String,
         permission: RemoteGrantPermission,
+        #[serde(rename = "expiresAtMs", default)]
+        expires_at_ms: Option<u64>,
     },
 }
 
@@ -401,6 +403,14 @@ impl RemoteAccess {
         match self {
             Self::Owner => None,
             Self::Grant { session_id, .. } => Some(session_id),
+        }
+    }
+
+    /// Return the grant's expiration time in Unix milliseconds, if it expires.
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        match self {
+            Self::Owner => None,
+            Self::Grant { expires_at_ms, .. } => *expires_at_ms,
         }
     }
 

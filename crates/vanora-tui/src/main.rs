@@ -11762,8 +11762,12 @@ fn render_access_panel(panel: &AccessPanel) -> String {
             } else {
                 for (index, grant) in panel.grants.iter().enumerate() {
                     let marker = if index == panel.selected { "›" } else { " " };
+                    let expires_at = grant.expires_at_ms.map_or_else(
+                        || "never".to_owned(),
+                        |expires| format!("{expires} ms since Unix epoch"),
+                    );
                     text.push_str(&format!(
-                        "{marker} {} · grant {} · created {} ms\n",
+                        "{marker} {} · grant {} · created {} ms · expires {expires_at}\n",
                         grant.permission,
                         sanitize_terminal_text(&grant.grant_id),
                         grant.created_at_ms
@@ -11776,6 +11780,7 @@ fn render_access_panel(panel: &AccessPanel) -> String {
             grant_id,
             session_id,
             permission,
+            expires_at_ms,
         } => {
             text.push_str("Identity: guest bearer grant\n");
             text.push_str(&format!("Permission: {permission}\n"));
@@ -11784,6 +11789,13 @@ fn render_access_panel(panel: &AccessPanel) -> String {
                 sanitize_terminal_text(grant_id),
                 sanitize_terminal_text(session_id)
             ));
+            if let Some(expires_at_ms) = expires_at_ms {
+                text.push_str(&format!(
+                    "Expires at: {expires_at_ms} ms since Unix epoch\n"
+                ));
+            } else {
+                text.push_str("Expires: never\n");
+            }
             text.push_str("This token applies to this session only.\n");
         }
     }
