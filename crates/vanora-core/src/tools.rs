@@ -3682,10 +3682,7 @@ async fn run_shell(
 
     let exit_code = match execution {
         None => {
-            if combined.is_empty() {
-                bail!("Operation aborted");
-            }
-            combined.push_str("\ncommand interrupted by user");
+            append_bash_status(&mut combined, "Command aborted");
             return Ok(tool_error_result(combined, details));
         }
         Some(Err(error)) => {
@@ -3699,10 +3696,13 @@ async fn run_shell(
     };
     if exit_code != Some(0) {
         let status = exit_code.map_or_else(
-            || "terminated by signal".to_owned(),
-            |code| format!("exit code {code}"),
+            || "Command terminated without an exit code".to_owned(),
+            |code| format!("Command exited with code {code}"),
         );
-        combined.push_str(&format!("\ncommand failed with {status}"));
+        if combined.is_empty() {
+            combined.push_str("(no output)");
+        }
+        append_bash_status(&mut combined, &status);
         return Ok(tool_error_result(combined, details));
     }
     if combined.is_empty() {
@@ -3718,10 +3718,19 @@ async fn run_shell(
 
 fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
     ToolResult {
-        content: format!("tool error: {content}"),
+        content,
         is_error: true,
         content_blocks: Vec::new(),
         details,
+    }
+}
+
+fn append_bash_status(output: &mut String, status: &str) {
+    if output.is_empty() {
+        output.push_str(status);
+    } else {
+        output.push_str("\n\n");
+        output.push_str(status);
     }
 }
 
