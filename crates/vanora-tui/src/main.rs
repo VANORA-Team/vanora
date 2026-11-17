@@ -10008,6 +10008,11 @@ fn append_markdown_layout(output: &mut String, text: &str, layout: &mut Markdown
         rest = &rest[newline + 1..];
     }
     if !rest.is_empty() {
+        if layout.fence.as_ref().is_some_and(|fence| {
+            is_partial_closing_fence_prefix(rest, fence.character, fence.minimum_length)
+        }) {
+            return;
+        }
         append_markdown_line(output, rest, false, layout);
     }
 }
@@ -10349,6 +10354,18 @@ fn is_closing_fence(line: &str, fence_char: char, minimum_len: usize) -> bool {
         return false;
     };
     candidate == fence_char && length >= minimum_len && trailing.is_empty()
+}
+
+fn is_partial_closing_fence_prefix(line: &str, fence_char: char, minimum_len: usize) -> bool {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return false;
+    }
+    let marker = &line[indentation..];
+    let marker_len = marker.chars().count();
+    marker_len > 0
+        && marker_len < minimum_len
+        && marker.chars().all(|character| character == fence_char)
 }
 
 fn render_markdown_block_line(line: &str) -> String {
