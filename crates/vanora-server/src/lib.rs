@@ -1320,12 +1320,18 @@ async fn list_sessions(
             .sessions
             .session_summaries()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        AuthenticatedPrincipal::Grant { grant, .. } => vec![
-            state
-                .sessions
-                .session_summary(grant.session_id)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ],
+        AuthenticatedPrincipal::Grant { bearer_token, .. } => state
+            .grants
+            .list_session_ids_for_token(&bearer_token)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .map(|session_id| {
+                state
+                    .sessions
+                    .session_summary(session_id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
     };
     let sessions = session_summaries
         .iter()
