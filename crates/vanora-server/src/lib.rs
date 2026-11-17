@@ -9,6 +9,7 @@ mod active_run;
 mod durable;
 mod grants;
 mod rpc_request_store;
+mod session_requests;
 
 use active_run::ActiveRun;
 pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
@@ -61,7 +62,7 @@ use vanora_core::{
     InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
     ModelConfig, ModelRecord, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
     RunConfig, SessionError, SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
+    SessionReadSnapshot, SessionSnapshot, SessionStore, ThinkingLevel, ThinkingSelection,
     configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
@@ -1081,6 +1082,18 @@ impl SessionManager {
         position: Option<SessionForkPosition>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
+        self.fork_session_with_target(source_id, entry_id, position, None)
+            .await
+    }
+
+    async fn fork_session_with_target(
+        &self,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<SessionForkPosition>,
+        target_session_id: Option<SessionId>,
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
         let attach_gate = self.supervisor.attach_gate(source_id);
         let _attach = attach_gate.lock().await;
         if self
@@ -1105,70 +1118,34 @@ impl SessionManager {
             SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
             error => ForkSessionError::Failed(error.into()),
         })?;
-        let (fork_at, selected_text, selected_images) = match entry_id {
-            Some(entry_id) => {
-                let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
-                match position.unwrap_or(SessionForkPosition::Before) {
-                    SessionForkPosition::At => (Some(entry_id), None, Vec::new()),
-                    SessionForkPosition::Before => {
-                        if entry.kind != "message" {
-                            return Err(ForkSessionError::InvalidTarget);
-                        }
-                        let message_type =
-                            entry.data.get("type").and_then(serde_json::Value::as_str);
-                        let payload = entry.data.get("payload");
-                        match message_type {
-                            Some("user") => (
-                                entry.parent_id,
-                                payload
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned),
-                                Vec::new(),
-                            ),
-                            Some("user_with_images") => {
-                                let payload = payload.ok_or(ForkSessionError::InvalidTarget)?;
-                                let text = payload
-                                    .get("text")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned);
-                                let images = payload
-                                    .get("images")
-                                    .and_then(serde_json::Value::as_array)
-                                    .map_or(&[][..], Vec::as_slice);
-                                let images = images
-                                    .iter()
-                                    .cloned()
-                                    .map(serde_json::from_value::<ImageContent>)
-                                    .collect::<std::result::Result<Vec<_>, _>>()
-                                    .map_err(|error| ForkSessionError::Failed(error.into()))?;
-                                (entry.parent_id, text, images)
-                            }
-                            _ => return Err(ForkSessionError::InvalidTarget),
-                        }
-                    }
-                }
-            }
-            None => {
-                if position == Some(SessionForkPosition::Before) {
-                    return Err(ForkSessionError::InvalidTarget);
-                }
-                (
-                    Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
-                    None,
-                    Vec::new(),
-                )
-            }
-        };
+        let SessionForkTarget {
+            entry: fork_at,
+            selected_text,
+            selected_images,
+        } = select_fork_target(&source, entry_id, position)?;
         // Validate the model selected at the requested fork point before
         // writing a new session file. Otherwise a missing provider credential
         // could leave a persisted branch with no attached worker.
-        let config = vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
-            .await
-            .map_err(ForkSessionError::Failed)?;
-        let branch = self
-            .store
-            .create_branch(source_id, fork_at)
-            .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let (config, branch) = match target_session_id {
+            Some(id) => {
+                let (config, initial_entry) =
+                    vanora_core::prepare_session_fork(self.config.as_ref(), &source, fork_at)
+                        .await
+                        .map_err(ForkSessionError::Failed)?;
+                let branch =
+                    self.store
+                        .create_branch_with_id(source_id, fork_at, id, initial_entry);
+                (config, branch)
+            }
+            None => {
+                let config =
+                    vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
+                        .await
+                        .map_err(ForkSessionError::Failed)?;
+                (config, self.store.create_branch(source_id, fork_at))
+            }
+        };
+        let branch = branch.map_err(|error| ForkSessionError::Failed(error.into()))?;
         let agent = AgentSession::resume(config, self.store.clone(), branch.id)
             .map_err(ForkSessionError::Failed)?;
         let session = self
@@ -1462,6 +1439,77 @@ impl std::error::Error for ForkSessionError {
             Self::NotFound | Self::Archived | Self::InvalidTarget | Self::Busy => None,
         }
     }
+}
+
+struct SessionForkTarget {
+    entry: Option<EntryId>,
+    selected_text: Option<String>,
+    selected_images: Vec<ImageContent>,
+}
+
+fn select_fork_target(
+    source: &SessionSnapshot,
+    entry_id: Option<EntryId>,
+    position: Option<SessionForkPosition>,
+) -> std::result::Result<SessionForkTarget, ForkSessionError> {
+    let (entry, selected_text, selected_images) = match entry_id {
+        Some(entry_id) => {
+            let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
+            match position.unwrap_or(SessionForkPosition::Before) {
+                SessionForkPosition::At => (Some(entry_id), None, Vec::new()),
+                SessionForkPosition::Before => {
+                    if entry.kind != "message" {
+                        return Err(ForkSessionError::InvalidTarget);
+                    }
+                    let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
+                    let payload = entry.data.get("payload");
+                    match message_type {
+                        Some("user") => (
+                            entry.parent_id,
+                            payload
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            Vec::new(),
+                        ),
+                        Some("user_with_images") => {
+                            let payload = payload.ok_or(ForkSessionError::InvalidTarget)?;
+                            let text = payload
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            let images = payload
+                                .get("images")
+                                .and_then(serde_json::Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            let images = images
+                                .iter()
+                                .cloned()
+                                .map(serde_json::from_value::<ImageContent>)
+                                .collect::<std::result::Result<Vec<_>, _>>()
+                                .map_err(|error| ForkSessionError::Failed(error.into()))?;
+                            (entry.parent_id, text, images)
+                        }
+                        _ => return Err(ForkSessionError::InvalidTarget),
+                    }
+                }
+            }
+        }
+        None => {
+            if position == Some(SessionForkPosition::Before) {
+                return Err(ForkSessionError::InvalidTarget);
+            }
+            (
+                Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
+                None,
+                Vec::new(),
+            )
+        }
+    };
+    Ok(SessionForkTarget {
+        entry,
+        selected_text,
+        selected_images,
+    })
 }
 
 fn fork_session_error_text(error: ForkSessionError) -> String {
@@ -1938,6 +1986,10 @@ async fn serve_inner(
         .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
+            "/v2/session-requests",
+            post(session_requests::request_session),
+        )
+        .route(
             "/v2/sessions/{session_id}/archive",
             put(archive_session).delete(restore_session),
         )
@@ -2407,10 +2459,14 @@ async fn create_session(
         .sessions
         .create_session()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({
+    Ok(created_session_response(session.session_id()))
+}
+
+fn created_session_response(session_id: SessionId) -> Json<serde_json::Value> {
+    Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "sessionId": session.session_id().to_string(),
-    })))
+        "sessionId": session_id.to_string(),
+    }))
 }
 
 async fn archive_session(
@@ -2477,19 +2533,37 @@ async fn fork_session(
         .sessions
         .fork_session(source_id, entry_id, request.position)
         .await
-        .map_err(|error| match error {
-            ForkSessionError::NotFound => StatusCode::NOT_FOUND.into(),
-            ForkSessionError::Archived => {
-                SessionHttpError::Access(SessionAccessError::Archived(source_id))
-            }
-            ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST.into(),
-            ForkSessionError::Busy => StatusCode::CONFLICT.into(),
-            ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR.into(),
-        })?;
+        .map_err(|error| fork_session_http_error(source_id, error))?;
+    Ok(forked_session_response(
+        source_id,
+        session.session_id(),
+        selected_text,
+        selected_images,
+    ))
+}
+
+fn fork_session_http_error(source_id: SessionId, error: ForkSessionError) -> SessionHttpError {
+    match error {
+        ForkSessionError::NotFound => StatusCode::NOT_FOUND.into(),
+        ForkSessionError::Archived => {
+            SessionHttpError::Access(SessionAccessError::Archived(source_id))
+        }
+        ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST.into(),
+        ForkSessionError::Busy => StatusCode::CONFLICT.into(),
+        ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR.into(),
+    }
+}
+
+fn forked_session_response(
+    source_id: SessionId,
+    session_id: SessionId,
+    selected_text: Option<String>,
+    selected_images: Vec<ImageContent>,
+) -> Json<serde_json::Value> {
     let mut response = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "sourceSessionId": source_id.to_string(),
-        "sessionId": session.session_id().to_string(),
+        "sessionId": session_id.to_string(),
     });
     if let Some(selected_text) = selected_text {
         response["selectedText"] = json!(selected_text);
@@ -2497,7 +2571,7 @@ async fn fork_session(
     if !selected_images.is_empty() {
         response["selectedImages"] = json!(selected_images);
     }
-    Ok(Json(response))
+    Json(response)
 }
 
 #[derive(Debug, Deserialize)]
