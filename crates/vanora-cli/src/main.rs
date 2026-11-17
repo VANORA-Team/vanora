@@ -335,10 +335,11 @@ async fn run_agent(mut args: Args) -> Result<()> {
         )
         .await;
     drop(agent);
-    if let Some(worker) = interaction_worker {
-        if worker.join().is_err() && result.is_ok() {
-            bail!("interaction worker exited unexpectedly");
-        }
+    if let Some(worker) = interaction_worker
+        && worker.join().is_err()
+        && result.is_ok()
+    {
+        bail!("interaction worker exited unexpectedly");
     }
     result
 }
@@ -780,12 +781,11 @@ async fn refresh_runtime_model_catalog(
                 match serde_json::to_value(cache) {
                     Ok(cache) => {
                         store.insert(provider_id.to_owned(), cache);
-                        if can_persist {
-                            if let Err(error) =
+                        if can_persist
+                            && let Err(error) =
                                 persist_model_catalog_store(&data_dir, &store_path, &store)
-                            {
-                                eprintln!("vanora: cannot save model catalog cache: {error}");
-                            }
+                        {
+                            eprintln!("vanora: cannot save model catalog cache: {error}");
                         }
                     }
                     Err(error) => {
@@ -989,10 +989,8 @@ fn persist_radius_model_catalog_store(
     let Some((data_dir, store_path)) = paths else {
         return;
     };
-    if can_persist {
-        if let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
-            eprintln!("vanora: cannot save Radius model catalog cache: {error}");
-        }
+    if can_persist && let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
+        eprintln!("vanora: cannot save Radius model catalog cache: {error}");
     }
 }
 

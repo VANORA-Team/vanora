@@ -1498,7 +1498,7 @@ fn prepare_responses_messages(messages: &[Message]) -> Vec<Message> {
                 );
                 continue;
             }
-            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
@@ -2778,9 +2778,7 @@ fn responses_headers(
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(
-                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. },
-            )
+            Some(Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. })
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
@@ -2794,7 +2792,7 @@ fn responses_headers(
                     .iter()
                     .any(|block| matches!(block, PiInputContent::Image(_)))
             }),
-            Message::User(_) | Message::UserAt { text: _, .. } | Message::Assistant { .. } => false,
+            Message::User(_) | Message::UserAt { .. } | Message::Assistant { .. } => false,
         });
         if has_images {
             insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;

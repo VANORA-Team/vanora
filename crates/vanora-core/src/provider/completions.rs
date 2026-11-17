@@ -2298,9 +2298,7 @@ fn completions_headers(
 
     if provider == "github-copilot" {
         let initiator = match messages.last() {
-            Some(
-                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. },
-            )
+            Some(Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. })
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
         };
@@ -2446,9 +2444,7 @@ fn has_tool_history(messages: &[Message]) -> bool {
     messages.iter().any(|message| match message {
         Message::ToolResult { .. } => true,
         Message::Assistant { tool_calls, .. } => !tool_calls.is_empty(),
-        Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
-            false
-        }
+        Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => false,
     })
 }
 
@@ -2890,7 +2886,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
-            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

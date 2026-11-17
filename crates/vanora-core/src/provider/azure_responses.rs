@@ -836,7 +836,7 @@ fn prepare_azure_responses_messages(messages: &[Message]) -> Vec<Message> {
                     &mut existing_tool_result_ids,
                 );
             }
-            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

@@ -623,7 +623,7 @@ fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> usize {
         .rposition(|message| {
             matches!(
                 message,
-                Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. }
+                Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. }
             )
         })
         .unwrap_or(messages.len())

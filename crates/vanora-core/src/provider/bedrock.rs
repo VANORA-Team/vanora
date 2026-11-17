@@ -1333,7 +1333,7 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 existing_tool_result_ids.insert(normalize_tool_call_id(id));
                 transformed.push(message.clone());
             }
-            Message::User(_) | Message::UserAt { text: _, .. } | Message::UserWithImages { .. } => {
+            Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. } => {
                 close_pending_tool_calls(
                     &mut transformed,
                     &mut pending_tool_calls,

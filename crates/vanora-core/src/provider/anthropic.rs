@@ -1040,9 +1040,7 @@ impl AnthropicProvider {
             let initiator = if messages.last().is_some_and(|message| {
                 !matches!(
                     message,
-                    Message::User(_)
-                        | Message::UserAt { text: _, .. }
-                        | Message::UserWithImages { .. }
+                    Message::User(_) | Message::UserAt { .. } | Message::UserWithImages { .. }
                 )
             }) {
                 "agent"
