@@ -1044,22 +1044,23 @@ where
         let has_sequential_tool = tool_calls
             .iter()
             .any(|call| tool_requires_sequential_execution(&call.name));
-        let parallel_builtin_batch = tool_execution_mode == ToolExecutionMode::Parallel
+        let parallel_tool_batch = tool_execution_mode == ToolExecutionMode::Parallel
             && !has_sequential_tool
             && stop_reason.as_deref() != Some("length")
             && tool_calls.iter().all(|call| {
                 matches!(
                     call.name.as_str(),
                     "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
-                )
+                ) || call.name.starts_with("mcp__")
             });
-        if parallel_builtin_batch {
-            let cancelled = execute_parallel_builtin_batch(
+        if parallel_tool_batch {
+            let cancelled = execute_parallel_tool_batch(
                 &tool_calls,
                 &request_tool_names,
                 tool_dir,
                 tool_workspace,
                 command_executor,
+                mcp,
                 permission_mode,
                 interaction,
                 session_allowed_tools,
@@ -1427,7 +1428,7 @@ fn tool_requires_sequential_execution(name: &str) -> bool {
     matches!(
         name,
         "goal" | "todo" | "codemode" | "subagent" | "tool_search"
-    ) || name.starts_with("mcp__")
+    )
 }
 
 fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
@@ -1710,16 +1711,17 @@ where
     sink(AgentEvent::MessageEnd { message })
 }
 
-/// Prepare a batch of session-independent built-ins, execute the authorized
-/// calls concurrently, forward streaming output as it arrives, then append
-/// results in provider call order.
+/// Prepare a batch of independent tools, execute authorized calls concurrently,
+/// forward streaming output as it arrives, then append results in provider call
+/// order. MCP transport calls serialize on their server's client lock.
 #[allow(clippy::too_many_arguments)]
-async fn execute_parallel_builtin_batch<F>(
+async fn execute_parallel_tool_batch<F>(
     calls: &[ToolCall],
     request_tool_names: &HashSet<String>,
     tool_dir: &Path,
     tool_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
+    mcp: &McpClientManager,
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -1836,12 +1838,13 @@ where
                 };
                 let (result, interrupted) = if call.name == "bash" {
                     (
-                        tools::execute_parallel_builtin(
+                        tools::execute_parallel_tool(
                             &call,
                             tool_dir,
                             tool_workspace,
                             command_executor,
                             interaction,
+                            mcp,
                             &task_cancellation,
                             model_image_resize,
                             &mut emit_event,
@@ -1859,12 +1862,13 @@ where
                             )),
                             true,
                         ),
-                        result = tools::execute_parallel_builtin(
+                        result = tools::execute_parallel_tool(
                             &call,
                             tool_dir,
                             tool_workspace,
                             command_executor,
                             interaction,
+                            mcp,
                             &task_cancellation,
                             model_image_resize,
                             &mut emit_event,

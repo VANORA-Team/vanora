@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
     time::{Instant, timeout, timeout_at},
 };
 
@@ -368,7 +369,7 @@ impl McpConfig {
 pub(crate) struct McpClientManager {
     config: McpConfig,
     working_directory: PathBuf,
-    clients: Vec<McpClient>,
+    clients: Vec<Arc<Mutex<McpClient>>>,
     client_configs: Vec<(String, McpServerConfig)>,
     definitions: Vec<ToolSpec>,
     exposures: HashMap<String, McpToolExposure>,
@@ -507,7 +508,7 @@ impl McpClientManager {
                 exposures.insert(exposed_name.clone(), exposure);
                 routes.insert(exposed_name, (client_index, server_tool_name.to_owned()));
             }
-            clients.push(client);
+            clients.push(Arc::new(Mutex::new(client)));
             client_configs.push((server_name.clone(), config.clone()));
         }
 
@@ -674,7 +675,7 @@ impl McpClientManager {
     }
 
     pub(crate) async fn call_tool(
-        &mut self,
+        &self,
         exposed_name: &str,
         arguments: &Value,
         cancellation: &CancellationToken,
@@ -689,7 +690,15 @@ impl McpClientManager {
             return ToolResult::text("MCP tool call aborted", true);
         }
 
-        if self.clients[client_index].is_poisoned() {
+        let mut client = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return ToolResult::text("MCP tool call aborted", true);
+            }
+            client = self.clients[client_index].lock() => client,
+        };
+
+        if client.is_poisoned() {
             let (server_name, config) = self.client_configs[client_index].clone();
             let reconnect = McpClient::connect(&server_name, &config, &self.working_directory);
             let reconnect = tokio::select! {
@@ -702,20 +711,21 @@ impl McpClientManager {
                 }),
             };
             match reconnect {
-                Ok(client) => self.clients[client_index] = client,
+                Ok(reconnected) => *client = reconnected,
                 Err(error) => {
                     return ToolResult::text(format!("MCP reconnect failed: {error:#}"), true);
                 }
             }
         }
 
-        let result = self.clients[client_index]
+        let result = client
             .call_tool(
                 &server_tool_name,
                 Value::Object(arguments.clone()),
                 cancellation,
             )
             .await;
+        drop(client);
         if let Err(error) = &result
             && let Some(cancelled) = error.downcast_ref::<McpCallCancelled>()
         {

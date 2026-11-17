@@ -636,7 +636,7 @@ pub(crate) async fn execute(
             };
         }
         name if name.starts_with("mcp__") => {
-            let mut result = mcp.call_tool(name, &call.input, cancellation).await;
+            let result = mcp.call_tool(name, &call.input, cancellation).await;
             return finalize_tool_result(result);
         }
         name => Err(anyhow::anyhow!("unknown tool: {name}")),
@@ -647,15 +647,16 @@ pub(crate) async fn execute(
     }
 }
 
-/// Execute a built-in tool after the agent loop has completed its permission
-/// check. This subset has no mutable agent-session state, so independent calls
-/// can run concurrently while their output events are forwarded by the caller.
-pub(crate) async fn execute_parallel_builtin(
+/// Execute an independent tool after the agent loop has completed its permission
+/// check. MCP calls synchronize per server; other tools in this subset do not
+/// borrow mutable agent-session state.
+pub(crate) async fn execute_parallel_tool(
     call: &ToolCall,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
     interaction: Option<&InteractionClient>,
+    mcp: &McpClientManager,
     cancellation: &CancellationToken,
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
@@ -733,6 +734,9 @@ pub(crate) async fn execute_parallel_builtin(
             Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
+        name if name.starts_with("mcp__") => {
+            finalize_tool_result(mcp.call_tool(name, &call.input, cancellation).await)
+        }
         _ => error_result(format!(
             "tool error: unsupported parallel tool: {}",
             call.name
