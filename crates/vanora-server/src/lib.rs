@@ -39,7 +39,7 @@ use axum::{
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use axum_server::tls_rustls::RustlsConfig;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
@@ -73,9 +73,9 @@ use vanora_protocol::{
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES, PROTOCOL_VERSION, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    RpcWebSocketInput, SessionActiveRun, SessionEventEnvelope, SessionEventType, SessionListItem,
-    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, SessionStatsTokens,
-    StreamingBehavior, serialized_json_size,
+    RpcWebSocketInput, SessionActiveRun, SessionArchiveResponse, SessionEventEnvelope,
+    SessionEventType, SessionListItem, SessionRunOutcome, SessionRunSummary,
+    SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -133,6 +133,15 @@ struct SessionWorker {
     bash_control: BashControlHandle,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl SessionWorker {
+    fn request_shutdown(&self) {
+        self.shutdown.send_replace(true);
+        self.queue.clear_queue();
+        self.queue.abort();
+        self.bash_control.abort_bash();
+    }
 }
 
 #[derive(Clone)]
@@ -682,6 +691,7 @@ impl SessionSupervisor {
         // Recover only after excluding an existing live worker. Reopening
         // must never settle an active marker owned by another caller.
         let event_tx = SessionEventHub::new(persistence)?;
+        let (shutdown, shutdown_receiver) = watch::channel(false);
         let handle = SessionHandle {
             session_id,
             commands: command_tx.clone(),
@@ -690,9 +700,9 @@ impl SessionSupervisor {
             rpc_requests: rpc_requests.clone(),
             queue: queue.clone(),
             session_reader: session_reader.clone(),
+            shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
-        let (shutdown, shutdown_receiver) = watch::channel(false);
         let task = runtime.spawn(run_worker(
             agent,
             command_rx,
@@ -730,6 +740,7 @@ impl SessionSupervisor {
             rpc_requests: worker.rpc_requests.clone(),
             queue: worker.queue.clone(),
             session_reader: worker.session_reader.clone(),
+            shutdown: worker.shutdown.subscribe(),
         })
     }
 
@@ -746,6 +757,24 @@ impl SessionSupervisor {
         sessions.keys().copied().collect()
     }
 
+    /// Stop one worker while its caller holds the session's attachment gate.
+    async fn stop_session(&self, session_id: SessionId) {
+        let worker = write_lock(&self.sessions).remove(&session_id);
+        let Some(mut worker) = worker else {
+            return;
+        };
+        worker.request_shutdown();
+        match tokio::time::timeout(SESSION_WORKER_SHUTDOWN_GRACE, &mut worker.task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("vanora: join archived session {session_id}: {error}"),
+            Err(_) => {
+                worker.task.abort();
+                let _ = worker.task.await;
+                eprintln!("vanora: archived session {session_id} exceeded its shutdown deadline");
+            }
+        }
+    }
+
     /// Cancel session work and wait for each worker to persist its cancellation
     /// boundary before the server process exits.
     pub async fn shutdown(&self) -> Result<()> {
@@ -759,10 +788,7 @@ impl SessionSupervisor {
         };
 
         for worker in &workers {
-            worker.queue.clear_queue();
-            worker.queue.abort();
-            worker.bash_control.abort_bash();
-            worker.shutdown.send_replace(true);
+            worker.request_shutdown();
         }
 
         let mut tasks = workers
@@ -1055,9 +1081,15 @@ impl SessionManager {
         position: Option<SessionForkPosition>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
-        self.supervisor
-            .ensure_rpc_request_store()
-            .map_err(ForkSessionError::Failed)?;
+        let attach_gate = self.supervisor.attach_gate(source_id);
+        let _attach = attach_gate.lock().await;
+        if self
+            .archived_at(source_id)
+            .map_err(ForkSessionError::Failed)?
+            .is_some()
+        {
+            return Err(ForkSessionError::Archived);
+        }
         let source_operation_gate = self.supervisor.operation_gate(source_id);
         let _source_operation = Arc::clone(&source_operation_gate)
             .try_lock_owned()
@@ -1178,18 +1210,27 @@ impl SessionManager {
             .collect())
     }
 
-    /// Return persisted session metadata in newest-first order.
+    /// Return active session metadata in newest-first order.
     pub fn session_summaries(&self) -> Result<Vec<SessionListItem>> {
+        self.session_summaries_for(false)
+    }
+
+    fn session_summaries_for(&self, archived_only: bool) -> Result<Vec<SessionListItem>> {
+        let archived = self.runtime_store()?.archived_sessions()?;
         Ok(self
             .store
             .list_sessions()?
             .into_iter()
-            .map(|session| SessionListItem {
-                session_id: session.id.to_string(),
-                created_at_ms: session.created_at_ms,
-                session_name: session.display_name,
-                entry_count: session.entry_count,
-                active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+            .filter_map(|session| {
+                let archived_at_ms = archived.get(&session.id).copied();
+                (archived_only == archived_at_ms.is_some()).then(|| SessionListItem {
+                    session_id: session.id.to_string(),
+                    created_at_ms: session.created_at_ms,
+                    session_name: session.display_name,
+                    entry_count: session.entry_count,
+                    active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+                    archived_at_ms,
+                })
             })
             .collect())
     }
@@ -1203,7 +1244,53 @@ impl SessionManager {
             session_name: session.display_name().map(str::to_owned),
             entry_count: session.entries.len(),
             active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+            archived_at_ms: self.archived_at(session_id)?,
         })
+    }
+
+    fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
+        self.supervisor
+            .rpc_request_store
+            .as_ref()
+            .context("server session manager requires a runtime database")?
+            .open()
+    }
+
+    fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
+        self.runtime_store()?.archived_at(session_id)
+    }
+
+    async fn set_archived(
+        &self,
+        session_id: SessionId,
+        archived: bool,
+    ) -> std::result::Result<Option<u64>, SessionAccessError> {
+        let sessions = self.clone();
+        // Keep the transition under the attachment gate through worker exit,
+        // even if the HTTP request that started it is cancelled.
+        tokio::spawn(async move {
+            let attach_gate = sessions.supervisor.attach_gate(session_id);
+            let _attach = attach_gate.lock().await;
+            sessions.store.load(session_id)?;
+            let store = sessions
+                .runtime_store()
+                .map_err(SessionAccessError::Failed)?;
+            if archived {
+                let archived_at = store
+                    .archive_session(session_id)
+                    .map_err(SessionAccessError::Failed)?;
+                sessions.supervisor.stop_session(session_id).await;
+                Ok(Some(archived_at))
+            } else {
+                store
+                    .restore_session(session_id)
+                    .map_err(SessionAccessError::Failed)?;
+                Ok(None)
+            }
+        })
+        .await
+        .context("join session archive transition")
+        .map_err(SessionAccessError::Failed)?
     }
 
     /// Return the models this server can select using its current provider
@@ -1256,29 +1343,21 @@ impl SessionManager {
         session_id: SessionId,
         config_override: Option<RunConfig>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
-        self.supervisor
-            .ensure_rpc_request_store()
-            .map_err(SessionAccessError::Failed)?;
-        if let Some(session) = self.supervisor.get(session_id) {
-            return Ok(session);
-        }
-
-        // Serialize opening one persisted session. Concurrent clients must
-        // share the first worker instead of each constructing an AgentSession
-        // and racing to register it.
+        // Archive, restore, and opening an existing worker share this gate.
         let attach_gate = self.supervisor.attach_gate(session_id);
         let _attach = attach_gate.lock().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
         if let Some(session) = self.supervisor.get(session_id) {
             return Ok(session);
         }
 
-        let snapshot = match self.store.load(session_id) {
-            Ok(snapshot) => snapshot,
-            Err(SessionError::SessionNotFound(_)) => {
-                return Err(SessionAccessError::NotFound(session_id));
-            }
-            Err(error) => return Err(SessionAccessError::Failed(error.into())),
-        };
+        let snapshot = self.store.load(session_id)?;
 
         let config = match config_override {
             Some(config) => config,
@@ -1342,12 +1421,23 @@ impl From<ModelRecord> for ServerModelInfo {
 #[derive(Debug)]
 enum SessionAccessError {
     NotFound(SessionId),
+    Archived(SessionId),
     Failed(anyhow::Error),
+}
+
+impl From<SessionError> for SessionAccessError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::SessionNotFound(session_id) => Self::NotFound(session_id),
+            other => Self::Failed(other.into()),
+        }
+    }
 }
 
 #[derive(Debug)]
 pub enum ForkSessionError {
     NotFound,
+    Archived,
     InvalidTarget,
     Busy,
     Failed(anyhow::Error),
@@ -1357,6 +1447,7 @@ impl std::fmt::Display for ForkSessionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => formatter.write_str("session or entry was not found"),
+            Self::Archived => formatter.write_str("the source session is archived"),
             Self::InvalidTarget => formatter.write_str("fork position is invalid for this entry"),
             Self::Busy => formatter.write_str("fork requires an idle agent session"),
             Self::Failed(error) => write!(formatter, "could not create forked session: {error:#}"),
@@ -1368,7 +1459,7 @@ impl std::error::Error for ForkSessionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Failed(error) => Some(error.as_ref()),
-            Self::NotFound | Self::InvalidTarget | Self::Busy => None,
+            Self::NotFound | Self::Archived | Self::InvalidTarget | Self::Busy => None,
         }
     }
 }
@@ -1376,6 +1467,7 @@ impl std::error::Error for ForkSessionError {
 fn fork_session_error_text(error: ForkSessionError) -> String {
     match error {
         ForkSessionError::NotFound => "session or entry was not found".into(),
+        ForkSessionError::Archived => "the source session is archived".into(),
         ForkSessionError::InvalidTarget => "fork position is invalid for this entry".into(),
         ForkSessionError::Busy => "fork requires an idle agent session".into(),
         ForkSessionError::Failed(error) => format!("{error:#}"),
@@ -1409,6 +1501,7 @@ impl std::fmt::Display for SessionAccessError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound(session_id) => write!(formatter, "session {session_id} does not exist"),
+            Self::Archived(session_id) => write!(formatter, "session {session_id} is archived"),
             Self::Failed(error) => write!(formatter, "could not attach to session: {error:#}"),
         }
     }
@@ -1417,16 +1510,17 @@ impl std::fmt::Display for SessionAccessError {
 impl std::error::Error for SessionAccessError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotFound(_) => None,
+            Self::NotFound(_) | Self::Archived(_) => None,
             Self::Failed(error) => Some(error.as_ref()),
         }
     }
 }
 
-/// Distinguish a missing session from one whose worker could not be restored.
+/// Identify terminal access failures and retryable restoration errors.
 fn session_access_error_response(error: SessionAccessError) -> Response {
     let (status, code, retryable) = match &error {
         SessionAccessError::NotFound(_) => (StatusCode::NOT_FOUND, "session_not_found", false),
+        SessionAccessError::Archived(_) => (StatusCode::CONFLICT, "session_archived", false),
         SessionAccessError::Failed(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "session_restore_failed",
@@ -1476,6 +1570,7 @@ pub struct SessionHandle {
     rpc_requests: RpcRequestLedger,
     queue: AgentQueueHandle,
     session_reader: SessionReadHandle,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
@@ -1842,6 +1937,10 @@ async fn serve_inner(
         )
         .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/v2/sessions/{session_id}/archive",
+            put(archive_session).delete(restore_session),
+        )
         .route(
             "/v2/sessions/{session_id}/snapshot",
             get(get_session_snapshot),
@@ -2249,28 +2348,44 @@ async fn access_info(
     })))
 }
 
+#[derive(Deserialize)]
+struct SessionListQuery {
+    #[serde(default)]
+    archived: bool,
+}
+
 async fn list_sessions(
     State(state): State<ServerState>,
+    Query(query): Query<SessionListQuery>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let principal = authenticate(&headers, &state)?;
     let session_summaries = match principal {
         AuthenticatedPrincipal::Owner => state
             .sessions
-            .session_summaries()
+            .session_summaries_for(query.archived)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        AuthenticatedPrincipal::Grant { bearer_token, .. } => state
-            .grants
-            .list_session_ids_for_token(&bearer_token)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .into_iter()
-            .map(|session_id| {
-                state
-                    .sessions
-                    .session_summary(session_id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?,
+        AuthenticatedPrincipal::Grant { bearer_token, .. } => {
+            if query.archived {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let summaries = state
+                .grants
+                .list_session_ids_for_token(&bearer_token)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .into_iter()
+                .map(|session_id| {
+                    state
+                        .sessions
+                        .session_summary(session_id)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            summaries
+                .into_iter()
+                .filter(|summary| summary.archived_at_ms.is_none())
+                .collect()
+        }
     };
     let sessions = session_summaries
         .iter()
@@ -2298,6 +2413,43 @@ async fn create_session(
     })))
 }
 
+async fn archive_session(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SessionArchiveResponse>, SessionHttpError> {
+    set_session_archive(&state, &session_id, &headers, true).await
+}
+
+async fn restore_session(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SessionArchiveResponse>, SessionHttpError> {
+    set_session_archive(&state, &session_id, &headers, false).await
+}
+
+async fn set_session_archive(
+    state: &ServerState,
+    raw_session_id: &str,
+    headers: &HeaderMap,
+    archive: bool,
+) -> Result<Json<SessionArchiveResponse>, SessionHttpError> {
+    authorize(headers, &state.owner_token)?;
+    let session_id =
+        parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    let archived_at_ms = state
+        .sessions
+        .set_archived(session_id, archive)
+        .await
+        .map_err(SessionHttpError::Access)?;
+    Ok(Json(SessionArchiveResponse {
+        protocol_version: PROTOCOL_VERSION,
+        session_id: session_id.to_string(),
+        archived_at_ms,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ForkSessionRequest {
@@ -2312,7 +2464,7 @@ async fn fork_session(
     Path(raw_session_id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<ForkSessionRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, SessionHttpError> {
     authorize(&headers, &state.owner_token)?;
     let source_id = SessionId::from_str(&raw_session_id).map_err(|_| StatusCode::NOT_FOUND)?;
     let entry_id = request
@@ -2326,10 +2478,13 @@ async fn fork_session(
         .fork_session(source_id, entry_id, request.position)
         .await
         .map_err(|error| match error {
-            ForkSessionError::NotFound => StatusCode::NOT_FOUND,
-            ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST,
-            ForkSessionError::Busy => StatusCode::CONFLICT,
-            ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ForkSessionError::NotFound => StatusCode::NOT_FOUND.into(),
+            ForkSessionError::Archived => {
+                SessionHttpError::Access(SessionAccessError::Archived(source_id))
+            }
+            ForkSessionError::InvalidTarget => StatusCode::BAD_REQUEST.into(),
+            ForkSessionError::Busy => StatusCode::CONFLICT.into(),
+            ForkSessionError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR.into(),
         })?;
     let mut response = json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -2906,6 +3061,7 @@ async fn websocket_connection(
         AuthenticatedPrincipal::Owner => None,
     };
     let connection_revoked = Arc::new(AtomicBool::new(false));
+    let (session_shutdown_updates, mut session_shutdown) = watch::channel(session.shutdown.clone());
     let mut subscription = session.subscribe_from(resume_after);
     let initial_cursor = subscription.base_cursor;
     let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
@@ -2955,6 +3111,7 @@ async fn websocket_connection(
                             if let Some(session) = prepared_session.take() {
                                 event_session_id = session.session_id();
                                 event_session = session;
+                                session_shutdown_updates.send_replace(event_session.shutdown.clone());
                                 subscription = event_session.subscribe_from(None);
                                 last_event_cursor = Some(subscription.base_cursor);
                             }
@@ -3055,17 +3212,36 @@ async fn websocket_connection(
         tokio::time::interval_at(grant_recheck_at, std::time::Duration::from_secs(1));
     grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    loop {
-        tokio::select! {
-            revocation = revocations.recv(), if grant_id.is_some() => {
-                match revocation {
-                    Ok(revoked_id) if Some(revoked_id) == grant_id => {
-                        connection_revoked.store(true, Ordering::SeqCst);
-                        let _ = outbound.try_send(SocketOutput::Close);
-                        break;
+    let read_socket = async {
+        loop {
+            tokio::select! {
+                revocation = revocations.recv(), if grant_id.is_some() => {
+                    match revocation {
+                        Ok(revoked_id) if Some(revoked_id) == grant_id => {
+                            connection_revoked.store(true, Ordering::SeqCst);
+                            let _ = outbound.try_send(SocketOutput::Close);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            match active_grant_for_connection(&principal, attached_session_id, &grants) {
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => {
+                                    connection_revoked.store(true, Ordering::SeqCst);
+                                    let _ = outbound.try_send(SocketOutput::Close);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            connection_revoked.store(true, Ordering::SeqCst);
+                            let _ = outbound.try_send(SocketOutput::Close);
+                            break;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                }
+                _ = grant_recheck.tick() => {
+                    if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
                         match active_grant_for_connection(&principal, attached_session_id, &grants) {
                             Ok(Some(_)) => {}
                             Ok(None) | Err(_) => {
@@ -3075,112 +3251,103 @@ async fn websocket_connection(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        connection_revoked.store(true, Ordering::SeqCst);
-                        let _ = outbound.try_send(SocketOutput::Close);
+                }
+                result = socket_receiver.next() => {
+                    let Some(Ok(message)) = result else {
                         break;
-                    }
-                }
-            }
-            _ = grant_recheck.tick() => {
-                if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
-                    match active_grant_for_connection(&principal, attached_session_id, &grants) {
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => {
-                            connection_revoked.store(true, Ordering::SeqCst);
-                            let _ = outbound.try_send(SocketOutput::Close);
-                            break;
-                        }
-                    }
-                }
-            }
-            result = socket_receiver.next() => {
-                let Some(Ok(message)) = result else {
-                    break;
-                };
-                match message {
-                    Message::Text(text) => match serde_json::from_str::<RpcWebSocketInput>(text.as_str()) {
-                        Ok(input) => {
-                            let (record, request_id) = match input {
-                                RpcWebSocketInput::Request(envelope) => (
-                                    RpcInputRecord::Command(envelope.command),
-                                    Some(envelope.request_id),
-                                ),
-                                RpcWebSocketInput::Record(record) => (record, None),
-                            };
-                            if request_id.as_deref().is_some_and(|request_id| {
-                                request_id.trim().is_empty()
-                                    || request_id.len() > MAX_RPC_REQUEST_ID_BYTES
-                            }) {
-                                let (id, command) = rpc_correlation(&record);
-                                let response = RpcOutputRecord::Response(RpcResponse::failure(
-                                    id,
-                                    command,
-                                    format!(
-                                        "requestId must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes"
+                    };
+                    match message {
+                        Message::Text(text) => match serde_json::from_str::<RpcWebSocketInput>(text.as_str()) {
+                            Ok(input) => {
+                                let (record, request_id) = match input {
+                                    RpcWebSocketInput::Request(envelope) => (
+                                        RpcInputRecord::Command(envelope.command),
+                                        Some(envelope.request_id),
                                     ),
-                                ));
-                                if outbound.send(SocketOutput::Record(response)).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
-                                Ok(RpcAccess::Allowed) => {
-                                    if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Ok(RpcAccess::Forbidden) => {
+                                    RpcWebSocketInput::Record(record) => (record, None),
+                                };
+                                if request_id.as_deref().is_some_and(|request_id| {
+                                    request_id.trim().is_empty()
+                                        || request_id.len() > MAX_RPC_REQUEST_ID_BYTES
+                                }) {
                                     let (id, command) = rpc_correlation(&record);
                                     let response = RpcOutputRecord::Response(RpcResponse::failure(
                                         id,
                                         command,
-                                        "permission denied: grant does not allow this RPC",
+                                        format!(
+                                            "requestId must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes"
+                                        ),
                                     ));
                                     if outbound.send(SocketOutput::Record(response)).await.is_err() {
                                         break;
                                     }
+                                    continue;
                                 }
-                                Ok(RpcAccess::Revoked) | Err(_) => {
-                                    connection_revoked.store(true, Ordering::SeqCst);
-                                    let _ = outbound.try_send(SocketOutput::Close);
+                                match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
+                                    Ok(RpcAccess::Allowed) => {
+                                        if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(RpcAccess::Forbidden) => {
+                                        let (id, command) = rpc_correlation(&record);
+                                        let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                            id,
+                                            command,
+                                            "permission denied: grant does not allow this RPC",
+                                        ));
+                                        if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(RpcAccess::Revoked) | Err(_) => {
+                                        connection_revoked.store(true, Ordering::SeqCst);
+                                        let _ = outbound.try_send(SocketOutput::Close);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let record = RpcOutputRecord::Response(RpcResponse::failure(
+                                    None,
+                                    "parse",
+                                    error.to_string(),
+                                ));
+                                if outbound.send(SocketOutput::Record(record)).await.is_err() {
                                     break;
                                 }
                             }
-                        }
-                        Err(error) => {
+                        },
+                        Message::Binary(_) => {
                             let record = RpcOutputRecord::Response(RpcResponse::failure(
                                 None,
                                 "parse",
-                                error.to_string(),
+                                "binary WebSocket messages are not accepted; send a JSON text record",
                             ));
                             if outbound.send(SocketOutput::Record(record)).await.is_err() {
                                 break;
                             }
                         }
-                    },
-                    Message::Binary(_) => {
-                        let record = RpcOutputRecord::Response(RpcResponse::failure(
-                            None,
-                            "parse",
-                            "binary WebSocket messages are not accepted; send a JSON text record",
-                        ));
-                        if outbound.send(SocketOutput::Record(record)).await.is_err() {
-                            break;
+                        Message::Ping(_) => {
+                            if outbound.send(SocketOutput::Flush).await.is_err() {
+                                break;
+                            }
                         }
+                        Message::Pong(_) => {}
+                        Message::Close(_) => break,
                     }
-                    Message::Ping(_) => {
-                        if outbound.send(SocketOutput::Flush).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Pong(_) => {}
-                    Message::Close(_) => break,
                 }
+                _ = &mut writer_task => break,
             }
-            _ = &mut writer_task => break,
         }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_attached_worker_stop(&mut session_shutdown) => {
+            connection_revoked.store(true, Ordering::SeqCst);
+            let _ = outbound.try_send(SocketOutput::Close);
+        }
+        () = read_socket => {}
     }
 
     let revoked = connection_revoked.load(Ordering::SeqCst);
@@ -3196,6 +3363,24 @@ async fn websocket_connection(
         }
     } else {
         writer_task.abort();
+    }
+}
+
+/// Wait for the currently attached worker, following owner session switches.
+async fn wait_for_attached_worker_stop(
+    shutdown_updates: &mut watch::Receiver<watch::Receiver<bool>>,
+) {
+    loop {
+        let mut worker_shutdown = shutdown_updates.borrow_and_update().clone();
+        tokio::select! {
+            biased;
+            changed = shutdown_updates.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = wait_for_worker_shutdown(&mut worker_shutdown) => return,
+        }
     }
 }
 
