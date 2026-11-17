@@ -1,7 +1,8 @@
 //! Reconnecting session transport for native App clients.
 //!
 //! The coordinator owns a session socket, keeps its event cursor, and
-//! reconnects with bounded exponential backoff. Its update channel is bounded;
+//! reconnects with bounded exponential backoff until the server rejects access
+//! or reports that the session no longer exists. Its update channel is bounded;
 //! if the App stops draining updates, the socket reader backpressures instead
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
@@ -26,7 +27,10 @@ use vanora_protocol::{
     serialized_json_size,
 };
 
-use crate::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter, serialized_record_size};
+use crate::{
+    RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionReader,
+    RemoteSessionWriter, serialized_record_size,
+};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const UPDATE_CHANNEL_CAPACITY: usize = 128;
@@ -233,6 +237,10 @@ pub enum RemoteSessionConnectionStatus {
         error: String,
         retry_in: Duration,
     },
+    /// A terminal HTTP rejection. The coordinator stops after this update.
+    Rejected {
+        error: RemoteServerHttpError,
+    },
 }
 
 /// What the reconnect handshake proves about the session worker.
@@ -368,10 +376,28 @@ async fn run_actor(
                 connection.into_parts()
             }
             Err(error) => {
-                if !emit_disconnected(&updates, &format!("{error:#}"), retry_delay).await {
+                let http_error = error.downcast_ref::<RemoteServerHttpError>();
+                if let Some(&http_error) = http_error.filter(|error| is_terminal_rejection(error)) {
+                    emit(
+                        &updates,
+                        RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Rejected {
+                            error: http_error,
+                        }),
+                    )
+                    .await;
                     return;
                 }
-                if !wait_retry_or_close(&mut commands, retry_delay).await {
+                let retry_in = retry_delay
+                    .max(
+                        http_error
+                            .and_then(RemoteServerHttpError::retry_after)
+                            .unwrap_or_default(),
+                    )
+                    .min(MAX_RECONNECT_DELAY);
+                if !emit_disconnected(&updates, &format!("{error:#}"), retry_in).await {
+                    return;
+                }
+                if !wait_retry_or_close(&mut commands, retry_in).await {
                     return;
                 }
                 retry_delay = next_retry_delay(retry_delay);
@@ -1046,6 +1072,11 @@ async fn wait_retry_or_close(commands: &mut mpsc::Receiver<ActorCommand>, delay:
 
 fn next_retry_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_RECONNECT_DELAY)
+}
+
+fn is_terminal_rejection(error: &RemoteServerHttpError) -> bool {
+    matches!(error.status(), 401 | 403)
+        || error.code() == Some(RemoteServerHttpErrorCode::SessionNotFound)
 }
 
 async fn emit_disconnected(

@@ -3,7 +3,7 @@
 //! The transport carries the shared `vanora-protocol` records without coupling
 //! this client to the TUI's local session worker or presentation state.
 
-use std::{error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -15,7 +15,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, http::header,
+        Error as WebSocketError, Message,
+        client::IntoClientRequest,
+        http::{HeaderMap, HeaderValue, StatusCode, header},
         protocol::WebSocketConfig,
     },
 };
@@ -38,7 +40,7 @@ pub use durable::{
     RemoteDurableTaskSubmission,
 };
 
-/// An HTTP error returned by the Vanora server.
+/// An HTTP error returned by a Vanora API request or WebSocket handshake.
 ///
 /// Client methods include this as an error source, so callers can inspect the
 /// status code with `anyhow::Error::downcast_ref` without parsing its display
@@ -46,6 +48,8 @@ pub use durable::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RemoteServerHttpError {
     status: u16,
+    code: Option<RemoteServerHttpErrorCode>,
+    retry_after: Option<Duration>,
 }
 
 impl RemoteServerHttpError {
@@ -53,15 +57,116 @@ impl RemoteServerHttpError {
     pub fn status(&self) -> u16 {
         self.status
     }
+
+    /// Return a recognized Vanora error code, when supplied by the server.
+    pub fn code(&self) -> Option<RemoteServerHttpErrorCode> {
+        self.code
+    }
+
+    /// Return the server's `Retry-After` delay when expressed as seconds.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
+    fn from_response(status: StatusCode, headers: &HeaderMap, body: Option<&[u8]>) -> Self {
+        let code = headers
+            .get("x-vanora-error-code")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| RemoteServerHttpErrorCode::from_wire(status, value))
+            .or_else(|| body.and_then(|body| error_body_code(status, body)));
+        let retry_after = headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        Self {
+            status: status.as_u16(),
+            code,
+            retry_after,
+        }
+    }
 }
 
 impl fmt::Display for RemoteServerHttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Vanora server returned HTTP {}", self.status)
+        write!(f, "Vanora server returned HTTP {}", self.status)?;
+        if let Some(code) = self.code {
+            write!(f, " ({})", code.as_str())?;
+        }
+        Ok(())
     }
 }
 
 impl Error for RemoteServerHttpError {}
+
+/// Recognized error codes returned by the Vanora session WebSocket endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RemoteServerHttpErrorCode {
+    SessionNotFound,
+    SessionRestoreFailed,
+}
+
+impl RemoteServerHttpErrorCode {
+    fn from_wire(status: StatusCode, code: &str) -> Option<Self> {
+        match (status, code) {
+            (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
+            (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
+                Some(Self::SessionRestoreFailed)
+            }
+            _ => None,
+        }
+    }
+
+    /// The stable JSON/HTTP header spelling of this error code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionNotFound => "session_not_found",
+            Self::SessionRestoreFailed => "session_restore_failed",
+        }
+    }
+}
+
+fn error_body_code(status: StatusCode, body: &[u8]) -> Option<RemoteServerHttpErrorCode> {
+    const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+    #[derive(Deserialize)]
+    struct ErrorBody<'a> {
+        code: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    struct ErrorEnvelope<'a> {
+        #[serde(borrow)]
+        error: ErrorBody<'a>,
+    }
+
+    if body.len() > MAX_ERROR_BODY_BYTES {
+        return None;
+    }
+    let envelope: ErrorEnvelope<'_> = serde_json::from_slice(body).ok()?;
+    RemoteServerHttpErrorCode::from_wire(status, envelope.error.code)
+}
+
+fn websocket_connect_error(error: WebSocketError) -> anyhow::Error {
+    // Tungstenite includes only the bytes read together with the headers
+    // when an upgrade is rejected. The error code header works even when
+    // the server or a relay sends the JSON body in a separate packet.
+    let detail = match &error {
+        WebSocketError::Http(response) => Some(RemoteServerHttpError::from_response(
+            response.status(),
+            response.headers(),
+            response.body().as_deref(),
+        )),
+        _ => None,
+    };
+    let error = anyhow::Error::new(error);
+    match detail {
+        // Existing callers may inspect tungstenite's HTTP error in the chain.
+        Some(detail) => error.context(detail),
+        None => error,
+    }
+}
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 
@@ -420,6 +525,7 @@ impl RemoteServerClient {
         let (socket, response) =
             connect_async_tls_with_config(request, Some(websocket_config), false, connector)
                 .await
+                .map_err(websocket_connect_error)
                 .context("connect to Vanora session WebSocket")?;
         let selected_protocol = response
             .headers()
@@ -465,10 +571,9 @@ impl RemoteServerClient {
             .context("send authenticated request to Vanora server")?;
         let status = response.status();
         if !status.is_success() {
-            return Err(RemoteServerHttpError {
-                status: status.as_u16(),
-            }
-            .into());
+            return Err(
+                RemoteServerHttpError::from_response(status, response.headers(), None).into(),
+            );
         }
         response
             .json()
@@ -897,5 +1002,32 @@ impl RemoteSessionReader {
                 Some(Ok(_)) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_handshake_error_body_is_bounded_and_matched_to_its_status() {
+        let body =
+            br#"{"error":{"code":"session_not_found","message":"missing","retryable":false}}"#;
+        let headers = HeaderMap::new();
+        let parse =
+            |status, body| RemoteServerHttpError::from_response(status, &headers, Some(body));
+
+        assert_eq!(
+            parse(StatusCode::NOT_FOUND, body).code(),
+            Some(RemoteServerHttpErrorCode::SessionNotFound),
+        );
+        assert_eq!(parse(StatusCode::BAD_GATEWAY, body).code(), None);
+        assert_eq!(
+            parse(StatusCode::NOT_FOUND, &body[..body.len() - 1]).code(),
+            None
+        );
+        let mut oversized = body.to_vec();
+        oversized.resize(4097, b' ');
+        assert_eq!(parse(StatusCode::NOT_FOUND, &oversized).code(), None);
     }
 }
