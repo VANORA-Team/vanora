@@ -463,6 +463,7 @@ The command records are:
   controlling work;
 - `bash` to run one direct shell command while the session is idle, and
   `abort_bash` to stop that command;
+- `compact` to summarize the model context of an idle session;
 - `set_session_name` to set the display name for the session;
 - `export_html` to write a standalone HTML copy of a persisted session;
 - `new_session` for replacing the session attached to this connection;
@@ -588,6 +589,15 @@ timeout. Clients can use `abort_bash` on the same WebSocket while the original
 Bash result. `abort_bash` is a no-op when no direct Bash command is running.
 Session switches (`new_session`, `fork`, and `clone`) wait for earlier replies
 on that connection, so send cancellation commands before requesting a switch.
+
+An owner or `full` grant can send `compact` with optional `customInstructions`.
+The server emits `compaction_start` and `compaction_end`. When compaction
+writes a checkpoint, its result includes the estimated token counts and
+`retainedMessages`. `firstKeptEntryId` identifies the first original message
+retained in model context when there is one. The checkpoint applies to future
+model requests and is restored from the session file after a restart. Session
+history retains the original messages, including attempts omitted from model
+context after an overflow.
 
 `set_session_name` accepts a `name` string, trims surrounding whitespace, and
 rejects an empty result. It updates the persisted session metadata and is
