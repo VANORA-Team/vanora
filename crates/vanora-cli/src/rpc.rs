@@ -1,7 +1,7 @@
 //! Pi-style stdio JSONL frontend for the shared Vanora session runtime.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     io::{self, BufRead, Write},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -20,11 +20,11 @@ use vanora_core::{
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
-    GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionRequestMessage,
-    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponseMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode,
-    RpcResponse, RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, parse_input_record,
-    serialize_jsonl_record,
+    GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
+    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
+    InteractionResolvedType, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcResponse, RpcThinkingLevel, SessionStatsTokens, StreamingBehavior,
+    parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -375,42 +375,52 @@ fn spawn_interaction_writer(
 }
 
 fn handle_interaction_response(
-    message: InteractionResponseMessage,
+    interaction_id: u64,
+    response: InteractionResponse,
     pending: &PendingInteractions,
     output: &Output,
-) -> Result<()> {
-    let request = lock(pending).requests.remove(&message.id);
-    if let Some(request) = request {
-        let response = match message.response {
-            vanora_protocol::InteractionResponse::Answer(answer) => {
-                CoreInteractionResponse::Answer(answer)
-            }
-            vanora_protocol::InteractionResponse::Permission(decision) => {
-                CoreInteractionResponse::Permission(match decision {
-                    vanora_protocol::PermissionDecision::AllowOnce => {
-                        vanora_core::PermissionDecision::AllowOnce
-                    }
-                    vanora_protocol::PermissionDecision::AllowSession => {
-                        vanora_core::PermissionDecision::AllowSession
-                    }
-                    vanora_protocol::PermissionDecision::Deny => {
-                        vanora_core::PermissionDecision::Deny
-                    }
-                })
-            }
-        };
-        if let Err(error) = request.respond(response) {
-            eprintln!("vanora: could not deliver RPC interaction response: {error:#}");
+) -> Result<InteractionReplyStatus> {
+    let response = match response {
+        InteractionResponse::Answer(answer) => CoreInteractionResponse::Answer(answer),
+        InteractionResponse::Permission(decision) => {
+            CoreInteractionResponse::Permission(match decision {
+                vanora_protocol::PermissionDecision::AllowOnce => {
+                    vanora_core::PermissionDecision::AllowOnce
+                }
+                vanora_protocol::PermissionDecision::AllowSession => {
+                    vanora_core::PermissionDecision::AllowSession
+                }
+                vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
+            })
         }
-        write_record(
-            output,
-            &RpcOutputRecord::InteractionResolved(InteractionResolvedMessage {
-                message_type: InteractionResolvedType::Resolved,
-                id: message.id,
-            }),
-        )?;
-    }
-    Ok(())
+    };
+    let request = {
+        let mut state = lock(pending);
+        let Entry::Occupied(entry) = state.requests.entry(interaction_id) else {
+            return Ok(InteractionReplyStatus::NotPending);
+        };
+        if let Err(error) = entry.get().validate_response(&response) {
+            eprintln!("vanora: could not deliver RPC interaction response: {error:#}");
+            return Ok(InteractionReplyStatus::WrongKind);
+        }
+        entry.remove()
+    };
+
+    let status = match request.respond(response) {
+        Ok(()) => InteractionReplyStatus::Accepted,
+        Err(error) => {
+            eprintln!("vanora: could not deliver RPC interaction response: {error:#}");
+            InteractionReplyStatus::NotPending
+        }
+    };
+    write_record(
+        output,
+        &RpcOutputRecord::InteractionResolved(InteractionResolvedMessage {
+            message_type: InteractionResolvedType::Resolved,
+            id: interaction_id,
+        }),
+    )?;
+    Ok(status)
 }
 
 fn close_pending_interactions(pending: &PendingInteractions, output: &Output) -> Result<()> {
@@ -820,6 +830,9 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
             input_record = input.recv(), if !eof => {
                 match input_record {
                     Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, .. }))) => {
+                        write_response(output, RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending))?;
+                    }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Compact { id, .. }))) => {
                         write_failure(
                             output,
@@ -1006,6 +1019,12 @@ async fn handle_idle_command(
             queue.abort();
             write_response(output, RpcResponse::success(id, "abort", None))
         }
+        RpcCommand::ReplyInteraction {
+            id, interaction_id, ..
+        } => write_response(
+            output,
+            RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+        ),
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             queue_updates.emit_if_changed(output, true)?;
@@ -1275,7 +1294,7 @@ async fn run_prompt(
                     next = input.recv(), if !input_closed => {
                         match next {
                             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
-                                handle_interaction_response(message, &pending, &output)?;
+                                handle_interaction_response(message.id, message.response, &pending, &output)?;
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                                 let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
@@ -1377,6 +1396,17 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         model_snapshot,
     } = params;
     match command {
+        RpcCommand::ReplyInteraction {
+            id,
+            interaction_id,
+            response,
+        } => {
+            let status = handle_interaction_response(interaction_id, response, pending, output)?;
+            write_response(
+                output,
+                RpcResponse::interaction_reply(id, interaction_id, status),
+            )
+        }
         RpcCommand::Prompt {
             id,
             message,
@@ -1950,4 +1980,53 @@ fn pi_session_tree_node(node: &serde_json::Value) -> serde_json::Value {
         "entry": pi_session_entry(&entry),
         "children": children.iter().map(pi_session_tree_node).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wrong_kind_leaves_stdio_interaction_pending() {
+        let (client, mut receiver) = vanora_core::InteractionClient::channel();
+        let waiting = tokio::spawn(async move {
+            client
+                .request(CoreInteractionKind::Question {
+                    question: "Continue?".to_owned(),
+                    choices: vec!["yes".to_owned()],
+                })
+                .await
+        });
+        let request = receiver.recv().await.unwrap();
+        let id = request.id();
+        let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+        lock(&pending).requests.insert(id, request);
+        let output = Arc::new(Mutex::new(io::stdout()));
+
+        assert_eq!(
+            handle_interaction_response(
+                id,
+                InteractionResponse::Permission(vanora_protocol::PermissionDecision::Deny),
+                &pending,
+                &output,
+            )
+            .unwrap(),
+            InteractionReplyStatus::WrongKind
+        );
+
+        let request = lock(&pending).requests.remove(&id).unwrap();
+        let answer = CoreInteractionResponse::Answer("yes".to_owned());
+        request.respond(answer.clone()).unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap(), answer);
+        assert_eq!(
+            handle_interaction_response(
+                id,
+                InteractionResponse::Answer("yes".to_owned()),
+                &pending,
+                &output,
+            )
+            .unwrap(),
+            InteractionReplyStatus::NotPending
+        );
+    }
 }
