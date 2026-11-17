@@ -95,6 +95,33 @@ pub(super) async fn compact_if_needed(
     .await
 }
 
+/// Compact after a provider reports context overflow, without applying the
+/// normal automatic-compaction threshold.
+pub(super) async fn compact_after_overflow(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    system: &str,
+    tools: &[crate::model::ToolSpec],
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    excluded_messages: &HashSet<usize>,
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+) -> Result<CompactionOutcome> {
+    compact_context(
+        provider,
+        messages,
+        system,
+        tools,
+        cancellation,
+        request_options,
+        excluded_messages,
+        None,
+        true,
+        persist,
+    )
+    .await
+}
+
 /// Compact the current projection regardless of the automatic token threshold.
 pub(super) async fn compact_manually(
     provider: &ProviderClient,

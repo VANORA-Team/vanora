@@ -412,6 +412,91 @@ fn contains_context_overflow_code(value: &Value) -> bool {
     }
 }
 
+fn is_recoverable_length(
+    provider: &ProviderClient,
+    stop_reason: Option<&str>,
+    usage: Option<&ProviderUsage>,
+) -> bool {
+    if stop_reason != Some("length") {
+        return false;
+    }
+    let Some(usage) = usage else {
+        return false;
+    };
+    let (provider_id, _, model_id) = provider.history_identity();
+    crate::model_catalog::find_model(provider_id, model_id)
+        .is_some_and(|model| model.max_output_tokens > usage.output_tokens)
+}
+
+fn reported_context_usage_exceeds_window(provider: &ProviderClient, usage: &ProviderUsage) -> bool {
+    let (provider_id, _, model_id) = provider.history_identity();
+    crate::model_catalog::find_model(provider_id, model_id).is_some_and(|model| {
+        model.context_window > 0
+            && usage.input_tokens.saturating_add(usage.cache_read_tokens) > model.context_window
+    })
+}
+
+enum OverflowRecoveryOutcome {
+    Retry,
+    Cancelled,
+    NotCompacted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compact_and_retry_overflow<F>(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    system_prompt: &str,
+    tool_specs: &[crate::model::ToolSpec],
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    retry_excluded_messages: &mut HashSet<usize>,
+    failed_message_indices: &[usize],
+    persist: &mut impl FnMut(&Message) -> Result<()>,
+    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
+    recovery_attempted: &mut bool,
+    sink: &mut F,
+) -> Result<OverflowRecoveryOutcome>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    *recovery_attempted = true;
+    for &message_index in failed_message_indices {
+        persist_retry_exclusion(message_index, "overflow_recovery")?;
+        retry_excluded_messages.insert(message_index);
+    }
+    sink(AgentEvent::Warning {
+        message: "The provider response could not fit the context window; compacting the failed attempt out of context and retrying once.".to_owned(),
+    })?;
+    match compaction::compact_after_overflow(
+        provider,
+        messages,
+        system_prompt,
+        tool_specs,
+        cancellation,
+        request_options,
+        retry_excluded_messages,
+        persist,
+    )
+    .await?
+    {
+        compaction::CompactionOutcome::Compacted(_) => {
+            sink(AgentEvent::AgentStart)?;
+            Ok(OverflowRecoveryOutcome::Retry)
+        }
+        compaction::CompactionOutcome::Cancelled => {
+            sink(AgentEvent::AgentCancelled)?;
+            Ok(OverflowRecoveryOutcome::Cancelled)
+        }
+        compaction::CompactionOutcome::Unchanged => {
+            sink(AgentEvent::Warning {
+                message: "Could not compact the conversation after the context overflow; the request was not retried.".to_owned(),
+            })?;
+            Ok(OverflowRecoveryOutcome::NotCompacted)
+        }
+    }
+}
+
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
@@ -477,7 +562,7 @@ where
     let mut retry_excluded_messages = HashSet::new();
     let retry_control = RetryControlHandle::default();
     let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
-    let mut persist_retry_exclusion = |_message_index: usize| Ok(());
+    let mut persist_retry_exclusion = |_message_index: usize, _reason: &str| Ok(());
     run_prompt_inner(
         provider,
         messages,
@@ -544,7 +629,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     auto_retry_enabled: bool,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
-    persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
+    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -617,7 +702,7 @@ async fn run_prompt_inner<F>(
     auto_retry_enabled: bool,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
-    persist_retry_exclusion: &mut impl FnMut(usize) -> Result<()>,
+    persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
     sink: &mut F,
 ) -> Result<bool>
 where
@@ -632,6 +717,7 @@ where
         });
     let mut pending_wire_messages = Vec::new();
     let mut retry_attempt = 0_u32;
+    let mut overflow_recovery_attempted = false;
     if let Some(prompt) = prompt {
         let message = prompt.into_message();
         append_message(messages, message.clone(), persist)?;
@@ -879,6 +965,9 @@ where
         let text = replay.text_projection();
         let tool_calls = replay.tool_call_projection();
         let call_count = tool_calls.len();
+        let recoverable_length =
+            is_recoverable_length(provider, stop_reason.as_deref(), usage.as_ref());
+        let assistant_message_index = messages.len();
         let assistant_message = Message::Assistant {
             text,
             tool_calls: tool_calls.clone(),
@@ -914,12 +1003,56 @@ where
             message: assistant_event_value.clone(),
         })?;
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+            let context_overflow = stop_reason.as_deref() == Some("error")
+                && !cancellation.is_cancelled()
+                && (retry_observation
+                    .response
+                    .as_ref()
+                    .is_some_and(|response| response.status == 413)
+                    || error_message.as_deref().is_some_and(|message| {
+                        is_context_overflow_error(message, retry_observation.response.as_ref())
+                    }));
+            if context_overflow && auto_compaction_enabled && !overflow_recovery_attempted {
+                sink(AgentEvent::TurnEnd {
+                    turn,
+                    tool_calls: 0,
+                    usage: usage.clone(),
+                    stop_reason: stop_reason.clone(),
+                    response_id: response_id.clone(),
+                    error_message: error_message.clone(),
+                    message: Some(assistant_event_value.clone()),
+                    tool_results: Vec::new(),
+                })?;
+                let outcome = compact_and_retry_overflow(
+                    provider,
+                    messages,
+                    system_prompt,
+                    &tool_specs,
+                    cancellation,
+                    request_options,
+                    retry_excluded_messages,
+                    &[assistant_message_index],
+                    persist,
+                    persist_retry_exclusion,
+                    &mut overflow_recovery_attempted,
+                    sink,
+                )
+                .await?;
+                match outcome {
+                    OverflowRecoveryOutcome::Retry => {
+                        turn = turn.saturating_add(1);
+                        continue;
+                    }
+                    OverflowRecoveryOutcome::Cancelled => return Ok(true),
+                    OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+                }
+            }
             if stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()
                 && let Some(delay_ms) = retry_delay
             {
                 let failed_message_index = messages.len().saturating_sub(1);
-                persist_retry_exclusion(failed_message_index)?;
+                persist_retry_exclusion(failed_message_index, "auto_retry")?;
                 retry_excluded_messages.insert(failed_message_index);
                 sink(AgentEvent::TurnEnd {
                     turn,
@@ -1007,13 +1140,77 @@ where
             sink(AgentEvent::TurnEnd {
                 turn,
                 tool_calls: 0,
-                usage,
-                stop_reason,
-                response_id,
-                error_message,
+                usage: usage.clone(),
+                stop_reason: stop_reason.clone(),
+                response_id: response_id.clone(),
+                error_message: error_message.clone(),
                 message: Some(assistant_event_value),
                 tool_results: Vec::new(),
             })?;
+            if recoverable_length
+                && auto_compaction_enabled
+                && !overflow_recovery_attempted
+                && !cancellation.is_cancelled()
+            {
+                let outcome = compact_and_retry_overflow(
+                    provider,
+                    messages,
+                    system_prompt,
+                    &tool_specs,
+                    cancellation,
+                    request_options,
+                    retry_excluded_messages,
+                    &[assistant_message_index],
+                    persist,
+                    persist_retry_exclusion,
+                    &mut overflow_recovery_attempted,
+                    sink,
+                )
+                .await?;
+                match outcome {
+                    OverflowRecoveryOutcome::Retry => {
+                        turn = turn.saturating_add(1);
+                        continue;
+                    }
+                    OverflowRecoveryOutcome::Cancelled => return Ok(true),
+                    OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+                }
+            }
+            let reported_context_overflow = stop_reason.as_deref() == Some("stop")
+                && usage
+                    .as_ref()
+                    .is_some_and(|usage| reported_context_usage_exceeds_window(provider, usage));
+            if reported_context_overflow
+                && auto_compaction_enabled
+                && !overflow_recovery_attempted
+                && !cancellation.is_cancelled()
+            {
+                overflow_recovery_attempted = true;
+                sink(AgentEvent::Warning {
+                    message: "The response reported usage above the model context window; compacting the conversation before it continues.".to_owned(),
+                })?;
+                match compaction::compact_after_overflow(
+                    provider,
+                    messages,
+                    system_prompt,
+                    &tool_specs,
+                    cancellation,
+                    request_options,
+                    retry_excluded_messages,
+                    persist,
+                )
+                .await?
+                {
+                    compaction::CompactionOutcome::Compacted(_) => {}
+                    compaction::CompactionOutcome::Cancelled => {
+                        sink(AgentEvent::AgentCancelled)?;
+                        return Ok(true);
+                    }
+                    compaction::CompactionOutcome::Unchanged => sink(AgentEvent::Warning {
+                        message: "The context usage exceeded the model window, but there was no conversation context to compact.".to_owned(),
+                    })?,
+                }
+            }
             if let Some(queue) = queue {
                 let steering = queue.take_steering();
                 if !steering.is_empty() {
@@ -1041,6 +1238,11 @@ where
         }
 
         let mut tool_result_values = Vec::new();
+        let mut overflow_recovery_indices = if recoverable_length {
+            vec![assistant_message_index]
+        } else {
+            Vec::new()
+        };
         let has_sequential_tool = tool_calls
             .iter()
             .any(|call| tool_requires_sequential_execution(&call.name));
@@ -1142,6 +1344,7 @@ where
                         sink,
                     )?;
                     tool_result_values.push(value);
+                    overflow_recovery_indices.push(messages.len().saturating_sub(1));
                     continue;
                 }
 
@@ -1364,13 +1567,42 @@ where
         sink(AgentEvent::TurnEnd {
             turn,
             tool_calls: call_count,
-            usage,
-            stop_reason,
-            response_id,
-            error_message,
+            usage: usage.clone(),
+            stop_reason: stop_reason.clone(),
+            response_id: response_id.clone(),
+            error_message: error_message.clone(),
             message: Some(assistant_event_value),
             tool_results: tool_result_values,
         })?;
+        if recoverable_length
+            && auto_compaction_enabled
+            && !overflow_recovery_attempted
+            && !cancellation.is_cancelled()
+        {
+            let outcome = compact_and_retry_overflow(
+                provider,
+                messages,
+                system_prompt,
+                &tool_specs,
+                cancellation,
+                request_options,
+                retry_excluded_messages,
+                &overflow_recovery_indices,
+                persist,
+                persist_retry_exclusion,
+                &mut overflow_recovery_attempted,
+                sink,
+            )
+            .await?;
+            match outcome {
+                OverflowRecoveryOutcome::Retry => {
+                    turn = turn.saturating_add(1);
+                    continue;
+                }
+                OverflowRecoveryOutcome::Cancelled => return Ok(true),
+                OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+            }
+        }
         turn = turn.saturating_add(1);
     }
 }

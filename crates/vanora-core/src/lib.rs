@@ -3437,7 +3437,28 @@ impl AgentSession {
             }
             let persistence = persistence.as_ref();
             let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
-            let last_session_message_entry = std::cell::Cell::new(None);
+            let initial_message_entry_ids = if let Some(persistence) = persistence {
+                persistence
+                    .store
+                    .load(persistence.id)?
+                    .active_branch()?
+                    .into_iter()
+                    .filter(|entry| entry.kind == "message")
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>()
+            } else {
+                read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_branch()?
+                    .into_iter()
+                    .filter(|entry| entry.kind == "message")
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>()
+            };
+            let session_message_entry_ids = RefCell::new(
+                initial_message_entry_ids,
+            );
             let mut persist = |message: &model::Message| -> Result<()> {
                 let entry = append_session_entry(
                     persistence,
@@ -3445,20 +3466,27 @@ impl AgentSession {
                     "message",
                     serde_json::to_value(message)?,
                 )?;
-                last_session_message_entry.set(Some(entry.id));
+                session_message_entry_ids.borrow_mut().push(entry.id);
                 Ok(())
             };
-            let mut persist_retry_exclusion = |_message_index: usize| -> Result<()> {
-                let entry_id = last_session_message_entry.get().ok_or_else(|| {
-                    anyhow::anyhow!("retry exclusion has no session assistant entry ID")
-                })?;
+            let mut persist_retry_exclusion =
+                |message_index: usize, reason: &str| -> Result<()> {
+                    let entry_id = session_message_entry_ids
+                        .borrow()
+                        .get(message_index)
+                        .copied()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "context exclusion has no session message entry ID for index {message_index}"
+                            )
+                        })?;
                 append_session_entry(
                     persistence,
                     read_snapshot,
                     "context_edit",
                     serde_json::json!({
                         "excludeEntryIds": [entry_id.to_string()],
-                        "reason": "auto_retry",
+                        "reason": reason,
                     }),
                 )?;
                 Ok(())
