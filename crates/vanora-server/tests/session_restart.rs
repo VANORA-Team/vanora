@@ -90,12 +90,19 @@ async fn restart_restores_persisted_branch_state() {
         .await
         .expect("set session name");
     set_thinking(&session, RpcThinkingLevel::Low).await;
+    let low_leaf = store
+        .load(id)
+        .expect("load session")
+        .active_leaf
+        .expect("low thinking leaf");
+    set_thinking(&session, RpcThinkingLevel::High).await;
+    manager.shutdown_workers().await.expect("shutdown workers");
+    drop(session);
+    store.fork(id, low_leaf).expect("restore active leaf");
+    drop(manager);
 
     let path = session_path(&store, id);
     let before = std::fs::read(&path).expect("read session before restart");
-    manager.shutdown_workers().await.expect("shutdown workers");
-    drop(session);
-    drop(manager);
 
     let store = SessionStore::project(directory.path());
     let manager = SessionManager::new(
