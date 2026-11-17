@@ -89,12 +89,12 @@ impl PiJsonEventMapper {
                 self.fallback_text.clear();
                 records.push(json!({"type": "agent_start"}));
             }
-            AgentEvent::TurnStart { turn } => {
+            AgentEvent::TurnStart { .. } => {
                 self.content_indices.clear();
                 self.typed_stream_started = false;
                 self.fallback_text_started = false;
                 self.fallback_text.clear();
-                records.push(json!({"type": "turn_start", "turn": turn}));
+                records.push(json!({"type": "turn_start"}));
             }
             AgentEvent::MessageStart { message } => {
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
@@ -236,29 +236,14 @@ impl PiJsonEventMapper {
                 })?);
             }
             AgentEvent::TurnEnd {
-                turn,
-                tool_calls,
-                usage,
-                stop_reason,
-                response_id,
-                error_message,
                 message,
                 tool_results,
+                ..
             } => {
-                let mut record = serde_json::to_value(AgentEvent::TurnEnd {
-                    turn,
-                    tool_calls,
-                    usage,
-                    stop_reason,
-                    response_id,
-                    error_message,
-                    message: message.clone(),
-                    tool_results: tool_results.clone(),
-                })?;
+                let mut record = json!({"type": "turn_end", "toolResults": tool_results});
                 if let Some(message) = message {
                     record["message"] = message;
                 }
-                record["toolResults"] = json!(tool_results);
                 records.push(record);
             }
             AgentEvent::AgentEnd => {
