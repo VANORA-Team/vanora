@@ -63,6 +63,8 @@ pub(crate) struct ToolResult {
     /// Extra structured blocks appended after the legacy text projection.
     pub content_blocks: Vec<PiInputContent>,
     pub details: Option<Value>,
+    /// Structured value exposed only to CodeMode nested calls.
+    pub codemode_value: Option<Value>,
 }
 
 impl ToolResult {
@@ -72,6 +74,7 @@ impl ToolResult {
             is_error,
             content_blocks: Vec::new(),
             details: None,
+            codemode_value: None,
         }
     }
 }
@@ -553,6 +556,7 @@ pub(crate) async fn execute(
                 is_error: false,
                 content_blocks: output.content_blocks,
                 details: output.details,
+                codemode_value: None,
             }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         };
@@ -565,6 +569,7 @@ pub(crate) async fn execute(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details,
+                codemode_value: None,
             }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         };
@@ -582,6 +587,7 @@ pub(crate) async fn execute(
                     is_error: false,
                     content_blocks: Vec::new(),
                     details: Some(output.details),
+                    codemode_value: None,
                 }),
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
@@ -710,6 +716,7 @@ pub(crate) async fn execute_parallel_tool(
                 is_error: false,
                 content_blocks: output.content_blocks,
                 details: output.details,
+                codemode_value: None,
             }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
@@ -719,6 +726,7 @@ pub(crate) async fn execute_parallel_tool(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details,
+                codemode_value: None,
             }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
@@ -741,6 +749,7 @@ pub(crate) async fn execute_parallel_tool(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details: Some(output.details),
+                codemode_value: None,
             }),
             Err(error) => error_result(format!("tool error: {error:#}")),
         },
@@ -939,6 +948,7 @@ async fn execute_mcp_resource_tool(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details: include_structured_result.then(|| json!({"mcpResourceResult": value})),
+                codemode_value: None,
             }
         }
         Err(error) => error_result(format!("MCP resource request failed: {error:#}")),
@@ -1040,6 +1050,7 @@ async fn mcp_resource_read_result(
                 }
             })
         }),
+        codemode_value: None,
     }
 }
 
@@ -4671,6 +4682,7 @@ async fn run_shell(
         is_error: false,
         content_blocks: Vec::new(),
         details,
+        codemode_value: None,
     })
 }
 
@@ -4680,6 +4692,7 @@ fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
         is_error: true,
         content_blocks: Vec::new(),
         details,
+        codemode_value: None,
     }
 }
 
@@ -5181,6 +5194,7 @@ fn process_snapshot_result(
         is_error: false,
         content_blocks: Vec::new(),
         details,
+        codemode_value: None,
     })
 }
 

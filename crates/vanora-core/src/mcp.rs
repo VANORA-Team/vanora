@@ -1043,7 +1043,11 @@ impl McpClientManager {
             return ToolResult::text(cancelled.to_string(), true);
         }
         match result {
-            Ok(result) => mcp_result_content(&result).await,
+            Ok(result) => {
+                let mut tool_result = mcp_result_content(&result).await;
+                tool_result.codemode_value = Some(mcp_result_for_codemode(&result));
+                tool_result
+            }
             Err(error) => ToolResult::text(format!("MCP tool call failed: {error:#}"), true),
         }
     }
@@ -2436,6 +2440,14 @@ fn sanitize_name(value: &str) -> String {
     }
 }
 
+fn mcp_result_for_codemode(result: &Value) -> Value {
+    let mut result = result.clone();
+    if let Some(object) = result.as_object_mut() {
+        object.remove("_meta");
+    }
+    result
+}
+
 pub(crate) async fn mcp_result_content(result: &Value) -> ToolResult {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -2586,6 +2598,7 @@ pub(crate) async fn mcp_result_content(result: &Value) -> ToolResult {
         is_error,
         content_blocks,
         details,
+        codemode_value: None,
     }
 }
 

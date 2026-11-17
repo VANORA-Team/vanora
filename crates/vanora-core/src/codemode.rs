@@ -504,7 +504,13 @@ pub(crate) async fn execute(
                     PiInputContent::Image(image) => Some(image),
                     PiInputContent::Text(_) => None,
                 });
-                let reply = if result.is_error {
+                let reply = if let Some(value) = result.codemode_value {
+                    BridgeReply {
+                        ok: true,
+                        value: Some(value),
+                        error: None,
+                    }
+                } else if result.is_error {
                     BridgeReply {
                         ok: false,
                         value: None,
@@ -712,6 +718,7 @@ pub(crate) async fn execute(
         is_error: !succeeded,
         content_blocks,
         details,
+        codemode_value: None,
     }
 }
 
