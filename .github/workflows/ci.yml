@@ -35,7 +35,9 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build Linux release binaries
-        run: cargo build --release --locked --package vanora-cli --package vanora-tui
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli --package vanora-tui
 
       - name: Upload Linux binaries
         uses: actions/upload-artifact@v4
@@ -141,7 +143,9 @@ jobs:
         run: cargo build --workspace --all-targets --locked
 
       - name: Build Windows release binaries
-        run: cargo build --release --locked --package vanora-cli --package vanora-tui
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli --package vanora-tui
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
