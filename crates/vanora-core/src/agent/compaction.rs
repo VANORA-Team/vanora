@@ -65,9 +65,10 @@ pub(super) struct CompactionDetails {
 /// Compact an over-budget context before the next assistant request.
 ///
 /// Summary generation is internal and emits no text deltas. Errors propagate to
-/// the normal agent error event; no checkpoint is appended unless the summary
-/// is complete and contains no tool call. Cancellation leaves the transcript
-/// unchanged and follows the agent's usual cancellation path.
+/// the normal agent error event after transient failures exhaust the shared
+/// retry policy; no checkpoint is appended unless the summary is complete and
+/// contains no tool call. Cancellation during a request or retry delay leaves
+/// the transcript unchanged and follows the agent's usual cancellation path.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_if_needed(
     enabled: bool,
@@ -940,20 +941,60 @@ async fn generate_summary(
     summary_options.deferred = None;
     let summary_messages = [Message::User(prompt)];
     let mut on_text = |_text: &str| Ok(());
-    let completion = {
-        let completion_future = provider.complete(
-            &summary_messages,
-            SUMMARY_SYSTEM_PROMPT,
-            &[],
-            &summary_options,
-            &mut on_text,
-        );
-        tokio::pin!(completion_future);
-        tokio::select! {
-            biased;
-            result = &mut completion_future => Some(result),
-            _ = cancellation.cancelled() => None,
+    let mut retry_attempt = 0_u32;
+    let completion = loop {
+        let retry_response = super::RetryResponseObserver::default();
+        let observed_options =
+            super::request_options_with_response_observer(&summary_options, retry_response.clone());
+        let completion = {
+            let completion_future = provider.complete(
+                &summary_messages,
+                SUMMARY_SYSTEM_PROMPT,
+                &[],
+                &observed_options,
+                &mut on_text,
+            );
+            tokio::pin!(completion_future);
+            tokio::select! {
+                biased;
+                result = &mut completion_future => Some(result),
+                _ = cancellation.cancelled() => None,
+            }
+        };
+        let retry_observation = retry_response.take();
+        let retry_delay = match &completion {
+            Some(Err(error)) => super::retry_delay_ms(
+                &format!("{error:#}"),
+                Some(error),
+                &retry_observation,
+                retry_attempt.saturating_add(1),
+            ),
+            Some(Ok(completion)) if completion.stop_reason.as_deref() == Some("error") => {
+                super::retry_delay_ms(
+                    completion
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("provider request failed"),
+                    None,
+                    &retry_observation,
+                    retry_attempt.saturating_add(1),
+                )
+            }
+            _ => None,
+        };
+        if let Some(delay_ms) = retry_delay {
+            retry_attempt = retry_attempt.saturating_add(1);
+            let delay_elapsed = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => false,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => true,
+            };
+            if !delay_elapsed {
+                return Ok(SummaryResult::Cancelled);
+            }
+            continue;
         }
+        break completion;
     };
 
     let completion = match completion {
