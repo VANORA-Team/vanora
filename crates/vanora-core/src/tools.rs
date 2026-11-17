@@ -563,6 +563,7 @@ pub(crate) async fn execute(
         "todo" => todos.execute(&call.input),
         "codemode" => {
             let result = Box::pin(crate::codemode::execute(
+                &call.id,
                 &call.input,
                 root,
                 workspace,
@@ -3400,7 +3401,7 @@ fn bash_output_truncation_details(truncation: &BashTruncation, reason: &str) -> 
     )
 }
 
-struct ToolOutputEventEmitter {
+pub(crate) struct ToolOutputEventEmitter {
     id: String,
     pending: String,
     pending_truncated: bool,
@@ -3408,7 +3409,7 @@ struct ToolOutputEventEmitter {
 }
 
 impl ToolOutputEventEmitter {
-    fn new(id: &str) -> Self {
+    pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_owned(),
             pending: String::new(),
@@ -3417,7 +3418,7 @@ impl ToolOutputEventEmitter {
         }
     }
 
-    fn push(
+    pub(crate) fn push(
         &mut self,
         text: &str,
         emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
@@ -3436,7 +3437,10 @@ impl ToolOutputEventEmitter {
         Ok(())
     }
 
-    fn finish(&mut self, emit_event: &mut impl FnMut(AgentEvent) -> Result<()>) -> Result<()> {
+    pub(crate) fn finish(
+        &mut self,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
         self.flush(Instant::now(), emit_event)
     }
 

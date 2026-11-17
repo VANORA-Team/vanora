@@ -30,7 +30,7 @@ use crate::{
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     subagent_runtime::BackgroundSubagentManager,
-    tools::{self, ToolResult},
+    tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -260,6 +260,7 @@ struct ParsedSource {
 /// requests, and existing tool-specific cancellation behavior in one path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
+    call_id: &str,
     input: &Value,
     root: &std::path::Path,
     workspace: &ToolWorkspace,
@@ -338,6 +339,7 @@ pub(crate) async fn execute(
     };
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
+    let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
     let pending_calls = Arc::new(AtomicUsize::new(0));
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let deadline = stop_at;
@@ -366,6 +368,7 @@ pub(crate) async fn execute(
             manifest,
             codemode_store_json,
             sender,
+            output_sender,
             worker_pending_calls,
             worker_tool_calls,
             worker_cancellation,
@@ -377,10 +380,23 @@ pub(crate) async fn execute(
     tokio::pin!(script);
     let mut stop_sender = Some(stop_sender);
     let mut nested_image_bytes = 0usize;
+    let mut output_events = ToolOutputEventEmitter::new(call_id);
+    let mut output_receiver_open = true;
 
     let response = loop {
         tokio::select! {
             biased;
+            output = output_receiver.recv(), if output_receiver_open => {
+                match output {
+                    Some(output) => {
+                        if let Err(error) = output_events.push(&output, emit_event) {
+                            stop_runtime(&runtime_stopped, &mut stop_sender);
+                            break Err(error.context("could not emit CodeMode output"));
+                        }
+                    }
+                    None => output_receiver_open = false,
+                }
+            }
             result = &mut script => {
                 break result
                     .context("isolated script task failed")
@@ -615,6 +631,10 @@ pub(crate) async fn execute(
         output.push_str("Return value:\n");
         output.push_str(&rendered);
         output.push('\n');
+        if let Err(error) = output_events.push(&format!("Return value:\n{rendered}\n"), emit_event)
+        {
+            return error_result(format!("could not emit CodeMode output: {error:#}"));
+        }
     }
     if let Some(lines) = console_output {
         output.push_str("<console_output>\n");
@@ -634,6 +654,13 @@ pub(crate) async fn execute(
         output.push_str("Script error:\n");
         output.push_str(message);
         output.push('\n');
+        if let Err(error) = output_events.push(&format!("Script error:\n{message}\n"), emit_event) {
+            return error_result(format!("could not emit CodeMode output: {error:#}"));
+        }
+    }
+
+    if let Err(error) = output_events.finish(emit_event) {
+        return error_result(format!("could not emit CodeMode output: {error:#}"));
     }
 
     let mut content_blocks = Vec::new();
@@ -677,6 +704,7 @@ async fn run_script(
     manifest: Vec<ToolManifestEntry>,
     codemode_store_json: String,
     sender: mpsc::Sender<NestedToolCall>,
+    output_sender: mpsc::UnboundedSender<String>,
     pending_calls: Arc<AtomicUsize>,
     tool_calls: Arc<AtomicUsize>,
     cancellation: CancellationToken,
@@ -711,6 +739,10 @@ async fn run_script(
 
     context
         .async_with(async move |ctx| {
+            let output_sender = output_sender.clone();
+            let output_bridge = Function::new(ctx.clone(), move |output: String| {
+                output_sender.send(output).is_ok()
+            })?;
             let bridge = Function::new(
                 ctx.clone(),
                 Async(move |name: String, arguments_json: String| {
@@ -734,6 +766,8 @@ async fn run_script(
                     )
                 },
             )?;
+            ctx.globals()
+                .set("__vanoraCodeModeOutput", output_bridge)?;
             ctx.globals().set("__vanoraCodeModeBridge", bridge)?;
             ctx.globals()
                 .set("__vanoraCodeModeDiscovery", discovery)?;
@@ -839,6 +873,8 @@ fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> 
         r#"(async () => {{
 const __bridge = globalThis.__vanoraCodeModeBridge;
 delete globalThis.__vanoraCodeModeBridge;
+const __outputEvent = globalThis.__vanoraCodeModeOutput;
+delete globalThis.__vanoraCodeModeOutput;
 const __discovery = globalThis.__vanoraCodeModeDiscovery;
 delete globalThis.__vanoraCodeModeDiscovery;
 delete globalThis.WebAssembly;
@@ -926,6 +962,7 @@ function __emit(value) {{
         throw new RangeError(__fatalOutputError);
     }}
     __output.push(rendered);
+    __outputEvent(rendered + "\n");
 }}
 function __emitConsole(values) {{
     const rendered = values.map(__render).join(" ");
@@ -935,6 +972,7 @@ function __emitConsole(values) {{
         throw new RangeError(__fatalOutputError);
     }}
     __consoleOutput.push(rendered);
+    __outputEvent(rendered + "\n");
 }}
 const text = value => __emit(value);
 function image(value) {{
