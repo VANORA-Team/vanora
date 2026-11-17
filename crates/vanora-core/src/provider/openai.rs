@@ -343,7 +343,10 @@ impl OpenAiProvider {
             configuration_update_effort.as_deref(),
         )?;
 
-        let endpoint = format!("{}/responses", self.base_url);
+        let endpoint = format!(
+            "{}/responses",
+            super::resolve_cloudflare_placeholders(&self.base_url, options.env.as_ref())
+        );
         let call_context = crate::provider::ProviderCallContext {
             provider: self.provider.clone(),
             api: "openai-responses".to_owned(),

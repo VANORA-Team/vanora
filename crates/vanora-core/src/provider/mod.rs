@@ -1201,6 +1201,24 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
     }
 }
 
+/// Materialize Cloudflare account/gateway placeholders from the resolved provider env.
+///
+/// Pi's `cloudflareStreams` wrapper rewrites the model base URL with
+/// `resolveCloudflareModel` before dispatch and leaves a placeholder intact when
+/// the corresponding env value is absent (`providers/cloudflare-stream.ts:9-17`).
+fn resolve_cloudflare_placeholders(base_url: &str, env: Option<&ProviderEnv>) -> String {
+    let Some(env) = env else {
+        return base_url.to_owned();
+    };
+    let mut resolved = base_url.to_owned();
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        if let Some(value) = env.get(name) {
+            resolved = resolved.replace(&format!("{{{name}}}"), value);
+        }
+    }
+    resolved
+}
+
 fn normalize_base_url(base_url: Option<String>, api: ChatApi) -> Result<String> {
     let value = base_url.ok_or_else(|| {
         anyhow::anyhow!("API {api} requires a model endpoint; provide it with --base-url")

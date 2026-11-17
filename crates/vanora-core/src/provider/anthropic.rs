@@ -779,7 +779,10 @@ impl AnthropicProvider {
         // an onPayload hook returns a replacement payload.
         request_body["stream"] = json!(true);
 
-        let endpoint = format!("{}/messages", self.base_url);
+        let endpoint = format!(
+            "{}/messages",
+            super::resolve_cloudflare_placeholders(&self.base_url, options.env.as_ref())
+        );
         let thread_session_id = (cache_control.is_some()
             && anthropic_supports_message_threads(&self.base_url, self.compat.as_ref()))
         .then(|| options.session_id.as_deref())
