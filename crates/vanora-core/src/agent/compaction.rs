@@ -1135,14 +1135,15 @@ async fn generate_summary(
         let observed_options =
             super::request_options_with_response_observer(&summary_options, retry_response.clone());
         let completion = {
-            let completion_future = provider.complete(
+            // Overflow recovery polls this request inside the active prompt
+            // on the same worker. Keep the provider future on the heap.
+            let mut completion_future = Box::pin(provider.complete(
                 &summary_messages,
                 SUMMARY_SYSTEM_PROMPT,
                 &[],
                 &observed_options,
                 &mut on_text,
-            );
-            tokio::pin!(completion_future);
+            ));
             tokio::select! {
                 biased;
                 result = &mut completion_future => Some(result),
