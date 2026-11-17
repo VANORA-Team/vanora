@@ -82,7 +82,10 @@ or after a server resync. Pass `None` for a fresh local view. Pass a saved
 cursor only when the App also has the matching local session state:
 
 ```rust,no_run
-use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionUpdate};
+use vanora_client::{
+    RemoteServerClient, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
+    RemoteSessionUpdate,
+};
 
 async fn read_remote_session(
     client: RemoteServerClient,
@@ -99,6 +102,9 @@ async fn read_remote_session(
             RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
                 eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
             }
+            RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Rejected { error }) => {
+                eprintln!("session access rejected: {error}");
+            }
             RemoteSessionUpdate::SnapshotFailed { error } => eprintln!("snapshot failed: {error}"),
             other => eprintln!("{other:?}"),
         }
@@ -110,7 +116,11 @@ async fn read_remote_session(
 Consume updates continuously; the bounded channel applies backpressure instead
 of silently dropping records. `PendingInteractionsReset` clears the App's old
 ask/permission prompts, then the server's current interaction records arrive
-in stream order. Commands are never replayed automatically. A write or
+in stream order. An HTTP `401` or `403`, or a `404` with the Vanora code
+`session_not_found`, emits `Connection(Rejected)` and ends the update stream.
+A network failure, a `404` without that code, or a `503` keeps reconnecting
+with backoff. A `Retry-After` delay in seconds is used up to the five second
+reconnect limit. Commands are never replayed automatically. A write or
 disconnect without a matching RPC response produces `RequestOutcomeUnknown`;
 inspect the snapshot and session history before asking the user whether to
 submit work again. An explicit `send_request` retry uses the same stable
@@ -243,8 +253,13 @@ fn server_status(error: &Error) -> Option<u16> {
 }
 ```
 
-The server currently returns status codes without a structured HTTP error
-body. WebSocket RPC failures use the versioned protocol response instead.
+Most HTTP failures use only the status code. A rejected session WebSocket
+upgrade can also carry the `x-vanora-error-code` header and a JSON `error`
+object containing `code`, `message`, and `retryable`. HTTP `404` with
+`session_not_found` identifies a missing session. HTTP `503` with
+`session_restore_failed` includes a `Retry-After` header. Read the error code
+from the header when the WebSocket library only exposes part of the HTTP body.
+Failures after a successful upgrade use the versioned RPC response.
 
 The first registered workflow is `server.wait_for_signal` (version 1). Submit
 one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.

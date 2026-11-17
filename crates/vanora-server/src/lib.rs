@@ -82,6 +82,7 @@ const COMMAND_CAPACITY: usize = 128;
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+const SESSION_ERROR_CODE_HEADER: &str = "x-vanora-error-code";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -1309,17 +1310,31 @@ fn session_access_error_response(error: SessionAccessError) -> Response {
             true,
         ),
     };
+    session_handshake_error_response(status, code, &error.to_string(), retryable)
+}
+
+fn session_handshake_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    retryable: bool,
+) -> Response {
     let mut response = (
         status,
         Json(json!({
             "error": {
                 "code": code,
-                "message": error.to_string(),
+                "message": message,
                 "retryable": retryable,
             }
         })),
     )
         .into_response();
+    // An upgrade client may have only read the headers when it sees the
+    // rejection. Keep the failure code available without the JSON body.
+    response
+        .headers_mut()
+        .insert(SESSION_ERROR_CODE_HEADER, HeaderValue::from_static(code));
     if retryable {
         response
             .headers_mut()
@@ -2321,7 +2336,17 @@ async fn session_websocket(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let session_id = parse_session_id(&raw_session_id)?;
+    let session_id = match parse_session_id(&raw_session_id) {
+        Ok(session_id) => session_id,
+        Err(status) => {
+            return Ok(session_handshake_error_response(
+                status,
+                "session_not_found",
+                "Invalid session ID",
+                false,
+            ));
+        }
+    };
     if let AuthenticatedPrincipal::Grant { grant, .. } = &principal
         && grant.session_id != session_id
     {
@@ -4923,6 +4948,10 @@ mod tests {
         )));
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
+            response.headers()[SESSION_ERROR_CODE_HEADER],
+            "session_restore_failed"
+        );
+        assert_eq!(
             response.headers()[header::RETRY_AFTER].to_str().unwrap(),
             "1"
         );
@@ -4942,6 +4971,10 @@ mod tests {
         let response =
             session_access_error_response(SessionAccessError::NotFound(SessionId::new()));
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[SESSION_ERROR_CODE_HEADER],
+            "session_not_found"
+        );
         assert!(!response.headers().contains_key(header::RETRY_AFTER));
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
