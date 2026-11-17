@@ -1327,7 +1327,11 @@ fn session_read_response(
             "get_entries",
             session_read_value(reader, |snapshot| {
                 Ok(json!({
-                    "entries": snapshot.entries_since(since.as_deref())?,
+                    "entries": snapshot
+                        .entries_since(since.as_deref())?
+                        .iter()
+                        .map(pi_session_entry)
+                        .collect::<Vec<_>>(),
                     "leafId": snapshot.active_leaf,
                 }))
             }),
@@ -1337,7 +1341,7 @@ fn session_read_response(
             "get_tree",
             session_read_value(reader, |snapshot| {
                 Ok(json!({
-                    "tree": snapshot.tree,
+                    "tree": snapshot.tree.iter().map(pi_session_tree_node).collect::<Vec<_>>(),
                     "leafId": snapshot.active_leaf,
                 }))
             }),
@@ -1390,4 +1394,186 @@ fn session_read_value(
 ) -> Result<serde_json::Value> {
     let reader = reader.ok_or_else(|| anyhow::anyhow!("session history is unavailable"))?;
     build(reader.load()?)
+}
+
+/// Translate the Vanora entries that have a lossless Pi session-entry shape.
+/// Other entries are returned in their original Vanora storage shape so their
+/// kind and payload remain explicit instead of being mislabeled as Pi entries.
+fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(parent_id) = entry.get("parent_id") else {
+        return entry.clone();
+    };
+    if !parent_id.is_null() && parent_id.as_str().is_none() {
+        return entry.clone();
+    }
+    let Some(created_at_ms) = entry
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return entry.clone();
+    };
+    let Some(timestamp) = pi_iso_timestamp(created_at_ms) else {
+        return entry.clone();
+    };
+    let Some(kind) = entry.get("kind").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(data) = entry.get("data") else {
+        return entry.clone();
+    };
+
+    let base = || {
+        json!({
+            "id": id,
+            "parentId": parent_id,
+            "timestamp": timestamp,
+        })
+    };
+    match kind {
+        "message" => {
+            let Some(message) = pi_session_message(data, created_at_ms) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("message");
+            mapped["message"] = message;
+            mapped
+        }
+        "thinking_level_change" => {
+            let Some(thinking_level) = data.get("thinkingLevel").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("thinking_level_change");
+            mapped["thinkingLevel"] = json!(thinking_level);
+            mapped
+        }
+        "model_change" => {
+            let Some(provider) = data.get("provider").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let Some(model_id) = data.get("modelId").and_then(|v| v.as_str()) else {
+                return entry.clone();
+            };
+            let mut mapped = base();
+            mapped["type"] = json!("model_change");
+            mapped["provider"] = json!(provider);
+            mapped["modelId"] = json!(model_id);
+            mapped
+        }
+        _ => entry.clone(),
+    }
+}
+
+/// Map Vanora's stored conversation envelope to Pi's AgentMessage only when
+/// the stored payload already contains the required information.
+fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_json::Value> {
+    let kind = data.get("type")?.as_str()?;
+    let payload = data.get("payload")?;
+    match kind {
+        "user" => Some(json!({
+            "role": "user",
+            "content": payload.as_str()?,
+            "timestamp": timestamp,
+        })),
+        "user_with_images" => {
+            let payload = payload.as_object()?;
+            let text = payload.get("text")?.as_str()?;
+            let images = payload.get("images")?.as_array()?;
+            let text_block_count = if text.is_empty() { 0 } else { 1 };
+            let mut content = Vec::with_capacity(images.len() + text_block_count);
+            if !text.is_empty() {
+                content.push(json!({ "type": "text", "text": text }));
+            }
+            for image in images {
+                if image.get("type").and_then(serde_json::Value::as_str) != Some("image") {
+                    return None;
+                }
+                content.push(json!({
+                    "type": "image",
+                    "data": image.get("data")?.as_str()?,
+                    "mimeType": image.get("mimeType")?.as_str()?,
+                }));
+            }
+            Some(json!({ "role": "user", "content": content, "timestamp": timestamp }))
+        }
+        "assistant" => pi_message_with_role(payload.get("replay")?, "assistant"),
+        "tool_result" => pi_message_with_role(payload.get("replay")?, "toolResult"),
+        _ => None,
+    }
+}
+
+fn pi_message_with_role(message: &serde_json::Value, role: &str) -> Option<serde_json::Value> {
+    let mut message = message.as_object()?.clone();
+    message.insert("role".to_owned(), json!(role));
+    Some(serde_json::Value::Object(message))
+}
+
+/// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
+/// Pi's SessionEntry timestamp representation. Values outside the JavaScript
+/// Date range stay in the original Vanora shape.
+fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
+    const DAY_MS: u64 = 86_400_000;
+    const MAX_DATE_MS: u64 = 8_640_000_000_000_000;
+    if timestamp_ms > MAX_DATE_MS {
+        return None;
+    }
+
+    let days = (timestamp_ms / DAY_MS) as i64;
+    let time_of_day = timestamp_ms % DAY_MS;
+    let hour = time_of_day / 3_600_000;
+    let minute = (time_of_day / 60_000) % 60;
+    let second = (time_of_day / 1_000) % 60;
+    let millisecond = time_of_day % 1_000;
+
+    // Convert days since 1970-01-01 to the proleptic Gregorian calendar.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let year = match year {
+        0..=9_999 => format!("{year:04}"),
+        year if year > 9_999 => format!("+{year:06}"),
+        year => format!("-{:06}", 1 - year),
+    };
+    Some(format!(
+        "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
+    ))
+}
+
+fn pi_session_tree_node(node: &serde_json::Value) -> serde_json::Value {
+    let entry = node
+        .get("entry")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let mut children = node
+        .get("children")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Pi keeps siblings ordered by their entry timestamps, oldest first.
+    children.sort_by_key(|child| {
+        child
+            .get("entry")
+            .and_then(|entry| entry.get("created_at_ms"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default()
+    });
+    json!({
+        "entry": pi_session_entry(&entry),
+        "children": children.iter().map(pi_session_tree_node).collect::<Vec<_>>(),
+    })
 }
