@@ -68,6 +68,13 @@ RPC retains its `RpcOutputRecord::Event` envelope and uses the same event
 mapping for its event payloads. Its command, response, interaction, and session
 records remain as documented in the RPC protocol.
 
+In `--mode rpc`, answer `interaction_request` with `reply_interaction` to
+receive the same `accepted`, `not_pending`, or `wrong_kind` result as the
+[server protocol](server.md#websocket-protocol). Use `interactionId` for the
+number from the request and `id` for command correlation. The legacy
+`interaction_response` record remains available for replies that need no
+command acknowledgement.
+
 ## Vanora compatibility records
 
 The mapping is additive for existing Vanora consumers. Records that have no
