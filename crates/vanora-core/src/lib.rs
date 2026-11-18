@@ -3987,6 +3987,14 @@ impl AgentSession {
         &self.scoped_models
     }
 
+    /// Replace the model scope used by cycling for this session.
+    ///
+    /// The new scope applies to the next cycle; an empty list restores the
+    /// full authenticated model order.
+    pub fn set_scoped_models(&mut self, models: Vec<ScopedModel>) {
+        self.scoped_models = models;
+    }
+
     /// Create a persistent conversation in the supplied Vanora session store.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: impl Into<SessionStartConfig>, store: SessionStore) -> Result<Self> {
@@ -5240,8 +5248,16 @@ mod session_initialization_tests {
         ];
 
         let expected = config.scoped_models.clone();
-        let session = AgentSession::new(config).unwrap();
+        let mut session = AgentSession::new(config).unwrap();
         assert_eq!(session.scoped_models(), expected.as_slice());
+
+        let replacement = vec![ScopedModel {
+            provider: "google".to_owned(),
+            model_id: "gemini-3-pro".to_owned(),
+            thinking_level: None,
+        }];
+        session.set_scoped_models(replacement.clone());
+        assert_eq!(session.scoped_models(), replacement.as_slice());
     }
 
     #[test]
