@@ -161,6 +161,7 @@ impl GoogleGenAiProvider {
             options,
             base_url: &self.base_url,
             model_headers: &self.model_headers,
+            provider: &self.provider,
             provider_label: "Google Generative AI",
         })
         .await?;
@@ -774,6 +775,7 @@ pub(super) struct SendGoogleRequestParams<'a> {
     pub(super) options: &'a ProviderRequestOptions,
     pub(super) base_url: &'a str,
     pub(super) model_headers: &'a HeaderMap,
+    pub(super) provider: &'a str,
     pub(super) provider_label: &'a str,
 }
 
@@ -788,6 +790,7 @@ pub(super) async fn send_google_request(
         options,
         base_url,
         model_headers,
+        provider,
         provider_label,
     } = params;
     let max_retries = options.max_retries.unwrap_or_default();
@@ -845,7 +848,7 @@ pub(super) async fn send_google_request(
                 .keys()
                 .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
         });
-        if matches!(provider_label, "opencode" | "opencode-go")
+        if matches!(provider, "opencode" | "opencode-go")
             && !has_opencode_session_override
             && let Some(session_id) = options
                 .session_id
@@ -2486,5 +2489,80 @@ fn rewrite_schema(schema: &Value, is_name_map: bool) -> Value {
             Value::Object(result)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::{ProviderResponseBody, ProviderTransport};
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ProviderTransport for CaptureTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_session_header_uses_provider_context() {
+        let transport = Arc::new(CaptureTransport::default());
+        let options = ProviderRequestOptions {
+            session_id: Some("session-123".to_owned()),
+            http_transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let client = Client::new();
+        let endpoint =
+            Url::parse("https://example.test/v1beta/models/gemini:streamGenerateContent").unwrap();
+        let body = json!({"contents": []});
+        let model_headers = HeaderMap::new();
+        send_google_request(SendGoogleRequestParams {
+            client: &client,
+            endpoint,
+            auth: GoogleRequestAuth::ApiKey("test-key"),
+            body: &body,
+            options: &options,
+            base_url: "https://example.test",
+            model_headers: &model_headers,
+            provider: "opencode",
+            provider_label: "Google Generative AI",
+        })
+        .await
+        .unwrap();
+
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-opencode-session")
+                .map(String::as_str),
+            Some("session-123")
+        );
     }
 }

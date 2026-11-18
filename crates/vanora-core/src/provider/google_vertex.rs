@@ -303,6 +303,7 @@ impl GoogleVertexProvider {
             self.base_url
                 .as_deref()
                 .unwrap_or("https://aiplatform.googleapis.com"),
+            &self.provider,
             &request_model_headers,
         )
         .await?;
@@ -1131,6 +1132,7 @@ fn uses_google_thinking_level(model_id: &str) -> bool {
         || id.contains("gemma-4")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_vertex_request(
     client: &Client,
     endpoint: Url,
@@ -1138,6 +1140,7 @@ async fn send_vertex_request(
     body: &Value,
     options: &ProviderRequestOptions,
     base_url: &str,
+    provider: &str,
     model_headers: &reqwest::header::HeaderMap,
 ) -> Result<GoogleResponse> {
     // Keep Vertex retries outside the shared sender so they match Pi's SDK
@@ -1157,6 +1160,7 @@ async fn send_vertex_request(
             options: &attempt_options,
             base_url,
             model_headers,
+            provider,
             provider_label: "Google Vertex AI",
         })
         .await?;
