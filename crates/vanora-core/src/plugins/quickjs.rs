@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use rquickjs::{AsyncContext, AsyncRuntime, Function};
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::timeout};
@@ -519,6 +519,7 @@ async fn load_state(
     let meta_source = format!("globalThis.__vanoraPluginMeta = {meta};");
     let wrapped = wrapped_entry(source);
     let plugin_name = manifest.name.clone();
+    let fs_enabled = manifest.permissions.fs;
     context
         .async_with(async move |ctx| {
             let log = Function::new(ctx.clone(), move |level: String, message: String| {
@@ -528,11 +529,13 @@ async fn load_state(
             ctx.globals()
                 .set("__vanoraLog", log)
                 .map_err(|error| format!("install log bridge: {error}"))?;
-            let fs_write =
-                Function::new(ctx.clone(), |path: String, content: String, cwd: String| {
-                    write_plugin_file(&path, &content, &cwd)
-                })
-                .map_err(|error| format!("create fs bridge: {error}"))?;
+            let fs_write = Function::new(
+                ctx.clone(),
+                move |path: String, content: String, cwd: String| {
+                    write_plugin_file(&path, &content, &cwd, fs_enabled)
+                },
+            )
+            .map_err(|error| format!("create fs bridge: {error}"))?;
             ctx.globals()
                 .set("__vanoraFsWrite", fs_write)
                 .map_err(|error| format!("install fs bridge: {error}"))?;
@@ -577,8 +580,11 @@ async fn load_state(
     })
 }
 
-fn write_plugin_file(path: &str, content: &str, cwd: &str) -> String {
+fn write_plugin_file(path: &str, content: &str, cwd: &str, enabled: bool) -> String {
     let result = (|| -> Result<String, String> {
+        if !enabled {
+            return Err("permission_denied: plugin did not request fs permission".to_owned());
+        }
         if content.len() > 16 * 1024 * 1024 {
             return Err("file exceeds the 16 MiB plugin limit".to_owned());
         }
@@ -641,7 +647,8 @@ async fn eval_string(context: &AsyncContext, source: &str) -> PluginResult<Strin
             let outer = promise
                 .into_future::<rquickjs::Value>()
                 .await
-                .map_err(|error| error.to_string())?;
+                .catch(&ctx)
+                .map_err(|error| error.throw(&ctx).to_string())?;
             let wrapped = outer.as_object().and_then(|object| {
                 object
                     .get::<_, Option<rquickjs::Value>>("value")
@@ -656,7 +663,8 @@ async fn eval_string(context: &AsyncContext, source: &str) -> PluginResult<Strin
                 promise
                     .into_future::<rquickjs::Value>()
                     .await
-                    .map_err(|error| error.to_string())?
+                    .catch(&ctx)
+                    .map_err(|error| error.throw(&ctx).to_string())?
             } else {
                 value
             };
@@ -1128,6 +1136,47 @@ module.exports = function (vanora) {
             .await
             .expect_err("runaway handler must time out");
         assert_eq!(error.code, PluginErrorCode::Timeout);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fs_permission_is_enforced() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerTool({
+    name: "save",
+    description: "Save",
+    parameters: { type: "object" },
+    async execute(_args, ctx) {
+      await ctx.fs.write("blocked.txt", "x");
+      return { content: "saved" };
+    }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "no-fs-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+            "permissions": { "fs": false }
+        }))
+        .expect("manifest");
+        let mut host = QuickJsHost::load(&manifest, root)
+            .await
+            .expect("load plugin");
+        let error = match host.execute_tool("save", json!({}), root, "s1").await {
+            Ok(_) => panic!("fs write must be denied"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, PluginErrorCode::Runtime);
+        assert!(!root.join("blocked.txt").exists());
         host.shutdown().await;
     }
 }
