@@ -5,6 +5,7 @@
 //! conversation open until the user closes the screen.
 
 mod frame;
+pub(crate) mod image_protocol;
 mod keymap;
 mod login;
 mod paint;
@@ -45,6 +46,7 @@ use crossterm::{
 };
 use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
+use image_protocol::{ImagePainter, ImagePlacement, ImageProtocol, PreviewCell};
 use program_status::{BlockedKind, ProgramOutcome, ProgramStatus, ProgramStatusReporter};
 use ratatui::{
     Frame, Terminal,
@@ -11385,6 +11387,10 @@ pub async fn run() -> Result<()> {
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
     let mut seen_generation = terminal_io.generation();
+    // The environment does not change while the TUI runs, so the protocol is detected once and
+    // the same value decides both how a frame is painted and which sequences follow it.
+    let image_protocol = ImageProtocol::detect();
+    let mut image_painter = ImagePainter::new(image_protocol);
     // Input polling and the spinner share the old 50 ms ticker cadence.
     const TICK: Duration = Duration::from_millis(50);
     let mut last_animation = Instant::now();
@@ -12678,14 +12684,33 @@ pub async fn run() -> Result<()> {
                     terminal
                         .resize(area)
                         .context("reset terminal after re-enter")?;
+                    // The re-entered alternate screen shows no image of the screen that was
+                    // left, so every preview is placed again on the next frame.
+                    image_painter.forget();
                 }
                 terminal
                     .draw(|frame| {
-                        last_rows = draw(&tabs[active_tab].app, &tabs, active_tab, frame);
+                        last_rows = draw(
+                            &tabs[active_tab].app,
+                            &tabs,
+                            active_tab,
+                            frame,
+                            image_protocol,
+                        );
                     })
                     .context("draw TUI")?;
                 clock.mark(Instant::now());
                 dirty = false;
+                // The graphics sequences follow the frame, under the lock that makes the frame
+                // atomic: they have to land on the rows ratatui just painted, and must not be
+                // interleaved with its writes. A terminal that takes the sequence draws over the
+                // blanked thumbnail cells; one that ignores it keeps the frame as drawn.
+                let sequences = image_painter.frame(&last_rows.images);
+                if !sequences.is_empty() {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(&sequences);
+                    let _ = stdout.flush();
+                }
             }
         }
         let wake_at = if dirty {
@@ -20454,21 +20479,39 @@ async fn close_tab_at(
     Ok(false)
 }
 
-/// The screen rows a painted frame reports as click targets.
+/// What a painted frame reports: the screen rows its click targets landed on, and the image
+/// previews it left for the graphics protocol to draw.
 #[derive(Default)]
 struct DrawnRows {
     /// Screen row of every visible tool block, with its detail id.
     tool_details: Vec<(u64, u16)>,
     /// Screen row of every visible thinking-run row, with its run index.
     thinking_runs: Vec<(usize, u16)>,
+    /// The screen rectangle and painted cells of every visible image preview.
+    images: Vec<ImagePlacement>,
     tabs: Vec<TabHit>,
 }
 
-/// The click targets one transcript paint reports: tool blocks and thinking runs.
+/// What one transcript paint reports: the click targets, and the image previews it painted.
 #[derive(Default)]
 struct TranscriptHitRows {
     tool_details: Vec<(u64, u16)>,
     thinking_runs: Vec<(usize, u16)>,
+    /// Every visible image preview the frame left for the graphics protocol to draw.
+    images: Vec<ImagePlacement>,
+}
+
+/// The transcript window one paint covers and the protocol its rows are drawn with.
+#[derive(Clone, Copy)]
+struct TranscriptWindow {
+    /// Screen row the first visible transcript line paints on.
+    start_row: usize,
+    /// The rows the window may paint.
+    rows: usize,
+    /// Blank columns the transcript leaves on each side of its rows.
+    left_pad: usize,
+    /// Whether an image preview keeps its thumbnail cells or is replaced by a placed image.
+    image_protocol: ImageProtocol,
 }
 
 /// Paints one screen row of styled text into the frame buffer.
@@ -20547,6 +20590,151 @@ fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
     widgets::text::wrap_ansi(&widgets::text::to_ansi(body), width)
 }
 
+/// Paints one transcript line into its screen row, with the output padding in front of it.
+fn paint_transcript_row(
+    frame: &mut Frame,
+    lines: &TranscriptLines<'_>,
+    line: usize,
+    row: u16,
+    left_pad: usize,
+) {
+    let mut line = lines.line(line).clone();
+    if left_pad > 0 {
+        line.spans
+            .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
+    }
+    paint_line(frame, usize::from(row), line);
+}
+
+/// The half-block cells one painted row of an image preview covers.
+struct PreviewRow {
+    /// Screen column of the first thumbnail cell in the row.
+    column: u16,
+    /// The cells the row paints, one per half-block.
+    cells: Vec<PreviewCell>,
+}
+
+/// Reads one row as thumbnail cells: optional blank padding, a run of half-block cells carrying
+/// their pixel colours, and optional blank padding after them.
+///
+/// The thumbnail is the only producer of rows built like this, so a row that has any other text
+/// in it reports nothing.
+fn preview_row_cells(line: &Line<'_>) -> Option<PreviewRow> {
+    let mut column = 0usize;
+    let mut start = None;
+    let mut cells = Vec::new();
+    let mut trailing = false;
+    for span in &line.spans {
+        let content = span.content.as_ref();
+        if content.is_empty() {
+            continue;
+        }
+        if !trailing && content.chars().all(|character| character == '▀') {
+            let cell = image_protocol::preview_cell(&span.style)?;
+            start.get_or_insert(column);
+            for _ in 0..content.chars().count() {
+                cells.push(cell);
+            }
+            column += content.chars().count();
+            continue;
+        }
+        if !content.chars().all(|character| character == ' ') {
+            return None;
+        }
+        if cells.is_empty() {
+            column += content.chars().count();
+        } else {
+            trailing = true;
+        }
+    }
+    Some(PreviewRow {
+        column: u16::try_from(start?).unwrap_or(u16::MAX),
+        cells,
+    })
+}
+
+/// One run of visible thumbnail rows and the cells they painted.
+struct PreviewRun {
+    column: u16,
+    columns: u16,
+    rows: usize,
+    cells: Vec<PreviewCell>,
+}
+
+/// The thumbnail run starting at visible row `first_row`, when the whole preview is inside the
+/// painted window.
+///
+/// A run that starts or ends against the window edge, with more thumbnail rows on the other side,
+/// is part of a preview the window cut: the cells of its missing rows are unknown, so placing it
+/// would draw the wrong pixels in a rectangle that is too small. Those rows keep their thumbnail.
+fn preview_run(
+    lines: &TranscriptLines<'_>,
+    start: usize,
+    first_row: usize,
+    visible: usize,
+) -> Option<PreviewRun> {
+    let first_line = start + first_row;
+    let first = preview_row_cells(lines.line(first_line))?;
+    let columns = u16::try_from(first.cells.len()).ok()?;
+    if columns == 0 {
+        return None;
+    }
+    if first_line > 0
+        && preview_row_cells(lines.line(first_line - 1))
+            .is_some_and(|row| row.cells.len() == usize::from(columns))
+    {
+        return None;
+    }
+    let mut run = PreviewRun {
+        column: first.column,
+        columns,
+        rows: 1,
+        cells: first.cells,
+    };
+    while run.rows < visible - first_row {
+        let Some(next) = preview_row_cells(lines.line(first_line + run.rows)) else {
+            break;
+        };
+        if next.column != run.column || next.cells.len() != usize::from(run.columns) {
+            break;
+        }
+        run.cells.extend(next.cells);
+        run.rows += 1;
+    }
+    let after = first_line + run.rows;
+    if after < lines.line_count()
+        && preview_row_cells(lines.line(after))
+            .is_some_and(|row| row.cells.len() == usize::from(run.columns))
+    {
+        return None;
+    }
+    Some(run)
+}
+
+/// The screen rectangle a preview run fills.
+fn preview_area(run: &PreviewRun, screen_row: usize, left_pad: usize) -> Rect {
+    Rect {
+        x: u16::try_from(left_pad + usize::from(run.column)).unwrap_or(u16::MAX),
+        y: u16::try_from(screen_row).unwrap_or(u16::MAX),
+        width: run.columns,
+        height: u16::try_from(run.rows).unwrap_or(u16::MAX),
+    }
+}
+
+/// Blanks one row of the cells the thumbnail painted, so the image is drawn over an empty
+/// rectangle instead of over the characters. The row and its columns stay where they were.
+fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
+    let area_frame = frame.area();
+    let row = area.y.saturating_add(offset);
+    if row >= area_frame.height {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for column in area.x..area.x.saturating_add(area.width).min(area_frame.width) {
+        buffer[(column, row)].reset();
+    }
+}
+
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
 /// every visible row of a thinking run.
 ///
@@ -20556,11 +20744,12 @@ fn draw_transcript_lines(
     app: &App,
     lines: &TranscriptLines<'_>,
     rendered: Option<&RenderedTranscript<'_>>,
-    transcript_start: usize,
-    output_rows: usize,
-    left_pad: usize,
+    window: TranscriptWindow,
 ) -> TranscriptHitRows {
     let total = lines.line_count();
+    let output_rows = window.rows;
+    let left_pad = window.left_pad;
+    let transcript_start = window.start_row;
     let scroll_from_bottom = if app.durable_panel.is_some() {
         app.scroll_from_bottom
     } else if app.show_todos {
@@ -20598,16 +20787,45 @@ fn draw_transcript_lines(
             }
         }
     }
-    for row in 0..end.saturating_sub(start) {
-        if row >= output_rows {
-            break;
+    let visible = end.saturating_sub(start).min(output_rows);
+    let mut row = 0;
+    while row < visible {
+        let preview = window
+            .image_protocol
+            .is_enabled()
+            .then(|| preview_run(lines, start, row, visible))
+            .flatten()
+            .and_then(|run| {
+                let area = preview_area(&run, transcript_start + row, left_pad);
+                let fits = area.x.saturating_add(area.width) <= frame.area().width;
+                fits.then_some((run, area))
+            });
+        if let Some((run, area)) = preview {
+            for offset in 0..run.rows {
+                paint_transcript_row(
+                    frame,
+                    lines,
+                    start + row + offset,
+                    area.y.saturating_add(offset as u16),
+                    left_pad,
+                );
+                blank_preview_cells(frame, area, offset as u16);
+            }
+            hits.images.push(ImagePlacement {
+                area,
+                cells: run.cells,
+            });
+            row += run.rows;
+            continue;
         }
-        let mut line = lines.line(start + row).clone();
-        if left_pad > 0 {
-            line.spans
-                .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
-        }
-        paint_line(frame, transcript_start + row, line);
+        paint_transcript_row(
+            frame,
+            lines,
+            start + row,
+            (transcript_start + row).min(usize::from(u16::MAX)) as u16,
+            left_pad,
+        );
+        row += 1;
     }
     if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {
         widgets::scrollbar::paint(
@@ -20622,7 +20840,13 @@ fn draw_transcript_lines(
     hits
 }
 
-fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnRows {
+fn draw(
+    app: &App,
+    tabs: &[Tab],
+    active_tab: usize,
+    frame: &mut Frame,
+    image_protocol: ImageProtocol,
+) -> DrawnRows {
     let area = frame.area();
     let (width, height) = (area.width, area.height);
     let safe_width = usize::from(width.max(1));
@@ -20789,9 +21013,12 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             app,
             &lines,
             None,
-            transcript_start,
-            output_rows,
-            output_padding,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+            },
         )
     } else if todos_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
@@ -20803,9 +21030,12 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             app,
             &lines,
             None,
-            transcript_start,
-            output_rows,
-            output_padding,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+            },
         )
     } else if goal_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
@@ -20817,9 +21047,12 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             app,
             &lines,
             None,
-            transcript_start,
-            output_rows,
-            output_padding,
+            TranscriptWindow {
+                start_row: transcript_start,
+                rows: output_rows,
+                left_pad: output_padding,
+                image_protocol,
+            },
         )
     } else {
         let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
@@ -20841,15 +21074,19 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 app,
                 &lines,
                 Some(rendered),
-                transcript_start,
-                output_rows,
-                output_padding,
+                TranscriptWindow {
+                    start_row: transcript_start,
+                    rows: output_rows,
+                    left_pad: output_padding,
+                    image_protocol,
+                },
             );
         });
         rows
     };
     let tool_detail_rows = hits.tool_details;
     let thinking_run_rows = hits.thinking_runs;
+    let images = hits.images;
     if chat_bottom_row > transcript_start {
         paint_row(
             frame,
@@ -20941,6 +21178,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     DrawnRows {
         tool_details: tool_detail_rows,
         thinking_runs: thinking_run_rows,
+        images,
         tabs: tab_hits,
     }
 }
@@ -26607,6 +26845,29 @@ mod tests {
         output_rows: usize,
         output_pad: usize,
     ) -> ratatui::buffer::Buffer {
+        draw_transcript_window_with(
+            app,
+            body,
+            width,
+            height,
+            output_rows,
+            output_pad,
+            ImageProtocol::Off,
+        )
+        .0
+    }
+
+    /// `draw_transcript_window` under one image protocol, with the image placements the paint
+    /// reported beside the buffer.
+    fn draw_transcript_window_with(
+        app: &App,
+        body: &str,
+        width: u16,
+        height: u16,
+        output_rows: usize,
+        output_pad: usize,
+        image_protocol: ImageProtocol,
+    ) -> (ratatui::buffer::Buffer, Vec<ImagePlacement>) {
         let lines = TranscriptLines::from_text(text::wrap_ansi(
             body,
             usize::from(width).saturating_sub(output_pad * 2),
@@ -26614,8 +26875,19 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .expect("test terminal");
         let mut frame = terminal.get_frame();
-        draw_transcript_lines(&mut frame, app, &lines, None, 0, output_rows, output_pad);
-        frame.buffer_mut().clone()
+        let hits = draw_transcript_lines(
+            &mut frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: 0,
+                rows: output_rows,
+                left_pad: output_pad,
+                image_protocol,
+            },
+        );
+        (frame.buffer_mut().clone(), hits.images)
     }
 
     fn column_symbols(buffer: &ratatui::buffer::Buffer, column: u16) -> String {
@@ -26771,5 +27043,150 @@ mod tests {
             app.program_status(),
             ProgramStatus::error(Some("worker stopped"))
         );
+    }
+
+    /// A 40x10 RGBA PNG: the thumbnail fills 36 columns and 9 pixel rows, so the preview paints
+    /// five rows of 36 half-block cells.
+    const PREVIEW_PNG: &[u8] = include_bytes!("../tests/fixtures/preview.png");
+
+    /// The ANSI an image tool result records for its thumbnail, around the fixture PNG.
+    fn preview_body() -> String {
+        text::to_ansi(&render_image_preview(&json!({
+            "mimeType": "image/png",
+            "data": STANDARD.encode(PREVIEW_PNG),
+        })))
+    }
+
+    fn row_symbols(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
+        (0..buffer.area.width)
+            .map(|column| buffer[(column, row)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn a_capable_terminal_gets_the_thumbnail_rectangle_as_an_image_placement() {
+        init_test_theme();
+        let app = test_app();
+        let body = preview_body();
+        let (buffer, images) =
+            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, ImageProtocol::Kitty);
+
+        assert_eq!(
+            row_symbols(&buffer, 0),
+            format!("{:<40}", " Image preview · image/png · 40×10")
+        );
+        assert_eq!(images.len(), 1, "one preview is one placement");
+        let area = images[0].area;
+        assert_eq!(
+            area,
+            Rect {
+                x: 1,
+                y: 1,
+                width: 36,
+                height: 5
+            },
+            "the placement covers the rows and columns the thumbnail painted"
+        );
+        assert_eq!(images[0].cells.len(), 36 * 5);
+        for row in area.y..area.y + area.height {
+            assert_eq!(
+                row_symbols(&buffer, row),
+                " ".repeat(usize::from(buffer.area.width)),
+                "every thumbnail cell is blanked under the image"
+            );
+        }
+    }
+
+    #[test]
+    fn an_off_terminal_keeps_the_thumbnail_cells() {
+        init_test_theme();
+        let app = test_app();
+        let body = preview_body();
+        let (buffer, images) =
+            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, ImageProtocol::Off);
+
+        assert!(images.is_empty(), "no protocol means no placement");
+        for row in 1..6u16 {
+            assert_eq!(
+                row_symbols(&buffer, row).trim_end(),
+                format!(" {}", "▀".repeat(36)),
+                "row {row} keeps the half blocks it always painted"
+            );
+            assert!(
+                matches!(buffer[(1, row)].fg, Color::Rgb(..)),
+                "the cells keep the pixel colours"
+            );
+        }
+    }
+
+    #[test]
+    fn a_preview_cut_by_the_window_keeps_its_thumbnail() {
+        init_test_theme();
+        let app = test_app();
+        let body = preview_body();
+        // Three rows show the last two thumbnail rows and the empty row after them, so the
+        // preview's first three rows are scrolled out of the window.
+        let (buffer, images) =
+            draw_transcript_window_with(&app, &body, 40, 6, 3, 1, ImageProtocol::Kitty);
+
+        assert!(
+            images.is_empty(),
+            "a placement needs the whole preview: the missing rows are unknown"
+        );
+        assert!(
+            row_symbols(&buffer, 0).starts_with(&format!(" {}", "▀".repeat(36))),
+            "the cut preview keeps the thumbnail cells it painted"
+        );
+    }
+
+    #[test]
+    fn a_tool_card_preview_paints_thumbnail_cells_the_placement_can_read() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.begin_markdown();
+        transcript.push_str("showing an image\n");
+        transcript.end_markdown();
+        push_tool_call(&mut transcript, "call", "screenshot", "saved\n");
+        transcript.record_tool_result_images(
+            "call",
+            &[json!({
+                "type": "image",
+                "mimeType": "image/png",
+                "data": test_png_base64(),
+            })],
+        );
+        let detail_id = transcript.call_detail_ids["call"];
+        let (rendered, _, _) = transcript.render(
+            &HashSet::from([detail_id]),
+            None,
+            38,
+            None,
+            false,
+            &HashSet::new(),
+            "ctrl+o",
+        );
+
+        let rows = text::wrap_ansi(&rendered, 38)
+            .into_iter()
+            .filter_map(|line| preview_row_cells(&line))
+            .collect::<Vec<_>>();
+
+        assert!(!rows.is_empty(), "the expanded card paints the preview");
+        assert!(
+            rows.iter()
+                .all(|row| row.column == 0 && row.cells.len() == 27),
+            "every thumbnail row paints 27 half-block cells from the first column"
+        );
+    }
+
+    #[test]
+    fn half_block_text_is_not_mistaken_for_a_thumbnail() {
+        init_test_theme();
+        let app = test_app();
+        let (buffer, images) =
+            draw_transcript_window_with(&app, "▀▀▀▀\n", 20, 6, 6, 1, ImageProtocol::Kitty);
+
+        assert!(images.is_empty(), "the cells carry no pixel colours");
+        assert_eq!(row_symbols(&buffer, 0), " ▀▀▀▀               ");
     }
 }

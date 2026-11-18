@@ -175,8 +175,10 @@ mod tests {
     use crate::{
         App, InteractionKind, RunState, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
         ThinkingSelection, TodoStatus, UiInteractionRequest, display_width, format_token_count,
-        goal_panel_lines, keymap, plan_step_line, sanitize_single_line, theme,
-        thinking_selection_label, truncate_to_width,
+        goal_panel_lines,
+        image_protocol::ImageProtocol,
+        keymap, plan_step_line, sanitize_single_line, theme, thinking_selection_label,
+        truncate_to_width,
         widgets::{footer, header, init_test_theme, progress, status, tab_strip},
     };
 
@@ -381,7 +383,8 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
             .draw(|frame| {
-                crate::draw(&app, &tabs, 0, frame);
+                // The chrome rows this test compares are the ones an off terminal paints.
+                crate::draw(&app, &tabs, 0, frame, ImageProtocol::Off);
             })
             .expect("draw the frame");
         let buffer = terminal.backend().buffer().clone();
