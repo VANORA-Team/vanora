@@ -91,6 +91,7 @@ enum TerminalColor {
 }
 
 impl TerminalColor {
+    #[cfg_attr(not(test), allow(dead_code))] // Read by the frozen ANSI markdown oracle.
     fn foreground_parameters(self) -> Option<String> {
         self.parameters(true)
     }
@@ -414,6 +415,7 @@ pub(crate) fn color_tokens() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // Read by the frozen ANSI markdown oracle.
 pub fn foreground_parameters(token: &str) -> Option<String> {
     active_color(token).foreground_parameters()
 }
