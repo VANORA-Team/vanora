@@ -21,7 +21,8 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora_core::{ProviderApi, RunConfig, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora_protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionCompactionOutcome,
+    SessionCompactionSummary, SessionEventEnvelope, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
 };
 use vanora_server::{DurableManager, SessionManager, serve};
@@ -48,6 +49,7 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     }});
     let failed_reply = format!("{}data: {overflow}\n\n", text_chunk(FAILED_TEXT));
     let model = ModelStub::start([failed_reply, completion(SUMMARY), completion(FINAL_TEXT)]).await;
+    let (summarizing, finish_summary) = model.pause_reply(1);
     let server = TestServer::start(directory.path(), model.config(directory.path())).await;
     let client = server.client();
     let session = client.create_session().await.expect("create session");
@@ -58,10 +60,18 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
         .into_parts();
     let run_id = prompt(&mut writer, &mut reader, "overflow", &input).await;
 
-    let start = next_event(&mut reader, "compaction_start").await;
-    assert_eq!(start["reason"], "overflow");
-    assert_eq!(start["runId"], run_id);
-    let end = next_event(&mut reader, "compaction_end").await;
+    let start = next_session_event(&mut reader, "compaction_start").await;
+    assert_eq!(start.event["reason"], "overflow");
+    assert_eq!(start.event["runId"], run_id);
+    assert!(start.event.get("commandId").is_none());
+    wait_for_summary(summarizing).await;
+    writer.close().await.expect("disconnect during summary");
+    drop((writer, reader));
+
+    let before = active_compaction_snapshot(&client, &session, &start).await;
+    let (mut writer, mut reader) = reconnect_while_compacting(&client, &session, &before).await;
+    finish_summary.send(()).expect("finish overflow summary");
+    let end = resumed_compaction_end(&mut reader, &before, false).await;
     assert_eq!(end["reason"], "overflow");
     assert_eq!(end["runId"], run_id);
     assert_eq!(end["aborted"], false);
@@ -98,6 +108,12 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     assert!(!retry_text.contains(FAILED_TEXT));
 
     let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    assert_compaction_settled(
+        &snapshot,
+        &before,
+        SessionCompactionOutcome::Completed,
+        true,
+    );
     assert_eq!(
         snapshot.last_run,
         Some(SessionRunSummary {
@@ -179,11 +195,13 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     );
 
     let model = ModelStub::start([
+        completion("Cancelled compaction should never be persisted."),
         completion(HISTORY_SUMMARY),
         completion(TURN_SUMMARY),
         completion("The comparison is complete."),
     ])
     .await;
+    let (summarizing, blocked_summary) = model.pause_reply(0);
     let config = model.config(directory.path());
     let server = TestServer::start(directory.path(), config.clone()).await;
     let client = server.client();
@@ -193,21 +211,84 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
         .await
         .expect("connect source session")
         .into_parts();
+    start_manual_compaction(&mut writer, "aborted-compact").await;
+    let start = next_session_event(&mut reader, "compaction_start").await;
+    assert_eq!(start.event["reason"], "manual");
+    assert_eq!(start.event["commandId"], "aborted-compact");
+    assert!(start.event.get("runId").is_none());
+    wait_for_summary(summarizing).await;
     writer
-        .send_record(RpcInputRecord::Command(RpcCommand::Compact {
-            id: Some("compact".to_owned()),
-            custom_instructions: None,
+        .close()
+        .await
+        .expect("disconnect the initiating client");
+    drop((writer, reader));
+
+    let before_abort = active_compaction_snapshot(&client, &session, &start).await;
+    let (mut writer, mut reader) =
+        reconnect_while_compacting(&client, &session, &before_abort).await;
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Abort {
+            id: Some("abort-summary".to_owned()),
         }))
         .await
-        .expect("compact over WebSocket");
+        .expect("abort after reconnect");
+    let end = resumed_compaction_end(&mut reader, &before_abort, false).await;
+    assert_eq!(end["aborted"], true);
+    assert_eq!(end["outcome"], "aborted");
+    assert!(end.get("result").is_none());
+    assert!(response_for(&mut reader, "abort-summary").await.success);
+    drop(blocked_summary);
+    let aborted = client
+        .session_snapshot(&session)
+        .await
+        .expect("aborted snapshot");
+    assert_compaction_settled(
+        &aborted,
+        &before_abort,
+        SessionCompactionOutcome::Aborted,
+        false,
+    );
+    assert_eq!(aborted.state.is_busy, Some(false));
+    assert_eq!(aborted.entries, before_abort.entries);
+
+    let (summarizing, finish_summary) = model.pause_reply(1);
+    start_manual_compaction(&mut writer, "compact").await;
+    let start = next_session_event(&mut reader, "compaction_start").await;
+    assert_eq!(start.event["reason"], "manual");
+    assert_eq!(start.event["commandId"], "compact");
+    assert_ne!(start.event["compactionId"], end["compactionId"]);
+    wait_for_summary(summarizing).await;
+    let before = active_compaction_snapshot(&client, &session, &start).await;
+    assert_eq!(before.last_compaction, aborted.last_compaction);
+    finish_summary.send(()).expect("finish manual summary");
+
     let compaction = assert_success(&mut reader, "compact").await;
     assert_eq!(compaction["firstKeptEntryId"], call.id.to_string());
     assert_eq!(compaction["retainedMessages"], 2);
     let summary = compaction["summary"].as_str().expect("manual summary");
     assert!(summary.contains(HISTORY_SUMMARY));
     assert!(summary.contains(TURN_SUMMARY));
+    writer
+        .close()
+        .await
+        .expect("close before replaying compaction");
+    drop((writer, reader));
 
+    let (mut writer, mut reader) = client
+        .connect_session_after(&session, Some(before.cursor))
+        .await
+        .expect("resume from the active compaction cursor")
+        .into_parts();
+    let end = resumed_compaction_end(&mut reader, &before, true).await;
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(end["result"]["summary"], summary);
     let compacted = client.session_snapshot(&session).await.expect("snapshot");
+    assert_compaction_settled(
+        &compacted,
+        &before,
+        SessionCompactionOutcome::Completed,
+        false,
+    );
     assert_eq!(checkpoint(&compacted)["summary"], summary);
     for entry in [&call, &result, &excluded, &edit] {
         assert!(compacted.entries.entries.iter().any(|original| {
@@ -224,6 +305,9 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
         .await
         .expect("restore compacted snapshot");
     assert_eq!(restored.entries, compacted.entries);
+    assert_eq!(restored.state.is_compacting, Some(false));
+    assert!(restored.active_compaction.is_none());
+    assert!(restored.last_compaction.is_none());
     let (mut writer, mut reader) = client
         .connect_session(&session)
         .await
@@ -233,9 +317,12 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     assert_completed(&mut reader, "continue", &run_id).await;
 
     let requests = model.take_requests();
-    assert_eq!(requests.len(), 3, "two summary calls and one follow-up");
-    let history_prompt = summary_prompt(&requests[0]);
-    let turn_prompt = summary_prompt(&requests[1]);
+    let [cancelled, history, turn, follow_up] = requests.as_slice() else {
+        panic!("expected a cancelled summary, two summaries and one follow-up");
+    };
+    let history_prompt = summary_prompt(history);
+    assert_eq!(summary_prompt(cancelled), history_prompt);
+    let turn_prompt = summary_prompt(turn);
     assert!(history_prompt.contains(OLD_PROMPT));
     assert!(history_prompt.contains(OLD_ANSWER));
     assert!(!history_prompt.contains(TURN_PREFIX));
@@ -246,7 +333,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
         assert!(!prompt.contains("Revised fixture contents to retain."));
         assert!(!prompt.contains(EXCLUDED_TEXT));
     }
-    let messages = provider_context(&requests[2]);
+    let messages = provider_context(follow_up);
     assert_eq!(messages.len(), 4, "checkpoint, tool exchange, follow-up");
     assert_eq!(messages[0]["role"], "user");
     let checkpoint_text = messages[0]["content"].as_str().expect("checkpoint text");
@@ -262,6 +349,121 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
 
     writer.close().await.expect("close restarted session");
     reopened.stop().await;
+}
+
+async fn start_manual_compaction(writer: &mut RemoteSessionWriter, id: &str) {
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Compact {
+            id: Some(id.to_owned()),
+            custom_instructions: None,
+        }))
+        .await
+        .expect("compact over WebSocket");
+}
+
+async fn active_compaction_snapshot(
+    client: &RemoteServerClient,
+    session: &str,
+    start: &SessionEventEnvelope,
+) -> SessionSnapshotResponse {
+    let snapshot = timeout(WAIT, client.session_snapshot(session))
+        .await
+        .expect("snapshot while compaction is paused")
+        .expect("read live snapshot");
+    assert_eq!(snapshot.cursor, start.cursor);
+    assert_eq!(snapshot.state.is_compacting, Some(true));
+    assert_eq!(snapshot.state.is_busy, Some(true));
+    let active = snapshot
+        .active_compaction
+        .as_ref()
+        .expect("active compaction");
+    assert!(!active.compaction_id.is_empty());
+    assert_eq!(start.event["compactionId"], active.compaction_id);
+    assert_eq!(start.event["reason"], json!(active.reason));
+    assert_eq!(start.event["runId"], json!(active.run_id));
+    assert_eq!(start.event["commandId"], json!(active.command_id));
+    snapshot
+}
+
+async fn reconnect_while_compacting(
+    client: &RemoteServerClient,
+    session: &str,
+    snapshot: &SessionSnapshotResponse,
+) -> (RemoteSessionWriter, RemoteSessionReader) {
+    let (mut writer, mut reader) = client
+        .connect_session_after(session, Some(snapshot.cursor))
+        .await
+        .expect("connect from the compaction snapshot cursor")
+        .into_parts();
+    receive(&mut reader, "the resumed stream", |record| match record {
+        RpcOutputRecord::SessionEvent(event) => match event.event["type"].as_str() {
+            Some("server_event_stream_ready") => {
+                assert_eq!(event.cursor, snapshot.cursor);
+                Some(())
+            }
+            Some("compaction_start") => panic!("snapshot already covered compaction start"),
+            Some("server_resync_required") => panic!("unexpected gap after the snapshot cursor"),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some("compacting-state".to_owned()),
+        }))
+        .await
+        .expect("query state during compaction");
+    let state = assert_success(&mut reader, "compacting-state").await;
+    assert_eq!(state["isCompacting"], true);
+    (writer, reader)
+}
+
+async fn resumed_compaction_end(
+    reader: &mut RemoteSessionReader,
+    snapshot: &SessionSnapshotResponse,
+    replayed: bool,
+) -> Value {
+    let active = snapshot
+        .active_compaction
+        .as_ref()
+        .expect("active compaction");
+    receive(reader, "resumed compaction end", |record| match record {
+        RpcOutputRecord::SessionEvent(end) => match end.event["type"].as_str() {
+            Some("compaction_end") => {
+                assert_eq!(end.replayed, replayed);
+                assert!(end.cursor > snapshot.cursor);
+                assert_eq!(end.event["compactionId"], active.compaction_id);
+                assert_eq!(end.event["reason"], json!(active.reason));
+                assert_eq!(end.event["runId"], json!(active.run_id));
+                assert_eq!(end.event["commandId"], json!(active.command_id));
+                Some(end.event)
+            }
+            Some("compaction_start") => panic!("snapshot already covered compaction start"),
+            Some("server_resync_required") => panic!("unexpected gap after the snapshot cursor"),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await
+}
+
+fn assert_compaction_settled(
+    snapshot: &SessionSnapshotResponse,
+    before: &SessionSnapshotResponse,
+    outcome: SessionCompactionOutcome,
+    will_retry: bool,
+) {
+    assert!(snapshot.cursor > before.cursor);
+    assert_eq!(snapshot.state.is_compacting, Some(false));
+    assert!(snapshot.active_compaction.is_none());
+    let summary = SessionCompactionSummary {
+        activity: before.active_compaction.clone().expect("active compaction"),
+        outcome,
+        will_retry,
+        error: None,
+    };
+    assert_eq!(snapshot.last_compaction.as_ref(), Some(&summary));
 }
 
 fn checkpoint(snapshot: &SessionSnapshotResponse) -> Value {
@@ -322,20 +524,30 @@ async fn assert_completed(reader: &mut RemoteSessionReader, prompt_id: &str, run
 }
 
 async fn assert_success(reader: &mut RemoteSessionReader, id: &str) -> Value {
+    let response = response_for(reader, id).await;
+    assert!(response.success, "{:?}", response.error);
+    response.data.expect("response data")
+}
+
+async fn response_for(reader: &mut RemoteSessionReader, id: &str) -> RpcResponse {
     receive(reader, id, |record| match record {
-        RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
-            assert!(response.success, "{:?}", response.error);
-            Some(response.data.expect("response data"))
-        }
+        RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => Some(response),
         _ => None,
     })
     .await
 }
 
 async fn next_event(reader: &mut RemoteSessionReader, event_type: &str) -> Value {
+    next_session_event(reader, event_type).await.event
+}
+
+async fn next_session_event(
+    reader: &mut RemoteSessionReader,
+    event_type: &str,
+) -> SessionEventEnvelope {
     receive(reader, event_type, |record| match record {
         RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == event_type => {
-            Some(envelope.event)
+            Some(envelope)
         }
         _ => None,
     })
@@ -388,6 +600,13 @@ fn completion(text: &str) -> String {
 struct ModelTraffic {
     replies: VecDeque<String>,
     requests: Vec<Value>,
+    paused_reply: Option<PausedReply>,
+}
+
+struct PausedReply {
+    request_index: usize,
+    requested: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 struct ModelStub {
@@ -408,6 +627,7 @@ impl ModelStub {
         let traffic = Arc::new(Mutex::new(ModelTraffic {
             replies: replies.into_iter().collect(),
             requests: Vec::new(),
+            paused_reply: None,
         }));
         let routes = Router::new()
             .route("/v1/chat/completions", post(model_reply))
@@ -418,6 +638,20 @@ impl ModelStub {
                 .expect("serve model stub")
         });
         Self { url, traffic, task }
+    }
+
+    fn pause_reply(&self, request_index: usize) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (requested, started) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        let mut traffic = self.traffic.lock().expect("model traffic");
+        assert!(traffic.paused_reply.is_none());
+        assert!(request_index >= traffic.requests.len());
+        traffic.paused_reply = Some(PausedReply {
+            request_index,
+            requested,
+            release,
+        });
+        (started, resume)
     }
 
     fn config(&self, directory: &Path) -> RunConfig {
@@ -442,13 +676,37 @@ impl Drop for ModelStub {
     }
 }
 
+async fn wait_for_summary(summarizing: oneshot::Receiver<()>) {
+    timeout(WAIT, summarizing)
+        .await
+        .expect("summary request timeout")
+        .expect("summary request reached the provider");
+}
+
 async fn model_reply(
     State(traffic): State<Arc<Mutex<ModelTraffic>>>,
     Json(request): Json<Value>,
 ) -> Response {
-    let mut traffic = traffic.lock().expect("model traffic");
-    traffic.requests.push(request);
-    match traffic.replies.pop_front() {
+    let (reply, pause) = {
+        let mut traffic = traffic.lock().expect("model traffic");
+        let request_index = traffic.requests.len();
+        traffic.requests.push(request);
+        let pause = if traffic
+            .paused_reply
+            .as_ref()
+            .is_some_and(|pause| pause.request_index == request_index)
+        {
+            traffic.paused_reply.take()
+        } else {
+            None
+        };
+        (traffic.replies.pop_front(), pause)
+    };
+    if let Some(pause) = pause {
+        let _ = pause.requested.send(());
+        let _ = pause.release.await;
+    }
+    match reply {
         // Exercise connection setup for summary requests as well as prompts.
         Some(reply) => (
             [
