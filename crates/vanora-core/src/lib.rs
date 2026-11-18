@@ -4354,6 +4354,35 @@ fn build_command_executor(
     }
 }
 
+fn plugin_notification(event: &AgentEvent) -> Option<(plugins::PluginEventName, Value)> {
+    use plugins::PluginEventName as Event;
+    Some(match event {
+        AgentEvent::AgentStart => (Event::AgentStart, serde_json::json!({})),
+        AgentEvent::AgentEnd => (Event::AgentEnd, serde_json::json!({})),
+        AgentEvent::AgentSettled { aborted } => (
+            Event::AgentSettled,
+            serde_json::json!({ "aborted": aborted }),
+        ),
+        AgentEvent::TurnStart { turn } => (Event::TurnStart, serde_json::json!({ "turn": turn })),
+        AgentEvent::TurnEnd {
+            turn,
+            tool_calls,
+            stop_reason,
+            usage,
+            ..
+        } => (
+            Event::TurnEnd,
+            serde_json::json!({
+                "turn": turn,
+                "toolCalls": tool_calls,
+                "stopReason": stop_reason,
+                "usage": usage,
+            }),
+        ),
+        _ => return None,
+    })
+}
+
 impl AgentSession {
     /// Construct a new in-memory conversation using explicit credentials and settings.
     pub fn new(config: impl Into<SessionStartConfig>) -> Result<Self> {
@@ -6148,6 +6177,31 @@ impl AgentSession {
         }
     }
 
+    /// Notify plugins that this session is closing. The process-wide manager
+    /// stays alive for other sessions.
+    pub async fn shutdown_plugins(&mut self) {
+        if !self.plugins_started || self.plugins.is_empty() {
+            return;
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let actions = self.plugin_actions();
+        self.plugins
+            .bus_with_actions(Some(actions))
+            .session_event(
+                plugins::PluginEventName::SessionShutdown,
+                serde_json::json!({ "reason": "quit" }),
+                &self.tool_dir,
+                &session_id,
+            )
+            .await;
+        self.plugins_started = false;
+    }
+
     /// Submit a text-and-image prompt that can be cancelled through a shared
     /// token. Cancellation records the interrupted turn before returning.
     pub async fn prompt_with_images_with_cancel<F>(
@@ -6225,7 +6279,23 @@ impl AgentSession {
         let assistant_message_open = AtomicBool::new(false);
         let assistant_text = Mutex::new(String::new());
         let current_turn = AtomicUsize::new(1);
+        let notification_plugins = Arc::clone(&self.plugins);
+        let notification_actions = Arc::clone(&plugin_actions);
+        let notification_cwd = self.tool_dir.clone();
+        let notification_session_id = session_id.clone();
         let mut tracked_sink = |event| {
+            if let Some((name, payload)) = plugin_notification(&event) {
+                let plugins = Arc::clone(&notification_plugins);
+                let actions = Arc::clone(&notification_actions);
+                let cwd = notification_cwd.clone();
+                let session_id = notification_session_id.clone();
+                tokio::spawn(async move {
+                    plugins
+                        .bus_with_actions(Some(actions))
+                        .session_event(name, payload, &cwd, &session_id)
+                        .await;
+                });
+            }
             match &event {
                 AgentEvent::AgentStart => {
                     if !pass_open.load(Ordering::Relaxed) {

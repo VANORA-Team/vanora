@@ -556,6 +556,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             break;
         }
     }
+    agent.shutdown_plugins().await;
     drop(agent);
     if let Some(worker) = interaction_worker
         && worker.join().is_err()
