@@ -63,7 +63,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentSession, BashControlHandle,
+    AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
     CancellationToken, EntryId, ImageContent, InteractionClient, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
@@ -85,8 +85,9 @@ use vanora_protocol::{
     RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash,
     SessionActiveCompaction, SessionActiveRun, SessionArchiveResponse, SessionBashSummary,
     SessionCompactionSummary, SessionEventEnvelope, SessionEventType, SessionListItem,
-    SessionRecentHistory, SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse,
-    SessionStatsTokens, StreamingBehavior, serialized_json_size,
+    SessionRecentHistory, SessionRunOutcome, SessionRunSummary, SessionSettingChange,
+    SessionSnapshotResponse, SessionStateChange, SessionStatsTokens, StreamingBehavior,
+    serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -186,6 +187,7 @@ struct EventJournal {
     last_bash: Option<SessionBashSummary>,
     active_compaction: Option<SessionActiveCompaction>,
     last_compaction: Option<SessionCompactionSummary>,
+    pending_counts: (usize, usize),
 }
 
 enum ActivityUpdate<'a> {
@@ -196,6 +198,7 @@ enum ActivityUpdate<'a> {
     BashOutput(&'a str),
     BashSettled(SessionBashSummary),
     Compaction(CompactionUpdate),
+    QueueChanged(usize, usize),
 }
 
 struct SessionActivitySnapshot {
@@ -940,6 +943,9 @@ impl SessionEventHub {
                     journal.active_compaction = None;
                     journal.last_compaction = Some(summary);
                 }
+                ActivityUpdate::QueueChanged(steering, follow_up) => {
+                    journal.pending_counts = (steering, follow_up);
+                }
             }
             if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 while journal.events.len() >= EVENT_JOURNAL_CAPACITY
@@ -1046,6 +1052,47 @@ impl SessionEventHub {
 
     fn is_compacting(&self) -> bool {
         mutex_lock(&self.journal).active_compaction.is_some()
+    }
+
+    fn publish_setting(&self, change: SessionSettingChange) {
+        self.publish_state_change(
+            SessionStateChange::Settings { change },
+            ActivityUpdate::Unchanged,
+        );
+    }
+
+    fn publish_queue_state(&self, queue: AgentQueueStatus) {
+        let (steering, follow_up) = (queue.steering_count, queue.follow_up_count);
+        let is_busy = {
+            let journal = mutex_lock(&self.journal);
+            if journal.pending_counts == (steering, follow_up) {
+                return;
+            }
+            session_is_busy(
+                queue,
+                journal.active_bash.is_some(),
+                journal.active_compaction.is_some(),
+            )
+        };
+        // The worker serializes queue observations. Record the counts beside
+        // the event cursor so each subsequent snapshot can fence the update.
+        self.publish_state_change(
+            SessionStateChange::Queue {
+                steering_count: steering,
+                follow_up_count: follow_up,
+                is_busy,
+            },
+            ActivityUpdate::QueueChanged(steering, follow_up),
+        );
+    }
+
+    fn publish_state_change(&self, change: SessionStateChange, activity: ActivityUpdate<'_>) {
+        let result = serde_json::to_value(change)
+            .context("serialize session state change")
+            .and_then(|event| self.publish_with_activity(RpcOutputRecord::Event(event), activity));
+        if let Err(error) = result {
+            eprintln!("vanora: publish session state change: {error:#}");
+        }
     }
 
     fn snapshot_activity(&self) -> SessionActivitySnapshot {
@@ -1861,7 +1908,7 @@ impl SessionHandle {
     }
 
     fn is_busy(&self) -> bool {
-        self.queue.snapshot().running
+        self.queue.status().running
             || self.session_reader.is_compacting()
             || self.events.is_bash_running()
     }
@@ -4013,6 +4060,30 @@ fn emit_session_thinking_level_changed(events: &SessionEventHub, level: &str) {
     })));
 }
 
+fn set_session_steering_mode(
+    queue: &AgentQueueHandle,
+    events: &SessionEventHub,
+    mode: RpcQueueMode,
+) {
+    let core_mode = core_queue_mode(mode);
+    if queue.status().steering_mode != core_mode {
+        queue.set_steering_mode(core_mode);
+        events.publish_setting(SessionSettingChange::SteeringMode(mode));
+    }
+}
+
+fn set_session_follow_up_mode(
+    queue: &AgentQueueHandle,
+    events: &SessionEventHub,
+    mode: RpcQueueMode,
+) {
+    let core_mode = core_queue_mode(mode);
+    if queue.status().follow_up_mode != core_mode {
+        queue.set_follow_up_mode(core_mode);
+        events.publish_setting(SessionSettingChange::FollowUpMode(mode));
+    }
+}
+
 fn emit_prompt_event(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
@@ -4404,6 +4475,7 @@ async fn run_worker(
                         &mut model_snapshot,
                     )
                     .await;
+                    events.publish_queue_state(queue.status());
                     let _ = request.response.send(response);
                 }
             }
@@ -4952,11 +5024,11 @@ async fn handle_idle_command(
             )))
         }
         RpcCommand::SetSteeringMode { id, mode } => {
-            queue.set_steering_mode(core_queue_mode(mode));
+            set_session_steering_mode(queue, events, mode);
             Ok(Some(success(id, "set_steering_mode", None)))
         }
         RpcCommand::SetFollowUpMode { id, mode } => {
-            queue.set_follow_up_mode(core_queue_mode(mode));
+            set_session_follow_up_mode(queue, events, mode);
             Ok(Some(success(id, "set_follow_up_mode", None)))
         }
         RpcCommand::SetThinkingLevel { id, level } => {
@@ -5055,8 +5127,15 @@ async fn handle_idle_command(
             model_read_response(&command, model_snapshot).expect("matched model read command"),
         ))),
         RpcCommand::SetAutoCompaction { id, enabled } => {
+            let changed = agent.auto_compaction_enabled() != enabled;
             match agent.set_auto_compaction_enabled(enabled) {
-                Ok(()) => Ok(Some(success(id, "set_auto_compaction", None))),
+                Ok(()) => {
+                    if changed {
+                        events
+                            .publish_setting(SessionSettingChange::AutoCompactionEnabled(enabled));
+                    }
+                    Ok(Some(success(id, "set_auto_compaction", None)))
+                }
                 Err(error) => Ok(Some(failure(
                     id,
                     "set_auto_compaction",
@@ -5064,10 +5143,18 @@ async fn handle_idle_command(
                 ))),
             }
         }
-        RpcCommand::SetAutoRetry { id, enabled } => match agent.set_auto_retry_enabled(enabled) {
-            Ok(()) => Ok(Some(success(id, "set_auto_retry", None))),
-            Err(error) => Ok(Some(failure(id, "set_auto_retry", format!("{error:#}")))),
-        },
+        RpcCommand::SetAutoRetry { id, enabled } => {
+            let changed = agent.auto_retry_enabled() != enabled;
+            match agent.set_auto_retry_enabled(enabled) {
+                Ok(()) => {
+                    if changed {
+                        events.publish_setting(SessionSettingChange::AutoRetryEnabled(enabled));
+                    }
+                    Ok(Some(success(id, "set_auto_retry", None)))
+                }
+                Err(error) => Ok(Some(failure(id, "set_auto_retry", format!("{error:#}")))),
+            }
+        }
         RpcCommand::AbortRetry { id } => {
             agent.retry_control_handle().abort_retry();
             Ok(Some(success(id, "abort_retry", None)))
@@ -5104,7 +5191,8 @@ async fn handle_idle_command(
             }
         }
         RpcCommand::GetState { id } => {
-            let queue = queue.snapshot();
+            let queue = queue.status();
+            events.publish_queue_state(queue);
             let bash_running = events.is_bash_running();
             let compacting = events.is_compacting();
             let state = vanora_protocol::RpcSessionState {
@@ -5114,18 +5202,14 @@ async fn handle_idle_command(
                     agent.model_info().map_err(|error| format!("{error:#}"))?,
                 )),
                 message_count: agent.message_count(),
-                is_busy: Some(
-                    bash_running
-                        || compacting
-                        || queue.running
-                        || !queue.steering.is_empty()
-                        || !queue.follow_up.is_empty(),
-                ),
+                is_busy: Some(session_is_busy(queue, bash_running, compacting)),
                 is_bash_running: Some(bash_running),
                 is_compacting: Some(compacting),
                 pending_message_count: Some(
-                    queue.steering.len().saturating_add(queue.follow_up.len()),
+                    queue.steering_count.saturating_add(queue.follow_up_count),
                 ),
+                pending_steering_count: Some(queue.steering_count),
+                pending_follow_up_count: Some(queue.follow_up_count),
                 steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
                 follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
@@ -5245,6 +5329,9 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let mut outcome = SessionRunOutcome::Completed;
     let mut compaction = CompactionEvents::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
+        if matches!(&event, AgentEvent::MessageStart { message } if message["role"] == "user") {
+            events.publish_queue_state(queue.status());
+        }
         match &event {
             AgentEvent::TurnEnd { stop_reason, .. } => {
                 // A failed turn can be followed by a successful retry.
@@ -5330,6 +5417,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                                 model_snapshot,
                             })
                             .await;
+                            events.publish_queue_state(queue.status());
                         }
                     }
                 }
@@ -5366,6 +5454,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     }
 
     queue.wait_for_idle().await;
+    events.publish_queue_state(queue.status());
     let _ = events.settle_run(
         SessionRunSummary { run_id, outcome },
         settled_prompt_id,
@@ -5539,14 +5628,14 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         RpcCommand::SetSteeringMode { id, mode } => {
-            queue.set_steering_mode(core_queue_mode(mode));
+            set_session_steering_mode(queue, events, mode);
             send_response(
                 response,
                 RpcResponse::success(id, "set_steering_mode", None),
             );
         }
         RpcCommand::SetFollowUpMode { id, mode } => {
-            queue.set_follow_up_mode(core_queue_mode(mode));
+            set_session_follow_up_mode(queue, events, mode);
             send_response(
                 response,
                 RpcResponse::success(id, "set_follow_up_mode", None),
@@ -5670,10 +5759,12 @@ fn capture_session_snapshot(
         }
         None => (reader.load_flat()?, None),
     };
+    let queue = queue.status();
+    events.publish_queue_state(queue);
     let activity = events.snapshot_activity();
     let state = session_state_from_snapshot(
         &snapshot,
-        Some(&queue.snapshot()),
+        Some(queue),
         activity.active_bash.is_some(),
         activity.active_compaction.is_some(),
     );
@@ -5697,7 +5788,7 @@ fn capture_session_snapshot(
 
 fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
-    queue: Option<&AgentQueueSnapshot>,
+    queue: Option<AgentQueueStatus>,
     bash_running: bool,
     compacting: bool,
 ) -> RpcSessionState {
@@ -5706,17 +5797,13 @@ fn session_state_from_snapshot(
         session_name: snapshot.session_name.clone(),
         model: snapshot.model.clone().map(public_model_info),
         message_count: snapshot.message_count,
-        is_busy: queue.map(|queue| {
-            bash_running
-                || compacting
-                || queue.running
-                || !queue.steering.is_empty()
-                || !queue.follow_up.is_empty()
-        }),
+        is_busy: queue.map(|queue| session_is_busy(queue, bash_running, compacting)),
         is_bash_running: queue.map(|_| bash_running),
         is_compacting: queue.map(|_| compacting),
         pending_message_count: queue
-            .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
+            .map(|queue| queue.steering_count.saturating_add(queue.follow_up_count)),
+        pending_steering_count: queue.map(|queue| queue.steering_count),
+        pending_follow_up_count: queue.map(|queue| queue.follow_up_count),
         steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
         follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
         thinking_level: rpc_thinking_level(snapshot.thinking_selection),
@@ -5725,6 +5812,14 @@ fn session_state_from_snapshot(
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
     }
+}
+
+fn session_is_busy(queue: AgentQueueStatus, bash_running: bool, compacting: bool) -> bool {
+    bash_running
+        || compacting
+        || queue.running
+        || queue.steering_count > 0
+        || queue.follow_up_count > 0
 }
 
 fn session_read_response(
@@ -5743,9 +5838,11 @@ fn session_read_response(
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
+                let queue = queue.status();
+                events.publish_queue_state(queue);
                 Ok(serde_json::to_value(session_state_from_snapshot(
                     &snapshot,
-                    Some(&queue.snapshot()),
+                    Some(queue),
                     events.is_bash_running(),
                     events.is_compacting(),
                 ))?)

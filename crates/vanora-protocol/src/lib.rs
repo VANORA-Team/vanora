@@ -531,6 +531,12 @@ pub struct RpcSessionState {
     /// may omit the field when the runtime queue is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_message_count: Option<usize>,
+    /// Number of steering messages awaiting delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_steering_count: Option<usize>,
+    /// Number of follow-up messages awaiting delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_follow_up_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering_mode: Option<RpcQueueMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1121,6 +1127,74 @@ pub struct SessionEventEnvelope {
     pub event: RpcEvent,
 }
 
+impl SessionEventEnvelope {
+    /// Decode the shared settings or queue state carried by this event.
+    /// Other event types return `None`.
+    pub fn state_change(&self) -> serde_json::Result<Option<SessionStateChange>> {
+        match self.event.get("type").and_then(Value::as_str) {
+            Some("session_settings_changed" | "session_queue_changed") => {
+                SessionStateChange::deserialize(&self.event).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// A setting accepted by the server worker for the shared session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "setting", content = "value", rename_all = "camelCase")]
+pub enum SessionSettingChange {
+    SteeringMode(RpcQueueMode),
+    FollowUpMode(RpcQueueMode),
+    AutoCompactionEnabled(bool),
+    AutoRetryEnabled(bool),
+}
+
+/// A replayable change to shared session settings or queued work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
+pub enum SessionStateChange {
+    #[serde(rename = "session_settings_changed")]
+    Settings {
+        #[serde(flatten)]
+        change: SessionSettingChange,
+    },
+    #[serde(rename = "session_queue_changed")]
+    Queue {
+        steering_count: usize,
+        follow_up_count: usize,
+        is_busy: bool,
+    },
+}
+
+impl SessionStateChange {
+    /// Apply this change to the session state in event cursor order.
+    pub fn apply_to(&self, state: &mut RpcSessionState) {
+        match *self {
+            Self::Settings { change } => match change {
+                SessionSettingChange::SteeringMode(mode) => state.steering_mode = Some(mode),
+                SessionSettingChange::FollowUpMode(mode) => state.follow_up_mode = Some(mode),
+                SessionSettingChange::AutoCompactionEnabled(enabled) => {
+                    state.auto_compaction_enabled = enabled;
+                }
+                SessionSettingChange::AutoRetryEnabled(enabled) => {
+                    state.auto_retry_enabled = enabled;
+                }
+            },
+            Self::Queue {
+                steering_count,
+                follow_up_count,
+                is_busy,
+            } => {
+                state.pending_steering_count = Some(steering_count);
+                state.pending_follow_up_count = Some(follow_up_count);
+                state.pending_message_count = Some(steering_count.saturating_add(follow_up_count));
+                state.is_busy = Some(is_busy);
+            }
+        }
+    }
+}
+
 /// Discriminator for replayable server WebSocket event envelopes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SessionEventType {
@@ -1181,6 +1255,124 @@ pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Err
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn session_event(event: Value) -> SessionEventEnvelope {
+        SessionEventEnvelope {
+            event_type: SessionEventType::Event,
+            session_id: "shared-session".to_owned(),
+            cursor: 42,
+            replayed: true,
+            event,
+        }
+    }
+
+    #[test]
+    fn shared_setting_changes_round_trip_and_apply_including_false() {
+        let mut state = RpcSessionState {
+            auto_compaction_enabled: true,
+            auto_retry_enabled: true,
+            pending_message_count: Some(7),
+            ..RpcSessionState::default()
+        };
+        for (change, setting, value) in [
+            (
+                SessionSettingChange::SteeringMode(RpcQueueMode::All),
+                "steeringMode",
+                json!("all"),
+            ),
+            (
+                SessionSettingChange::FollowUpMode(RpcQueueMode::OneAtATime),
+                "followUpMode",
+                json!("one-at-a-time"),
+            ),
+            (
+                SessionSettingChange::AutoCompactionEnabled(false),
+                "autoCompactionEnabled",
+                json!(false),
+            ),
+            (
+                SessionSettingChange::AutoRetryEnabled(false),
+                "autoRetryEnabled",
+                json!(false),
+            ),
+        ] {
+            let change = SessionStateChange::Settings { change };
+            let wire = json!({
+                "type": "session_settings_changed",
+                "setting": setting,
+                "value": value,
+            });
+            assert_eq!(serde_json::to_value(change).unwrap(), wire);
+            let decoded = session_event(wire).state_change().unwrap().unwrap();
+            assert_eq!(decoded, change);
+            decoded.apply_to(&mut state);
+        }
+        assert_eq!(state.steering_mode, Some(RpcQueueMode::All));
+        assert_eq!(state.follow_up_mode, Some(RpcQueueMode::OneAtATime));
+        assert!(!state.auto_compaction_enabled);
+        assert!(!state.auto_retry_enabled);
+        assert_eq!(state.pending_message_count, Some(7));
+    }
+
+    #[test]
+    fn shared_queue_changes_round_trip_and_apply_pending_counts() {
+        let mut state = RpcSessionState {
+            steering_mode: Some(RpcQueueMode::All),
+            ..RpcSessionState::default()
+        };
+        for (steering_count, follow_up_count, is_busy) in [(3, 2, true), (0, 0, false)] {
+            let change = SessionStateChange::Queue {
+                steering_count,
+                follow_up_count,
+                is_busy,
+            };
+            let wire = json!({
+                "type": "session_queue_changed",
+                "steeringCount": steering_count,
+                "followUpCount": follow_up_count,
+                "isBusy": is_busy,
+            });
+            assert_eq!(serde_json::to_value(change).unwrap(), wire);
+            let decoded = session_event(wire).state_change().unwrap().unwrap();
+            assert_eq!(decoded, change);
+            decoded.apply_to(&mut state);
+            assert_eq!(state.pending_steering_count, Some(steering_count));
+            assert_eq!(state.pending_follow_up_count, Some(follow_up_count));
+            assert_eq!(
+                state.pending_message_count,
+                Some(steering_count + follow_up_count)
+            );
+            assert_eq!(state.is_busy, Some(is_busy));
+        }
+        assert_eq!(state.steering_mode, Some(RpcQueueMode::All));
+    }
+
+    #[test]
+    fn session_state_change_ignores_unrelated_events_and_reports_malformed_changes() {
+        assert_eq!(
+            session_event(json!({ "type": "text_delta", "delta": "hello" }))
+                .state_change()
+                .unwrap(),
+            None
+        );
+        assert!(
+            session_event(json!({ "type": "session_settings_changed", "value": false }))
+                .state_change()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_session_state_preserves_an_aggregate_pending_count() {
+        let state: RpcSessionState =
+            serde_json::from_value(json!({ "pendingMessageCount": 7 })).unwrap();
+        assert_eq!(state.pending_steering_count, None);
+        assert_eq!(state.pending_follow_up_count, None);
+        let wire = serde_json::to_value(state).unwrap();
+        assert_eq!(wire["pendingMessageCount"], 7);
+        assert!(wire.get("pendingSteeringCount").is_none());
+        assert!(wire.get("pendingFollowUpCount").is_none());
+    }
 
     #[test]
     fn root_reaching_recent_snapshot_keeps_its_window_marker() {
