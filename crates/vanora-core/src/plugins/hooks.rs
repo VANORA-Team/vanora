@@ -4,7 +4,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{PluginEventName, PluginManager, PluginResult};
+use std::sync::Arc;
+
+use super::{PluginActions, PluginEventName, PluginManager, PluginResult};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ToolCallDecision {
@@ -15,11 +17,12 @@ pub(crate) struct ToolCallDecision {
 
 pub(crate) struct HookBus<'a> {
     manager: &'a PluginManager,
+    actions: Option<Arc<PluginActions>>,
 }
 
 impl<'a> HookBus<'a> {
-    pub(crate) fn new(manager: &'a PluginManager) -> Self {
-        Self { manager }
+    pub(crate) fn new(manager: &'a PluginManager, actions: Option<Arc<PluginActions>>) -> Self {
+        Self { manager, actions }
     }
 
     /// Run `tool_call` handlers in load order. The first block wins; input
@@ -39,7 +42,14 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             let response = match host
-                .dispatch(PluginEventName::ToolCall, payload.clone(), cwd, session_id)
+                .dispatch_with_actions(
+                    PluginEventName::ToolCall,
+                    payload.clone(),
+                    cwd,
+                    session_id,
+                    self.actions.clone(),
+                    plugin.manifest.permissions.clone(),
+                )
                 .await
             {
                 Ok(response) => response,
@@ -86,11 +96,13 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             let response = match host
-                .dispatch(
+                .dispatch_with_actions(
                     PluginEventName::ToolResult,
                     payload.clone(),
                     cwd,
                     session_id,
+                    self.actions.clone(),
+                    plugin.manifest.permissions.clone(),
                 )
                 .await
             {
@@ -141,7 +153,14 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             let response = match host
-                .dispatch(PluginEventName::Input, payload.clone(), cwd, session_id)
+                .dispatch_with_actions(
+                    PluginEventName::Input,
+                    payload.clone(),
+                    cwd,
+                    session_id,
+                    self.actions.clone(),
+                    plugin.manifest.permissions.clone(),
+                )
                 .await
             {
                 Ok(response) => response,
@@ -193,11 +212,13 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             let response = match host
-                .dispatch(
+                .dispatch_with_actions(
                     PluginEventName::BeforeAgentStart,
                     payload.clone(),
                     cwd,
                     session_id,
+                    self.actions.clone(),
+                    plugin.manifest.permissions.clone(),
                 )
                 .await
             {
@@ -239,7 +260,17 @@ impl<'a> HookBus<'a> {
             if !host.events().contains(&event) {
                 continue;
             }
-            if let Err(error) = host.dispatch(event, payload.clone(), cwd, session_id).await {
+            if let Err(error) = host
+                .dispatch_with_actions(
+                    event,
+                    payload.clone(),
+                    cwd,
+                    session_id,
+                    self.actions.clone(),
+                    plugin.manifest.permissions.clone(),
+                )
+                .await
+            {
                 eprintln!(
                     "vanora: plugin {} {:?} failed: {error}",
                     plugin.manifest.name, event

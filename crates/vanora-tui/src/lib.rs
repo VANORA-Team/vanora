@@ -299,6 +299,7 @@ struct SessionSettings {
     scoped_models: Vec<vanora_core::ScopedModel>,
     session_defaults: SessionDefaults,
     task_completion_notification_mode: TaskCompletionNotificationMode,
+    settings: Arc<VanoraSettings>,
 }
 
 impl SessionSettings {
@@ -335,6 +336,7 @@ impl SessionSettings {
                 .with_session_defaults(self.session_defaults),
             self.store.clone(),
         )?;
+        session.set_settings(Arc::clone(&self.settings));
         session.set_prompt_templates(Arc::clone(&self.prompt_templates));
         session.set_skill_catalog(Arc::clone(&self.skills));
         Ok(session)
@@ -11636,6 +11638,7 @@ pub async fn run() -> Result<()> {
             scoped_models,
             session_defaults,
             task_completion_notification_mode: vanora_settings.task_completion_notification_mode,
+            settings: Arc::new(vanora_settings.clone()),
         };
         let display_api = args
             .api

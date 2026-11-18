@@ -485,6 +485,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         )?
     };
     agent.set_plugins(plugin_manager);
+    agent.set_settings(Arc::new(settings.clone()));
     agent.set_prompt_templates(templates);
     agent.set_skill_catalog(skills);
     if let Some(name) = args.name.as_deref() {

@@ -3092,6 +3092,7 @@ pub struct AgentSession {
     mcp: mcp::McpClientManager,
     plugins: Arc<plugins::PluginManager>,
     plugins_started: bool,
+    settings: Option<Arc<VanoraSettings>>,
 }
 
 /// Result returned after a frontend (not model) goal mutation.
@@ -4501,6 +4502,7 @@ impl AgentSession {
             mcp,
             plugins: Arc::clone(&plugins),
             plugins_started: false,
+            settings: None,
         };
         session.queue.set_plugins(plugins);
         session.persist_current_thinking_selection()?;
@@ -4517,6 +4519,65 @@ impl AgentSession {
         self.queue.set_plugins(Arc::clone(&plugins));
         self.plugins = plugins;
         self.plugins_started = false;
+    }
+
+    /// Install settings used by plugin `ctx.settings.get`.
+    pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
+        self.settings = Some(settings);
+    }
+
+    fn plugin_actions(&self) -> Arc<plugins::PluginActions> {
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let name = self
+            .session_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone();
+        let (provider, _api, model_id) = self.provider.history_identity();
+        let model = crate::model_catalog::find_model(provider, model_id)
+            .map(|record| {
+                serde_json::json!({
+                    "provider": record.provider,
+                    "id": record.id,
+                    "name": record.name,
+                    "contextWindow": record.context_window,
+                    "maxTokens": record.max_output_tokens,
+                    "reasoning": record.capabilities.reasoning,
+                })
+            })
+            .unwrap_or_else(|| serde_json::json!({ "provider": provider, "id": model_id }));
+        let thinking = match self.thinking_selection {
+            ThinkingSelection::Unspecified => None,
+            ThinkingSelection::Off => Some("off".to_owned()),
+            ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
+        };
+        Arc::new(plugins::PluginActions {
+            session_info: serde_json::json!({
+                "id": session_id,
+                "cwd": self.tool_dir.to_string_lossy(),
+                "name": name,
+                "model": model,
+                "thinkingLevel": thinking,
+                "mode": "tui",
+            }),
+            session_entries: Arc::clone(&self.read_snapshot),
+            model_info: model,
+            settings: self.settings.clone(),
+            workspace: self.tool_workspace.clone(),
+            command_executor: Arc::clone(&self.command_executor),
+            interaction: self.interaction.clone(),
+            permissions: self.permission.clone(),
+            allowed_tools: Mutex::new(self.session_allowed_tools.clone()),
+            mcp: self.mcp.clone(),
+            cancellation: CancellationToken::new(),
+            image_resize: self.provider.model_image_resize().cloned(),
+        })
     }
 
     /// Refresh the provider routing ID used for cache keys, session affinity,
@@ -6011,8 +6072,9 @@ impl AgentSession {
             "text": text,
             "source": "interactive",
         });
+        let actions = self.plugin_actions();
         self.plugins
-            .bus()
+            .bus_with_actions(Some(actions))
             .input(&mut payload, &self.tool_dir, &session_id)
             .await?;
         if payload.get("action").and_then(Value::as_str) == Some("handled") {
@@ -6041,9 +6103,10 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
+        let actions = self.plugin_actions();
         let appended = self
             .plugins
-            .bus()
+            .bus_with_actions(Some(actions))
             .before_agent_start(prompt, &system_prompt, &self.tool_dir, &session_id)
             .await?;
         if appended.is_empty() {
@@ -6071,9 +6134,10 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
+        let actions = self.plugin_actions();
         match self
             .plugins
-            .execute_command(name, args, &self.tool_dir, &session_id)
+            .execute_command_with_actions(name, args, &self.tool_dir, &session_id, Some(actions))
             .await
         {
             Ok(outcome) => Ok(outcome.prompt),
@@ -6130,9 +6194,10 @@ impl AgentSession {
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
+        let plugin_actions = self.plugin_actions();
         if !self.plugins_started && !self.plugins.is_empty() {
             self.plugins
-                .bus()
+                .bus_with_actions(Some(Arc::clone(&plugin_actions)))
                 .session_event(
                     plugins::PluginEventName::SessionStart,
                     serde_json::json!({
@@ -6377,6 +6442,7 @@ impl AgentSession {
                     mcp,
                     Some(self.plugins.as_ref()),
                     &session_id,
+                    Some(&plugin_actions),
                     goal,
                     todos,
                     subagent_config,

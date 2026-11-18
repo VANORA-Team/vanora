@@ -31,7 +31,7 @@ use crate::{
         PiToolResultMessage, ToolCall, ToolSpec, UserInput, pending_pi_assistant_event_value,
     },
     permissions::SessionPermissions,
-    plugins::PluginManager,
+    plugins::{PluginActions, PluginManager},
     provider::{MidConvoUpdate, ProviderClient, pi_tool_definition},
     subagent_runtime::BackgroundSubagentManager,
     tools,
@@ -787,6 +787,7 @@ pub(crate) async fn run_prompt<F>(
     mcp: &mut McpClientManager,
     plugins: Option<&PluginManager>,
     session_id: &str,
+    plugin_actions: Option<&Arc<PluginActions>>,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -826,6 +827,7 @@ where
         mcp,
         plugins,
         session_id,
+        plugin_actions,
         goal,
         todos,
         subagent_config,
@@ -887,6 +889,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     mcp: &mut McpClientManager,
     plugins: Option<&PluginManager>,
     session_id: &str,
+    plugin_actions: Option<&Arc<PluginActions>>,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -934,6 +937,7 @@ where
         mcp,
         plugins,
         session_id,
+        plugin_actions,
         goal,
         todos,
         subagent_config,
@@ -982,6 +986,7 @@ async fn run_prompt_inner<F>(
     mcp: &mut McpClientManager,
     plugins: Option<&PluginManager>,
     session_id: &str,
+    plugin_actions: Option<&Arc<PluginActions>>,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -1918,6 +1923,7 @@ where
                         execution_started_at: &mut tool_execution_started_at,
                         plugins,
                         session_id,
+                        plugin_actions: plugin_actions.cloned(),
                     });
                     tokio::pin!(tool_execution);
                     if settles_before_cancel {
@@ -1968,7 +1974,7 @@ where
                         "isError": result.is_error,
                     });
                     if let Err(error) = plugins
-                        .bus()
+                        .bus_with_actions(plugin_actions.cloned())
                         .tool_result(&mut payload, tool_dir, session_id)
                         .await
                     {

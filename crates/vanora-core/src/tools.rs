@@ -26,7 +26,7 @@ use crate::{
     SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
-    plugins::PluginManager,
+    plugins::{PluginActions, PluginManager},
     permissions::{
         Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionRules, PlanState,
         RuleAction, SessionPermissions, classify_tool, decide, is_protected_path,
@@ -651,6 +651,7 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub execution_started_at: &'a mut Option<Instant>,
     pub plugins: Option<&'a PluginManager>,
     pub session_id: &'a str,
+    pub plugin_actions: Option<Arc<PluginActions>>,
 }
 
 pub(crate) async fn execute<PG, PT, PP, EE, PC>(
@@ -688,6 +689,7 @@ where
         execution_started_at,
         plugins,
         session_id,
+        plugin_actions,
     } = context;
 
     *execution_started_at = None;
@@ -725,7 +727,7 @@ where
             "input": call.input,
         });
         match plugins
-            .bus()
+            .bus_with_actions(plugin_actions.clone())
             .tool_call(&mut payload, root, session_id)
             .await
         {
@@ -767,7 +769,13 @@ where
         && plugins.tools().any(|tool| tool.name.as_str() == call.name)
     {
         return match plugins
-            .execute_tool(&call.name, call.input.clone(), root, session_id)
+            .execute_tool_with_actions(
+                &call.name,
+                call.input.clone(),
+                root,
+                session_id,
+                plugin_actions.clone(),
+            )
             .await
         {
             Ok(result) => result,
@@ -2526,6 +2534,7 @@ async fn run_one_subagent(
         &mut child_mcp,
         None,
         "",
+        None,
         &mut child_goal,
         &mut child_todos,
         config,

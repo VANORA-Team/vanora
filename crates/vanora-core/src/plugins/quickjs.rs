@@ -11,7 +11,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
-    CommandOutcome, PluginCommandSpec, PluginError, PluginErrorCode, PluginEventName, PluginId,
-    PluginManifest, PluginResult, PluginRuntime, PluginToolSpec,
+    CommandOutcome, PluginActions, PluginCommandSpec, PluginError, PluginErrorCode,
+    PluginEventName, PluginId, PluginManifest, PluginPermissions, PluginResult, PluginRuntime,
+    PluginToolSpec,
 };
 use crate::tools::ToolResult;
 
@@ -52,6 +53,9 @@ pub(crate) struct QuickJsHost {
     commands: Vec<PluginCommandSpec>,
     events: Vec<PluginEventName>,
     interrupt: Arc<AtomicBool>,
+    action_sender: mpsc::Sender<ActionRequest>,
+    current_actions: Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
+    command_lock: tokio::sync::Mutex<()>,
 }
 
 impl QuickJsHost {
@@ -93,6 +97,18 @@ impl QuickJsHost {
 
         let plugin = PluginId::from(manifest.name.clone());
         let interrupt = Arc::new(AtomicBool::new(false));
+        let (action_sender, action_receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name(format!("vanora-plugin-actions-{}", manifest.name))
+            .spawn(move || action_loop(action_receiver))
+            .map_err(|error| {
+                PluginError::for_plugin(
+                    PluginErrorCode::Runtime,
+                    manifest.name.clone(),
+                    format!("cannot spawn plugin action worker: {error}"),
+                )
+            })?;
+        let current_actions = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel();
         let worker_interrupt = Arc::clone(&interrupt);
         let thread = thread::Builder::new()
@@ -112,6 +128,8 @@ impl QuickJsHost {
                 manifest: manifest.clone(),
                 root: root.to_path_buf(),
                 source,
+                action_sender: action_sender.clone(),
+                current_actions: Arc::clone(&current_actions),
                 reply,
             })
             .map_err(|_| {
@@ -148,6 +166,9 @@ impl QuickJsHost {
             commands: registrations.commands,
             events: registrations.events,
             interrupt,
+            action_sender,
+            current_actions,
+            command_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -167,7 +188,30 @@ impl QuickJsHost {
         &self.events
     }
 
-    pub(crate) async fn execute_tool(
+    pub(crate) async fn execute_tool_with_actions(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<ToolResult> {
+        let _guard = self.command_lock.lock().await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            actions.map(|actions| (actions, permissions));
+        let result = self.execute_tool_inner(name, args, cwd, session_id).await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        result
+    }
+
+    async fn execute_tool_inner(
         &self,
         name: &str,
         args: Value,
@@ -188,7 +232,32 @@ impl QuickJsHost {
             .await
     }
 
-    pub(crate) async fn execute_command(
+    pub(crate) async fn execute_command_with_actions(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<CommandOutcome> {
+        let _guard = self.command_lock.lock().await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            actions.map(|actions| (actions, permissions));
+        let result = self
+            .execute_command_inner(name, args, cwd, session_id)
+            .await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        result
+    }
+
+    async fn execute_command_inner(
         &self,
         name: &str,
         args: &str,
@@ -209,7 +278,30 @@ impl QuickJsHost {
             .await
     }
 
-    pub(crate) async fn dispatch(
+    pub(crate) async fn dispatch_with_actions(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<Value> {
+        let _guard = self.command_lock.lock().await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            actions.map(|actions| (actions, permissions));
+        let result = self.dispatch_inner(event, payload, cwd, session_id).await;
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        result
+    }
+
+    async fn dispatch_inner(
         &self,
         event: PluginEventName,
         payload: Value,
@@ -228,6 +320,60 @@ impl QuickJsHost {
             .map_err(|_| self.worker_gone())?;
         self.wait_for(response, EVENT_TIMEOUT, "event dispatch")
             .await
+    }
+
+    pub(crate) async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<ToolResult> {
+        self.execute_tool_with_actions(
+            name,
+            args,
+            cwd,
+            session_id,
+            None,
+            PluginPermissions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_command(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<CommandOutcome> {
+        self.execute_command_with_actions(
+            name,
+            args,
+            cwd,
+            session_id,
+            None,
+            PluginPermissions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<Value> {
+        self.dispatch_with_actions(
+            event,
+            payload,
+            cwd,
+            session_id,
+            None,
+            PluginPermissions::default(),
+        )
+        .await
     }
 
     async fn wait_for<T>(
@@ -328,11 +474,39 @@ fn event_from_str(name: &str) -> Option<PluginEventName> {
     })
 }
 
+struct ActionRequest {
+    actions: Arc<PluginActions>,
+    permissions: PluginPermissions,
+    method: String,
+    params: Value,
+    reply: std::sync::mpsc::Sender<PluginResult<Value>>,
+}
+
+fn action_loop(receiver: mpsc::Receiver<ActionRequest>) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return,
+    };
+    while let Ok(request) = receiver.recv() {
+        let result = runtime.block_on(request.actions.call(
+            &request.method,
+            request.params,
+            &request.permissions,
+        ));
+        let _ = request.reply.send(result);
+    }
+}
+
 enum Command {
     Load {
         manifest: PluginManifest,
         root: PathBuf,
         source: String,
+        action_sender: mpsc::Sender<ActionRequest>,
+        current_actions: Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
         reply: oneshot::Sender<PluginResult<Registrations>>,
     },
     ExecuteTool {
@@ -404,9 +578,19 @@ async fn handle_command(
             manifest,
             root,
             source,
+            action_sender,
+            current_actions,
             reply,
         } => {
-            let result = load_state(&manifest, &root, &source, interrupt).await;
+            let result = load_state(
+                &manifest,
+                &root,
+                &source,
+                interrupt,
+                &action_sender,
+                &current_actions,
+            )
+            .await;
             match result {
                 Ok(loaded) => {
                     let registrations = Registrations {
@@ -486,6 +670,8 @@ async fn load_state(
     root: &Path,
     source: &str,
     interrupt: &Arc<AtomicBool>,
+    action_sender: &mpsc::Sender<ActionRequest>,
+    current_actions: &Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
 ) -> PluginResult<Loaded> {
     let plugin = PluginId::from(manifest.name.clone());
     let runtime = AsyncRuntime::new().map_err(|error| {
@@ -529,6 +715,56 @@ async fn load_state(
             ctx.globals()
                 .set("__vanoraLog", log)
                 .map_err(|error| format!("install log bridge: {error}"))?;
+            let action_sender = action_sender.clone();
+            let current_actions = Arc::clone(current_actions);
+            let action = Function::new(
+                ctx.clone(),
+                move |method: String, params_json: String| -> String {
+                    let current = current_actions.lock().ok().and_then(|guard| guard.clone());
+                    let Some((actions, permissions)) = current else {
+                        return json!({
+                            "ok": false,
+                            "error": "no active plugin action context"
+                        })
+                        .to_string();
+                    };
+                    let params = serde_json::from_str(&params_json).unwrap_or_else(|_| json!({}));
+                    let (reply, response) = std::sync::mpsc::channel();
+                    if action_sender
+                        .send(ActionRequest {
+                            actions,
+                            permissions,
+                            method,
+                            params,
+                            reply,
+                        })
+                        .is_err()
+                    {
+                        return json!({
+                            "ok": false,
+                            "error": "plugin action worker is not available"
+                        })
+                        .to_string();
+                    }
+                    match response.recv() {
+                        Ok(Ok(value)) => json!({ "ok": true, "value": value }).to_string(),
+                        Ok(Err(error)) => json!({
+                            "ok": false,
+                            "error": error.to_string()
+                        })
+                        .to_string(),
+                        Err(_) => json!({
+                            "ok": false,
+                            "error": "plugin action worker exited"
+                        })
+                        .to_string(),
+                    }
+                },
+            )
+            .map_err(|error| format!("create action bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraAction", action)
+                .map_err(|error| format!("install action bridge: {error}"))?;
             let fs_write = Function::new(
                 ctx.clone(),
                 move |path: String, content: String, cwd: String| {
@@ -1300,8 +1536,7 @@ module.exports = function (vanora) {
     async execute(_args, ctx) {
       const content = await ctx.fs.read("input.txt");
       const entries = await ctx.fs.list(".");
-      const session = await ctx.session.info();
-      return { content, details: { entries, session } };
+      return { content, details: { entries } };
     }
   });
 };
@@ -1330,7 +1565,104 @@ module.exports = function (vanora) {
                 .as_array()
                 .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "input.txt"))
         );
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tools_call_and_session_actions_work() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(root.join("input.txt"), "hello from action").expect("input");
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerTool({
+    name: "inspect",
+    description: "Inspect",
+    parameters: { type: "object" },
+    async execute(_args, ctx) {
+      const read = await ctx.tools.call("read", { path: "input.txt" });
+      const info = await ctx.session.info();
+      const model = await ctx.model.info();
+      const listed = await ctx.tools.list();
+      const setting = await ctx.settings.get("defaultModel");
+      const exec = await ctx.exec("sh", ["-c", "printf exec-ok"]);
+      return {
+        content: read.content,
+        details: { session: info, model, tools: listed, setting, exec }
+      };
+    }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "action-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+            "permissions": { "tools": ["read"], "session": "read", "fs": false, "exec": true }
+        }))
+        .expect("manifest");
+
+        let mut host = QuickJsHost::load(&manifest, root)
+            .await
+            .expect("load plugin");
+        let actions = Arc::new(crate::plugins::PluginActions {
+            session_info: json!({
+                "id": "s1",
+                "cwd": root.to_string_lossy(),
+                "name": "test",
+                "model": {"provider": "test", "id": "model"},
+                "thinkingLevel": null,
+                "mode": "headless"
+            }),
+            session_entries: Arc::new(std::sync::Mutex::new(vanora_session::SessionSnapshot {
+                id: vanora_session::SessionId::new(),
+                created_at_ms: 0,
+                metadata: vanora_session::SessionMetadata::new(json!({})),
+                entries: Vec::new(),
+                active_leaf: None,
+            })),
+            model_info: json!({"provider": "test", "id": "model", "name": "Model"}),
+            settings: Some(Arc::new(crate::VanoraSettings {
+                default_model: Some("model-x".to_owned()),
+                ..crate::VanoraSettings::default()
+            })),
+            workspace: crate::tool_fs::ToolWorkspace::local(root).expect("workspace"),
+            command_executor: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
+            interaction: None,
+            permission_mode: crate::PermissionMode::Allow,
+            allowed_tools: std::sync::Mutex::new(std::collections::HashSet::new()),
+            mcp: crate::mcp::McpClientManager::empty(root.to_path_buf()),
+            cancellation: crate::CancellationToken::new(),
+            image_resize: None,
+        });
+
+        let result = host
+            .execute_tool_with_actions(
+                "inspect",
+                json!({}),
+                root,
+                "s1",
+                Some(actions),
+                manifest.permissions.clone(),
+            )
+            .await
+            .expect("inspect");
+        assert_eq!(result.content, "hello from action");
+        let details = result.details.expect("details");
         assert_eq!(details["session"]["id"], json!("s1"));
+        assert_eq!(details["model"]["id"], json!("model"));
+        assert_eq!(details["setting"], json!("model-x"));
+        assert_eq!(details["exec"]["stdout"], json!("exec-ok"));
+        assert!(
+            details["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read"))
+        );
         host.shutdown().await;
     }
 }

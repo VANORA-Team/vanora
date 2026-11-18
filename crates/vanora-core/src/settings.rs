@@ -92,6 +92,31 @@ pub struct VanoraSettings {
 }
 
 impl VanoraSettings {
+    /// Read one setting value for plugin actions.
+    pub fn value_for_key(&self, key: &str) -> serde_json::Value {
+        match key {
+            "defaultProvider" => json_value(&self.default_provider),
+            "defaultModel" => json_value(&self.default_model),
+            "defaultThinkingLevel" => json_value(
+                &self
+                    .default_thinking_level
+                    .map(|level| format!("{level:?}").to_lowercase()),
+            ),
+            "enabledModels" => json_value(&self.enabled_models),
+            "skills" => json_value(&self.skills),
+            "prompts" => json_value(&self.prompts),
+            "plugins" => json_value(&self.plugins),
+            "sessionDir" => json_value(
+                &self
+                    .session_dir
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            ),
+            "trustedPlugins" => json_value(&self.trusted_plugins),
+            _ => serde_json::Value::Null,
+        }
+    }
+
     /// Resolve configured skill paths for discovery.
     pub fn skill_paths(&self) -> Vec<PathBuf> {
         self.skills
@@ -508,6 +533,10 @@ fn read_compaction_model_override(
         override_tokens.keep_recent_tokens = Some(keep_recent_tokens);
     }
     Some(override_tokens)
+}
+
+fn json_value<T: serde::Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
 
 fn resolve_session_dir(directory: &Path, working_directory: &Path) -> Result<PathBuf> {

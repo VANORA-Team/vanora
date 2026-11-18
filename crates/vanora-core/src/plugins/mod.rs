@@ -16,11 +16,13 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
+mod actions;
 mod discovery;
 mod hooks;
 mod quickjs;
 mod trust;
 
+pub(crate) use actions::PluginActions;
 pub(crate) use hooks::HookBus;
 
 /// Stable plugin identifier.
@@ -154,6 +156,7 @@ pub enum PluginEventName {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginErrorCode {
     InvalidManifest,
+    InvalidParams,
     UnsupportedRuntime,
     TrustRequired,
     PermissionDenied,
@@ -279,8 +282,12 @@ impl PluginManager {
         &self.plugins
     }
 
+    pub(crate) fn bus_with_actions(&self, actions: Option<Arc<PluginActions>>) -> HookBus<'_> {
+        HookBus::new(self, actions)
+    }
+
     pub(crate) fn bus(&self) -> HookBus<'_> {
-        HookBus::new(self)
+        HookBus::new(self, None)
     }
 
     pub fn tools(&self) -> impl Iterator<Item = &PluginToolSpec> {
@@ -353,12 +360,13 @@ impl PluginManager {
         Ok(())
     }
 
-    pub(crate) async fn execute_tool(
+    pub(crate) async fn execute_tool_with_actions(
         &self,
         name: &str,
         args: Value,
         cwd: &std::path::Path,
         session_id: &str,
+        actions: Option<Arc<PluginActions>>,
     ) -> PluginResult<crate::tools::ToolResult> {
         let plugin = self
             .plugins
@@ -375,20 +383,22 @@ impl PluginManager {
                     format!("no plugin owns tool {name:?}"),
                 )
             })?;
+        let permissions = plugin.manifest.permissions.clone();
         plugin
             .host
             .as_ref()
             .expect("tool owner has a host")
-            .execute_tool(name, args, cwd, session_id)
+            .execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
             .await
     }
 
-    pub(crate) async fn execute_command(
+    pub(crate) async fn execute_command_with_actions(
         &self,
         name: &str,
         args: &str,
         cwd: &std::path::Path,
         session_id: &str,
+        actions: Option<Arc<PluginActions>>,
     ) -> PluginResult<CommandOutcome> {
         let plugin =
             self.plugins
@@ -404,11 +414,12 @@ impl PluginManager {
                         format!("no plugin owns command {name:?}"),
                     )
                 })?;
+        let permissions = plugin.manifest.permissions.clone();
         plugin
             .host
             .as_ref()
             .expect("command owner has a host")
-            .execute_command(name, args, cwd, session_id)
+            .execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
             .await
     }
 
@@ -417,12 +428,13 @@ impl PluginManager {
     /// S1 returns the first non-empty response in load order. Full handler
     /// composition (`block`/transform chaining across plugins) lands with the
     /// HookBus slice.
-    pub(crate) async fn dispatch(
+    pub(crate) async fn dispatch_with_actions(
         &self,
         event: PluginEventName,
         payload: Value,
         cwd: &std::path::Path,
         session_id: &str,
+        actions: Option<Arc<PluginActions>>,
     ) -> PluginResult<Value> {
         for plugin in &self.plugins {
             let Some(host) = plugin.host.as_ref() else {
@@ -432,7 +444,14 @@ impl PluginManager {
                 continue;
             }
             let response = host
-                .dispatch(event, payload.clone(), cwd, session_id)
+                .dispatch_with_actions(
+                    event,
+                    payload.clone(),
+                    cwd,
+                    session_id,
+                    actions.clone(),
+                    plugin.manifest.permissions.clone(),
+                )
                 .await?;
             if response
                 .as_object()
@@ -496,6 +515,39 @@ impl PluginManager {
                 })
             })
             .collect()
+    }
+
+    pub(crate) async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<crate::tools::ToolResult> {
+        self.execute_tool_with_actions(name, args, cwd, session_id, None)
+            .await
+    }
+
+    pub(crate) async fn execute_command(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<CommandOutcome> {
+        self.execute_command_with_actions(name, args, cwd, session_id, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<Value> {
+        self.dispatch_with_actions(event, payload, cwd, session_id, None)
+            .await
     }
 
     pub(crate) fn root_of(&self, name: &str) -> Option<&std::path::Path> {

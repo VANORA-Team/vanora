@@ -44,6 +44,14 @@
     } catch {
       data = {};
     }
+    function action(method, params) {
+      const raw = globalThis.__vanoraAction(method, JSON.stringify(params || {}));
+      const result = JSON.parse(raw);
+      if (!result.ok) {
+        throw new Error(result.error || ("plugin action failed: " + method));
+      }
+      return result.value;
+    }
     return {
       cwd: data.cwd || "",
       sessionId: data.sessionId || "",
@@ -91,16 +99,39 @@
           return result.entries;
         }
       },
+      tools: {
+        async list() {
+          return action("tools.list", {});
+        },
+        async call(name, input) {
+          return action("tools.call", { name: String(name), input: input || {} });
+        }
+      },
+      exec: async (command, args, options) =>
+        action("exec", {
+          command: String(command || ""),
+          args: args || [],
+          options: options || {}
+        }),
+      model: {
+        async info() {
+          return action("model.info", {});
+        }
+      },
+      settings: {
+        async get(key) {
+          return action("settings.get", { key: String(key) });
+        }
+      },
       session: {
         async info() {
-          return {
-            id: data.sessionId || "",
-            cwd: data.cwd || "",
-            name: null,
-            model: null,
-            thinkingLevel: null,
-            mode: "headless"
-          };
+          return action("session.info", {});
+        },
+        async messages(options) {
+          return action("session.messages", options || {});
+        },
+        async entries(options) {
+          return action("session.entries", options || {});
         }
       }
     };

@@ -393,6 +393,7 @@ impl Runtime {
                 execution_started_at: &mut execution_started_at,
                 plugins: None,
                 session_id: "",
+                plugin_actions: None,
             });
             tokio::pin!(execution);
             let mut aborted = false;
