@@ -115,6 +115,8 @@ async fn read_remote_session(
                 let _flat_entries = snapshot.flat_entries;
                 let _active_run = snapshot.active_run;
                 let _last_run = snapshot.last_run;
+                let _active_bash = snapshot.active_bash;
+                let _last_bash = snapshot.last_bash;
             }
             RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
                 eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
@@ -429,11 +431,12 @@ interaction replies, but it does not allow a grant holder to create grants or
 change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
-`goal`, `todos`, `isBusy`, and `pendingMessageCount`. For a live session worker,
-`isBusy` is true from attachment preparation through settlement, during
-manual compaction, and while queued steering or follow-up work remains.
+`goal`, `todos`, `isBusy`, `isBashRunning`, and `pendingMessageCount`. For a
+live worker, `isBusy` is true from prompt preparation through settlement,
+during direct Bash or manual compaction, and while queued work remains.
+`isBashRunning` identifies the direct Bash operation.
 `pendingMessageCount` counts queued steering and follow-up messages.
-A snapshot-only reader may omit both queue-derived fields.
+Snapshot-only readers may omit live worker fields.
 
 ## Forking sessions
 
@@ -596,10 +599,16 @@ rejected inside this envelope because they create or switch sessions. The raw
 forms of those commands remain available without deduplication.
 
 The `bash` command accepts `command` and optional `excludeFromContext` fields.
-It emits `bash_execution_update` records as stdout and stderr arrive, then
-returns `output`, `exitCode`, `cancelled`, `truncated`, and `fullOutputPath`
-when the output exceeds the display limits and a complete-output file was
-saved. The result is added to the session conversation; set
+The worker emits `bash_execution_start` when it accepts the command,
+`bash_execution_update` with `delta` as output arrives, and
+`bash_execution_end` when it settles. All three events use the same
+server-generated `executionId`. Updates and the original RPC response also
+carry the caller's `id` when it was supplied.
+
+The original RPC response returns `output`, `cancelled`, and `truncated`,
+plus `exitCode` when available and `fullOutputPath` when a complete-output
+file was saved.
+The result is added to the session conversation. Set
 `excludeFromContext` to `true` to keep that result in history while excluding
 it from the next model request. Vanora keeps a bounded output tail in the
 result and context, streams observed chunks to the client, and writes the full
@@ -756,6 +765,21 @@ The live draft retains up to 2,048 events and 1 MiB of event payload, with a
 current turn was omitted. Settled messages and tool results remain available
 in the transcript. After a server restart, the snapshot starts from persisted
 history.
+
+During direct Bash, the snapshot's `activeBash` contains the start metadata
+and the latest 64 KiB of observed output at `cursor`. The command preview is
+limited to 8 KiB. `commandTruncated` and `truncated` mark omissions from the
+command and output respectively. Replace the displayed activity with this
+snapshot and append later `bash_execution_update` deltas for that
+`executionId`.
+
+`lastBash` holds the latest `bash_execution_end` summary, including
+`executionId`, `success`, `cancelled`, and the available `exitCode` or
+`error`. `success` means Vanora recorded a result, which can have a nonzero
+exit code. Start and summary metadata carry the optional caller `id` when
+it fits a 1,024-byte bound. The worker keeps this activity and summary in
+memory. A replacement worker restores completed Bash output from the
+persisted transcript.
 
 The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,
