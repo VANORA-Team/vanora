@@ -75,10 +75,9 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     assert_eq!(end["reason"], "overflow");
     assert_eq!(end["runId"], run_id);
     assert_eq!(end["aborted"], false);
-    assert_eq!(end["will_retry"], true);
-    assert!(end["error_message"].is_null());
-    assert_eq!(end["result"]["retainedMessages"], 0);
-    assert!(end["result"]["firstKeptEntryId"].is_null());
+    assert_eq!(end["willRetry"], true);
+    assert!(end.get("errorMessage").is_none());
+    assert!(end["result"].get("firstKeptEntryId").is_none());
     let summary = end["result"]["summary"].as_str().expect("overflow summary");
     assert!(summary.contains(SUMMARY));
     assert_completed(&mut reader, "overflow", &run_id).await;

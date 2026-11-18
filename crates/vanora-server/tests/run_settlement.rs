@@ -91,9 +91,9 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
         let failed = prompt(&mut writer, &mut reader, "reject").await;
         let failure = next_event(&mut view_reader, "turn_end").await;
         assert_eq!(failure.event["runId"], failed);
-        assert_eq!(failure.event["stop_reason"], "error");
+        assert_eq!(failure.event["message"]["stopReason"], "error");
         assert!(
-            failure.event["error_message"]
+            failure.event["message"]["errorMessage"]
                 .as_str()
                 .is_some_and(|message| message.contains(MODEL_ERROR)),
             "{:?}",
@@ -117,9 +117,12 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
 
         let aborted = prompt(&mut writer, &mut reader, "cancel").await;
         assert_ne!(aborted, failed);
-        let partial = next_event(&mut view_reader, "text_delta").await;
+        let partial = next_text_delta(&mut view_reader).await;
         assert_eq!(partial.event["runId"], aborted);
-        assert_eq!(partial.event["text"], PARTIAL_TEXT);
+        assert_eq!(
+            partial.event["assistantMessageEvent"]["delta"],
+            PARTIAL_TEXT
+        );
         let running = snapshot(&viewer, &session_id).await;
         assert!(running.cursor >= partial.cursor);
         assert_eq!(running.state.is_busy, Some(true));
@@ -188,6 +191,174 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
     drop(viewer);
     reopened.stop().await;
 
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
+async fn prompt_events_use_pi_lifecycle_shapes() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    std::fs::write(directory.path().join("note.txt"), "fixture note contents")
+        .expect("write tool fixture");
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        tool_completion("Reading the note.", "note.txt"),
+        completion(FINAL_TEXT, None),
+    ])));
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(model_reply))
+        .with_state(Arc::clone(&replies));
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let server = TestServer::start(directory.path(), config).await;
+    let client = server.client(OWNER_TOKEN);
+    let session = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session)
+        .await
+        .expect("connect session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some("pi-events".to_owned()),
+            message: "Read the note and finish.".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+        }))
+        .await
+        .expect("send prompt");
+
+    let mut all_events = Vec::new();
+    let settled = receive(
+        &mut reader,
+        "pi-shaped prompt settlement",
+        |record| match record {
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_settled" =>
+            {
+                Some(envelope)
+            }
+            RpcOutputRecord::SessionEvent(envelope) => {
+                all_events.push(envelope);
+                None
+            }
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(settled.event["promptId"], "pi-events");
+    assert_eq!(settled.event["outcome"], "completed");
+
+    let runtime = all_events
+        .iter()
+        .filter(|envelope| envelope.event["promptId"] == "pi-events")
+        .collect::<Vec<_>>();
+    assert!(!runtime.is_empty());
+    let run_id = runtime[0].event["runId"].as_str().expect("runtime run ID");
+    assert!(
+        runtime
+            .iter()
+            .all(|envelope| envelope.event["runId"] == run_id)
+    );
+    let with_type = |event_type: &str| {
+        runtime
+            .iter()
+            .find(|envelope| envelope.event["type"] == event_type)
+            .unwrap_or_else(|| panic!("missing {event_type} event: {runtime:#?}"))
+    };
+
+    let agent_start = with_type("agent_start");
+    assert_eq!(
+        agent_start.event,
+        json!({
+            "type": "agent_start",
+            "promptId": "pi-events",
+            "runId": run_id,
+        })
+    );
+    assert!(
+        runtime
+            .iter()
+            .any(|envelope| { envelope.event["type"] == "turn_start" })
+    );
+    assert!(runtime.iter().any(|envelope| {
+        envelope.event["type"] == "message_start" && envelope.event["message"]["role"] == "user"
+    }));
+    assert!(runtime.iter().any(|envelope| {
+        envelope.event["type"] == "message_start"
+            && envelope.event["message"]["role"] == "assistant"
+            && envelope.event["message"]["content"].is_array()
+    }));
+    assert!(runtime.iter().any(|envelope| {
+        envelope.event["type"] == "message_update"
+            && envelope.event["assistantMessageEvent"]["type"] == "text_delta"
+            && envelope.event["assistantMessageEvent"]["delta"] == "Reading the note."
+    }));
+    assert!(runtime.iter().any(|envelope| {
+        envelope.event["type"] == "message_end"
+            && envelope.event["message"]["role"] == "assistant"
+            && envelope.event["message"]["stopReason"] == "toolUse"
+    }));
+
+    let tool_start = with_type("tool_execution_start");
+    assert_eq!(tool_start.event["toolCallId"], "pi-events-read");
+    assert_eq!(tool_start.event["toolName"], "read");
+    assert_eq!(tool_start.event["args"], json!({ "path": "note.txt" }));
+    let tool_end = with_type("tool_execution_end");
+    assert_eq!(tool_end.event["toolCallId"], "pi-events-read");
+    assert_eq!(tool_end.event["toolName"], "read");
+    assert_eq!(tool_end.event["isError"], false);
+    assert!(
+        tool_end.event["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("fixture note contents")),
+        "{}",
+        tool_end.event
+    );
+
+    let turn_end = with_type("turn_end");
+    assert!(
+        turn_end.event["toolResults"]
+            .as_array()
+            .is_some_and(|results| !results.is_empty()),
+        "{}",
+        turn_end.event
+    );
+    let agent_end = with_type("agent_end");
+    assert_eq!(agent_end.event["willRetry"], false);
+    assert!(
+        agent_end.event["messages"]
+            .as_array()
+            .is_some_and(|messages| !messages.is_empty())
+    );
+
+    for obsolete in [
+        "text_delta",
+        "tool_call_start",
+        "tool_call_end",
+        "assistant_stream",
+        "tool_call_preview",
+        "agent_cancelled",
+        "warning",
+    ] {
+        assert!(
+            runtime
+                .iter()
+                .all(|envelope| envelope.event["type"] != obsolete),
+            "obsolete core event {obsolete} reached the WebSocket"
+        );
+    }
+
+    writer.close().await.expect("close session connection");
+    server.stop().await;
     model_task.abort();
     let _ = model_task.await;
 }
@@ -379,7 +550,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         .expect("connect viewer")
         .into_parts();
     let run_id = prompt(&mut writer, &mut reader, "drain-queue").await;
-    next_event(&mut view_reader, "text_delta").await;
+    next_text_delta(&mut view_reader).await;
     let before_queue = snapshot(&viewer, &session_id).await;
     view_writer.close().await.expect("disconnect viewer");
 
@@ -485,7 +656,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     );
 
     let abort_run = prompt(&mut writer, &mut reader, "abort-queue").await;
-    next_event(&mut view_reader, "text_delta").await;
+    next_text_delta(&mut view_reader).await;
     let retained = "Retain this until clear.";
     let retained_follow_up = request_success(
         &mut writer,
@@ -798,7 +969,7 @@ async fn queued_images_are_normalized_for_their_follow_up_turns() {
         .into_parts();
 
     let run_id = prompt(&mut writer, &mut reader, "initial").await;
-    let partial = next_event(&mut reader, "text_delta").await;
+    let partial = next_text_delta(&mut reader).await;
     assert_eq!(partial.event["runId"], run_id);
 
     let valid_text = "Describe the pixel in this follow-up.";
@@ -983,6 +1154,35 @@ async fn capture_model_reply(
     model_reply(State(replies)).await
 }
 
+fn tool_completion(text: &str, path: &str) -> Body {
+    let chunk = |delta: Value, finish_reason: Option<&str>| {
+        let value = json!({
+            "id": "run-outcome-test",
+            "object": "chat.completion.chunk",
+            "model": MODEL,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+        });
+        format!("data: {value}\n\n")
+    };
+    let content = chunk(json!({ "role": "assistant", "content": text }), None);
+    let call = chunk(
+        json!({
+            "tool_calls": [{
+                "index": 0,
+                "id": "pi-events-read",
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "arguments": json!({ "path": path }).to_string(),
+                },
+            }],
+        }),
+        None,
+    );
+    let end = chunk(json!({}), Some("tool_calls"));
+    Body::from(format!("{content}{call}{end}data: [DONE]\n\n"))
+}
+
 fn completion(text: &str, pause: Option<oneshot::Receiver<()>>) -> Body {
     let chunk = |delta: Value, finish_reason: Option<&str>| {
         let value = json!({
@@ -1040,6 +1240,19 @@ async fn assert_success(reader: &mut RemoteSessionReader, id: &str) -> Value {
 async fn next_event(reader: &mut RemoteSessionReader, event_type: &str) -> SessionEventEnvelope {
     receive(reader, event_type, |record| match record {
         RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == event_type => {
+            Some(envelope)
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn next_text_delta(reader: &mut RemoteSessionReader) -> SessionEventEnvelope {
+    receive(reader, "text delta", |record| match record {
+        RpcOutputRecord::SessionEvent(envelope)
+            if envelope.event["type"] == "message_update"
+                && envelope.event["assistantMessageEvent"]["type"] == "text_delta" =>
+        {
             Some(envelope)
         }
         _ => None,

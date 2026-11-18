@@ -115,9 +115,9 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
         .expect("set session name");
     assert_success(&mut owner_reader, "rename").await;
     let run_id = prompt(&mut owner_writer, &mut owner_reader, "before-archive").await;
-    let delta = next_event(&mut owner_reader, "text_delta").await;
+    let delta = next_text_delta(&mut owner_reader).await;
     assert_eq!(delta["runId"], run_id);
-    assert_eq!(delta["text"], PARTIAL_TEXT);
+    assert_eq!(delta["assistantMessageEvent"]["delta"], PARTIAL_TEXT);
     let running = viewer
         .session_snapshot(&session)
         .await
@@ -364,6 +364,19 @@ async fn assert_success(reader: &mut RemoteSessionReader, id: &str) -> Value {
 async fn next_event(reader: &mut RemoteSessionReader, event_type: &str) -> Value {
     receive(reader, event_type, |record| match record {
         RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == event_type => {
+            Some(envelope.event)
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn next_text_delta(reader: &mut RemoteSessionReader) -> Value {
+    receive(reader, "text delta", |record| match record {
+        RpcOutputRecord::SessionEvent(envelope)
+            if envelope.event["type"] == "message_update"
+                && envelope.event["assistantMessageEvent"]["type"] == "text_delta" =>
+        {
             Some(envelope.event)
         }
         _ => None,

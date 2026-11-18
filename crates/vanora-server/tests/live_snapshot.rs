@@ -89,14 +89,17 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
         &mut owner_reader,
         "first text delta",
         |record| match record {
-            RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == "text_delta" => {
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "message_update"
+                    && envelope.event["assistantMessageEvent"]["type"] == "text_delta" =>
+            {
                 Some(envelope)
             }
             _ => None,
         },
     )
     .await;
-    assert_eq!(first.event["text"], PREFIX);
+    assert_eq!(first.event["assistantMessageEvent"]["delta"], PREFIX);
 
     let before = timeout(WAIT, viewer.session_snapshot(&session_id))
         .await
@@ -114,14 +117,12 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
     let draft_deltas = draft
         .events
         .iter()
-        .filter(|event| event["type"] == "text_delta")
+        .filter(|event| {
+            event["type"] == "message_update"
+                && event["assistantMessageEvent"]["type"] == "text_delta"
+        })
         .collect::<Vec<_>>();
     assert_eq!(draft_deltas, [&first.event]);
-    assert!(draft.events.iter().any(|event| {
-        event["type"] == "assistant_stream"
-            && event["event"]["type"] == "text_delta"
-            && event["event"]["delta"] == PREFIX
-    }));
 
     // Let output arrive in the gap between the HTTP response and WebSocket upgrade.
     resume.send(()).expect("resume model stream");
@@ -151,11 +152,17 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
         match envelope.event["type"].as_str() {
             Some("server_event_stream_ready") => return Some(()),
             Some("server_resync_required") => panic!("gap after a retained snapshot cursor"),
-            Some("text_delta") => {
+            Some("message_update")
+                if envelope.event["assistantMessageEvent"]["type"] == "text_delta" =>
+            {
                 assert!(envelope.replayed);
                 assert!(envelope.cursor > before.cursor);
                 assert_eq!(envelope.event["runId"], draft.run_id);
-                next_text.push_str(envelope.event["text"].as_str().expect("text delta"));
+                next_text.push_str(
+                    envelope.event["assistantMessageEvent"]["delta"]
+                        .as_str()
+                        .expect("text delta"),
+                );
             }
             _ => {}
         }
@@ -177,17 +184,17 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
     let active_tool = waiting.active_run.expect("run waiting for tool");
     assert_eq!(active_tool.run_id, draft.run_id);
     assert!(active_tool.events.iter().any(|event| {
-        event["type"] == "tool_call_start"
-            && event["id"] == CALL_ID
-            && event["name"] == "ask"
-            && event["input"]["question"] == QUESTION
+        event["type"] == "tool_execution_start"
+            && event["toolCallId"] == CALL_ID
+            && event["toolName"] == "ask"
+            && event["args"]["question"] == QUESTION
     }));
-    assert!(
-        active_tool
-            .events
-            .iter()
-            .all(|event| { !matches!(event["type"].as_str(), Some("text_delta" | "message_end")) })
-    );
+    assert!(active_tool.events.iter().all(|event| {
+        !matches!(
+            event["type"].as_str(),
+            Some("message_update" | "message_end")
+        )
+    }));
 
     owner_writer
         .send_record(RpcInputRecord::Command(RpcCommand::ReplyInteraction {

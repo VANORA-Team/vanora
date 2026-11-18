@@ -21,6 +21,7 @@ mod model;
 pub mod model_catalog;
 mod model_config;
 mod model_scope;
+pub mod pi_events;
 mod prompt_templates;
 mod provider;
 mod session_history;
@@ -2122,8 +2123,16 @@ async fn apply_pending_switches(
     auto_compaction_enabled: &mut bool,
     auto_retry_enabled: &mut bool,
     pending: &PendingSwitchHandle,
+    sink: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<()> {
     let state = pending.take();
+    let previous_model = {
+        let (provider_id, api, model_id) = provider.history_identity();
+        (provider_id.to_owned(), api.to_owned(), model_id.to_owned())
+    };
+    let previous_thinking_selection = *thinking_selection;
+    let previous_auto_compaction = *auto_compaction_enabled;
+    let previous_auto_retry = *auto_retry_enabled;
     if let Some(request) = state.model {
         apply_model_switch(
             provider,
@@ -2212,7 +2221,47 @@ async fn apply_pending_switches(
         *auto_compaction_enabled = next_auto_compaction;
         *auto_retry_enabled = next_auto_retry;
     }
+
+    let current_model = {
+        let (provider_id, api, model_id) = provider.history_identity();
+        if previous_model.0 == provider_id
+            && previous_model.1 == api
+            && previous_model.2 == model_id
+        {
+            None
+        } else {
+            Some(model_info_value(provider_id, model_id, Some(api))?)
+        }
+    };
+    if let Some(model) = current_model {
+        sink(AgentEvent::SessionModelChanged { model })?;
+    }
+    if *thinking_selection != previous_thinking_selection
+        && let Some(level) = thinking_selection_level_name(*thinking_selection)
+    {
+        sink(AgentEvent::SessionThinkingLevelChanged {
+            level: level.to_owned(),
+        })?;
+    }
+    let auto_compaction_enabled =
+        (*auto_compaction_enabled != previous_auto_compaction).then_some(*auto_compaction_enabled);
+    let auto_retry_enabled =
+        (*auto_retry_enabled != previous_auto_retry).then_some(*auto_retry_enabled);
+    if auto_compaction_enabled.is_some() || auto_retry_enabled.is_some() {
+        sink(AgentEvent::SessionSettingsChanged {
+            auto_compaction_enabled,
+            auto_retry_enabled,
+        })?;
+    }
     Ok(())
+}
+
+fn thinking_selection_level_name(selection: ThinkingSelection) -> Option<&'static str> {
+    match selection {
+        ThinkingSelection::Unspecified => None,
+        ThinkingSelection::Off => Some("off"),
+        ThinkingSelection::Level(level) => Some(thinking_level_name(level)),
+    }
 }
 
 fn thinking_selection_entry(selection: ThinkingSelection) -> Option<Value> {
@@ -2622,6 +2671,21 @@ pub enum AgentEvent {
     /// The session display name changed.
     SessionInfoChanged {
         name: Option<String>,
+    },
+    /// A queued model switch was applied at a turn boundary.
+    SessionModelChanged {
+        model: Value,
+    },
+    /// A queued thinking selection was applied at a turn boundary.
+    SessionThinkingLevelChanged {
+        level: String,
+    },
+    /// Queued automatic settings toggles were applied at a turn boundary.
+    SessionSettingsChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_compaction_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_retry_enabled: Option<bool>,
     },
     CompactionStart {
         reason: CompactionReason,
@@ -5505,6 +5569,7 @@ impl AgentSession {
                         auto_compaction_enabled,
                         auto_retry_enabled,
                         pending_switch,
+                        &mut tracked_sink,
                     )
                     .await?;
                 }
@@ -6011,6 +6076,7 @@ mod session_initialization_tests {
             &mut session.auto_compaction_enabled,
             &mut session.auto_retry_enabled,
             pending,
+            &mut |_| Ok(()),
         )
         .await
         .unwrap();
@@ -6742,6 +6808,7 @@ mod session_initialization_tests {
             &mut session.auto_compaction_enabled,
             &mut session.auto_retry_enabled,
             &pending,
+            &mut |_| Ok(()),
         )
         .await
         .unwrap();

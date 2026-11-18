@@ -104,10 +104,33 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
     release_first
         .send(())
         .expect("release first provider request");
-    let settled = next_session_event(&mut reader, "session_settled").await;
+    let mut applied = Vec::new();
+    let settled = receive(
+        &mut reader,
+        "settlement after the applied model",
+        |record| match record {
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_settled" =>
+            {
+                Some(envelope)
+            }
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_model_changed" =>
+            {
+                applied.push(envelope);
+                None
+            }
+            _ => None,
+        },
+    )
+    .await;
     assert_eq!(settled.event["promptId"], "first-turn");
     assert_eq!(settled.event["runId"], run_id);
     assert_eq!(settled.event["success"], true, "{}", settled.event);
+    assert_eq!(applied.len(), 1, "expected one applied model event");
+    assert_eq!(applied[0].event["model"]["id"], SECOND_MODEL);
+    assert_eq!(applied[0].event["promptId"], "first-turn");
+    assert_eq!(applied[0].event["runId"], run_id);
 
     let requests = model.take_requests();
     assert_eq!(requests.len(), 2, "expected one provider request per turn");
@@ -241,10 +264,61 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
     release_first
         .send(())
         .expect("release first provider request");
-    let settled = next_session_event(&mut reader, "session_settled").await;
+    let mut applied_model = None;
+    let mut applied_thinking = None;
+    let mut applied_settings = Vec::new();
+    let settled = receive(
+        &mut reader,
+        "settlement after the applied cycles and setting",
+        |record| match record {
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_settled" =>
+            {
+                Some(envelope)
+            }
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_model_changed" =>
+            {
+                applied_model = Some(envelope);
+                None
+            }
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_thinking_level_changed" =>
+            {
+                applied_thinking = Some(envelope);
+                None
+            }
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "session_settings_changed" =>
+            {
+                applied_settings.push(envelope);
+                None
+            }
+            _ => None,
+        },
+    )
+    .await;
     assert_eq!(settled.event["promptId"], "first-turn");
     assert_eq!(settled.event["runId"], run_id);
     assert_eq!(settled.event["success"], true, "{}", settled.event);
+    let applied_model = applied_model.expect("applied model event");
+    assert_eq!(applied_model.event["model"]["id"], CYCLE_SECOND_MODEL);
+    assert_eq!(applied_model.event["promptId"], "first-turn");
+    assert_eq!(applied_model.event["runId"], run_id);
+    let applied_thinking = applied_thinking.expect("applied thinking event");
+    assert_eq!(applied_thinking.event["level"], "low");
+    assert_eq!(applied_thinking.event["runId"], run_id);
+    assert_eq!(applied_settings.len(), 1, "only retry changed");
+    assert_eq!(
+        applied_settings[0].event,
+        json!({
+            "type": "session_settings_changed",
+            "setting": "autoRetryEnabled",
+            "value": false,
+            "promptId": "first-turn",
+            "runId": run_id,
+        })
+    );
 
     let requests = model.take_requests();
     assert_eq!(requests.len(), 2, "expected one provider request per turn");
@@ -392,19 +466,6 @@ async fn send_command(
         .expect("send command");
     receive(reader, id, |record| match record {
         RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => Some(response),
-        _ => None,
-    })
-    .await
-}
-
-async fn next_session_event(
-    reader: &mut RemoteSessionReader,
-    event_type: &str,
-) -> vanora_protocol::SessionEventEnvelope {
-    receive(reader, event_type, |record| match record {
-        RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == event_type => {
-            Some(envelope)
-        }
         _ => None,
     })
     .await

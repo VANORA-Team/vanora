@@ -559,12 +559,15 @@ does not allow a grant holder to create grants or change which session the
 connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
-`goal`, `todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
+`model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`, `goal`,
+`todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
 `pendingMessageCount`. `pendingSteeringCount` and `pendingFollowUpCount`
-show the breakdown of the pending total. For a live worker, `isBusy` is true
-from prompt preparation through settlement, during direct Bash or manual
-compaction, and while queued work remains. `isCompacting` identifies active
-manual or automatic compaction.
+show the breakdown of the pending total. Model, thinking, and automatic-setting
+fields report the state persisted by an applied change; a switch queued during
+a run is not reflected until its applied event is published at a turn boundary.
+For a live worker, `isBusy` is true from prompt preparation through settlement,
+during direct Bash or manual compaction, and while queued work remains.
+`isCompacting` identifies active manual or automatic compaction.
 `isBashRunning` identifies the direct Bash operation.
 Snapshot-only readers may omit live worker fields.
 
@@ -685,12 +688,50 @@ session and the response data contains its `sessionId`; subsequent commands
 and events on that connection refer to the new session. This command is
 available to the owner connection, not session grants.
 
-Alongside command responses, clients may receive runtime lifecycle/output
-events (`agent_start`, `turn_start`, `text_delta`, `tool_call_start`,
-`tool_call_end`, `turn_end`, `agent_error`, `agent_cancelled`, `agent_end`, and
-`agent_settled`) and a `session_settled` event when the worker's prompt
-invocation finishes. Normal completion drains accepted steering and follow-up
-input. An abort or failure can leave queued input. The snapshot reports it in
+Alongside command responses, clients may receive runtime lifecycle and output
+events in Pi's JSON record shapes, plus a `session_settled` event when the
+worker's prompt invocation finishes. The Pi-shaped runtime records are
+`agent_start`, `turn_start`, `message_start`, `message_update`, `message_end`,
+`tool_execution_start`, `tool_execution_update`, `tool_execution_end`,
+`turn_end`, `agent_error`, `agent_end`, `auto_retry_start`, `auto_retry_end`,
+`compaction_start`, `compaction_end`, and `agent_settled`. The server also
+publishes session-state records named `session_model_changed`,
+`session_thinking_level_changed`, and `session_settings_changed`. Vanora
+warnings, edit previews, and a separate `agent_cancelled` record are not sent
+over the WebSocket; cancellation is reported by `agent_settled.aborted` and by
+the terminal turn and message records.
+
+The lifecycle records use these fields:
+
+- `agent_start` and `turn_start` carry only `type`.
+- `message_start` and `message_end` carry a Pi `message` object.
+- `message_update` carries the latest provider `usage` and an
+  `assistantMessageEvent`. The assistant event type is `text_start`,
+  `text_delta`, `text_end`, `thinking_start`, `thinking_delta`,
+  `thinking_end`, `toolcall_start`, `toolcall_delta`, or `toolcall_end`.
+  Text and thinking updates use `contentIndex` and `delta` or `content`.
+  Tool-call updates additionally use `id`, `toolName`, and `toolCall` fields
+  as appropriate.
+- `tool_execution_start` carries `toolCallId`, `toolName`, and `args`.
+  `tool_execution_update` adds a bounded `partialResult` with `content` and
+  `details`; `details.truncated` is true when older output was omitted.
+  `tool_execution_end` carries `toolCallId`, `toolName`, a `result` with
+  `content` and `details`, and `isError`; `durationMs` is present when known.
+- `turn_end` carries `toolResults` and an optional `message`.
+- `agent_end` carries the Pi `messages` array and `willRetry`. An
+  `agent_end` with `willRetry: true` precedes `auto_retry_start`.
+- `auto_retry_start` carries `attempt`, `maxAttempts`, `delayMs`, and
+  `errorMessage`; `auto_retry_end` carries `success`, `attempt`, and an
+  optional `finalError`.
+- `compaction_start` carries `reason`. `compaction_end` carries `reason`,
+  optional `result`, `aborted`, `willRetry`, and optional `errorMessage`.
+  The result uses `tokensBefore`, `estimatedTokensAfter`, and optional
+  `summary`, `firstKeptEntryId`, and `usage`. The server adds `compactionId`
+  and `outcome`, and a manual operation may add `commandId`.
+- `agent_settled` carries `aborted`.
+
+Normal completion drains accepted steering and follow-up input. An abort or
+failure can leave queued input. The snapshot reports it in
 `pendingMessageCount`.
 Each runtime event carries the `promptId` of the top-level prompt RPC whose
 agent run emitted it and a server-generated `runId` for that execution. The
@@ -725,12 +766,16 @@ session, `set_model` and `cycle_model` only validate and queue the switch for
 the next turn boundary. Their successful response data contains `pending: true`
 (and, for `set_model`, the requested model projection fields); no
 `session_model_changed` event is emitted at acceptance, and `get_state.model`
-keeps reporting the model that is still active. The queued switch is applied
-before the next provider request, after which the session snapshot and
-`get_state.model` reflect it. A deferred `cycle_model` response contains only
+keeps reporting the model that is still active. At the turn boundary the core
+applies and persists the switch, then the server publishes the cursor-bearing
+`session_model_changed` event with the same Pi model projection and the active
+`promptId` and `runId`. `get_state.model` and the session snapshot change only
+at that point: before the event they report the old model, and after it they
+report the applied model. A deferred `cycle_model` response contains only
 `{"pending": true}` because its target is resolved when it applies. Clients
-should check `pending` before using model fields from a response. Re-read
-`get_state` or the snapshot after the run settles to observe the applied model.
+should check `pending` before using model fields from a response. If the current
+run does not reach another turn boundary, the queued switch stays pending and
+is applied before the next prompt; no applied event is emitted earlier.
 The event is replayed with the session cursor after reconnect when retained:
 
 ```json
@@ -757,6 +802,19 @@ model projection. A deferred response carries the same projection plus
 `promptCache`, and `inputLimits`; absent fields are omitted. The server never
 sends `baseUrl`, `headers`, `compat`, unknown model fields, or provider request
 options through these session records.
+
+An idle `set_thinking_level` applies immediately and publishes
+`session_thinking_level_changed` when the effective selection changes. While a
+run owns the session, `set_thinking_level` and `cycle_thinking_level` queue the
+selection for the next turn boundary. A running `set_thinking_level` also
+publishes an acceptance `session_thinking_level_changed` for the requested
+level without `promptId` or `runId`; a running cycle publishes no acceptance
+event. At the boundary the core applies and persists the effective level,
+clamping it to the active model when needed, and the server publishes
+`session_thinking_level_changed` with that `level` plus the active `promptId`
+and `runId`. `get_state.thinkingLevel` keeps the old value until this applied
+event. If no further boundary occurs, the queued selection stays pending and
+is applied before the next prompt.
 
 Clients that may retry a command after reconnecting can send an optional
 idempotent envelope instead of the raw command:
@@ -974,17 +1032,21 @@ terminal leg so the client can reconnect.
 Successful changes to queue modes, automatic compaction, and automatic retry
 produce `session_settings_changed` events. The `setting` is `steeringMode`,
 `followUpMode`, `autoCompactionEnabled`, or `autoRetryEnabled`, and `value`
-carries the accepted mode or boolean. Queue mode changes apply immediately.
+carries a mode or boolean. Queue mode changes apply immediately.
 During an active run, `set_auto_compaction` and `set_auto_retry` are
-pending-until-next-turn: the response data contains `pending: true`, the
-current `get_state` keeps the previous active value, and the server emits the
-`session_settings_changed` event immediately for the accepted target. That
-event therefore reports the target, not necessarily the value already active.
-The runtime applies and persists the target at the next turn boundary. The
-worker records each change before it can capture a later snapshot. Automatic
-compaction and retry changes are saved on the active branch. Queue mode
-overrides apply during the worker's lifetime, and a new worker loads the
-session's captured defaults.
+pending-until-next-turn. The response data contains `pending: true` and the
+current `get_state` keeps the previous active value. The server emits a
+`session_settings_changed` event at acceptance for the accepted target, without
+`promptId` or `runId`; that event reports the target, not necessarily the value
+already active. At the next turn boundary the runtime applies and persists the
+target and emits a second `session_settings_changed` event for the applied
+value with the active `promptId` and `runId`. The second event is omitted when
+the target equals the already-active value. Treat the event carrying
+`promptId`/`runId` as the applied state, and re-read `get_state` after it. If
+the current run does not reach another boundary, the target stays pending and
+is applied before the next prompt. Automatic compaction and retry changes are
+saved on the active branch. Queue mode overrides apply during the worker's
+lifetime, and a new worker loads the session's captured defaults.
 
 Changes to pending counts produce `session_queue_changed` with
 `steeringCount`, `followUpCount`, and the `isBusy` state at that point.
@@ -1016,14 +1078,15 @@ Open the WebSocket with `after` set to the returned cursor to receive changes
 made after that capture.
 
 During a prompt, `activeRun` includes `runId`, optional `promptId` and `turn`,
-and `events` containing current assistant drafts and tool activity in their
-original runtime event format and order. The `turn` field is absent during
-attachment preparation. Build the transcript from `entries`,
-replace the live activity display with `activeRun.events`, and then apply
-WebSocket events after `cursor`. Assistant and tool events leave the draft as
-their corresponding messages reach the transcript. A parallel tool that has
-finished can still have a draft result while the batch is in progress. The
-server omits `activeRun` once the prompt has settled.
+and `events` containing current assistant drafts and tool activity. Each event
+uses the same Pi-shaped WebSocket record and carries the run's `promptId` and
+`runId`. The `turn` field is absent during attachment preparation. Build the
+transcript from `entries`, replace the live activity display with
+`activeRun.events`, and then apply WebSocket events after `cursor`. Assistant
+and tool events leave the draft as their corresponding messages reach the
+transcript. A parallel tool that has finished can still have a draft result
+while the batch is in progress. The server omits `activeRun` once the prompt
+has settled.
 
 `lastRun` contains the latest terminal run's `runId` and `outcome`. It may
 appear alongside a newer `activeRun`. Use it to reconcile a missed

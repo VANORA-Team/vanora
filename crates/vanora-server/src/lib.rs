@@ -73,7 +73,8 @@ use vanora_core::{
     RetryControlHandle, RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId,
     SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig,
     SessionStore, SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
-    configured_chat_models_with_config, parse_image_contents, pi_iso_timestamp,
+    configured_chat_models_with_config, parse_image_contents, pi_events::PiJsonEventMapper,
+    pi_iso_timestamp,
 };
 use vanora_durable::{
     ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
@@ -4456,25 +4457,105 @@ fn set_session_follow_up_mode(
     }
 }
 
+fn add_run_metadata(value: &mut serde_json::Value, prompt_id: Option<&str>, run_id: &str) {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("promptId".to_owned(), json!(prompt_id));
+        object.insert("runId".to_owned(), json!(run_id));
+    }
+}
+
+fn applied_switch_records(event: &AgentEvent) -> Option<Vec<serde_json::Value>> {
+    let records = match event {
+        AgentEvent::SessionModelChanged { model } => vec![json!({
+            "type": "session_model_changed",
+            "model": public_model_info(model.clone()),
+        })],
+        AgentEvent::SessionThinkingLevelChanged { level } => vec![json!({
+            "type": "session_thinking_level_changed",
+            "level": level,
+        })],
+        AgentEvent::SessionSettingsChanged {
+            auto_compaction_enabled,
+            auto_retry_enabled,
+        } => {
+            let mut records = Vec::new();
+            if let Some(enabled) = auto_compaction_enabled {
+                records.push(json!({
+                    "type": "session_settings_changed",
+                    "setting": "autoCompactionEnabled",
+                    "value": enabled,
+                }));
+            }
+            if let Some(enabled) = auto_retry_enabled {
+                records.push(json!({
+                    "type": "session_settings_changed",
+                    "setting": "autoRetryEnabled",
+                    "value": enabled,
+                }));
+            }
+            records
+        }
+        _ => return None,
+    };
+    Some(records)
+}
+
+fn emit_applied_switch_event(
+    events: &SessionEventHub,
+    prompt_id: Option<&str>,
+    run_id: &str,
+    event: &AgentEvent,
+) -> Result<bool> {
+    let Some(records) = applied_switch_records(event) else {
+        return Ok(false);
+    };
+    for mut value in records {
+        add_run_metadata(&mut value, prompt_id, run_id);
+        events.publish_with_activity(RpcOutputRecord::Event(value), ActivityUpdate::Unchanged)?;
+    }
+    Ok(true)
+}
+
 fn emit_prompt_event(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
     run_id: &str,
     compaction: &mut CompactionEvents,
+    mapper: &mut PiJsonEventMapper,
     event: AgentEvent,
 ) -> Result<()> {
-    let mut value = serde_json::to_value(&event).context("serialize server event")?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("promptId".to_owned(), json!(prompt_id));
-        object.insert("runId".to_owned(), json!(run_id));
+    if emit_applied_switch_event(events, prompt_id, run_id, &event)? {
+        return Ok(());
     }
-    let update = compaction
-        .observe(&event, &mut value, Some(run_id), None)
-        .map_or(
-            ActivityUpdate::PromptEvent(&event),
-            ActivityUpdate::Compaction,
-        );
-    events.publish_with_activity(RpcOutputRecord::Event(value), update)
+    let records = mapper.map(event.clone())?;
+    for mut value in records {
+        add_run_metadata(&mut value, prompt_id, run_id);
+        let update = compaction
+            .observe(&event, &mut value, Some(run_id), None)
+            .map_or(
+                ActivityUpdate::PromptEvent(&event),
+                ActivityUpdate::Compaction,
+            );
+        events.publish_with_activity(RpcOutputRecord::Event(value), update)?;
+    }
+    Ok(())
+}
+
+fn emit_compaction_event(
+    events: &SessionEventHub,
+    command_id: Option<&str>,
+    compaction: &mut CompactionEvents,
+    mapper: &mut PiJsonEventMapper,
+    event: AgentEvent,
+) -> Result<()> {
+    let records = mapper.map(event.clone())?;
+    for mut value in records {
+        let update = compaction
+            .observe(&event, &mut value, None, command_id)
+            .map_or(ActivityUpdate::Unchanged, ActivityUpdate::Compaction);
+        events.publish_with_activity(RpcOutputRecord::Event(value), update)?;
+    }
+    Ok(())
 }
 
 /// Remove server-side provider configuration from model data sent to remote
@@ -5113,12 +5194,15 @@ async fn run_compact(params: RunCompactParams<'_>) {
         .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
         .cloned();
     let mut compaction = CompactionEvents::default();
+    let mut mapper = PiJsonEventMapper::default();
     let mut sink = |event: AgentEvent| {
-        let mut value = serde_json::to_value(&event).context("serialize compaction event")?;
-        let update = compaction
-            .observe(&event, &mut value, None, command_id.as_deref())
-            .map_or(ActivityUpdate::Unchanged, ActivityUpdate::Compaction);
-        events.publish_with_activity(RpcOutputRecord::Event(value), update)
+        emit_compaction_event(
+            events,
+            command_id.as_deref(),
+            &mut compaction,
+            &mut mapper,
+            event,
+        )
     };
     let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
     tokio::pin!(compact_future);
@@ -5770,6 +5854,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let prompt_id = id.clone();
     let mut outcome = SessionRunOutcome::Completed;
     let mut compaction = CompactionEvents::default();
+    let mut mapper = PiJsonEventMapper::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
         if matches!(&event, AgentEvent::MessageStart { message } if message["role"] == "user") {
             events.publish_queue_state(queue.status());
@@ -5801,6 +5886,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
             prompt_id.as_deref(),
             &run_id,
             &mut compaction,
+            &mut mapper,
             event,
         )
     };
