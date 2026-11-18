@@ -637,18 +637,42 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let sessions =
         vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills)
             .with_session_defaults(settings.session_defaults);
-    let session = if let Some(id) = args.runtime.session {
-        match resume_config {
-            Some(config) => sessions.resume_session_with_config(id, config).await?,
-            None => sessions.resume_session(id).await?,
+    let startup_session_id = args.runtime.session;
+    if let Some(id) = startup_session_id
+        && !sessions.session_ids()?.contains(&id)
+    {
+        bail!("session {id} does not exist");
+    }
+    let session = if let Some(id) = startup_session_id {
+        let restored = match resume_config {
+            Some(config) => sessions.resume_session_with_config(id, config).await,
+            None => sessions.resume_session(id).await,
+        };
+        match restored {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!("vanora: could not restore session {id} at startup: {error:#}");
+                eprintln!(
+                    "vanora: starting without its worker; reconnect to session {id} to retry"
+                );
+                None
+            }
         }
     } else {
-        sessions.create_session()?
+        Some(sessions.create_session()?)
     };
     if let Some(name) = args.name.as_deref() {
-        session.set_session_name(name).await?;
+        match &session {
+            Some(session) => session.set_session_name(name).await?,
+            None => eprintln!(
+                "vanora: session name {name:?} was not applied because the startup session is not restored"
+            ),
+        }
     }
-    let session_id = session.session_id();
+    let session_id = match session.as_ref() {
+        Some(session) => session.session_id(),
+        None => startup_session_id.context("server startup has no session ID")?,
+    };
 
     let address = listener
         .local_addr()
