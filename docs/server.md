@@ -852,6 +852,21 @@ reconnected client can detect a replacement worker even when the old stream had
 not emitted any cursor-bearing events. Treat cursor values as opaque. A
 `server_event_stream_ready` envelope announces the starting cursor.
 
+### WebSocket liveness
+
+The server and Rust `RemoteSessionCoordinator` send a WebSocket Ping after
+15 seconds without an inbound frame. Any incoming frame, including a Pong,
+resets the idle interval. After 30 seconds of silence they drop that socket.
+Ping and Pong are WebSocket control frames and consume no event cursors.
+Accepted work continues on the session worker when a client loses its socket.
+
+The coordinator reconnects using its last event cursor and reports any sent
+command that did not receive a response as `RequestOutcomeUnknown`. The Rust
+client allows up to 20 seconds for the WebSocket upgrade and up to 30 seconds
+of idle time on an HTTP read. These limits apply through a Relay as well. A
+Relay that terminates WebSockets must close the client leg when it loses the
+terminal leg so the client can reconnect.
+
 ### Shared settings and pending queues
 
 Successful changes to queue modes, automatic compaction, and automatic retry
