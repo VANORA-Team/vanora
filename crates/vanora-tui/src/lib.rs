@@ -49,10 +49,10 @@ use vanora_client::{
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
     BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
-    ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
-    RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore, ThinkingLevel,
-    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath, VanoraSettings,
+    ModelConfig, ModelCycleDirection, PermissionMode, PromptTemplateCommand, PromptTemplates,
+    ProviderApi, ProviderKind, ProviderRequestOptions, RawImageContent, RunConfig, SessionId,
+    SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel, ThinkingSelection,
+    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision,
@@ -62,8 +62,8 @@ use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcInputRecord,
-    RpcOutputRecord, RpcThinkingLevel,
+    PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
 };
 
 /// Whether this argv opens the interactive frontend instead of the headless CLI.
@@ -228,6 +228,8 @@ struct SessionSettings {
     store: vanora_core::SessionStore,
     permission_mode: PermissionModeArg,
     mcp: vanora_core::McpConfig,
+    prompt_templates: Arc<PromptTemplates>,
+    skills: Arc<SkillCatalog>,
 }
 
 impl SessionSettings {
@@ -257,7 +259,10 @@ impl SessionSettings {
     }
 
     fn create_session(&self) -> Result<AgentSession> {
-        AgentSession::create(self.run_config(), self.store.clone())
+        let mut session = AgentSession::create(self.run_config(), self.store.clone())?;
+        session.set_prompt_templates(Arc::clone(&self.prompt_templates));
+        session.set_skill_catalog(Arc::clone(&self.skills));
+        Ok(session)
     }
 }
 
@@ -398,6 +403,7 @@ enum UiEvent {
         items: Vec<PromptAutocompleteItem>,
         explicit_tab: bool,
     },
+    PromptCommandsLoaded(Vec<PromptAutocompleteItem>),
     Agent(AgentEvent),
     AgentState {
         goal: GoalState,
@@ -491,6 +497,7 @@ enum UiEvent {
     },
     RemoteInteractionResolved(u64),
     RemoteHistoryLoaded(Transcript),
+    LastAssistantText(String),
     RemoteHistoryFailed(String),
     RemotePassEnded,
     RemoteObservedSettlement {
@@ -801,7 +808,8 @@ struct SessionInfoRequest {
 #[derive(Clone)]
 enum SessionSettingRequest {
     Model(ModelSwitchRequest),
-    CycleModel,
+    CycleModel(ModelCycleDirection),
+    PromptCommands,
     Bash {
         command: String,
         exclude_from_context: bool,
@@ -834,6 +842,12 @@ struct ToolCallDetails {
     image_previews: Vec<String>,
     is_error: bool,
     duration_ms: Option<u64>,
+}
+
+struct ModelPicker {
+    items: Vec<PromptAutocompleteItem>,
+    query: String,
+    selected: usize,
 }
 
 struct ThemePicker {
@@ -1846,6 +1860,138 @@ fn handle_tui_tree_command(
     true
 }
 
+enum ClipboardTarget {
+    System,
+    Terminal,
+}
+
+fn write_clipboard_text(text: &str) -> std::result::Result<ClipboardTarget, String> {
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned())) {
+        Ok(()) => Ok(ClipboardTarget::System),
+        Err(system_error) => {
+            let encoded = STANDARD.encode(text.as_bytes());
+            let mut stdout = io::stdout();
+            if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
+                Err(format!(
+                    "system clipboard unavailable ({system_error}); OSC 52 clipboard write failed"
+                ))
+            } else {
+                Ok(ClipboardTarget::Terminal)
+            }
+        }
+    }
+}
+
+fn clipboard_image_png(image: arboard::ImageData<'_>) -> Result<Vec<u8>> {
+    let width = u32::try_from(image.width).context("clipboard image width")?;
+    let height = u32::try_from(image.height).context("clipboard image height")?;
+    let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
+        .context("clipboard image data is not RGBA")?;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .context("encode clipboard image")?;
+    Ok(png)
+}
+
+fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
+    if app.pending_images.len() >= MAX_PROMPT_IMAGES {
+        app.status = format!("At most {MAX_PROMPT_IMAGES} images can be attached to one prompt");
+        return false;
+    }
+    let total_source_bytes = app.pending_image_source_bytes.saturating_add(png.len());
+    if total_source_bytes > MAX_PROMPT_IMAGE_SOURCE_BYTES {
+        app.status = format!(
+            "Attached images exceed the {} MiB combined source limit",
+            MAX_PROMPT_IMAGE_SOURCE_BYTES / (1024 * 1024)
+        );
+        return false;
+    }
+    match RawImageContent::from_image_bytes(&png) {
+        Ok(image) => {
+            app.pending_images.push(image);
+            app.pending_image_source_bytes = total_source_bytes;
+            app.status = format!(
+                "Pasted image from clipboard · {} image(s) ready for the next prompt",
+                app.pending_images.len()
+            );
+            true
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not attach the clipboard image: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            false
+        }
+    }
+}
+
+fn paste_clipboard(app: &mut App) -> bool {
+    if app.access_panel.is_some() || app.model_picker.is_some() {
+        return false;
+    }
+    if app.is_view_only() {
+        app.status = "View-only guest · clipboard paste is disabled".to_owned();
+        return false;
+    }
+    let interaction_target = app.state == RunState::AwaitingInteraction
+        && app
+            .current_interaction()
+            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. }));
+    let prompt_target = matches!(app.state, RunState::Editing | RunState::Running)
+        && app.current_interaction().is_none()
+        && !app.has_pending_session_operation();
+    if !interaction_target && !prompt_target {
+        app.status =
+            "Clipboard paste is available while editing or answering a question".to_owned();
+        return false;
+    }
+
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(error) => {
+            app.status = format!(
+                "Could not open the system clipboard: {}",
+                sanitize_terminal_text(&error.to_string())
+            );
+            return false;
+        }
+    };
+    match clipboard.get_text() {
+        Ok(text) if !text.is_empty() => {
+            let text = normalize_bracketed_paste(&text);
+            if interaction_target {
+                for character in text.chars() {
+                    app.insert_interaction_char(character);
+                }
+                app.status = "Pasted clipboard text".to_owned();
+                return false;
+            }
+            app.insert_prompt_paste(&text);
+            app.status = "Pasted clipboard text".to_owned();
+            return true;
+        }
+        Ok(_) | Err(_) => {}
+    }
+    if prompt_target && let Ok(image) = clipboard.get_image() {
+        match clipboard_image_png(image) {
+            Ok(png) => {
+                return attach_clipboard_image(app, png);
+            }
+            Err(error) => {
+                app.status = format!(
+                    "Could not read the clipboard image: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+                return false;
+            }
+        }
+    }
+    app.status = "Clipboard is empty or contains no supported text or image".to_owned();
+    false
+}
+
 fn handle_tui_copy_command(
     app: &mut App,
     session_reader: Option<&SessionReadHandle>,
@@ -1854,21 +2000,22 @@ fn handle_tui_copy_command(
     if prompt.trim() != "/copy" {
         return false;
     }
-    let Some(reader) = session_reader else {
-        app.status = "Copy is available for local tabs".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    };
-    let text = match reader.load() {
-        Ok(snapshot) => snapshot.last_assistant_text,
-        Err(error) => {
-            app.status = format!("Could not read the last message: {error:#}");
-            clear_submitted_command(app, prompt);
-            return true;
-        }
+    let mut read_error = None;
+    let text = match session_reader {
+        Some(reader) => match reader.load() {
+            Ok(snapshot) => snapshot.last_assistant_text,
+            Err(error) => {
+                read_error = Some(format!("{error:#}"));
+                app.last_assistant_text.clone()
+            }
+        },
+        None => app.last_assistant_text.clone(),
     };
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
-        app.status = "No assistant message to copy".to_owned();
+        app.status = match read_error {
+            Some(error) => format!("Could not read the last message: {error}"),
+            None => "No assistant message to copy".to_owned(),
+        };
         clear_submitted_command(app, prompt);
         return true;
     };
@@ -1882,17 +2029,20 @@ fn handle_tui_copy_command(
     } else {
         (text.as_str(), false)
     };
-    let encoded = STANDARD.encode(text.as_bytes());
-    let mut stdout = io::stdout();
-    if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
-        app.status = "Could not write to the terminal clipboard".to_owned();
-    } else {
-        app.status = if truncated {
-            "Copied last assistant message (truncated to 100 KB)".to_owned()
-        } else {
-            "Copied last assistant message to the terminal clipboard".to_owned()
-        };
-    }
+    app.status = match write_clipboard_text(text) {
+        Ok(target) => {
+            let target = match target {
+                ClipboardTarget::System => "system clipboard",
+                ClipboardTarget::Terminal => "terminal clipboard (OSC 52)",
+            };
+            if truncated {
+                format!("Copied last assistant message to the {target} (truncated to 100 KB)")
+            } else {
+                format!("Copied last assistant message to the {target}")
+            }
+        }
+        Err(error) => format!("Could not copy the last assistant message: {error}"),
+    };
     clear_submitted_command(app, prompt);
     true
 }
@@ -1909,16 +2059,20 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
         .push_str("- `Enter` send · `Shift+Enter` newline\n");
     app.transcript
         .push_str("- `Ctrl+C` clear · `Ctrl+C` twice exit · `Ctrl+D` exit\n");
+    app.transcript.push_str(
+        "- `Esc` interrupt · `Shift+Tab` thinking · `Ctrl+P` model forward · `Ctrl+Shift+P` model backward\n",
+    );
     app.transcript
-        .push_str("- `Esc` interrupt · `Shift+Tab` thinking · `Ctrl+P` model\n");
+        .push_str("- `Ctrl+L` model selector · `Ctrl+V` paste clipboard\n");
     app.transcript
         .push_str("- `Ctrl+N` new tab · `Ctrl+Tab` switch · `Ctrl+Shift+W` close\n");
     app.transcript
         .push_str("- `Ctrl+T` tool details · `F4` browse tools · `Ctrl+O` goal/TODO\n");
     app.transcript
         .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
-    app.transcript
-        .push_str("- `/model` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n");
+    app.transcript.push_str(
+        "- `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n",
+    );
     app.transcript.push_str(
         "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
     );
@@ -2167,15 +2321,25 @@ fn handle_tui_session_name_command(
     true
 }
 
-fn parse_tui_model_command(prompt: &str) -> Option<std::result::Result<(String, String), String>> {
+#[derive(Debug, Eq, PartialEq)]
+enum ModelCommand {
+    Open,
+    Set { provider: String, model_id: String },
+}
+
+fn parse_tui_model_command(prompt: &str) -> Option<std::result::Result<ModelCommand, String>> {
     let trimmed = prompt.trim();
     let argument = trimmed.strip_prefix("/model")?;
     if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
     let argument = argument.trim();
-    let usage = "Use /model <provider>/<model-id> to switch this tab's model";
-    if argument.is_empty() || argument.eq_ignore_ascii_case("help") {
+    let usage =
+        "Use /model to choose a model, or /model <provider>/<model-id> to switch this tab's model";
+    if argument.is_empty() {
+        return Some(Ok(ModelCommand::Open));
+    }
+    if argument.eq_ignore_ascii_case("help") {
         return Some(Err(usage.to_owned()));
     }
     if argument.chars().any(char::is_whitespace) {
@@ -2189,7 +2353,87 @@ fn parse_tui_model_command(prompt: &str) -> Option<std::result::Result<(String, 
     if provider.is_empty() || model_id.is_empty() {
         return Some(Err(format!("{usage}; provider and model ID are required")));
     }
-    Some(Ok((provider.to_owned(), model_id.to_owned())))
+    Some(Ok(ModelCommand::Set {
+        provider: provider.to_owned(),
+        model_id: model_id.to_owned(),
+    }))
+}
+
+fn filtered_model_picker_items<'a>(
+    items: &'a [PromptAutocompleteItem],
+    query: &str,
+) -> Vec<&'a PromptAutocompleteItem> {
+    let query = query.trim();
+    let mut matches = items
+        .iter()
+        .filter_map(|item| {
+            let searchable = if item.description.is_empty() {
+                item.value.clone()
+            } else {
+                format!("{} {}", item.value, item.description)
+            };
+            autocomplete_fuzzy_score(&searchable, query)
+                .map(|score| (score, item.value.to_lowercase(), item))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    matches.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn model_switch_blocker(app: &App) -> Option<String> {
+    if app.is_view_only() {
+        return Some("View-only guest · model changes are disabled".to_owned());
+    }
+    if app.has_pending_session_operation() {
+        return Some(
+            "Wait for the current session operation to finish before switching models".to_owned(),
+        );
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        return Some(
+            "Model changes are available after the current turn and interaction settle".to_owned(),
+        );
+    }
+    None
+}
+
+fn open_model_picker(app: &mut App) {
+    if app.access_panel.is_some() {
+        app.status = "Close the access panel before choosing a model".to_owned();
+        return;
+    }
+    if let Some(message) = model_switch_blocker(app) {
+        app.status = message;
+        return;
+    }
+    let items = app.model_autocomplete_items.clone();
+    if items.is_empty() {
+        app.status = "No models are available for this session".to_owned();
+        return;
+    }
+    let selected = app
+        .current_model_value
+        .as_deref()
+        .and_then(|current| items.iter().position(|item| item.value == current))
+        .unwrap_or(0);
+    app.model_picker = Some(ModelPicker {
+        items,
+        query: String::new(),
+        selected,
+    });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status =
+        "Select a model · type to filter · ↑/↓ select · Enter switch · Esc cancel".to_owned();
+}
+
+fn select_tui_model(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    value: &str,
+) {
+    let command = format!("/model {value}");
+    handle_tui_model_command(app, setting_tx, &command);
 }
 
 fn handle_tui_model_command(
@@ -2201,24 +2445,19 @@ fn handle_tui_model_command(
         return false;
     };
     let (provider, model_id) = match parsed {
-        Ok(selection) => selection,
+        Ok(ModelCommand::Open) => {
+            open_model_picker(app);
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+        Ok(ModelCommand::Set { provider, model_id }) => (provider, model_id),
         Err(message) => {
             app.status = message;
             return true;
         }
     };
-    if app.is_view_only() {
-        app.status = "View-only guest · model changes are disabled".to_owned();
-        return true;
-    }
-    if app.has_pending_session_operation() {
-        app.status =
-            "Wait for the current session operation to finish before switching models".to_owned();
-        return true;
-    }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Model changes are available after the current turn and interaction settle".to_owned();
+    if let Some(message) = model_switch_blocker(app) {
+        app.status = message;
         return true;
     }
 
@@ -2401,7 +2640,11 @@ fn handle_tui_thinking_command(
     true
 }
 
-fn cycle_tui_model(app: &mut App, setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>) {
+fn cycle_tui_model(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    direction: ModelCycleDirection,
+) {
     if app.is_view_only() {
         app.status = "View-only guest · model changes are disabled".to_owned();
         return;
@@ -2416,10 +2659,13 @@ fn cycle_tui_model(app: &mut App, setting_tx: &mpsc::UnboundedSender<SessionSett
             "Model cycling is available after the current turn and interaction settle".to_owned();
         return;
     }
-    match setting_tx.send(SessionSettingRequest::CycleModel) {
+    match setting_tx.send(SessionSettingRequest::CycleModel(direction)) {
         Ok(()) => {
             app.model_switch_pending = true;
-            app.status = "Cycling model…".to_owned();
+            app.status = match direction {
+                ModelCycleDirection::Forward => "Cycling model…".to_owned(),
+                ModelCycleDirection::Backward => "Cycling model backward…".to_owned(),
+            };
         }
         Err(_) => {
             app.status = "Session unavailable · model cycle was not sent".to_owned();
@@ -2796,6 +3042,21 @@ fn compact_tool_summary(value: &str) -> String {
     summary
 }
 
+fn tool_render_limit(input: &Value) -> Option<String> {
+    let value = input.get("limit").filter(|value| !value.is_null())?;
+    parse_render_number(value)
+        .and_then(|limit| limit.is_finite().then(|| format!("{}", limit as u64)))
+}
+
+fn tool_render_path(input: &Value) -> String {
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(compact_tool_summary)
+        .unwrap_or_else(|| ".".to_owned())
+}
+
 fn tool_call_summary(detail: &ToolCallDetails) -> String {
     match detail.name.as_str() {
         "bash" => detail
@@ -2819,6 +3080,56 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
             .and_then(Value::as_str)
             .map(|path| format!("edit: {}", compact_tool_summary(path)))
             .unwrap_or_else(|| sanitize_single_line(&detail.name)),
+        "find" => {
+            let pattern = detail
+                .input
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(compact_tool_summary)
+                .unwrap_or_else(|| "?".to_owned());
+            let mut summary = format!("find {pattern} in {}", tool_render_path(&detail.input));
+            if let Some(limit) = tool_render_limit(&detail.input) {
+                summary.push_str(&format!(" (limit {limit})"));
+            }
+            summary
+        }
+        "grep" => {
+            let pattern = detail
+                .input
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(compact_tool_summary)
+                .unwrap_or_else(|| "?".to_owned());
+            let mut summary = format!("grep /{pattern}/ in {}", tool_render_path(&detail.input));
+            if let Some(glob) = detail
+                .input
+                .get("glob")
+                .and_then(Value::as_str)
+                .filter(|glob| !glob.is_empty())
+            {
+                summary.push_str(&format!(" ({})", compact_tool_summary(glob)));
+            }
+            if let Some(limit) = tool_render_limit(&detail.input) {
+                summary.push_str(&format!(" limit {limit}"));
+            }
+            summary
+        }
+        "ls" => {
+            let mut summary = format!("ls {}", tool_render_path(&detail.input));
+            if let Some(limit) = tool_render_limit(&detail.input) {
+                summary.push_str(&format!(" (limit {limit})"));
+            }
+            summary
+        }
+        "write" => format!(
+            "write {}",
+            detail
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(compact_tool_summary)
+                .unwrap_or_else(|| "?".to_owned())
+        ),
         _ => sanitize_single_line(&detail.name),
     }
 }
@@ -2875,6 +3186,45 @@ fn collapsed_bash_preview(output: &str, width: usize) -> (Vec<String>, Option<St
         .collect::<Vec<_>>();
     let notice =
         (omitted_lines > 0).then(|| format!("… {omitted_lines} earlier lines · Ctrl+T to expand"));
+    (preview, notice)
+}
+
+fn collapsed_search_preview(output: &str, max_lines: usize) -> (Vec<String>, Option<String>) {
+    if output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let output_lines = output.lines().collect::<Vec<_>>();
+    let preview = output_lines
+        .iter()
+        .take(max_lines)
+        .map(|line| sanitize_terminal_text(line))
+        .collect::<Vec<_>>();
+    let omitted_lines = output_lines.len().saturating_sub(max_lines);
+    let notice =
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+T to expand"));
+    (preview, notice)
+}
+
+fn collapsed_write_preview(detail: &ToolCallDetails) -> (Vec<String>, Option<String>) {
+    let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
+        return (Vec::new(), None);
+    };
+    if content.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut lines = content.lines().collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let total_lines = lines.len();
+    let preview = lines
+        .iter()
+        .take(10)
+        .map(|line| sanitize_terminal_text(line))
+        .collect::<Vec<_>>();
+    let remaining = total_lines.saturating_sub(preview.len());
+    let notice = (remaining > 0)
+        .then(|| format!("… {remaining} more lines, {total_lines} total · Ctrl+T to expand"));
     (preview, notice)
 }
 
@@ -3013,6 +3363,18 @@ fn render_tool_call_details(
         } else if detail.name == "read" {
             let (preview, omitted_notice) = collapsed_read_preview(output_preview, detail.is_error);
             (None, preview, omitted_notice)
+        } else if detail.name == "find" {
+            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 20);
+            (None, preview, omitted_notice)
+        } else if detail.name == "grep" {
+            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 15);
+            (None, preview, omitted_notice)
+        } else if detail.name == "ls" {
+            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 20);
+            (None, preview, omitted_notice)
+        } else if detail.name == "write" {
+            let (preview, omitted_notice) = collapsed_write_preview(detail);
+            (None, preview, omitted_notice)
         } else {
             let more_notice =
                 (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
@@ -3057,6 +3419,25 @@ fn render_tool_call_details(
             );
             if let Some(more_notice) = more_notice {
                 collapsed.push_str(&format!("\n{}", theme::foreground("muted", &more_notice)));
+            }
+        }
+        if detail.name == "write"
+            && detail.is_error
+            && let Some(output) = detail.output.as_deref().filter(|output| !output.is_empty())
+        {
+            let (preview, notice) = collapsed_search_preview(output, 10);
+            if !preview.is_empty() {
+                collapsed.push('\n');
+                collapsed.push_str(
+                    &preview
+                        .iter()
+                        .map(|line| theme::foreground("error", line))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            if let Some(notice) = notice {
+                collapsed.push_str(&format!("\n{}", theme::foreground("muted", &notice)));
             }
         }
         if detail.output_truncated {
@@ -3365,6 +3746,9 @@ struct App {
     prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    prompt_resource_items: Vec<PromptAutocompleteItem>,
+    current_model_value: Option<String>,
+    last_assistant_text: Option<String>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -3399,6 +3783,7 @@ struct App {
     interaction_choice: usize,
     remote_access: Option<RemoteAccess>,
     access_panel: Option<AccessPanel>,
+    model_picker: Option<ModelPicker>,
     theme_picker: Option<ThemePicker>,
     session_picker: Option<SessionPicker>,
     pending_resume_session: Option<SessionId>,
@@ -3463,6 +3848,12 @@ impl Tab {
         } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let git_branch = read_git_branch(&settings.tool_dir);
+        session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
+        session.set_skill_catalog(Arc::clone(&settings.skills));
+        let prompt_resource_items = prompt_resource_autocomplete_items(
+            settings.prompt_templates.commands(),
+            settings.skills.iter(),
+        );
         let session_reader = session.session_read_handle();
         let bash_control = session.bash_control_handle();
         let session_id_value = session.session_id();
@@ -3473,12 +3864,14 @@ impl Tab {
         let mut app = App::new(
             provider.name(),
             api.map(|api| api.to_string()),
-            model,
+            &model,
             String::new(),
             session_id,
         );
         app.model_autocomplete_items = model_autocomplete_items;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
+        app.prompt_resource_items = prompt_resource_items;
+        app.current_model_value = Some(format!("{}/{}", provider.id(), model));
         app.session_name = session_name.clone();
         app.update_thinking_selection(session.thinking_selection());
         app.update_agent_settings(
@@ -3551,6 +3944,7 @@ impl Tab {
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
+        let _ = setting_tx.send(SessionSettingRequest::PromptCommands);
         let (remote_interaction_tx, remote_interaction_rx) =
             mpsc::unbounded_channel::<RemoteInteractionReply>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
@@ -3838,11 +4232,14 @@ impl App {
             prompt_autocomplete_menu: None,
             model_autocomplete_items: Vec::new(),
             thinking_autocomplete_items: Vec::new(),
+            prompt_resource_items: Vec::new(),
+            current_model_value: None,
+            last_assistant_text: None,
             pending_images: Vec::new(),
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -3873,6 +4270,7 @@ impl App {
             interaction_choice: 0,
             remote_access: None,
             access_panel: None,
+            model_picker: None,
             theme_picker: None,
             session_picker: None,
             pending_resume_session: None,
@@ -3904,6 +4302,7 @@ impl App {
             thinking_level_map.as_ref(),
         );
         if let (Some(provider), Some(model)) = (provider, model) {
+            self.current_model_value = Some(format!("{provider}/{model}"));
             let name = model_info.get("name").and_then(serde_json::Value::as_str);
             let item = prompt_model_autocomplete_item(provider, model, name);
             if !self
@@ -4288,8 +4687,25 @@ impl App {
                 }
             }
             AgentEvent::MessageEnd { message } => {
-                if message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && message
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    let text = message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(|content| {
+                            content
+                                .iter()
+                                .filter(|block| {
+                                    block.get("type").and_then(Value::as_str) == Some("text")
+                                })
+                                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    if !text.trim().is_empty() {
+                        self.last_assistant_text = Some(text);
+                    }
+                    if message
                         .get("content")
                         .and_then(Value::as_array)
                         .is_some_and(|content| {
@@ -4297,8 +4713,9 @@ impl App {
                                 block.get("type").and_then(Value::as_str) == Some("image")
                             })
                         })
-                {
-                    self.finish_assistant_markdown();
+                    {
+                        self.finish_assistant_markdown();
+                    }
                 }
                 self.transcript.record_message_images(&message);
                 self.transcript.record_tool_result_message_images(&message);
@@ -4744,6 +5161,9 @@ impl App {
                             .then_some(PromptAutocompleteMenu { items, selected: 0 });
                     }
                 }
+            }
+            UiEvent::PromptCommandsLoaded(items) => {
+                self.prompt_resource_items = items;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::AgentState { goal, todos } => {
@@ -5408,12 +5828,15 @@ impl App {
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
             UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
+            UiEvent::LastAssistantText(text) => {
+                self.last_assistant_text = Some(text);
+            }
             UiEvent::RemoteHistoryLoaded(history) => {
                 self.transcript.merge_history_after_header(history);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -6994,6 +7417,29 @@ pub async fn run() -> Result<()> {
             .map(ThinkingArg::selection)
             .unwrap_or(ThinkingSelection::Unspecified);
         let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
+        let agent_user_dir = user_agent_dir()?;
+        let user_data_dir = agent_user_dir.parent().map(Path::to_path_buf);
+        let user_prompt_dir = user_data_dir.as_ref().map(|dir| dir.join("prompts"));
+        let user_skill_dirs = user_data_dir
+            .as_ref()
+            .map(|dir| {
+                let mut dirs = vec![dir.join("skills")];
+                if let Some(parent) = dir.parent() {
+                    dirs.push(parent.join(".agents/skills"));
+                }
+                dirs
+            })
+            .unwrap_or_default();
+        let prompt_templates = Arc::new(PromptTemplates::discover(
+            Some(&args.tool_dir),
+            user_prompt_dir.as_deref(),
+            &[],
+        ));
+        let skills = Arc::new(SkillCatalog::discover(
+            Some(&args.tool_dir),
+            &user_skill_dirs,
+            &[],
+        ));
         let settings = SessionSettings {
             provider: provider.clone(),
             api: args.api,
@@ -7052,11 +7498,13 @@ pub async fn run() -> Result<()> {
                         .filter(|value| !value.is_empty())
                 }),
             tool_dir: args.tool_dir.clone(),
-            agent_user_dir: user_agent_dir()?,
+            agent_user_dir,
             agent_project_dir: project_agent_dir,
             store: store.clone(),
             permission_mode: args.permission_mode,
             mcp: vanora_core::McpConfig::load_for_project(&args.tool_dir)?,
+            prompt_templates,
+            skills,
         };
         let display_api = args
             .api
@@ -7647,9 +8095,28 @@ pub async fn run() -> Result<()> {
                         Action::PreviousTab => {
                             active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
                         }
-                        Action::CycleModel => {
+                        Action::CycleModel(direction) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            cycle_tui_model(&mut tabs[active_tab].app, &setting_tx);
+                            cycle_tui_model(&mut tabs[active_tab].app, &setting_tx, direction);
+                        }
+                        Action::OpenModelPicker => open_model_picker(&mut tabs[active_tab].app),
+                        Action::SelectModel(value) => {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value);
+                        }
+                        Action::PasteClipboard => {
+                            let inserted = paste_clipboard(&mut tabs[active_tab].app);
+                            if inserted {
+                                let tab_id = tabs[active_tab].id;
+                                let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
+                                schedule_prompt_autocomplete(
+                                    &mut tabs[active_tab].app,
+                                    tab_id,
+                                    autocomplete_root,
+                                    &event_tx,
+                                    false,
+                                );
+                            }
                         }
                         Action::CycleThinkingLevel => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
@@ -8890,7 +9357,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 uncertain: true,
                             }));
                         }
-                        SessionSettingRequest::CycleModel => {
+                        SessionSettingRequest::CycleModel(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::ModelCycleFinished {
                                 model_info: None,
                                 thinking_level: None,
@@ -8901,6 +9368,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::PromptCommands => {}
                         SessionSettingRequest::CycleThinkingLevel => {
                             let _ = event_tx.send((tab_id, UiEvent::ThinkingCycleFinished {
                                 level: None,
@@ -9413,12 +9881,27 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 }))
                                 .await?;
                         }
-                        SessionSettingRequest::CycleModel => {
-                            pending_settings.insert(id.clone(), SessionSettingRequest::CycleModel);
+                        SessionSettingRequest::CycleModel(direction) => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::CycleModel(direction));
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::CycleModel {
                                     id: Some(id),
-                                    direction: Default::default(),
+                                    direction: match direction {
+                                        ModelCycleDirection::Forward => {
+                                            RpcCycleDirection::Forward
+                                        }
+                                        ModelCycleDirection::Backward => {
+                                            RpcCycleDirection::Backward
+                                        }
+                                    },
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::PromptCommands => {
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
+                                    id: Some(id),
                                 }))
                                 .await?;
                         }
@@ -9634,7 +10117,12 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 .as_ref()
                                 .and_then(|data| data.get("messages"))
                                 .and_then(serde_json::Value::as_array)
-                                .map(|messages| remote_transcript_from_messages(messages))
+                                .map(|messages| {
+                                    (
+                                        remote_transcript_from_messages(messages),
+                                        last_assistant_text_from_entries(messages),
+                                    )
+                                })
                                 .ok_or_else(|| {
                                     anyhow::anyhow!(
                                         "server returned an unsupported get_messages response"
@@ -9647,16 +10135,28 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             ))
                         };
                         let recovery_history_succeeded = history.is_ok();
-                        let history_event = match history {
-                            Ok(history) if *history_loaded_once => {
-                                UiEvent::RemoteHistoryReloaded(history)
-                            }
-                            Ok(history) => UiEvent::RemoteHistoryLoaded(history),
-                            Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
+                        let (history_event, last_assistant_text) = match history {
+                            Ok((history, last_assistant_text)) if *history_loaded_once => (
+                                UiEvent::RemoteHistoryReloaded(history),
+                                last_assistant_text,
+                            ),
+                            Ok((history, last_assistant_text)) => (
+                                UiEvent::RemoteHistoryLoaded(history),
+                                last_assistant_text,
+                            ),
+                            Err(error) => (
+                                UiEvent::RemoteHistoryFailed(format!("{error:#}")),
+                                None,
+                            ),
                         };
                         event_tx
                             .send((tab_id, history_event))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        if let Some(last_assistant_text) = last_assistant_text {
+                            event_tx
+                                .send((tab_id, UiEvent::LastAssistantText(last_assistant_text)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         request_remote_session_stats(
                             tab_id,
                             &mut writer,
@@ -9678,6 +10178,18 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             recovery_prompt_id = None;
                             event_tx
                                 .send((tab_id, UiEvent::RemotePromptRecovered))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response) if response.command == "get_commands" => {
+                        if response.success {
+                            let items = response
+                                .data
+                                .as_ref()
+                                .map(prompt_resource_commands_from_rpc_metadata)
+                                .unwrap_or_default();
+                            event_tx
+                                .send((tab_id, UiEvent::PromptCommandsLoaded(items)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -9951,7 +10463,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                         if response.command == "cycle_model" =>
                     {
                         if let Some(id) = response.id.as_deref()
-                            && let Some(SessionSettingRequest::CycleModel) =
+                            && let Some(SessionSettingRequest::CycleModel(_)) =
                                 pending_settings.remove(id)
                         {
                             let (model_info, thinking_level, error) = if response.success {
@@ -10379,6 +10891,43 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
             }
         }
     }
+}
+
+fn last_assistant_text_from_entries(messages: &[serde_json::Value]) -> Option<String> {
+    let mut last_text = None;
+    for message in messages {
+        if message.get("type").and_then(serde_json::Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(payload) = message.get("payload") else {
+            continue;
+        };
+        let text = payload
+            .get("replay")
+            .and_then(|replay| replay.get("content"))
+            .or_else(|| payload.get("content"))
+            .and_then(serde_json::Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| {
+                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    })
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .or_else(|| {
+                payload
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            last_text = Some(text);
+        }
+    }
+    last_text
 }
 
 fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript {
@@ -11098,8 +11647,8 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::CycleModel => {
-                            let result = session.cycle_model().await;
+                        SessionSettingRequest::CycleModel(direction) => {
+                            let result = session.cycle_model_with_direction(direction).await;
                             let (model_info, thinking_level, error) = match result {
                                 Ok(Some(value)) => (
                                     value.get("model").cloned(),
@@ -11121,6 +11670,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::PromptCommands => {}
                         SessionSettingRequest::CycleThinkingLevel => {
                             let result = session.cycle_thinking_level();
                             let (level, error) = match result {
@@ -11702,8 +12252,11 @@ enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
-    CycleModel,
+    CycleModel(ModelCycleDirection),
     CycleThinkingLevel,
+    OpenModelPicker,
+    SelectModel(String),
+    PasteClipboard,
     ToggleProgressDetails,
     ToggleToolDetails,
     FocusToolDetails,
@@ -12012,6 +12565,78 @@ fn remote_model_autocomplete_items(
         .collect()
 }
 
+fn prompt_resource_autocomplete_items<'a>(
+    templates: impl Iterator<Item = &'a PromptTemplateCommand>,
+    skills: impl Iterator<Item = &'a Skill>,
+) -> Vec<PromptAutocompleteItem> {
+    let templates = templates.map(|command| {
+        let description = match command.argument_hint.as_deref() {
+            Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
+                format!("{hint} · {}", command.description)
+            }
+            Some(hint) if !hint.is_empty() => hint.to_owned(),
+            _ if !command.description.is_empty() => command.description.clone(),
+            _ => "Prompt template".to_owned(),
+        };
+        PromptAutocompleteItem {
+            value: command.name.clone(),
+            label: format!("/{}", command.name),
+            description,
+            is_directory: false,
+        }
+    });
+    let skills = skills.map(|skill| PromptAutocompleteItem {
+        value: format!("skill:{}", skill.name),
+        label: format!("/skill:{}", skill.name),
+        description: if skill.description.is_empty() {
+            "Skill".to_owned()
+        } else {
+            skill.description.clone()
+        },
+        is_directory: false,
+    });
+    templates.chain(skills).collect()
+}
+
+fn prompt_resource_commands_from_rpc_metadata(data: &Value) -> Vec<PromptAutocompleteItem> {
+    data.get("commands")
+        .and_then(Value::as_array)
+        .map(|commands| {
+            commands
+                .iter()
+                .filter_map(|command| {
+                    let name = command.get("name").and_then(Value::as_str)?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let source = command
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("prompt");
+                    let description = command
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let fallback = match source {
+                        "skill" => "Skill",
+                        _ => "Prompt template",
+                    };
+                    Some(PromptAutocompleteItem {
+                        value: name.to_owned(),
+                        label: format!("/{name}"),
+                        description: if description.is_empty() {
+                            fallback.to_owned()
+                        } else {
+                            description.to_owned()
+                        },
+                        is_directory: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn prompt_model_thinking_items(
     reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
@@ -12218,7 +12843,11 @@ fn rank_prompt_autocomplete_items(
     matches.into_iter().map(|(_, _, item)| item).collect()
 }
 
-fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutocompleteItem> {
+fn prompt_command_suggestions(
+    prefix: &str,
+    state: RunState,
+    resource_items: &[PromptAutocompleteItem],
+) -> Vec<PromptAutocompleteItem> {
     const COMMANDS: &[(&str, &str, &str, bool)] = &[
         (
             "auto-compact",
@@ -12289,6 +12918,10 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
         ),
     ];
 
+    let builtin_values = COMMANDS
+        .iter()
+        .map(|(name, _, _, _)| *name)
+        .collect::<HashSet<_>>();
     let items = COMMANDS
         .iter()
         .filter_map(|(name, description, hint, running_only)| {
@@ -12306,7 +12939,15 @@ fn prompt_command_suggestions(prefix: &str, state: RunState) -> Vec<PromptAutoco
                 description,
                 is_directory: false,
             })
-        });
+        })
+        .chain(
+            resource_items
+                .iter()
+                .filter(|item| {
+                    state != RunState::Running && !builtin_values.contains(item.value.as_str())
+                })
+                .cloned(),
+        );
     rank_prompt_autocomplete_items(prefix, items)
 }
 
@@ -12378,6 +13019,7 @@ fn schedule_prompt_autocomplete(
     let state = app.state;
     let model_items = app.model_autocomplete_items.clone();
     let thinking_items = app.thinking_autocomplete_items.clone();
+    let resource_items = app.prompt_resource_items.clone();
     app.prompt_autocomplete_request = Some(key.clone());
     let event_tx = event_tx.clone();
     let task = tokio::spawn(async move {
@@ -12392,7 +13034,7 @@ fn schedule_prompt_autocomplete(
                 }
             }
             PromptAutocompleteContext::SlashCommand => {
-                prompt_command_suggestions(&key.prefix, state)
+                prompt_command_suggestions(&key.prefix, state, &resource_items)
             }
             PromptAutocompleteContext::CommandArgument { command } => {
                 prompt_command_argument_suggestions(
@@ -12697,6 +13339,25 @@ fn apply_prompt_autocomplete(
     app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
 }
 
+fn model_cycle_shortcut(key: &KeyEvent) -> Option<ModelCycleDirection> {
+    if !matches!(key.code, KeyCode::Char('p' | 'P')) {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        let backward =
+            key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::Char('P');
+        return Some(if backward {
+            ModelCycleDirection::Backward
+        } else {
+            ModelCycleDirection::Forward
+        });
+    }
+    if cfg!(windows) && key.modifiers.contains(KeyModifiers::ALT) {
+        return Some(ModelCycleDirection::Backward);
+    }
+    None
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if app.show_todos {
         if key.code == KeyCode::Esc
@@ -12724,6 +13385,62 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::End => app.todos_scroll_from_bottom = 0,
             _ => {}
         }
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.model_picker.take() {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.status = "Model selection cancelled".to_owned();
+            return Action::None;
+        }
+        let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+        match key.code {
+            KeyCode::Up => {
+                picker.selected = if picker.selected == 0 {
+                    filtered.len().saturating_sub(1)
+                } else {
+                    picker.selected - 1
+                };
+            }
+            KeyCode::Down => {
+                picker.selected = if filtered.is_empty() {
+                    0
+                } else {
+                    (picker.selected + 1) % filtered.len()
+                };
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = filtered.get(picker.selected) {
+                    return Action::SelectModel(item.value.clone());
+                }
+                app.model_picker = Some(picker);
+                app.status = "No matching models".to_owned();
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(character);
+                picker.selected = 0;
+            }
+            _ => {}
+        }
+        drop(filtered);
+        app.model_picker = Some(picker);
         return Action::None;
     }
 
@@ -12895,6 +13612,8 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Char('w') => return Action::CloseTab,
             KeyCode::Char('o') => return Action::ToggleProgressDetails,
             KeyCode::Char('t') => return Action::ToggleToolDetails,
+            KeyCode::Char('l') => return Action::OpenModelPicker,
+            KeyCode::Char('v') => return Action::PasteClipboard,
             KeyCode::Char('x') => return Action::CopyLastMessage,
             KeyCode::Char('z') => return Action::Suspend,
             _ => {}
@@ -13080,11 +13799,8 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         {
             return Action::CycleThinkingLevel;
         }
-        if key.code == KeyCode::Char('p')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-        {
-            return Action::CycleModel;
+        if let Some(direction) = model_cycle_shortcut(&key) {
+            return Action::CycleModel(direction);
         }
     }
 
@@ -14096,6 +14812,7 @@ fn draw(
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
+        && app.model_picker.is_none()
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
         && app.branch_picker.is_none()
@@ -14109,6 +14826,7 @@ fn draw(
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
         && app.access_panel.is_none()
+        && app.model_picker.is_none()
         && app.theme_picker.is_none()
         && !app.show_todos
         && !app.is_view_only()
@@ -14423,6 +15141,60 @@ fn draw(
             display_text.push('\n');
         }
     }
+    if let Some(picker) = &app.model_picker {
+        display_text.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
+        display_text.push_str(&theme::foreground(
+            "muted",
+            &format!("  filter: {}\n", sanitize_single_line(&picker.query)),
+        ));
+        let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+        if filtered.is_empty() {
+            display_text.push_str(&theme::foreground("muted", "  No matching models\n"));
+        } else {
+            const VISIBLE_PICKER_ITEMS: usize = 10;
+            let start = picker
+                .selected
+                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+            for (index, item) in filtered
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_PICKER_ITEMS)
+            {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let current = if app.current_model_value.as_deref() == Some(&item.value) {
+                    "✓"
+                } else {
+                    " "
+                };
+                let description = if item.description.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", sanitize_single_line(&item.description))
+                };
+                let line = format!("{marker}{current} {}{description}", item.value);
+                if index == picker.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    display_text.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    display_text.push_str(&theme::foreground("muted", &line));
+                }
+                display_text.push('\n');
+            }
+            if filtered.len() > VISIBLE_PICKER_ITEMS {
+                display_text.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})", picker.selected + 1, filtered.len()),
+                ));
+                display_text.push('\n');
+            }
+        }
+    }
     if app.show_todos {
         display_text = render_todos_panel(app);
         focused_detail_offset = None;
@@ -14505,7 +15277,9 @@ fn draw(
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
-    let editor_hint = if app.theme_picker.is_some() {
+    let editor_hint = if app.model_picker.is_some() {
+        " · type to filter · ↑/↓ select · Enter switch · Esc cancel"
+    } else if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
     } else if app.session_picker.is_some() || app.branch_picker.is_some() {
         " · ↑/↓ select · Enter open · Esc cancel"
@@ -14516,13 +15290,16 @@ fn draw(
     } else if app.manual_compaction_pending {
         " · Esc/Ctrl+C interrupt compaction"
     } else if app.state == RunState::Editing {
-        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
+        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
     } else if app.state == RunState::Running {
-        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · while running: /steer or /follow-up · Esc interrupt"
+        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · while running: /steer or /follow-up · Esc interrupt"
     } else {
         ""
     };
-    let tool_detail_hint = if app.theme_picker.is_some() || app.tool_detail_focus.is_some() {
+    let tool_detail_hint = if app.model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.tool_detail_focus.is_some()
+    {
         ""
     } else {
         " · click tool details · Ctrl+T latest tool · F4 browse tools"
@@ -14652,6 +15429,15 @@ fn draw(
             stdout,
             MoveTo(0, input_row),
             Print(access_panel_controls(panel))
+        )?;
+    } else if app.model_picker.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " type to filter · ↑/↓ select · Enter switch · Esc cancel "
+            ))
         )?;
     } else if app.theme_picker.is_some() {
         queue!(
@@ -18568,5 +19354,217 @@ mod tests {
 
         assert_eq!(preview, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
         assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+T to expand"));
+    }
+
+    fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
+        ToolCallDetails {
+            name: name.to_owned(),
+            input,
+            output: None,
+            preview_details: None,
+            result_details: None,
+            finished: true,
+            output_truncated: false,
+            image_previews: Vec::new(),
+            is_error: false,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn pi_tool_call_summaries_render_paths_patterns_and_limits() {
+        assert_eq!(
+            tool_call_summary(&tool_detail(
+                "find",
+                json!({"pattern": "*.rs", "path": "src", "limit": 20})
+            )),
+            "find *.rs in src (limit 20)"
+        );
+        assert_eq!(
+            tool_call_summary(&tool_detail("find", json!({"pattern": "*.rs"}))),
+            "find *.rs in ."
+        );
+        assert_eq!(
+            tool_call_summary(&tool_detail(
+                "grep",
+                json!({"pattern": "fn main", "path": "crates", "glob": "*.rs", "limit": 10})
+            )),
+            "grep /fn main/ in crates (*.rs) limit 10"
+        );
+        assert_eq!(
+            tool_call_summary(&tool_detail("ls", json!({"path": "docs", "limit": 50}))),
+            "ls docs (limit 50)"
+        );
+        assert_eq!(
+            tool_call_summary(&tool_detail(
+                "write",
+                json!({"path": "out.txt", "content": "hi"})
+            )),
+            "write out.txt"
+        );
+    }
+
+    #[test]
+    fn collapsed_search_preview_respects_pi_line_limits() {
+        let output = (1..=25)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, notice) = collapsed_search_preview(&output, 20);
+        assert_eq!(preview.len(), 20);
+        assert_eq!(preview[0], "1");
+        assert_eq!(preview[19], "20");
+        assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+T to expand"));
+
+        let (preview, notice) = collapsed_search_preview(&output, 15);
+        assert_eq!(preview.len(), 15);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 10 more lines · Ctrl+T to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_write_preview_shows_first_ten_content_lines() {
+        let content = (1..=13)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\n";
+        let detail = tool_detail("write", json!({"path": "out.txt", "content": content}));
+        let (preview, notice) = collapsed_write_preview(&detail);
+
+        assert_eq!(preview.len(), 10);
+        assert_eq!(preview[0], "1");
+        assert_eq!(preview[9], "10");
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 3 more lines, 13 total · Ctrl+T to expand")
+        );
+    }
+
+    #[test]
+    fn backward_model_cycle_shortcut_is_shift_ctrl_p() {
+        assert_eq!(
+            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(ModelCycleDirection::Forward)
+        );
+        assert_eq!(
+            model_cycle_shortcut(&KeyEvent::new(
+                KeyCode::Char('P'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(ModelCycleDirection::Backward)
+        );
+        assert_eq!(
+            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL)),
+            Some(ModelCycleDirection::Backward)
+        );
+        assert_eq!(
+            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            parse_tui_model_command("/model").and_then(std::result::Result::ok),
+            Some(ModelCommand::Open)
+        );
+    }
+
+    #[test]
+    fn model_picker_filter_matches_provider_id_and_name() {
+        let items = vec![
+            prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("google", "gemini-pro", Some("Gemini Pro")),
+        ];
+
+        let filtered = filtered_model_picker_items(&items, "gpt");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, "openai/gpt-5");
+
+        let filtered = filtered_model_picker_items(&items, "gemini");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, "google/gemini-pro");
+
+        let filtered = filtered_model_picker_items(&items, "sonnet");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, "anthropic/claude-sonnet");
+
+        assert_eq!(filtered_model_picker_items(&items, "").len(), 3);
+        assert!(filtered_model_picker_items(&items, "no-such-model").is_empty());
+    }
+
+    #[test]
+    fn prompt_template_and_skill_items_join_slash_autocomplete() {
+        let resources = vec![
+            PromptAutocompleteItem {
+                value: "plan".to_owned(),
+                label: "/plan".to_owned(),
+                description: "Plan work before editing".to_owned(),
+                is_directory: false,
+            },
+            PromptAutocompleteItem {
+                value: "skill:review".to_owned(),
+                label: "/skill:review".to_owned(),
+                description: "Review a diff".to_owned(),
+                is_directory: false,
+            },
+        ];
+        let matches = prompt_command_suggestions("pl", RunState::Editing, &resources);
+        assert!(matches.iter().any(|item| {
+            item.value == "plan" && item.label == "/plan" && item.description.contains("Plan work")
+        }));
+
+        let matches = prompt_command_suggestions("skill:", RunState::Editing, &resources);
+        assert!(
+            matches
+                .iter()
+                .any(|item| { item.value == "skill:review" && item.label == "/skill:review" })
+        );
+
+        let matches = prompt_command_suggestions("model", RunState::Editing, &resources);
+        assert!(matches.iter().any(|item| item.value == "model"));
+    }
+
+    #[test]
+    fn remote_history_exposes_last_assistant_text_for_copy() {
+        let entries = vec![
+            json!({"type": "user", "payload": "hello"}),
+            json!({"type": "assistant", "payload": {"content": [{"type": "text", "text": "first"}]}}),
+            json!({"type": "assistant", "payload": {"replay": {"content": [
+                {"type": "thinking", "thinking": "hidden"},
+                {"type": "text", "text": "second"}
+            ]}}}),
+            json!({"type": "assistant", "payload": {"content": [{"type": "thinking", "thinking": "only"}]}}),
+        ];
+        assert_eq!(
+            last_assistant_text_from_entries(&entries).as_deref(),
+            Some("second")
+        );
+
+        let entries = vec![json!({"type": "assistant", "payload": {"text": "fallback"}})];
+        assert_eq!(
+            last_assistant_text_from_entries(&entries).as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(last_assistant_text_from_entries(&[]), None);
+    }
+
+    #[test]
+    fn rpc_prompt_command_metadata_maps_templates_and_skills() {
+        let metadata = json!({
+            "commands": [
+                {"name": "plan", "description": "Plan work", "source": "prompt"},
+                {"name": "skill:review", "description": "Review a diff", "source": "skill"},
+                {"name": "", "description": "ignored", "source": "prompt"}
+            ]
+        });
+        let items = prompt_resource_commands_from_rpc_metadata(&metadata);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].value, "plan");
+        assert_eq!(items[0].label, "/plan");
+        assert_eq!(items[0].description, "Plan work");
+        assert_eq!(items[1].value, "skill:review");
+        assert_eq!(items[1].label, "/skill:review");
     }
 }

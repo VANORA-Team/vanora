@@ -6,6 +6,7 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard = "=3.6.1"
 base64.workspace = true
 clap = { version = "=4.6.7", features = ["derive"] }
 crossterm = "=0.29.0"
