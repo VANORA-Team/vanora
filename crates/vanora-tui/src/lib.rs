@@ -50,9 +50,10 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
     BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
     ModelConfig, ModelCycleDirection, PermissionMode, PromptTemplateCommand, PromptTemplates,
-    ProviderApi, ProviderKind, ProviderRequestOptions, RawImageContent, RunConfig, SessionId,
-    SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel, ThinkingSelection,
-    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
+    ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
+    SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel,
+    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision,
@@ -63,7 +64,7 @@ use vanora_protocol::{
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcThinkingLevel,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };
 
 /// Whether this argv opens the interactive frontend instead of the headless CLI.
@@ -404,7 +405,17 @@ enum UiEvent {
         items: Vec<PromptAutocompleteItem>,
         explicit_tab: bool,
     },
-    PromptCommandsLoaded(Vec<PromptAutocompleteItem>),
+    PromptCommandsLoaded {
+        items: Vec<PromptAutocompleteItem>,
+        reload: bool,
+    },
+    QueueModesInfo {
+        steering: Option<QueueMode>,
+        follow_up: Option<QueueMode>,
+        error: Option<String>,
+        announce: bool,
+    },
+    CommandRefreshFailed(String),
     Agent(AgentEvent),
     AgentState {
         goal: GoalState,
@@ -690,6 +701,34 @@ impl QueueInputMode {
     }
 }
 
+fn queue_mode_label(mode: QueueMode) -> &'static str {
+    match mode {
+        QueueMode::All => "all",
+        QueueMode::OneAtATime => "one-at-a-time",
+    }
+}
+
+fn next_queue_mode(mode: QueueMode) -> QueueMode {
+    match mode {
+        QueueMode::All => QueueMode::OneAtATime,
+        QueueMode::OneAtATime => QueueMode::All,
+    }
+}
+
+fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
+    match mode {
+        QueueMode::All => RpcQueueMode::All,
+        QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+fn queue_mode_from_rpc(mode: RpcQueueMode) -> QueueMode {
+    match mode {
+        RpcQueueMode::All => QueueMode::All,
+        RpcQueueMode::OneAtATime => QueueMode::OneAtATime,
+    }
+}
+
 #[derive(Clone)]
 struct QueuedInputRequest {
     mode: QueueInputMode,
@@ -825,6 +864,15 @@ enum SessionSettingRequest {
     },
     Compact(ManualCompactionRequest),
     QueueInput(QueuedInputRequest),
+    QueueMode {
+        mode: QueueInputMode,
+        value: QueueMode,
+    },
+    ReloadResources {
+        templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    },
+    PromptCommandsRefresh,
 }
 
 struct PendingRemotePrompt {
@@ -884,12 +932,78 @@ struct BranchPicker {
     kind: BranchPickerKind,
     items: Vec<BranchPickerItem>,
     selected: usize,
+    tree: Option<SessionTreeState>,
 }
 
 struct BranchPickerItem {
     point: BranchPoint,
     label: String,
     prompt: Option<String>,
+    entry_id: Option<EntryId>,
+    has_children: bool,
+    folded: bool,
+}
+
+struct SessionTreeNode {
+    id: EntryId,
+    parent_id: Option<EntryId>,
+    children: Vec<EntryId>,
+    text: String,
+    label: Option<String>,
+}
+
+struct SessionTreeState {
+    nodes: HashMap<EntryId, SessionTreeNode>,
+    roots: Vec<EntryId>,
+    active_path: HashSet<EntryId>,
+    folded: HashSet<EntryId>,
+    leaf: Option<EntryId>,
+}
+
+struct SettingsPicker {
+    items: Vec<SettingsRow>,
+    selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettingsRow {
+    Model,
+    ThinkingLevel,
+    Theme,
+    AutoCompaction,
+    AutoRetry,
+    SteeringMode,
+    FollowUpMode,
+}
+
+impl SettingsRow {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::ThinkingLevel => "Thinking level",
+            Self::Theme => "Theme",
+            Self::AutoCompaction => "Auto-compaction",
+            Self::AutoRetry => "Auto-retry",
+            Self::SteeringMode => "Steering mode",
+            Self::FollowUpMode => "Follow-up mode",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Model => "Select the model for this session",
+            Self::ThinkingLevel => "Reasoning effort for the current model",
+            Self::Theme => "Color theme for the interface",
+            Self::AutoCompaction => "Automatically compact context when it gets too large",
+            Self::AutoRetry => "Automatically retry transient provider errors",
+            Self::SteeringMode => {
+                "Queued steering: one-at-a-time delivers one message, all delivers the whole queue"
+            }
+            Self::FollowUpMode => {
+                "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1229,6 +1343,7 @@ impl Transcript {
         expanded_details: &HashSet<u64>,
         focused_detail: Option<u64>,
         width: usize,
+        workspace_root: Option<&Path>,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
@@ -1305,6 +1420,7 @@ impl Transcript {
                                 expanded_details.contains(&detail_id),
                                 focused_detail == Some(detail_id),
                                 width,
+                                workspace_root,
                             ));
                         } else {
                             rendered.push_str("[tool details unavailable]");
@@ -1753,6 +1869,9 @@ fn handle_tui_fork_command(
             point: BranchPoint::At(entry.parent_id),
             label: sanitize_single_line(text).chars().take(80).collect(),
             prompt: Some(text.to_owned()),
+            entry_id: Some(entry.id),
+            has_children: false,
+            folded: false,
         });
     }
     if items.is_empty() {
@@ -1765,10 +1884,305 @@ fn handle_tui_fork_command(
         kind: BranchPickerKind::Fork,
         items,
         selected: 0,
+        tree: None,
     });
     app.status = "Fork session · ↑/↓ select · Enter open · Esc cancel".to_owned();
     clear_submitted_command(app, prompt);
     true
+}
+
+fn session_tree_payload_text(payload: &Value) -> String {
+    if let Some(text) = payload.as_str() {
+        return text.to_owned();
+    }
+    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    if let Some(text) = payload.get("content").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    payload
+        .get("replay")
+        .and_then(|replay| replay.get("content"))
+        .or_else(|| payload.get("content"))
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn session_tree_entry_text(
+    kind: &str,
+    data: &Value,
+    tool_names: &HashMap<String, String>,
+) -> (String, Option<String>) {
+    let label = data
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+        .map(sanitize_single_line);
+    let text = if kind == "message" {
+        let role = data
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        let payload = data.get("payload").unwrap_or(&Value::Null);
+        let mut preview = session_tree_payload_text(payload);
+        match role {
+            "user" | "user_with_images" => {
+                if preview.is_empty()
+                    && payload
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| !images.is_empty())
+                {
+                    preview = "(image message)".to_owned();
+                }
+                format!("user: {}", sanitize_single_line(&preview))
+            }
+            "assistant" => {
+                if preview.trim().is_empty() {
+                    let stop_reason = payload
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if stop_reason == "aborted" {
+                        "assistant: (aborted)".to_owned()
+                    } else {
+                        "assistant: (no text)".to_owned()
+                    }
+                } else {
+                    format!("assistant: {}", sanitize_single_line(&preview))
+                }
+            }
+            "tool_result" => {
+                let name = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| tool_names.get(id))
+                    .map(String::as_str)
+                    .unwrap_or("tool");
+                format!("tool_result {name}: {}", sanitize_single_line(&preview))
+            }
+            other => format!("{other}: {}", sanitize_single_line(&preview)),
+        }
+    } else {
+        match kind {
+            "model_change" => {
+                let model = data
+                    .get("model_id")
+                    .or_else(|| data.get("modelId"))
+                    .or_else(|| data.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                format!("[model: {}]", sanitize_single_line(model))
+            }
+            "thinking_level_change" => {
+                let level = data
+                    .get("thinking_level")
+                    .or_else(|| data.get("thinkingLevel"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                format!("[thinking: {}]", sanitize_single_line(level))
+            }
+            "agent_settings_change" => "[settings]".to_owned(),
+            "context_edit" => "[context edit]".to_owned(),
+            "goal_state" => "[goal]".to_owned(),
+            "todo_state" => "[todos]".to_owned(),
+            "codemode_store" => "[codemode]".to_owned(),
+            other => format!("[{other}]"),
+        }
+    };
+    let text = text.chars().take(120).collect::<String>();
+    (text, label)
+}
+
+fn session_tree_sort_active_first(ids: &mut [EntryId], active_path: &HashSet<EntryId>) {
+    if let Some(position) = ids.iter().position(|id| active_path.contains(id)) {
+        ids[..=position].rotate_right(1);
+    }
+}
+
+fn flatten_session_tree_node(
+    tree: &SessionTreeState,
+    id: EntryId,
+    prefix: &str,
+    is_last: bool,
+    is_root: bool,
+    items: &mut Vec<BranchPickerItem>,
+) {
+    let Some(node) = tree.nodes.get(&id) else {
+        return;
+    };
+    let folded = tree.folded.contains(&id);
+    let has_children = !node.children.is_empty();
+    let connector = if is_root {
+        ""
+    } else if is_last {
+        "└─ "
+    } else {
+        "├─ "
+    };
+    let fold_marker = if has_children {
+        if folded { "⊞ " } else { "⊟ " }
+    } else {
+        ""
+    };
+    let path_marker = if tree.active_path.contains(&id) {
+        "• "
+    } else {
+        ""
+    };
+    let label_hint = node
+        .label
+        .as_ref()
+        .map(|label| format!("[{label}] "))
+        .unwrap_or_default();
+    items.push(BranchPickerItem {
+        point: BranchPoint::At(Some(id)),
+        label: format!(
+            "{prefix}{connector}{fold_marker}{path_marker}{label_hint}{}",
+            node.text
+        ),
+        prompt: None,
+        entry_id: Some(id),
+        has_children,
+        folded,
+    });
+    if folded {
+        return;
+    }
+    let child_prefix = if is_root {
+        prefix.to_owned()
+    } else if is_last {
+        format!("{prefix}   ")
+    } else {
+        format!("{prefix}│  ")
+    };
+    for (index, child) in node.children.iter().enumerate() {
+        flatten_session_tree_node(
+            tree,
+            *child,
+            &child_prefix,
+            index + 1 == node.children.len(),
+            false,
+            items,
+        );
+    }
+}
+
+fn flatten_session_tree(tree: &SessionTreeState) -> Vec<BranchPickerItem> {
+    let mut items = Vec::new();
+    for (index, root) in tree.roots.iter().enumerate() {
+        flatten_session_tree_node(
+            tree,
+            *root,
+            "",
+            index + 1 == tree.roots.len(),
+            true,
+            &mut items,
+        );
+    }
+    items
+}
+
+fn refresh_branch_picker_tree(picker: &mut BranchPicker) {
+    let selected_id = picker
+        .items
+        .get(picker.selected)
+        .and_then(|item| item.entry_id);
+    if let Some(tree) = picker.tree.as_ref() {
+        picker.items = flatten_session_tree(tree);
+    }
+    if let Some(selected_id) = selected_id {
+        if let Some(index) = picker
+            .items
+            .iter()
+            .position(|item| item.entry_id == Some(selected_id))
+        {
+            picker.selected = index;
+        } else if let Some(tree) = picker.tree.as_ref() {
+            let mut cursor = tree.nodes.get(&selected_id).and_then(|node| node.parent_id);
+            while let Some(id) = cursor {
+                if let Some(index) = picker
+                    .items
+                    .iter()
+                    .position(|item| item.entry_id == Some(id))
+                {
+                    picker.selected = index;
+                    break;
+                }
+                cursor = tree.nodes.get(&id).and_then(|node| node.parent_id);
+            }
+        }
+    }
+    picker.selected = picker.selected.min(picker.items.len().saturating_sub(1));
+}
+
+fn session_tree_fold_or_up(picker: &mut BranchPicker) {
+    let Some(id) = picker
+        .items
+        .get(picker.selected)
+        .and_then(|item| item.entry_id)
+    else {
+        return;
+    };
+    let Some(tree) = picker.tree.as_mut() else {
+        return;
+    };
+    let foldable = tree
+        .nodes
+        .get(&id)
+        .is_some_and(|node| !node.children.is_empty());
+    if foldable && !tree.folded.contains(&id) {
+        tree.folded.insert(id);
+        refresh_branch_picker_tree(picker);
+        return;
+    }
+    let parent = tree.nodes.get(&id).and_then(|node| node.parent_id);
+    if let Some(parent) = parent
+        && let Some(index) = picker
+            .items
+            .iter()
+            .position(|item| item.entry_id == Some(parent))
+    {
+        picker.selected = index;
+    }
+}
+
+fn session_tree_unfold_or_down(picker: &mut BranchPicker) {
+    let Some(id) = picker
+        .items
+        .get(picker.selected)
+        .and_then(|item| item.entry_id)
+    else {
+        return;
+    };
+    let Some(tree) = picker.tree.as_mut() else {
+        return;
+    };
+    if tree.folded.remove(&id) {
+        refresh_branch_picker_tree(picker);
+        return;
+    }
+    let child = tree
+        .nodes
+        .get(&id)
+        .and_then(|node| node.children.first().copied());
+    if let Some(child) = child
+        && let Some(index) = picker
+            .items
+            .iter()
+            .position(|item| item.entry_id == Some(child))
+    {
+        picker.selected = index;
+    }
 }
 
 fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Option<SessionId>) {
@@ -1783,64 +2197,97 @@ fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Opt
             return;
         }
     };
-    let mut children: HashMap<Option<EntryId>, Vec<EntryId>> = HashMap::new();
-    let mut by_id = HashMap::new();
+    let mut tool_names = HashMap::new();
     for entry in &snapshot.entries {
-        children.entry(entry.parent_id).or_default().push(entry.id);
-        by_id.insert(entry.id, entry);
-    }
-    let mut items = Vec::new();
-    let mut stack = vec![(None, 0usize)];
-    while let Some((parent, depth)) = stack.pop() {
-        let Some(child_ids) = children.get(&parent) else {
+        if entry.kind != "message"
+            || entry.data.get("type").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let Some(calls) = entry
+            .data
+            .get("payload")
+            .and_then(|payload| payload.get("tool_calls"))
+            .and_then(Value::as_array)
+        else {
             continue;
         };
-        for id in child_ids.iter().rev() {
-            let Some(entry) = by_id.get(id) else {
-                continue;
-            };
-            let preview = if entry.kind == "message" {
-                let role = entry
-                    .data
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("message");
-                let payload = entry.data.get("payload");
-                let text = payload
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| {
-                        payload
-                            .and_then(|payload| payload.get("text"))
-                            .and_then(serde_json::Value::as_str)
-                    })
-                    .unwrap_or_default();
-                let text = sanitize_single_line(text)
-                    .chars()
-                    .take(60)
-                    .collect::<String>();
-                format!("{role}: {text}")
-            } else {
-                entry.kind.to_string()
-            };
-            items.push(BranchPickerItem {
-                point: BranchPoint::At(Some(*id)),
-                label: format!("{}{}", "  ".repeat(depth), preview),
-                prompt: None,
-            });
-            stack.push((Some(*id), depth + 1));
+        for call in calls {
+            if let (Some(id), Some(name)) = (
+                call.get("id").and_then(Value::as_str),
+                call.get("name").and_then(Value::as_str),
+            ) {
+                tool_names.insert(id.to_owned(), name.to_owned());
+            }
         }
     }
+    let ids = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.id)
+        .collect::<HashSet<_>>();
+    let mut children_by_parent = HashMap::<EntryId, Vec<EntryId>>::new();
+    let mut roots = Vec::new();
+    let mut nodes = HashMap::new();
+    for entry in &snapshot.entries {
+        let (text, label) = session_tree_entry_text(&entry.kind, &entry.data, &tool_names);
+        nodes.insert(
+            entry.id,
+            SessionTreeNode {
+                id: entry.id,
+                parent_id: entry.parent_id,
+                children: Vec::new(),
+                text,
+                label,
+            },
+        );
+        if let Some(parent) = entry.parent_id.filter(|parent| ids.contains(parent)) {
+            children_by_parent.entry(parent).or_default().push(entry.id);
+        } else {
+            roots.push(entry.id);
+        }
+    }
+    let mut active_path = HashSet::new();
+    let mut cursor = snapshot.active_leaf;
+    while let Some(id) = cursor {
+        if !active_path.insert(id) {
+            break;
+        }
+        cursor = nodes.get(&id).and_then(|node| node.parent_id);
+    }
+    for node in nodes.values_mut() {
+        if let Some(mut children) = children_by_parent.remove(&node.id) {
+            session_tree_sort_active_first(&mut children, &active_path);
+            node.children = children;
+        }
+    }
+    session_tree_sort_active_first(&mut roots, &active_path);
+    let tree = SessionTreeState {
+        nodes,
+        roots,
+        active_path,
+        folded: HashSet::new(),
+        leaf: snapshot.active_leaf,
+    };
+    let items = flatten_session_tree(&tree);
     if items.is_empty() {
         app.status = "No session entries to show".to_owned();
         return;
     }
+    let selected = tree
+        .leaf
+        .and_then(|leaf| items.iter().position(|item| item.entry_id == Some(leaf)))
+        .unwrap_or(0);
     app.branch_picker = Some(BranchPicker {
         session_id,
         kind: BranchPickerKind::Tree,
         items,
-        selected: 0,
+        selected,
+        tree: Some(tree),
     });
-    app.status = "Session tree · ↑/↓ select · Enter open · Esc cancel".to_owned();
+    app.status =
+        "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
+            .to_owned();
 }
 
 fn handle_tui_tree_command(
@@ -2067,15 +2514,21 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
         .push_str("- `Ctrl+L` model selector · `Ctrl+V` paste clipboard\n");
     app.transcript
         .push_str("- `Ctrl+N` new tab · `Ctrl+Tab` switch · `Ctrl+Shift+W` close\n");
+    app.transcript.push_str(
+        "- `Esc` twice opens the session tree · `↑/↓` move · `PgUp/PgDn` page · `Ctrl/Alt+←/→` fold/unfold\n",
+    );
     app.transcript
         .push_str("- `Ctrl+T` tool details · `F4` browse tools · `Ctrl+O` goal/TODO\n");
     app.transcript
         .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
     app.transcript.push_str(
-        "- `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n",
+        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n",
     );
     app.transcript.push_str(
         "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
+    );
+    app.transcript.push_str(
+        "- `/tree` · `/fork` · `/resume` · `/clone` · `/reload` (themes, prompt templates, skills)\n",
     );
     app.transcript.end_markdown();
     app.transcript.push('\n');
@@ -2183,6 +2636,219 @@ fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
             }
         },
     }
+    true
+}
+
+fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
+    if app.is_view_only() {
+        return vec![SettingsRow::Theme];
+    }
+    vec![
+        SettingsRow::Model,
+        SettingsRow::ThinkingLevel,
+        SettingsRow::Theme,
+        SettingsRow::AutoCompaction,
+        SettingsRow::AutoRetry,
+        SettingsRow::SteeringMode,
+        SettingsRow::FollowUpMode,
+    ]
+}
+
+fn settings_row_value(app: &App, row: SettingsRow) -> String {
+    match row {
+        SettingsRow::Model => app
+            .current_model_value
+            .clone()
+            .unwrap_or_else(|| app.model_label.clone()),
+        SettingsRow::ThinkingLevel => thinking_selection_label(app.thinking_selection).to_owned(),
+        SettingsRow::Theme => theme::active_setting(),
+        SettingsRow::AutoCompaction => {
+            if app.auto_compaction_enabled {
+                "on".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        }
+        SettingsRow::AutoRetry => {
+            if app.auto_retry_enabled {
+                "on".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        }
+        SettingsRow::SteeringMode => queue_mode_label(app.steering_mode).to_owned(),
+        SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
+    }
+}
+
+fn open_settings_picker(app: &mut App) {
+    let items = available_settings_rows(app);
+    app.settings_picker = Some(SettingsPicker { items, selected: 0 });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status = "Settings · ↑/↓ select · Enter/Space change · Esc close".to_owned();
+}
+
+fn handle_tui_settings_command(app: &mut App, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/settings") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    if !argument.trim().is_empty() {
+        app.status = "Use /settings without arguments".to_owned();
+    } else {
+        open_settings_picker(app);
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn handle_tui_queue_mode_command(
+    app: &mut App,
+    queue: Option<&AgentQueueHandle>,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    mode: QueueInputMode,
+    value: QueueMode,
+) -> bool {
+    if app.is_view_only() {
+        app.status = format!(
+            "View-only guest · {} mode changes are disabled",
+            mode.label()
+        );
+        return true;
+    }
+    if let Some(queue) = queue {
+        match mode {
+            QueueInputMode::Steer => queue.set_steering_mode(value),
+            QueueInputMode::FollowUp => queue.set_follow_up_mode(value),
+        }
+        let status = queue.status();
+        app.steering_mode = status.steering_mode;
+        app.follow_up_mode = status.follow_up_mode;
+        app.queue_modes_initialized = true;
+        app.status = format!(
+            "{} mode: {} · queued messages use the updated boundary",
+            mode.label(),
+            queue_mode_label(value)
+        );
+        return true;
+    }
+    match setting_tx.send(SessionSettingRequest::QueueMode { mode, value }) {
+        Ok(()) => {
+            app.status = format!("{} mode: {}…", mode.label(), queue_mode_label(value));
+        }
+        Err(_) => {
+            app.status = format!(
+                "Session unavailable · {} mode change was not sent",
+                mode.label()
+            );
+        }
+    }
+    true
+}
+
+fn discover_prompt_resources(
+    tool_dir: &Path,
+    agent_user_dir: &Path,
+) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
+    let user_data_dir = agent_user_dir.parent();
+    let user_prompt_dir = user_data_dir.map(|dir| dir.join("prompts"));
+    let user_skill_dirs = user_data_dir
+        .map(|dir| {
+            let mut dirs = vec![dir.join("skills")];
+            if let Some(parent) = dir.parent() {
+                dirs.push(parent.join(".agents/skills"));
+            }
+            dirs
+        })
+        .unwrap_or_default();
+    (
+        Arc::new(PromptTemplates::discover(
+            Some(tool_dir),
+            user_prompt_dir.as_deref(),
+            &[],
+        )),
+        Arc::new(SkillCatalog::discover(
+            Some(tool_dir),
+            &user_skill_dirs,
+            &[],
+        )),
+    )
+}
+
+fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/reload") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    if !argument.trim().is_empty() {
+        tab.app.status = "Use /reload without arguments".to_owned();
+        clear_submitted_command(&mut tab.app, prompt);
+        return true;
+    }
+    let app = &mut tab.app;
+    match mode {
+        SessionMode::Local(local) => {
+            let (templates, skills) =
+                discover_prompt_resources(&local.settings.tool_dir, &local.settings.agent_user_dir);
+            let template_count = templates.commands().count();
+            let skill_count = skills.iter().count();
+            let autocomplete_items =
+                prompt_resource_autocomplete_items(templates.commands(), skills.iter());
+            let autocomplete_count = autocomplete_items.len();
+            app.prompt_resource_items = autocomplete_items;
+            local.settings.prompt_templates = Arc::clone(&templates);
+            local.settings.skills = Arc::clone(&skills);
+            let theme_result = theme::reload_custom_themes();
+            let session_updated = tab
+                .setting_tx
+                .send(SessionSettingRequest::ReloadResources { templates, skills })
+                .is_ok();
+            let theme_summary = match theme_result {
+                Ok((count, fell_back_to_system)) if fell_back_to_system => {
+                    format!("{count} custom theme(s); selected theme unavailable, using system")
+                }
+                Ok((count, _)) => format!("{count} custom theme(s)"),
+                Err(error) => format!(
+                    "theme reload failed: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                ),
+            };
+            let session_summary = if session_updated {
+                if app.state == RunState::Editing {
+                    "session catalogs refreshed"
+                } else {
+                    "session catalogs refresh after the current turn"
+                }
+            } else {
+                "session unavailable; autocomplete refreshed only"
+            };
+            app.status = format!(
+                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {session_summary} · context files require a new session"
+            );
+        }
+        SessionMode::Remote(_) => {
+            match tab
+                .setting_tx
+                .send(SessionSettingRequest::PromptCommandsRefresh)
+            {
+                Ok(()) => {
+                    app.status = "Refreshing remote slash commands…".to_owned();
+                }
+                Err(_) => {
+                    app.status =
+                        "Remote session unavailable · slash commands were not refreshed".to_owned();
+                }
+            }
+        }
+    }
+    clear_submitted_command(app, prompt);
     true
 }
 
@@ -3049,29 +3715,110 @@ fn tool_render_limit(input: &Value) -> Option<String> {
         .and_then(|limit| limit.is_finite().then(|| format!("{}", limit as u64)))
 }
 
-fn tool_render_path(input: &Value) -> String {
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn shorten_display_path(path: &str, workspace_root: Option<&Path>, home: Option<&Path>) -> String {
+    if path.is_empty() || path == "~" || path.starts_with("~/") {
+        return path.to_owned();
+    }
+    let path_buf = Path::new(path);
+    if !path_buf.is_absolute() {
+        return path.to_owned();
+    }
+    if let Some(root) = workspace_root {
+        if path_buf == root {
+            return ".".to_owned();
+        }
+        if let Ok(relative) = path_buf.strip_prefix(root)
+            && !relative.as_os_str().is_empty()
+        {
+            return relative.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(home) = home {
+        if path_buf == home {
+            return "~".to_owned();
+        }
+        if let Ok(relative) = path_buf.strip_prefix(home)
+            && !relative.as_os_str().is_empty()
+        {
+            return format!("~/{}", relative.to_string_lossy());
+        }
+    }
+    path.to_owned()
+}
+
+fn shorten_paths_in_text(text: &str, workspace_root: Option<&Path>, home: Option<&Path>) -> String {
+    let mut shortened = text.to_owned();
+    if let Some(root) = workspace_root {
+        let root = root.to_string_lossy();
+        let root = root.trim_end_matches(['/', '\\']);
+        if !root.is_empty() {
+            shortened = shortened.replace(&format!("{root}/"), "");
+            shortened = shortened.replace(&format!("{root}\\"), "");
+        }
+    }
+    if let Some(home) = home {
+        let home_text = home.to_string_lossy();
+        let home_text = home_text.trim_end_matches(['/', '\\']);
+        if !home_text.is_empty() {
+            shortened = shortened.replace(&format!("{home_text}/"), "~/");
+            shortened = shortened.replace(&format!("{home_text}\\"), "~\\");
+            if shortened == home_text {
+                shortened = "~".to_owned();
+            }
+        }
+    }
+    shortened
+}
+
+fn tool_render_path(input: &Value, workspace_root: Option<&Path>) -> String {
     input
         .get("path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
-        .map(compact_tool_summary)
+        .map(|path| {
+            compact_tool_summary(&shorten_display_path(
+                path,
+                workspace_root,
+                home_dir().as_deref(),
+            ))
+        })
         .unwrap_or_else(|| ".".to_owned())
 }
 
-fn tool_call_summary(detail: &ToolCallDetails) -> String {
+fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+    let home = home_dir();
+    let shorten = |path: &str| {
+        compact_tool_summary(&shorten_display_path(path, workspace_root, home.as_deref()))
+    };
     match detail.name.as_str() {
         "bash" => detail
             .input
             .get("command")
             .and_then(Value::as_str)
-            .map(|command| format!("$ {}", compact_tool_summary(command)))
+            .map(|command| {
+                format!(
+                    "$ {}",
+                    compact_tool_summary(&shorten_paths_in_text(
+                        command,
+                        workspace_root,
+                        home.as_deref()
+                    ))
+                )
+            })
             .unwrap_or_else(|| sanitize_single_line(&detail.name)),
         "read" => {
             let path = detail
                 .input
                 .get("path")
                 .and_then(Value::as_str)
-                .map(compact_tool_summary)
+                .map(shorten)
                 .unwrap_or_else(|| "?".to_owned());
             format!("read: {path}{}", read_line_range_suffix(&detail.input))
         }
@@ -3079,7 +3826,7 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
             .input
             .get("path")
             .and_then(Value::as_str)
-            .map(|path| format!("edit: {}", compact_tool_summary(path)))
+            .map(|path| format!("edit: {}", shorten(path)))
             .unwrap_or_else(|| sanitize_single_line(&detail.name)),
         "find" => {
             let pattern = detail
@@ -3088,7 +3835,10 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
                 .and_then(Value::as_str)
                 .map(compact_tool_summary)
                 .unwrap_or_else(|| "?".to_owned());
-            let mut summary = format!("find {pattern} in {}", tool_render_path(&detail.input));
+            let mut summary = format!(
+                "find {pattern} in {}",
+                tool_render_path(&detail.input, workspace_root)
+            );
             if let Some(limit) = tool_render_limit(&detail.input) {
                 summary.push_str(&format!(" (limit {limit})"));
             }
@@ -3101,7 +3851,10 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
                 .and_then(Value::as_str)
                 .map(compact_tool_summary)
                 .unwrap_or_else(|| "?".to_owned());
-            let mut summary = format!("grep /{pattern}/ in {}", tool_render_path(&detail.input));
+            let mut summary = format!(
+                "grep /{pattern}/ in {}",
+                tool_render_path(&detail.input, workspace_root)
+            );
             if let Some(glob) = detail
                 .input
                 .get("glob")
@@ -3116,7 +3869,7 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
             summary
         }
         "ls" => {
-            let mut summary = format!("ls {}", tool_render_path(&detail.input));
+            let mut summary = format!("ls {}", tool_render_path(&detail.input, workspace_root));
             if let Some(limit) = tool_render_limit(&detail.input) {
                 summary.push_str(&format!(" (limit {limit})"));
             }
@@ -3128,7 +3881,7 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
                 .input
                 .get("path")
                 .and_then(Value::as_str)
-                .map(compact_tool_summary)
+                .map(shorten)
                 .unwrap_or_else(|| "?".to_owned())
         ),
         _ => sanitize_single_line(&detail.name),
@@ -3323,6 +4076,7 @@ fn render_tool_call_details(
     show_details: bool,
     focused: bool,
     width: usize,
+    workspace_root: Option<&Path>,
 ) -> String {
     let (status, status_color, background) = match (detail.finished, detail.is_error) {
         (false, _) => ("running", "warning", "toolPendingBg"),
@@ -3384,7 +4138,7 @@ fn render_tool_call_details(
         let title = format!(
             "{}{}",
             if focused { "› " } else { "  " },
-            tool_call_summary(detail)
+            tool_call_summary(detail, workspace_root)
         );
         let mut collapsed = format!(
             "{}{}",
@@ -3787,9 +4541,14 @@ struct App {
     model_picker: Option<ModelPicker>,
     theme_picker: Option<ThemePicker>,
     session_picker: Option<SessionPicker>,
+    settings_picker: Option<SettingsPicker>,
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
+    steering_mode: QueueMode,
+    follow_up_mode: QueueMode,
+    queue_modes_initialized: bool,
+    workspace_root: Option<PathBuf>,
     bash_running: bool,
 }
 
@@ -3812,6 +4571,7 @@ struct Tab {
     session_reader: Option<SessionReadHandle>,
     session_id: Option<SessionId>,
     bash_control: BashControlHandle,
+    queue_control: Option<AgentQueueHandle>,
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
@@ -3857,6 +4617,7 @@ impl Tab {
         );
         let session_reader = session.session_read_handle();
         let bash_control = session.bash_control_handle();
+        let queue_control = Some(session.queue_handle());
         let session_id_value = session.session_id();
         let session_id = session_id_value.map(|id| id.to_string());
         let (interaction_client, interaction_receiver) = InteractionClient::channel();
@@ -3874,6 +4635,14 @@ impl Tab {
         app.prompt_resource_items = prompt_resource_items;
         app.current_model_value = Some(format!("{}/{}", provider.id(), model));
         app.session_name = session_name.clone();
+        app.workspace_root = settings
+            .tool_dir
+            .canonicalize()
+            .ok()
+            .or_else(|| Some(settings.tool_dir.clone()));
+        let queue_status = session.queue_handle().status();
+        app.steering_mode = queue_status.steering_mode;
+        app.follow_up_mode = queue_status.follow_up_mode;
         app.update_thinking_selection(session.thinking_selection());
         app.update_agent_settings(
             session.auto_compaction_enabled(),
@@ -3911,6 +4680,7 @@ impl Tab {
             session_reader,
             session_id: session_id_value,
             bash_control,
+            queue_control,
             remote_session_id: None,
             prompt_tx,
             queue_tx,
@@ -3972,6 +4742,7 @@ impl Tab {
             session_reader: None,
             session_id: None,
             bash_control: BashControlHandle::default(),
+            queue_control: None,
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
@@ -4240,7 +5011,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /name · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -4274,9 +5045,14 @@ impl App {
             model_picker: None,
             theme_picker: None,
             session_picker: None,
+            settings_picker: None,
             pending_resume_session: None,
             branch_picker: None,
             pending_branch: None,
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::OneAtATime,
+            queue_modes_initialized: false,
+            workspace_root: None,
             bash_running: false,
         }
     }
@@ -5163,8 +5939,41 @@ impl App {
                     }
                 }
             }
-            UiEvent::PromptCommandsLoaded(items) => {
+            UiEvent::PromptCommandsLoaded { items, reload } => {
+                let count = items.len();
                 self.prompt_resource_items = items;
+                if reload {
+                    self.status = format!("Remote slash commands refreshed · {count} command(s)");
+                }
+            }
+            UiEvent::CommandRefreshFailed(message) => {
+                self.status = sanitize_terminal_text(&message);
+            }
+            UiEvent::QueueModesInfo {
+                steering,
+                follow_up,
+                error,
+                announce,
+            } => {
+                if let Some(steering) = steering {
+                    self.steering_mode = steering;
+                }
+                if let Some(follow_up) = follow_up {
+                    self.follow_up_mode = follow_up;
+                }
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Queue mode change failed: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else if announce && self.queue_modes_initialized {
+                    self.status = format!(
+                        "Queue modes · steering {} · follow-up {}",
+                        queue_mode_label(self.steering_mode),
+                        queue_mode_label(self.follow_up_mode)
+                    );
+                }
+                self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::AgentState { goal, todos } => {
@@ -7233,7 +8042,9 @@ pub async fn run() -> Result<()> {
     theme::initialize(args.use_theme.as_deref())?;
     let prompt = args.prompt.join(" ");
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
-    let (mode, initial_tab, resumed_transcript) = if let Some(server_url) = args.server.as_deref() {
+    let (mut mode, initial_tab, resumed_transcript) = if let Some(server_url) =
+        args.server.as_deref()
+    {
         if args.provider.is_some()
             || args.model.is_some()
             || args.base_url.is_some()
@@ -7763,6 +8574,12 @@ pub async fn run() -> Result<()> {
                                     session_id,
                                     &prompt,
                                 )
+                                || handle_tui_settings_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_reload_command(
+                                    &mut tabs[active_tab],
+                                    &mut mode,
+                                    &prompt,
+                                )
                             {
                                 tabs[active_tab].app.follow_output();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
@@ -8101,6 +8918,110 @@ pub async fn run() -> Result<()> {
                             cycle_tui_model(&mut tabs[active_tab].app, &setting_tx, direction);
                         }
                         Action::OpenModelPicker => open_model_picker(&mut tabs[active_tab].app),
+                        Action::Settings(row) => {
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            let queue_control = tabs[active_tab].queue_control.clone();
+                            match row {
+                                SettingsRow::Model => {
+                                    open_model_picker(&mut tabs[active_tab].app);
+                                }
+                                SettingsRow::Theme => {
+                                    handle_tui_theme_command(&mut tabs[active_tab].app, "/theme");
+                                }
+                                SettingsRow::ThinkingLevel => {
+                                    cycle_tui_thinking_level(
+                                        &mut tabs[active_tab].app,
+                                        &setting_tx,
+                                    );
+                                }
+                                SettingsRow::AutoCompaction | SettingsRow::AutoRetry => {
+                                    let setting = if row == SettingsRow::AutoCompaction {
+                                        AutoAgentSetting::Compaction
+                                    } else {
+                                        AutoAgentSetting::Retry
+                                    };
+                                    let enabled = match setting {
+                                        AutoAgentSetting::Compaction => {
+                                            !tabs[active_tab].app.auto_compaction_enabled
+                                        }
+                                        AutoAgentSetting::Retry => {
+                                            !tabs[active_tab].app.auto_retry_enabled
+                                        }
+                                    };
+                                    let command = format!(
+                                        "/{} {}",
+                                        match setting {
+                                            AutoAgentSetting::Compaction => "auto-compact",
+                                            AutoAgentSetting::Retry => "auto-retry",
+                                        },
+                                        if enabled { "on" } else { "off" }
+                                    );
+                                    let sync_id = next_agent_setting_sync_id;
+                                    if handle_tui_agent_setting_command(
+                                        &mut tabs[active_tab].app,
+                                        &setting_tx,
+                                        &command,
+                                        sync_id,
+                                    ) {
+                                        next_agent_setting_sync_id =
+                                            next_agent_setting_sync_id.wrapping_add(1).max(1);
+                                        if tabs[active_tab].app.agent_setting_sync_id
+                                            == Some(sync_id)
+                                            && let Some(setting) =
+                                                tabs[active_tab].app.agent_setting_pending
+                                        {
+                                            let source_tab_id = tabs[active_tab].id;
+                                            tabs[active_tab].app.agent_setting_sync_owner =
+                                                Some(source_tab_id);
+                                            let remote_session_id =
+                                                tabs[active_tab].remote_session_id.clone();
+                                            if let Some(session_id) = remote_session_id.as_deref() {
+                                                for tab in &mut tabs {
+                                                    if tab.id != source_tab_id
+                                                        && tab.remote_session_id.as_deref()
+                                                            == Some(session_id)
+                                                    {
+                                                        tab.app.shared_agent_setting_pending =
+                                                            Some(SharedAgentSettingPending {
+                                                                sync_id,
+                                                                setting,
+                                                                owner_tab_id: source_tab_id,
+                                                                uncertain: false,
+                                                            });
+                                                        tab.app.status = format!(
+                                                            "Waiting for {} update in Tab {}",
+                                                            setting.label(),
+                                                            source_tab_id
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                SettingsRow::SteeringMode => {
+                                    let value = next_queue_mode(tabs[active_tab].app.steering_mode);
+                                    handle_tui_queue_mode_command(
+                                        &mut tabs[active_tab].app,
+                                        queue_control.as_ref(),
+                                        &setting_tx,
+                                        QueueInputMode::Steer,
+                                        value,
+                                    );
+                                }
+                                SettingsRow::FollowUpMode => {
+                                    let value =
+                                        next_queue_mode(tabs[active_tab].app.follow_up_mode);
+                                    handle_tui_queue_mode_command(
+                                        &mut tabs[active_tab].app,
+                                        queue_control.as_ref(),
+                                        &setting_tx,
+                                        QueueInputMode::FollowUp,
+                                        value,
+                                    );
+                                }
+                            }
+                        }
                         Action::SelectModel(value) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value);
@@ -9136,6 +10057,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
     let mut pending_settings = HashMap::<String, SessionSettingRequest>::new();
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut pending_agent_settings_refreshes = HashSet::<u64>::new();
+    let mut prompt_commands_refresh = false;
     let mut setting_channel_open = true;
     let mut queue_channel_open = true;
     let mut reconnecting = false;
@@ -9291,6 +10213,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
             pending_settings: &mut pending_settings,
             tracked_queue_inputs: &mut tracked_queue_inputs,
             pending_agent_settings_refreshes: &mut pending_agent_settings_refreshes,
+            prompt_commands_refresh: &mut prompt_commands_refresh,
             queue_rx: &mut queue_rx,
             queue_channel_open: &mut queue_channel_open,
             setting_channel_open: &mut setting_channel_open,
@@ -9425,6 +10348,22 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::QueueMode { .. } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::QueueModesInfo {
+                                    steering: None,
+                                    follow_up: None,
+                                    error: Some(
+                                        "connection was lost while changing the queue mode"
+                                            .to_owned(),
+                                    ),
+                                    announce: true,
+                                },
+                            ));
+                        }
+                        SessionSettingRequest::ReloadResources { .. }
+                        | SessionSettingRequest::PromptCommandsRefresh => {}
                     }
                 }
                 let status = remote_reconnect_status(
@@ -9613,6 +10552,7 @@ struct RemoteConnectionParams<'a> {
     pending_settings: &'a mut HashMap<String, SessionSettingRequest>,
     tracked_queue_inputs: &'a mut Vec<QueuedInputRequest>,
     pending_agent_settings_refreshes: &'a mut HashSet<u64>,
+    prompt_commands_refresh: &'a mut bool,
     queue_rx: &'a mut mpsc::UnboundedReceiver<QueuedInputRequest>,
     queue_channel_open: &'a mut bool,
     setting_channel_open: &'a mut bool,
@@ -9645,6 +10585,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
         pending_settings,
         tracked_queue_inputs,
         pending_agent_settings_refreshes,
+        prompt_commands_refresh,
         queue_rx,
         queue_channel_open,
         setting_channel_open,
@@ -9905,6 +10846,43 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     id: Some(id),
                                 }))
                                 .await?;
+                        }
+                        SessionSettingRequest::PromptCommandsRefresh => {
+                            *prompt_commands_refresh = true;
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
+                                    id: Some(id),
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::QueueMode { mode, value } => {
+                            pending_settings.insert(
+                                id.clone(),
+                                SessionSettingRequest::QueueMode { mode, value },
+                            );
+                            let command = match mode {
+                                QueueInputMode::Steer => RpcCommand::SetSteeringMode {
+                                    id: Some(id),
+                                    mode: rpc_queue_mode(value),
+                                },
+                                QueueInputMode::FollowUp => RpcCommand::SetFollowUpMode {
+                                    id: Some(id),
+                                    mode: rpc_queue_mode(value),
+                                },
+                            };
+                            writer
+                                .send_record(RpcInputRecord::Command(command))
+                                .await?;
+                        }
+                        SessionSettingRequest::ReloadResources { .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::QueueModesInfo {
+                                steering: None,
+                                follow_up: None,
+                                error: Some(
+                                    "local resource reload is not available for remote tabs".to_owned(),
+                                ),
+                                announce: true,
+                            }));
                         }
                         SessionSettingRequest::CycleThinkingLevel => {
                             pending_settings
@@ -10189,10 +11167,24 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 .as_ref()
                                 .map(prompt_resource_commands_from_rpc_metadata)
                                 .unwrap_or_default();
+                            let reload = *prompt_commands_refresh;
                             event_tx
-                                .send((tab_id, UiEvent::PromptCommandsLoaded(items)))
+                                .send((tab_id, UiEvent::PromptCommandsLoaded { items, reload }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        } else if *prompt_commands_refresh {
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::CommandRefreshFailed(format!(
+                                        "could not refresh remote commands: {}",
+                                        response
+                                            .error
+                                            .unwrap_or_else(|| "unknown error".to_owned())
+                                    )),
+                                ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        *prompt_commands_refresh = false;
                     }
                     RpcOutputRecord::Response(response) if response.command == "get_state" => {
                         let name_request = response.id.as_deref().and_then(|id| {
@@ -10305,6 +11297,36 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     },
                                 ))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            let steering = data
+                                .get("steeringMode")
+                                .filter(|value| !value.is_null())
+                                .cloned()
+                                .map(|value| {
+                                    serde_json::from_value::<RpcQueueMode>(value)
+                                        .map(queue_mode_from_rpc)
+                                })
+                                .transpose()
+                                .context("decode remote steering mode")?;
+                            let follow_up = data
+                                .get("followUpMode")
+                                .filter(|value| !value.is_null())
+                                .cloned()
+                                .map(|value| {
+                                    serde_json::from_value::<RpcQueueMode>(value)
+                                        .map(queue_mode_from_rpc)
+                                })
+                                .transpose()
+                                .context("decode remote follow-up mode")?;
+                            if steering.is_some() || follow_up.is_some() {
+                                event_tx
+                                    .send((tab_id, UiEvent::QueueModesInfo {
+                                        steering,
+                                        follow_up,
+                                        error: None,
+                                        announce: false,
+                                    }))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
                             if let (Some(sync_id), Some(id)) =
                                 (refresh_sync_id, response.id.as_deref())
                             {
@@ -10370,6 +11392,53 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     ))
                                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             }
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if matches!(
+                            response.command.as_str(),
+                            "set_steering_mode" | "set_follow_up_mode"
+                        ) =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::QueueMode { mode, value }) =
+                                pending_settings.remove(id)
+                        {
+                            let expected = match mode {
+                                QueueInputMode::Steer => "set_steering_mode",
+                                QueueInputMode::FollowUp => "set_follow_up_mode",
+                            };
+                            let (steering, follow_up, error) = if response.command != expected {
+                                (
+                                    None,
+                                    None,
+                                    Some(format!(
+                                        "server replied to {expected} with {}",
+                                        response.command
+                                    )),
+                                )
+                            } else if !response.success {
+                                (
+                                    None,
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "unknown remote queue mode error".to_owned()
+                                    })),
+                                )
+                            } else {
+                                match mode {
+                                    QueueInputMode::Steer => (Some(value), None, None),
+                                    QueueInputMode::FollowUp => (None, Some(value), None),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::QueueModesInfo {
+                                    steering,
+                                    follow_up,
+                                    error,
+                                    announce: true,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -11803,6 +12872,27 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::QueueMode { mode, value } => {
+                            let queue = session.queue_handle();
+                            match mode {
+                                QueueInputMode::Steer => queue.set_steering_mode(value),
+                                QueueInputMode::FollowUp => queue.set_follow_up_mode(value),
+                            }
+                            let status = queue.status();
+                            event_tx
+                                .send((tab_id, UiEvent::QueueModesInfo {
+                                    steering: Some(status.steering_mode),
+                                    follow_up: Some(status.follow_up_mode),
+                                    error: None,
+                                    announce: true,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::ReloadResources { templates, skills } => {
+                            session.set_prompt_templates(templates);
+                            session.set_skill_catalog(skills);
+                        }
+                        SessionSettingRequest::PromptCommandsRefresh => {}
                     }
                 } else {
                     setting_channel_open = false;
@@ -12256,6 +13346,7 @@ enum Action {
     CycleModel(ModelCycleDirection),
     CycleThinkingLevel,
     OpenModelPicker,
+    Settings(SettingsRow),
     SelectModel(String),
     PasteClipboard,
     ToggleProgressDetails,
@@ -12392,7 +13483,15 @@ fn prompt_word_cursor_right(graphemes: &[&str], cursor: usize, line_end: usize) 
 }
 
 fn prompt_editor_active(app: &App) -> bool {
-    if app.is_view_only() || app.access_panel.is_some() || app.tool_detail_focus.is_some() {
+    if app.is_view_only()
+        || app.access_panel.is_some()
+        || app.tool_detail_focus.is_some()
+        || app.model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.session_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.branch_picker.is_some()
+    {
         return false;
     }
     match app.state {
@@ -12910,7 +14009,7 @@ fn prompt_command_suggestions(
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
         ("todos", "Show the session TODO list", "", false),
-        ("tree", "Open a session branch", "", false),
+        ("tree", "Open the indented session tree", "", false),
         (
             "thinking",
             "Show or set the thinking level",
@@ -13216,7 +14315,7 @@ async fn prompt_path_suggestions(
 }
 
 fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Option<Action> {
-    if !prompt_editor_active(app) || app.theme_picker.is_some() {
+    if !prompt_editor_active(app) {
         if app.prompt_autocomplete_menu.is_some()
             || app.prompt_autocomplete_task.is_some()
             || app.prompt_autocomplete_request.is_some()
@@ -13445,6 +14544,53 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         return Action::None;
     }
 
+    if let Some(mut picker) = app.settings_picker.take() {
+        let len = picker.items.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                picker.selected = if picker.selected == 0 {
+                    len - 1
+                } else {
+                    picker.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                picker.selected = (picker.selected + 1) % len;
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = len.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(row) = picker.items.get(picker.selected).copied() {
+                    match row {
+                        SettingsRow::Model => {
+                            open_model_picker(app);
+                            return Action::None;
+                        }
+                        SettingsRow::Theme => {
+                            handle_tui_theme_command(app, "/theme");
+                            return Action::None;
+                        }
+                        _ => {
+                            app.settings_picker = Some(picker);
+                            return Action::Settings(row);
+                        }
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Settings closed".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.settings_picker = Some(picker);
+        return Action::None;
+    }
+
     if let Some(mut picker) = app.theme_picker.take() {
         let changed = match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -13527,8 +14673,6 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Down | KeyCode::Char('j') => {
                 picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
             }
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(item) = picker.items.get(picker.selected) {
                     app.status = format!("Resuming session {}…", item.id);
@@ -13558,8 +14702,43 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::Down | KeyCode::Char('j') => {
                 picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
             }
+            KeyCode::PageUp => {
+                picker.selected = picker.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
+            }
             KeyCode::Home => picker.selected = 0,
             KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
+            KeyCode::Left
+                if matches!(picker.kind, BranchPickerKind::Tree)
+                    && key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                session_tree_fold_or_up(&mut picker);
+            }
+            KeyCode::Right
+                if matches!(picker.kind, BranchPickerKind::Tree)
+                    && key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                session_tree_unfold_or_down(&mut picker);
+            }
+            KeyCode::Tab if matches!(picker.kind, BranchPickerKind::Tree) => {
+                if let Some(id) = picker
+                    .items
+                    .get(picker.selected)
+                    .and_then(|item| item.entry_id)
+                    && let Some(tree) = picker.tree.as_mut()
+                {
+                    if !tree.folded.remove(&id) {
+                        tree.folded.insert(id);
+                    }
+                    refresh_branch_picker_tree(&mut picker);
+                }
+            }
             KeyCode::Enter => {
                 if let Some(item) = picker.items.get(picker.selected) {
                     app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
@@ -14816,6 +15995,7 @@ fn draw(
         && app.model_picker.is_none()
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
+        && app.settings_picker.is_none()
         && app.branch_picker.is_none()
         && !app.show_todos
         && !app.is_view_only()
@@ -14829,6 +16009,9 @@ fn draw(
         && app.access_panel.is_none()
         && app.model_picker.is_none()
         && app.theme_picker.is_none()
+        && app.session_picker.is_none()
+        && app.settings_picker.is_none()
+        && app.branch_picker.is_none()
         && !app.show_todos
         && !app.is_view_only()
         && app
@@ -14952,6 +16135,7 @@ fn draw(
                 &app.expanded_tool_details,
                 app.focused_tool_detail_id(),
                 safe_width,
+                app.workspace_root.as_deref(),
             )
         };
     if app.access_panel.is_none() {
@@ -15121,7 +16305,16 @@ fn draw(
             .take(VISIBLE_PICKER_ITEMS)
         {
             let marker = if index == picker.selected { "›" } else { " " };
-            let line = format!("{marker} {}", item.label);
+            let branch_hint = if item.has_children {
+                if item.folded {
+                    " · folded"
+                } else {
+                    " · expanded"
+                }
+            } else {
+                ""
+            };
+            let line = format!("{marker} {}{branch_hint}", item.label);
             if index == picker.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
@@ -15133,6 +16326,61 @@ fn draw(
                 display_text.push_str(&theme::foreground("muted", &line));
             }
             display_text.push('\n');
+        }
+        if picker.items.len() > VISIBLE_PICKER_ITEMS {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+            ));
+            display_text.push('\n');
+        }
+    }
+    if let Some(picker) = &app.settings_picker {
+        display_text.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
+        const VISIBLE_PICKER_ITEMS: usize = 10;
+        let start = picker
+            .selected
+            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+        let label_width = picker
+            .items
+            .iter()
+            .map(|row| display_width(row.label()))
+            .max()
+            .unwrap_or(0)
+            .min(24);
+        for (index, row) in picker
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_PICKER_ITEMS)
+        {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let value = settings_row_value(app, *row);
+            let line = format!(
+                "{marker} {:<label_width$}  {}",
+                row.label(),
+                value,
+                label_width = label_width
+            );
+            if index == picker.selected {
+                let padding = safe_width.saturating_sub(display_width(&line));
+                let line = format!("{line}{}", " ".repeat(padding));
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &line),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &line));
+            }
+            display_text.push('\n');
+        }
+        if let Some(row) = picker.items.get(picker.selected) {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!("  {}\n", row.description()),
+            ));
         }
         if picker.items.len() > VISIBLE_PICKER_ITEMS {
             display_text.push_str(&theme::foreground(
@@ -15282,7 +16530,11 @@ fn draw(
         " · type to filter · ↑/↓ select · Enter switch · Esc cancel"
     } else if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
-    } else if app.session_picker.is_some() || app.branch_picker.is_some() {
+    } else if app.settings_picker.is_some() {
+        " · ↑/↓ select · Enter/Space change · Esc close"
+    } else if app.branch_picker.is_some() {
+        " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
+    } else if app.session_picker.is_some() {
         " · ↑/↓ select · Enter open · Esc cancel"
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
@@ -15299,6 +16551,9 @@ fn draw(
     };
     let tool_detail_hint = if app.model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.session_picker.is_some()
+        || app.branch_picker.is_some()
         || app.tool_detail_focus.is_some()
     {
         ""
@@ -15449,6 +16704,15 @@ fn draw(
                 " ↑/↓ or j/k preview · Enter save · Esc cancel "
             ))
         )?;
+    } else if app.settings_picker.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " ↑/↓ select · Enter/Space change · Esc close "
+            ))
+        )?;
     } else if app.session_picker.is_some() {
         queue!(
             stdout,
@@ -15459,13 +16723,16 @@ fn draw(
             ))
         )?;
     } else if app.branch_picker.is_some() {
+        let hint = match app.branch_picker.as_ref().map(|picker| picker.kind) {
+            Some(BranchPickerKind::Tree) => {
+                " ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel "
+            }
+            _ => " ↑/↓ select · Enter open · Esc cancel ",
+        };
         queue!(
             stdout,
             MoveTo(0, input_row),
-            Print(theme::foreground(
-                "muted",
-                " ↑/↓ select · Enter open · Esc cancel "
-            ))
+            Print(theme::foreground("muted", hint))
         )?;
     } else if app.is_view_only() {
         queue!(
@@ -19062,7 +20329,7 @@ mod tests {
     fn bash_call_summary_uses_dollar_prompt() {
         let detail = bash_detail("printf 'hello'");
 
-        assert_eq!(tool_call_summary(&detail), "$ printf 'hello'");
+        assert_eq!(tool_call_summary(&detail, None), "$ printf 'hello'");
     }
 
     #[test]
@@ -19375,32 +20642,41 @@ mod tests {
     #[test]
     fn pi_tool_call_summaries_render_paths_patterns_and_limits() {
         assert_eq!(
-            tool_call_summary(&tool_detail(
-                "find",
-                json!({"pattern": "*.rs", "path": "src", "limit": 20})
-            )),
+            tool_call_summary(
+                &tool_detail(
+                    "find",
+                    json!({"pattern": "*.rs", "path": "src", "limit": 20})
+                ),
+                None
+            ),
             "find *.rs in src (limit 20)"
         );
         assert_eq!(
-            tool_call_summary(&tool_detail("find", json!({"pattern": "*.rs"}))),
+            tool_call_summary(&tool_detail("find", json!({"pattern": "*.rs"})), None),
             "find *.rs in ."
         );
         assert_eq!(
-            tool_call_summary(&tool_detail(
-                "grep",
-                json!({"pattern": "fn main", "path": "crates", "glob": "*.rs", "limit": 10})
-            )),
+            tool_call_summary(
+                &tool_detail(
+                    "grep",
+                    json!({"pattern": "fn main", "path": "crates", "glob": "*.rs", "limit": 10})
+                ),
+                None
+            ),
             "grep /fn main/ in crates (*.rs) limit 10"
         );
         assert_eq!(
-            tool_call_summary(&tool_detail("ls", json!({"path": "docs", "limit": 50}))),
+            tool_call_summary(
+                &tool_detail("ls", json!({"path": "docs", "limit": 50})),
+                None
+            ),
             "ls docs (limit 50)"
         );
         assert_eq!(
-            tool_call_summary(&tool_detail(
-                "write",
-                json!({"path": "out.txt", "content": "hi"})
-            )),
+            tool_call_summary(
+                &tool_detail("write", json!({"path": "out.txt", "content": "hi"})),
+                None
+            ),
             "write out.txt"
         );
     }
@@ -19567,5 +20843,271 @@ mod tests {
         assert_eq!(items[0].description, "Plan work");
         assert_eq!(items[1].value, "skill:review");
         assert_eq!(items[1].label, "/skill:review");
+    }
+
+    fn test_app() -> App {
+        App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    fn tree_node(id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
+        SessionTreeNode {
+            id,
+            parent_id,
+            children: Vec::new(),
+            text: text.to_owned(),
+            label: None,
+        }
+    }
+
+    fn sample_session_tree() -> (SessionTreeState, EntryId, EntryId, EntryId) {
+        let root = EntryId::new();
+        let assistant = EntryId::new();
+        let sibling = EntryId::new();
+        let mut nodes = HashMap::new();
+        nodes.insert(root, tree_node(root, None, "user: hello"));
+        nodes.insert(
+            assistant,
+            tree_node(assistant, Some(root), "assistant: done"),
+        );
+        nodes.insert(sibling, tree_node(sibling, Some(root), "user: follow-up"));
+        nodes.get_mut(&root).unwrap().children = vec![assistant, sibling];
+        let mut active_path = HashSet::new();
+        active_path.insert(root);
+        active_path.insert(assistant);
+        let tree = SessionTreeState {
+            nodes,
+            roots: vec![root],
+            active_path,
+            folded: HashSet::new(),
+            leaf: Some(assistant),
+        };
+        (tree, root, assistant, sibling)
+    }
+
+    #[test]
+    fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
+        init_test_theme();
+        let mut app = test_app();
+        assert_eq!(
+            available_settings_rows(&app),
+            vec![
+                SettingsRow::Model,
+                SettingsRow::ThinkingLevel,
+                SettingsRow::Theme,
+                SettingsRow::AutoCompaction,
+                SettingsRow::AutoRetry,
+                SettingsRow::SteeringMode,
+                SettingsRow::FollowUpMode,
+            ]
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
+        app.auto_retry_enabled = false;
+        assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
+        app.steering_mode = QueueMode::All;
+        assert_eq!(settings_row_value(&app, SettingsRow::SteeringMode), "all");
+        app.follow_up_mode = QueueMode::OneAtATime;
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::FollowUpMode),
+            "one-at-a-time"
+        );
+        assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
+        assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
+        assert_eq!(queue_mode_label(QueueMode::All), "all");
+
+        app.remote_access = Some(RemoteAccess::Grant {
+            grant_id: "grant".to_owned(),
+            session_id: "session".to_owned(),
+            permission: RemoteGrantPermission::View,
+            expires_at_ms: None,
+        });
+        assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+    }
+
+    #[test]
+    fn session_tree_flattening_marks_active_path_and_folds_children() {
+        let (mut tree, root, assistant, sibling) = sample_session_tree();
+        let items = flatten_session_tree(&tree);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].entry_id, Some(root));
+        assert_eq!(items[1].entry_id, Some(assistant));
+        assert_eq!(items[2].entry_id, Some(sibling));
+        assert!(items[0].label.contains("• user: hello"));
+        assert!(items[0].label.contains("⊟ "));
+        assert!(items[1].label.starts_with("├─ • assistant: done"));
+        assert!(items[2].label.starts_with("└─ user: follow-up"));
+
+        tree.folded.insert(root);
+        let folded = flatten_session_tree(&tree);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].entry_id, Some(root));
+        assert!(folded[0].folded);
+        assert!(folded[0].has_children);
+        assert!(folded[0].label.contains("⊞ "));
+    }
+
+    #[test]
+    fn session_tree_fold_and_unfold_keep_selection_visible() {
+        let (tree, root, assistant, sibling) = sample_session_tree();
+        let mut picker = BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: 0,
+            tree: Some(tree),
+        };
+        session_tree_fold_or_up(&mut picker);
+        assert!(picker.tree.as_ref().unwrap().folded.contains(&root));
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.items[picker.selected].entry_id, Some(root));
+
+        session_tree_unfold_or_down(&mut picker);
+        assert!(!picker.tree.as_ref().unwrap().folded.contains(&root));
+        assert_eq!(picker.items.len(), 3);
+
+        picker.selected = 1;
+        session_tree_fold_or_up(&mut picker);
+        assert_eq!(picker.items[picker.selected].entry_id, Some(root));
+
+        picker.selected = 0;
+        session_tree_unfold_or_down(&mut picker);
+        assert_eq!(picker.items[picker.selected].entry_id, Some(assistant));
+        assert_eq!(picker.items[2].entry_id, Some(sibling));
+    }
+
+    #[test]
+    fn tool_summary_paths_shorten_home_and_workspace_without_changing_input() {
+        let base = std::env::temp_dir().join(format!("vanora-paths-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("workspace");
+        let home = base.join("home");
+        let file = workspace.join("src/main.rs");
+        let file_text = file.to_string_lossy().into_owned();
+        let home_file = home.join("notes.txt");
+        let home_file_text = home_file.to_string_lossy().into_owned();
+
+        assert_eq!(
+            shorten_display_path(&file_text, Some(&workspace), Some(&home)),
+            "src/main.rs"
+        );
+        assert_eq!(
+            shorten_display_path(&home_file_text, Some(&workspace), Some(&home)),
+            "~/notes.txt"
+        );
+        assert_eq!(
+            shorten_display_path("src/main.rs", Some(&workspace), Some(&home)),
+            "src/main.rs"
+        );
+        assert_eq!(
+            shorten_display_path(&workspace.to_string_lossy(), Some(&workspace), Some(&home)),
+            "."
+        );
+
+        let read = tool_detail("read", json!({ "path": file_text, "limit": 10 }));
+        assert_eq!(
+            tool_call_summary(&read, Some(&workspace)),
+            "read: src/main.rs:1-10"
+        );
+        assert_eq!(
+            read.input.get("path").and_then(Value::as_str),
+            Some(file_text.as_str())
+        );
+
+        assert_eq!(
+            shorten_paths_in_text(
+                &format!("cat {} {}", file_text, home_file_text),
+                Some(&workspace),
+                Some(&home)
+            ),
+            "cat src/main.rs ~/notes.txt"
+        );
+        let bash = bash_detail(&format!("cat {}", file_text));
+        assert_eq!(
+            tool_call_summary(&bash, Some(&workspace)),
+            "$ cat src/main.rs"
+        );
+        assert!(bash.input.get("command").and_then(Value::as_str).is_some());
+    }
+
+    #[test]
+    fn session_tree_entry_text_marks_roles_kinds_and_labels() {
+        let tools = HashMap::from([("call-1".to_owned(), "read".to_owned())]);
+        let (text, label) = session_tree_entry_text(
+            "message",
+            &json!({"type": "user", "payload": "hello", "label": "first"}),
+            &tools,
+        );
+        assert_eq!(text, "user: hello");
+        assert_eq!(label.as_deref(), Some("first"));
+
+        let (text, _) = session_tree_entry_text(
+            "message",
+            &json!({"type": "assistant", "payload": {"replay": {"content": [
+                {"type": "text", "text": "done"}
+            ]}}}),
+            &tools,
+        );
+        assert_eq!(text, "assistant: done");
+
+        let (text, _) = session_tree_entry_text(
+            "message",
+            &json!({"type": "tool_result", "payload": {"id": "call-1", "content": "file"}}),
+            &tools,
+        );
+        assert_eq!(text, "tool_result read: file");
+
+        let (text, _) = session_tree_entry_text(
+            "model_change",
+            &json!({"modelId": "provider/model"}),
+            &tools,
+        );
+        assert_eq!(text, "[model: provider/model]");
+        let (text, _) = session_tree_entry_text("todo_state", &json!({}), &tools);
+        assert_eq!(text, "[todos]");
+    }
+
+    #[test]
+    fn reload_rediscovers_prompt_templates_and_skills() {
+        let base = std::env::temp_dir().join(format!("vanora-reload-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("project");
+        let agent_user_dir = base.join("vanora/agents");
+        let prompts = base.join("vanora/prompts");
+        let skills = base.join("vanora/skills");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
+        std::fs::create_dir_all(workspace.join(".vanora/skills/review")).unwrap();
+        std::fs::write(
+            workspace.join(".vanora/prompts/plan.md"),
+            "---\ndescription: Plan work\n---\nPlan the change.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".vanora/skills/review/SKILL.md"),
+            "---\nname: review\ndescription: Review a diff\n---\nReview.\n",
+        )
+        .unwrap();
+
+        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir);
+        assert!(templates.commands().any(|command| command.name == "plan"));
+        assert!(catalog.iter().any(|skill| skill.name == "review"));
+
+        std::fs::write(
+            workspace.join(".vanora/prompts/ship.md"),
+            "---\ndescription: Ship work\n---\nShip it.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(workspace.join(".vanora/skills/ship")).unwrap();
+        std::fs::write(
+            workspace.join(".vanora/skills/ship/SKILL.md"),
+            "---\nname: ship\ndescription: Ship a change\n---\nShip.\n",
+        )
+        .unwrap();
+        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir);
+        let items = prompt_resource_autocomplete_items(templates.commands(), catalog.iter());
+        assert!(items.iter().any(|item| item.value == "plan"));
+        assert!(items.iter().any(|item| item.value == "ship"));
+        assert!(items.iter().any(|item| item.value == "skill:review"));
+        assert!(items.iter().any(|item| item.value == "skill:ship"));
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
