@@ -20277,9 +20277,21 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     };
     let autocomplete_rows =
         requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
-    let editor_top_row = editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1);
+    // The queued-message area sits between the status row and the editor's top border, so its rows
+    // come out of the transcript the same way the input and autocomplete rows do.
+    let pending_lines = tabs
+        .get(active_tab)
+        .and_then(|tab| tab.queue_control.as_ref())
+        .map(|queue| queue.snapshot())
+        .map_or_else(Vec::new, |queued| {
+            widgets::composer::pending_rows(app, &queued.steering, &queued.follow_up, safe_width)
+        });
+    let pending_rows = pending_lines.len();
+    let editor_top_row =
+        editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1 + pending_rows);
+    let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
-    let status_row = editor_top_row.saturating_sub(1);
+    let status_row = pending_start_row.saturating_sub(1);
     let chat_bottom_row = status_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let keymap = app.keymap.current();
@@ -20413,6 +20425,10 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             status_row,
             widgets::status::status_line(app, tabs, active_tab, safe_width),
         );
+    }
+
+    for (offset, line) in pending_lines.into_iter().enumerate() {
+        paint_line(frame, pending_start_row.saturating_add(offset), line);
     }
 
     paint_line(

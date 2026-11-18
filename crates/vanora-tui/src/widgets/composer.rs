@@ -216,6 +216,40 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
     lines
 }
 
+/// The queued-message area above the editor: a blank separator, one dim row per queued steering
+/// message then per queued follow-up message, and the dim dequeue hint.
+///
+/// Every entry collapses to one visual row, so the area keeps the queue visible without
+/// reflowing the editor. An empty queue yields no rows, leaving the layout unchanged.
+pub(crate) fn pending_rows(
+    app: &App,
+    steering: &[String],
+    follow_up: &[String],
+    width: usize,
+) -> Vec<Line<'static>> {
+    if steering.is_empty() && follow_up.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(steering.len() + follow_up.len() + 2);
+    rows.push(text::line(Vec::new()));
+    for (label, messages) in [("Steering", steering), ("Follow-up", follow_up)] {
+        rows.extend(
+            messages.iter().map(|message| {
+                dim_row(format!("{label}: {}", sanitize_single_line(message)), width)
+            }),
+        );
+    }
+    let keys = app.keymap.current();
+    rows.push(dim_row(
+        format!(
+            "↳ {} to edit all queued messages",
+            keys.display_keys(keymap::MESSAGE_DEQUEUE)
+        ),
+        width,
+    ));
+    rows
+}
+
 /// The controls row shown while the remote access panel is open.
 fn access_panel_controls(panel: &AccessPanel) -> String {
     if panel.revoke_confirmation.is_some() {
@@ -238,6 +272,22 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
             ..
         } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
     }
+}
+
+/// A `dim` row holding `content` cut to a single visual row of `width`.
+///
+/// `truncate_to_width` leaves style resets inside the string it returns, which a span would paint
+/// as literal text, so the row clips the plain text here and adds the ellipsis itself.
+fn dim_row(content: String, width: usize) -> Line<'static> {
+    if width == 0 {
+        return text::line(Vec::new());
+    }
+    let content = if display_width(&content) <= width {
+        content
+    } else {
+        format!("{}…", text::clip_text(&content, width - 1))
+    };
+    text::line(vec![text::span(theme::fg("dim"), content)])
 }
 
 /// One styled span in the muted hint style.
@@ -534,6 +584,70 @@ mod tests {
             }
         }
         assert_eq!(cases, (1 + 1 + 2 + 2) * 5 * 3);
+    }
+
+    #[test]
+    fn pending_rows_disappear_when_the_queue_is_empty() {
+        init_test_theme();
+        let app = test_app();
+        assert!(pending_rows(&app, &[], &[], 80).is_empty());
+    }
+
+    #[test]
+    fn pending_rows_list_steering_before_follow_ups_under_a_blank_row() {
+        init_test_theme();
+        let app = test_app();
+        let steering = vec!["check the logs".to_owned()];
+        let follow_up = vec!["summarize".to_owned(), "then stop".to_owned()];
+        let rows = pending_rows(&app, &steering, &follow_up, 80);
+        let rendered: Vec<String> = rows.iter().map(row_text).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                String::new(),
+                "Steering: check the logs".to_owned(),
+                "Follow-up: summarize".to_owned(),
+                "Follow-up: then stop".to_owned(),
+                format!(
+                    "↳ {} to edit all queued messages",
+                    app.keymap.current().display_keys(keymap::MESSAGE_DEQUEUE)
+                ),
+            ]
+        );
+        for row in &rows {
+            for span in &row.spans {
+                assert_eq!(span.style, theme::fg("dim"));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_rows_keep_every_entry_on_one_row() {
+        init_test_theme();
+        let app = test_app();
+        let steering = vec!["a\nb\tc".to_owned(), "x".repeat(200)];
+        for width in [20usize, 40, 120] {
+            let rows = pending_rows(&app, &steering, &[], width);
+            assert_eq!(rows.len(), 4);
+            for row in &rows {
+                let rendered = row_text(row);
+                assert!(
+                    !rendered.contains('\n') && !rendered.contains('\t'),
+                    "{rendered:?}"
+                );
+                assert!(display_width(&rendered) <= width, "{rendered:?}");
+            }
+            assert_eq!(row_text(&rows[1]), "Steering: a b c");
+            assert_eq!(display_width(&row_text(&rows[2])), width);
+            assert!(row_text(&rows[2]).ends_with('…'));
+        }
+    }
+
+    fn row_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
     }
 
     fn prompt_cases() -> Vec<(&'static str, String)> {
