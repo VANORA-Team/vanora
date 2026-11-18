@@ -231,13 +231,13 @@ impl LoginInteraction {
 pub struct LoginOptions {
     /// Stable installation UUID used by Sign in with ChatGPT.
     pub device_id: Option<String>,
-    /// Radius gateway override; otherwise `PI_RADIUS_GATEWAY` or Pi's default.
+    /// Radius gateway override; otherwise `PI_RADIUS_GATEWAY` or the built-in default.
     pub radius_gateway: Option<String>,
     /// Open the authorization URL with the platform URL handler.
     pub open_browser: bool,
     /// Callback bind host; otherwise `PI_OAUTH_CALLBACK_HOST` or 127.0.0.1.
     pub callback_host: Option<String>,
-    /// Test-only auth file override. Production uses Pi's `auth.json`.
+    /// Test-only auth file override. Production uses Vanora's `~/.vanora/auth.json`.
     pub auth_path: Option<PathBuf>,
 }
 

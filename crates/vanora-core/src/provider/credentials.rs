@@ -1,7 +1,8 @@
-//! Access to credentials produced by Pi's existing login flow.
+//! Vanora's provider credential store.
 //!
-//! Login stays owned by Pi. Vanora reads the same `auth.json`, refreshes
-//! expiring OAuth tokens, and leaves API-key credentials intact.
+//! Credentials are read from and written to `~/.vanora/auth.json`. The older
+//! `~/.vanora/agent/auth.json` is read as a fallback while the current file is
+//! incomplete. Pi's `~/.pi` files are not read or written.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -36,7 +37,6 @@ mod openai_chatgpt;
 mod radius;
 mod xai;
 
-const PI_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -51,10 +51,10 @@ static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static COMMAND_CONFIG_VALUE_CACHE: OnceLock<AsyncMutex<HashMap<String, Option<String>>>> =
     OnceLock::new();
 
-/// Provider auth resolved from Pi's credential store.
+/// Provider auth resolved from Vanora's credential store.
 ///
 /// `api_key` remains separate from `headers` for compatibility with callers
-/// that construct provider clients from a token. Some Pi providers, such as
+/// that construct provider clients from a token. Some providers, such as
 /// Cloudflare AI Gateway, authenticate through request headers instead.
 #[derive(Clone, Default)]
 pub struct PiCredentialAuth {
@@ -81,7 +81,7 @@ pub struct ResolvedProviderAuth {
     /// Auth-derived endpoint. Explicit caller configuration takes precedence.
     pub base_url: Option<String>,
     pub request_options: ProviderRequestOptions,
-    /// Whether Pi credentials, provider env, an explicit key, or supported
+    /// Whether stored credentials, provider env, an explicit key, or supported
     /// ambient credentials make this provider available for model selection.
     pub configured: bool,
 }
@@ -160,7 +160,7 @@ pub async fn resolve_provider_auth(
 
 /// Resolve the request headers contributed by one `models.json` model.
 ///
-/// Pi resolves configured model headers alongside model auth and merges them
+/// Provider auth resolves configured model headers alongside model auth and merges them
 /// after provider-level auth headers. Keep this separate from provider auth
 /// discovery because each model may define different headers.
 pub async fn apply_configured_model_auth(
@@ -416,18 +416,46 @@ fn resolved_auth_from_pi_credential(auth: PiCredentialAuth) -> ResolvedProviderA
     }
 }
 
+struct LocatedAuth {
+    path: PathBuf,
+    data: Value,
+}
+
+fn auth_location_for(provider_id: &str) -> Result<Option<LocatedAuth>> {
+    auth_location_for_paths(
+        &vanora_auth_path()?,
+        &legacy_vanora_auth_path()?,
+        provider_id,
+    )
+}
+
+fn auth_location_for_paths(
+    current_path: &Path,
+    legacy_path: &Path,
+    provider_id: &str,
+) -> Result<Option<LocatedAuth>> {
+    for path in [current_path, legacy_path] {
+        let Some(data) = read_auth_data(path)? else {
+            continue;
+        };
+        let credentials = data
+            .as_object()
+            .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
+        if credentials.contains_key(provider_id) {
+            return Ok(Some(LocatedAuth {
+                path: path.to_path_buf(),
+                data,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 async fn resolve_pi_stored_credential_auth(
     provider_id: &str,
     gateway: Option<&str>,
 ) -> Result<Option<PiCredentialAuth>> {
-    let path = pi_auth_path()?;
-    let Some(data) = read_auth_data(&path)? else {
-        return Ok(None);
-    };
-    let credentials = data
-        .as_object()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
-    if !credentials.contains_key(provider_id) {
+    if auth_location_for(provider_id)?.is_none() {
         return Ok(None);
     }
     Ok(Some(
@@ -459,19 +487,19 @@ fn anthropic_federation_env() -> Option<ProviderEnv> {
     Some(federation)
 }
 
-/// Resolve the active credential token for a provider from Pi's `auth.json`.
+/// Resolve the active credential token for a provider from Vanora's `auth.json`.
 ///
 /// API-key entries support literal keys and environment-variable templates.
-/// Pi OAuth entries are refreshed with their provider-specific token endpoints
+/// OAuth entries are refreshed with their provider-specific token endpoints
 /// and rotated credentials are written back to the same auth file.
 pub async fn resolve_pi_credential_token(provider_id: &str) -> Result<Option<String>> {
     resolve_pi_credential_token_for_gateway(provider_id, None).await
 }
 
-/// Resolve a Pi credential while allowing a caller-selected Radius gateway.
+/// Resolve a stored credential while allowing a caller-selected Radius gateway.
 ///
 /// `gateway` is only used when a Radius OAuth credential needs refreshing. If
-/// it is absent, the resolver honors `PI_RADIUS_GATEWAY` and then Pi's default
+/// it is absent, the resolver honors `PI_RADIUS_GATEWAY` and then the built-in default
 /// Radius gateway.
 pub async fn resolve_pi_credential_token_for_gateway(
     provider_id: &str,
@@ -480,12 +508,12 @@ pub async fn resolve_pi_credential_token_for_gateway(
     resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None).await
 }
 
-/// Resolve Pi authentication for a request, including provider-scoped env and
-/// header overrides produced by custom Pi auth resolvers.
+/// Resolve stored authentication for a request, including provider-scoped env and
+/// header overrides produced by custom auth resolvers.
 ///
 /// The token-only resolver remains available for callers that only need an
 /// API key. Cloudflare, Bedrock, and Vertex return additional request options
-/// when their Pi credential has provider-specific configuration.
+/// when their stored credential has provider-specific configuration.
 pub async fn resolve_pi_credential_auth_for_gateway(
     provider_id: &str,
     gateway: Option<&str>,
@@ -501,16 +529,17 @@ async fn resolve_pi_credential_auth_resolution(
     provider_id: &str,
     gateway: Option<&str>,
 ) -> Result<PiCredentialAuthResolution> {
-    let path = pi_auth_path()?;
-    let Some(data) = read_auth_data(&path)? else {
+    let Some(location) = auth_location_for(provider_id)? else {
         return Ok(resolve_ambient_custom_auth(provider_id, None)
             .await?
             .map(PiCredentialAuthResolution::Resolved)
             .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
+    let path = location.path;
+    let data = location.data;
     let credentials = data
         .as_object()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+        .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
     let Some(credential) = credentials.get(provider_id) else {
         return Ok(resolve_ambient_custom_auth(provider_id, None)
             .await?
@@ -518,12 +547,12 @@ async fn resolve_pi_credential_auth_resolution(
             .unwrap_or(PiCredentialAuthResolution::Unconfigured));
     };
     let credential = credential.as_object().with_context(|| {
-        format!("Pi credential for provider {provider_id:?} must be a JSON object")
+        format!("credential for provider {provider_id:?} must be a JSON object")
     })?;
     let credential_type = credential
         .get("type")
         .and_then(Value::as_str)
-        .with_context(|| format!("Pi credential for provider {provider_id:?} has no type"))?;
+        .with_context(|| format!("credential for provider {provider_id:?} has no type"))?;
 
     if !provider_supports_credential_type(provider_id, credential_type)? {
         return Ok(PiCredentialAuthResolution::StoredCredentialBlocksAmbient);
@@ -612,7 +641,7 @@ fn provider_supports_credential_type(provider_id: &str, credential_type: &str) -
                 | "radius"
                 | "xai"
         )),
-        other => bail!("unsupported Pi credential type {other:?} for provider {provider_id:?}"),
+        other => bail!("unsupported credential type {other:?} for provider {provider_id:?}"),
     }
 }
 
@@ -829,16 +858,15 @@ fn provider_env_from_credential(value: Option<&Value>) -> ProviderEnv {
         .collect()
 }
 
-/// Read the legacy Radius model catalog embedded in Pi's OAuth credential.
+/// Read the legacy Radius model catalog embedded in a stored OAuth credential.
 ///
-/// Pi's current ModelsStore keeps this catalog separately. This accessor lets
+/// The current model store keeps this catalog separately. This accessor lets
 /// Vanora migrate credentials written by the earlier Radius implementation.
 pub fn load_legacy_radius_gateway_config() -> Result<Option<RadiusGatewayConfig>> {
-    let path = pi_auth_path()?;
-    let Some(data) = read_auth_data(&path)? else {
+    let Some(location) = auth_location_for("radius")? else {
         return Ok(None);
     };
-    let Some(credential) = data.get("radius").and_then(Value::as_object) else {
+    let Some(credential) = location.data.get("radius").and_then(Value::as_object) else {
         return Ok(None);
     };
     if credential.get("type").and_then(Value::as_str) != Some("oauth") {
@@ -847,12 +875,12 @@ pub fn load_legacy_radius_gateway_config() -> Result<Option<RadiusGatewayConfig>
     let Some(config) = credential.get("gatewayConfig").cloned() else {
         return Ok(None);
     };
-    // Pi treats an invalid legacy gatewayConfig as absent and continues with
-    // its shipped model list, so ignore malformed cached data here as well.
+    // An invalid legacy gatewayConfig is treated as absent, so ignore
+    // malformed cached data here as well.
     Ok(super::radius_config::parse_radius_gateway_config(config).ok())
 }
 
-/// Resolve a Pi credential while applying per-request provider environment
+/// Resolve a stored credential while applying per-request provider environment
 /// overrides to auth-file templates and ambient API-key resolution.
 pub(crate) async fn resolve_pi_credential_token_with_env(
     provider_id: &str,
@@ -866,23 +894,24 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
     gateway: Option<&str>,
     env_override: Option<&ProviderEnv>,
 ) -> Result<Option<String>> {
-    let path = pi_auth_path()?;
-    let Some(data) = read_auth_data(&path)? else {
+    let Some(location) = auth_location_for(provider_id)? else {
         return Ok(None);
     };
+    let path = location.path;
+    let data = location.data;
     let credentials = data
         .as_object()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+        .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
     let Some(credential) = credentials.get(provider_id) else {
         return Ok(None);
     };
     let credential = credential.as_object().with_context(|| {
-        format!("Pi credential for provider {provider_id:?} must be a JSON object")
+        format!("credential for provider {provider_id:?} must be a JSON object")
     })?;
     let credential_type = credential
         .get("type")
         .and_then(Value::as_str)
-        .with_context(|| format!("Pi credential for provider {provider_id:?} has no type"))?;
+        .with_context(|| format!("credential for provider {provider_id:?} has no type"))?;
 
     match credential_type {
         "api_key" => {
@@ -890,11 +919,11 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                 return Ok(None);
             };
             let key = key.as_str().with_context(|| {
-                format!("Pi API-key credential for provider {provider_id:?} has a non-string key")
+                format!("API-key credential for provider {provider_id:?} has a non-string key")
             })?;
             resolve_config_value(key, credential.get("env"), env_override)
                 .await
-                .with_context(|| format!("resolve Pi API key for provider {provider_id:?}"))
+                .with_context(|| format!("resolve stored API key for provider {provider_id:?}"))
                 .map(|value| value.filter(|value| !value.is_empty()))
         }
         "oauth" => {
@@ -903,17 +932,17 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                 .and_then(Value::as_str)
                 .filter(|access| !access.is_empty())
                 .with_context(|| {
-                    format!("Pi OAuth credential for provider {provider_id:?} has no access token")
+                    format!("OAuth credential for provider {provider_id:?} has no access token")
                 })?;
             let expires = credential
                 .get("expires")
                 .and_then(Value::as_u64)
                 .with_context(|| {
-                    format!("Pi OAuth credential for provider {provider_id:?} has invalid expiry")
+                    format!("OAuth credential for provider {provider_id:?} has invalid expiry")
                 })? as u128;
             let now = now_millis()?;
             if expires <= now.saturating_add(OAUTH_REFRESH_WINDOW_MS) {
-                // OpenRouter's OAuth exchange produces a long-lived key and Pi's
+                // OpenRouter's OAuth exchange produces a long-lived key and the
                 // refresh implementation returns that credential unchanged.
                 if provider_id == "openrouter" {
                     return Ok(Some(access.to_owned()));
@@ -924,7 +953,7 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                     .filter(|refresh| !refresh.is_empty())
                     .with_context(|| {
                         format!(
-                            "Pi OAuth credential for provider {provider_id:?} has no refresh token"
+                            "OAuth credential for provider {provider_id:?} has no refresh token"
                         )
                     })?;
                 let client_id = if provider_id == "openai" {
@@ -942,6 +971,7 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                 };
                 return refresh_provider_credential(
                     &path,
+                    &vanora_auth_path()?,
                     provider_id,
                     refresh,
                     client_id,
@@ -952,49 +982,52 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
             }
             Ok(Some(access.to_owned()))
         }
-        other => bail!("unsupported Pi credential type {other:?} for provider {provider_id:?}"),
+        other => bail!("unsupported credential type {other:?} for provider {provider_id:?}"),
     }
 }
 
 pub(crate) fn auth_file_path() -> Result<PathBuf> {
-    pi_auth_path()
-}
-
-/// Read all stored credentials for status reporting without resolving secrets.
-pub(crate) fn stored_credentials_at(path: &Path) -> Result<BTreeMap<String, Value>> {
-    let Some(data) = read_auth_data(path)? else {
-        return Ok(BTreeMap::new());
-    };
-    let credentials = data
-        .as_object()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
-    Ok(credentials
-        .iter()
-        .map(|(provider_id, credential)| (provider_id.clone(), credential.clone()))
-        .collect())
+    vanora_auth_path()
 }
 
 pub(crate) fn stored_credentials() -> Result<BTreeMap<String, Value>> {
-    stored_credentials_at(&pi_auth_path()?)
+    stored_credentials_in(&vanora_auth_path()?, &legacy_vanora_auth_path()?)
 }
 
-/// Replace one provider's credential under Pi's auth-file lock, preserving the
+fn stored_credentials_in(
+    current_path: &Path,
+    legacy_path: &Path,
+) -> Result<BTreeMap<String, Value>> {
+    let mut merged = BTreeMap::new();
+    for path in [legacy_path, current_path] {
+        let Some(data) = read_auth_data(path)? else {
+            continue;
+        };
+        let credentials = data
+            .as_object()
+            .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
+        for (provider_id, credential) in credentials {
+            merged.insert(provider_id.clone(), credential.clone());
+        }
+    }
+    Ok(merged)
+}
+
+/// Replace one provider's credential under the auth-file lock, preserving the
 /// other entries and only publishing the complete file through an atomic rename.
 pub(crate) async fn store_provider_credential_at(
     path: &Path,
     provider_id: &str,
     credential: Value,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("Pi auth file has no parent directory")?;
+    let parent = path.parent().context("auth file has no parent directory")?;
     fs::create_dir_all(parent)
-        .with_context(|| format!("create Pi credential directory {}", parent.display()))?;
+        .with_context(|| format!("create credential directory {}", parent.display()))?;
     let _lock = AuthFileLock::acquire(path).await?;
     let mut data = read_auth_data(path)?.unwrap_or_else(|| Value::Object(Map::new()));
     let credentials = data
         .as_object_mut()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+        .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
     credentials.insert(provider_id.to_owned(), credential);
     write_auth_data_atomically(path, &data)
 }
@@ -1004,63 +1037,85 @@ fn read_auth_data(path: &Path) -> Result<Option<Value>> {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Pi credentials at {}", path.display()));
+            return Err(error).with_context(|| format!("read credentials at {}", path.display()));
         }
     };
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     let data: Value = serde_json::from_str(contents)
-        .with_context(|| format!("parse Pi credentials at {}", path.display()))?;
+        .with_context(|| format!("parse credentials at {}", path.display()))?;
     Ok(Some(data))
 }
 
 async fn refresh_provider_credential(
-    path: &Path,
+    source_path: &Path,
+    target_path: &Path,
     provider_id: &str,
     observed_refresh_token: &str,
     observed_client_id: Option<&str>,
     radius_gateway: Option<&str>,
 ) -> Result<String> {
-    let _lock = AuthFileLock::acquire(path).await?;
-    let mut data = read_auth_data(path)?
-        .with_context(|| format!("Pi credentials disappeared at {}", path.display()))?;
-    let credentials = data
-        .as_object_mut()
-        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
-    let credential = credentials
-        .get_mut(provider_id)
-        .and_then(Value::as_object_mut)
+    let parent = target_path
+        .parent()
+        .context("auth file has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create credential directory {}", parent.display()))?;
+    let _lock = AuthFileLock::acquire(target_path).await?;
+
+    // Another Vanora process may have refreshed into the target while this one
+    // waited for the lock. Prefer that token over rotating the same credential.
+    let mut target_data = read_auth_data(target_path)?.unwrap_or_else(|| Value::Object(Map::new()));
+    if let Some(existing) = target_data.get(provider_id).and_then(Value::as_object) {
+        let existing_access = existing.get("access").and_then(Value::as_str).unwrap_or("");
+        let existing_refresh = existing
+            .get("refresh")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let existing_expires = existing.get("expires").and_then(Value::as_u64).unwrap_or(0) as u128;
+        let existing_client_id = existing.get("clientId").and_then(Value::as_str);
+        let now = now_millis()?;
+        if !existing_access.is_empty()
+            && (existing_refresh != observed_refresh_token
+                || observed_client_id.is_some_and(|observed| existing_client_id != Some(observed))
+                || existing_expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS))
+        {
+            return Ok(existing_access.to_owned());
+        }
+    }
+
+    let source_data = read_auth_data(source_path)?
+        .with_context(|| format!("credentials disappeared at {}", source_path.display()))?;
+    let mut credential = source_data
+        .get(provider_id)
+        .and_then(Value::as_object)
+        .cloned()
         .with_context(|| {
-            format!("Pi credential for provider {provider_id:?} must be a JSON object")
+            format!("credential for provider {provider_id:?} must be a JSON object")
         })?;
     let current_access = credential
         .get("access")
         .and_then(Value::as_str)
         .filter(|access| !access.is_empty())
         .with_context(|| {
-            format!("Pi OAuth credential for provider {provider_id:?} has no access token")
+            format!("OAuth credential for provider {provider_id:?} has no access token")
         })?;
     let current_refresh = credential
         .get("refresh")
         .and_then(Value::as_str)
         .filter(|refresh| !refresh.is_empty())
         .with_context(|| {
-            format!("Pi OAuth credential for provider {provider_id:?} has no refresh token")
+            format!("OAuth credential for provider {provider_id:?} has no refresh token")
         })?;
     let expires = credential
         .get("expires")
         .and_then(Value::as_u64)
         .with_context(|| {
-            format!("Pi OAuth credential for provider {provider_id:?} has invalid expiry")
+            format!("OAuth credential for provider {provider_id:?} has invalid expiry")
         })? as u128;
     let now = now_millis()?;
     let current_client_id = credential
         .get("clientId")
         .and_then(Value::as_str)
         .filter(|client_id| !client_id.trim().is_empty());
-
-    // Another Vanora or Pi process may have refreshed while this process waited
-    // for the auth file lock. Reuse that access token instead of rotating twice.
     if current_refresh != observed_refresh_token
         || observed_client_id.is_some_and(|observed| current_client_id != Some(observed))
         || expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS)
@@ -1070,13 +1125,17 @@ async fn refresh_provider_credential(
 
     let refreshed = tokio::time::timeout(
         TOKEN_REQUEST_TIMEOUT,
-        request_provider_refresh(provider_id, current_refresh, credential, radius_gateway),
+        request_provider_refresh(provider_id, current_refresh, &credential, radius_gateway),
     )
     .await
-    .context("Pi OAuth token refresh exceeded the 15-second refresh timeout")??;
+    .context("OAuth token refresh exceeded the 15-second refresh timeout")??;
     let access = refreshed.access.clone();
-    apply_refreshed_token(credential, refreshed);
-    write_auth_data_atomically(path, &data)?;
+    apply_refreshed_token(&mut credential, refreshed);
+    let credentials = target_data
+        .as_object_mut()
+        .context("credential store must be a JSON object")?;
+    credentials.insert(provider_id.to_owned(), Value::Object(credential));
+    write_auth_data_atomically(target_path, &target_data)?;
     Ok(access)
 }
 
@@ -1096,7 +1155,7 @@ async fn request_provider_refresh(
                 .get("clientId")
                 .and_then(Value::as_str)
                 .filter(|client_id| !client_id.trim().is_empty())
-                .context("Pi OpenAI OAuth credential has no issued client ID")?;
+                .context("OpenAI OAuth credential has no issued client ID")?;
             let refreshed = openai_chatgpt::request_refresh(refresh_token, client_id).await?;
             let mut token =
                 RefreshedToken::new(refreshed.access, refreshed.refresh, refreshed.expires);
@@ -1127,7 +1186,7 @@ async fn request_provider_refresh(
         }
         "radius" => radius::request_refresh(refresh_token, radius_gateway).await,
         "xai" => xai::request_refresh(refresh_token).await,
-        other => bail!("Pi OAuth credential for provider {other:?} has no refresh adapter"),
+        other => bail!("OAuth credential for provider {other:?} has no refresh adapter"),
     }
 }
 
@@ -1186,15 +1245,12 @@ fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: Refresh
 }
 
 fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
-    let serialized =
-        serde_json::to_vec_pretty(data).context("serialize refreshed Pi credentials")?;
-    let parent = path
-        .parent()
-        .context("Pi auth file has no parent directory")?;
+    let serialized = serde_json::to_vec_pretty(data).context("serialize refreshed credentials")?;
+    let parent = path.parent().context("auth file has no parent directory")?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .context("Pi auth file has an invalid file name")?;
+        .context("auth file has an invalid file name")?;
     let mut file = None;
     let mut temporary_path = PathBuf::new();
     for _ in 0..16 {
@@ -1219,20 +1275,20 @@ fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
-                        "create temporary Pi credentials at {}",
+                        "create temporary credentials at {}",
                         temporary_path.display()
                     )
                 });
             }
         }
     }
-    let mut file = file.context("could not allocate a temporary Pi credentials file")?;
+    let mut file = file.context("could not allocate a temporary credentials file")?;
     let write_result = file
         .write_all(&serialized)
         .and_then(|()| file.sync_all())
         .with_context(|| {
             format!(
-                "write refreshed Pi credentials at {}",
+                "write refreshed credentials at {}",
                 temporary_path.display()
             )
         });
@@ -1243,12 +1299,12 @@ fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
     }
     if let Err(error) = fs::rename(&temporary_path, path) {
         let _ = fs::remove_file(&temporary_path);
-        return Err(error).with_context(|| format!("replace Pi credentials at {}", path.display()));
+        return Err(error).with_context(|| format!("replace credentials at {}", path.display()));
     }
     #[cfg(unix)]
     fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("sync Pi credentials directory {}", parent.display()))?;
+        .with_context(|| format!("sync credentials directory {}", parent.display()))?;
     Ok(())
 }
 
@@ -1257,7 +1313,7 @@ pub(super) struct RefreshedToken {
     pub(super) refresh: Option<String>,
     pub(super) expires: u64,
     pub(super) fields: Map<String, Value>,
-    /// Provider-specific credential fields that Pi would omit after refresh.
+    /// Provider-specific credential fields that the provider would omit after refresh.
     pub(super) remove_fields: Vec<String>,
 }
 
@@ -1287,7 +1343,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
     let client = Client::builder()
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()
-        .context("create HTTP client for Pi Codex token refresh")?;
+        .context("create HTTP client for Codex token refresh")?;
     let response = client
         .post(CODEX_TOKEN_URL)
         .form(&[
@@ -1297,7 +1353,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
         ])
         .send()
         .await
-        .context("request Pi Codex OAuth token refresh")?;
+        .context("request Codex OAuth token refresh")?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1314,26 +1370,26 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
     let payload: Value = response
         .json()
         .await
-        .context("parse Pi Codex OAuth token refresh response")?;
+        .context("parse Codex OAuth token refresh response")?;
     let access = payload
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .context("Pi Codex OAuth refresh response has no access token")?;
+        .context("Codex OAuth refresh response has no access token")?;
     let refresh = payload
         .get("refresh_token")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .context("Pi Codex OAuth refresh response has no refresh token")?;
+        .context("Codex OAuth refresh response has no refresh token")?;
     let expires_in = payload
         .get("expires_in")
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value > 0.0)
-        .context("Pi Codex OAuth refresh response has invalid expiry")?;
+        .context("Codex OAuth refresh response has invalid expiry")?;
     let expires = now_millis()?
         .saturating_add((expires_in * 1000.0).round() as u128)
         .try_into()
-        .context("Pi Codex OAuth refresh expiry is out of range")?;
+        .context("Codex OAuth refresh expiry is out of range")?;
     Ok(RefreshedToken::new(
         access.to_owned(),
         refresh.to_owned(),
@@ -1344,7 +1400,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
 fn now_millis() -> Result<u128> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("read system clock for Pi OAuth credential")?
+        .context("read system clock for OAuth credential")?
         .as_millis())
 }
 
@@ -1373,23 +1429,22 @@ impl AuthFileLock {
                             }
                             Err(remove_error) => {
                                 return Err(remove_error).with_context(|| {
-                                    format!("remove stale Pi credential lock at {}", path.display())
+                                    format!("remove stale credential lock at {}", path.display())
                                 });
                             }
                         }
                     }
                     if Instant::now() >= deadline {
                         bail!(
-                            "timed out waiting for Pi credential lock at {}",
+                            "timed out waiting for credential lock at {}",
                             path.display()
                         );
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("acquire Pi credential lock at {}", path.display())
-                    });
+                    return Err(error)
+                        .with_context(|| format!("acquire credential lock at {}", path.display()));
                 }
             }
         }
@@ -1413,17 +1468,26 @@ fn lock_is_stale(path: &Path) -> bool {
         .is_some_and(|age| age > AUTH_LOCK_STALE_AFTER)
 }
 
-fn pi_auth_path() -> Result<PathBuf> {
-    if let Some(directory) = env::var_os(PI_AGENT_DIR_ENV).filter(|value| !value.is_empty()) {
-        return Ok(expand_home(PathBuf::from(directory)).join("auth.json"));
-    }
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .context("cannot locate Pi credentials: HOME and USERPROFILE are unset")?;
-    Ok(PathBuf::from(home)
-        .join(".pi")
-        .join("agent")
-        .join("auth.json"))
+fn vanora_auth_path() -> Result<PathBuf> {
+    Ok(vanora_auth_path_for(&auth_home()?))
+}
+
+fn legacy_vanora_auth_path() -> Result<PathBuf> {
+    Ok(legacy_vanora_auth_path_for(&auth_home()?))
+}
+
+fn vanora_auth_path_for(home: &Path) -> PathBuf {
+    home.join(".vanora").join("auth.json")
+}
+
+fn legacy_vanora_auth_path_for(home: &Path) -> PathBuf {
+    home.join(".vanora").join("agent").join("auth.json")
+}
+
+fn auth_home() -> Result<PathBuf> {
+    home_directory()
+        .map(PathBuf::from)
+        .context("cannot locate the home directory for Vanora credentials")
 }
 
 fn expand_home(path: PathBuf) -> PathBuf {
@@ -1682,4 +1746,84 @@ fn valid_env_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.first().copied().is_some_and(is_env_name_start)
         && bytes.iter().copied().all(is_env_name_continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write(path: &Path, value: Value) {
+        fs::create_dir_all(path.parent().expect("path parent")).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn auth_paths_are_under_the_vanora_home() {
+        let home = Path::new("/home/example");
+        assert_eq!(
+            vanora_auth_path_for(home),
+            home.join(".vanora").join("auth.json")
+        );
+        assert_eq!(
+            legacy_vanora_auth_path_for(home),
+            home.join(".vanora").join("agent").join("auth.json")
+        );
+    }
+
+    #[test]
+    fn current_credentials_win_and_legacy_is_a_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent").join("auth.json");
+        write(
+            &legacy,
+            json!({
+                "alpha": {"type": "api_key", "key": "legacy"},
+                "beta": {"type": "api_key", "key": "legacy"}
+            }),
+        );
+        write(
+            &current,
+            json!({"alpha": {"type": "api_key", "key": "current"}}),
+        );
+
+        let alpha = auth_location_for_paths(&current, &legacy, "alpha")
+            .unwrap()
+            .expect("current credential");
+        assert_eq!(alpha.path, current);
+        assert_eq!(alpha.data["alpha"]["key"], json!("current"));
+
+        let beta = auth_location_for_paths(&current, &legacy, "beta")
+            .unwrap()
+            .expect("legacy fallback");
+        assert_eq!(beta.path, legacy);
+        assert!(
+            auth_location_for_paths(&current, &legacy, "gamma")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stored_credentials_merge_current_over_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent").join("auth.json");
+        write(
+            &legacy,
+            json!({
+                "alpha": {"type": "api_key", "key": "legacy"},
+                "beta": {"type": "api_key", "key": "legacy"}
+            }),
+        );
+        write(
+            &current,
+            json!({"alpha": {"type": "api_key", "key": "current"}}),
+        );
+
+        let merged = stored_credentials_in(&current, &legacy).unwrap();
+        assert_eq!(merged["alpha"]["key"], json!("current"));
+        assert_eq!(merged["beta"]["key"], json!("legacy"));
+    }
 }
