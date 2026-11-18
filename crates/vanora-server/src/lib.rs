@@ -1188,6 +1188,14 @@ pub struct SessionManager {
     session_defaults: SessionDefaults,
 }
 
+fn user_data_directory() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".vanora")
+}
+
 impl SessionManager {
     /// Create a manager over one persistent session store and runtime config.
     pub fn new(store: SessionStore, config: RunConfig) -> Self {
@@ -1224,7 +1232,18 @@ impl SessionManager {
             .sessions_dir()
             .parent()
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".vanora"));
+            .unwrap_or_else(user_data_directory);
+        Self::with_prompt_resources_at(store, database_directory, config, prompt_templates, skills)
+    }
+
+    /// Start workers with the same resources and an explicit runtime database directory.
+    pub fn with_prompt_resources_at(
+        store: SessionStore,
+        database_directory: PathBuf,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    ) -> Self {
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 database_directory.join("rpc-requests.sqlite"),

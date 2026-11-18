@@ -13,9 +13,9 @@ const PROVIDER: &str = "headless-session-fixture";
 const MODEL: &str = "fixture-model";
 
 #[test]
-fn lists_saved_sessions_without_home_or_provider_configuration() {
+fn lists_saved_sessions_without_provider_configuration() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
 
     assert!(successful_stdout(project.offline_output(&["--list-sessions"])).is_empty());
     assert!(!store.sessions_dir().exists());
@@ -54,9 +54,9 @@ fn lists_saved_sessions_without_home_or_provider_configuration() {
 }
 
 #[test]
-fn exports_the_saved_session_tree_without_home_or_provider_configuration() {
+fn exports_the_saved_session_tree_without_provider_configuration() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = create_session(&store, Some("Export fixture"));
     let root = append_message(&store, session.id, "<script>fixture</script> & text");
     append_message(&store, session.id, "inactive sibling");
@@ -86,10 +86,10 @@ fn exports_the_saved_session_tree_without_home_or_provider_configuration() {
 #[test]
 fn export_rejects_an_output_path_in_use_by_session_storage() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let id = create_session(&store, None).id.to_string();
-    let output = format!(".vanora/sessions/{id}.jsonl");
-    let path = project.0.join(&output);
+    let path = store.sessions_dir().join(format!("{id}.jsonl"));
+    let output = path.to_string_lossy().into_owned();
     let original = fs::read(&path).expect("read original session");
 
     let result = project.offline_output(&["--export", &id, &output]);
@@ -118,7 +118,7 @@ fn export_rejects_invalid_and_unknown_session_ids() {
 #[tokio::test]
 async fn continue_resumes_the_most_recently_modified_session() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     create_session(&store, Some("First fixture"));
     create_session(&store, Some("Second fixture"));
     let sessions = store
@@ -162,7 +162,7 @@ async fn continue_creates_a_persisted_session_when_the_project_has_none() {
         .await;
 
     let id = serde_json::from_value(state["sessionId"].clone()).expect("new persisted session ID");
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = store.load(id).expect("new session saved in project");
     assert_eq!(session.metadata.0["provider"], PROVIDER);
     assert_eq!(state["messageCount"], 0);
@@ -184,20 +184,29 @@ fn continue_conflicts_with_an_explicit_session_choice() {
     }
 }
 
-struct TestProject(PathBuf);
+struct TestProject(PathBuf, PathBuf);
 
 impl TestProject {
     fn new() -> Self {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("vanora-local-sessions-{}", SessionId::new()));
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let id = SessionId::new();
+        let path = base.join(format!("vanora-local-sessions-{id}"));
+        let home = base.join(format!("vanora-local-home-{id}"));
         fs::create_dir(&path).expect("create isolated test project directory");
-        Self(path)
+        fs::create_dir(&home).expect("create isolated test home directory");
+        Self(path, home)
+    }
+
+    fn store(&self) -> SessionStore {
+        SessionStore::from_data_dir(self.1.join(".vanora"))
     }
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vanora"));
         command
             .env_clear()
+            .env("HOME", &self.1)
+            .env("USERPROFILE", &self.1)
             .current_dir(env!("CARGO_TARGET_TMPDIR"))
             .arg("--tool-dir")
             .arg(&self.0);
@@ -256,7 +265,6 @@ impl TestProject {
         models_path: &Path,
     ) -> Vec<Value> {
         let mut child = tokio::process::Command::from(self.command())
-            .env("USERPROFILE", &self.0)
             .env("VANORA_MODELS_PATH", models_path)
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .args(args)
@@ -304,6 +312,7 @@ impl TestProject {
 impl Drop for TestProject {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.1);
     }
 }
 
@@ -342,7 +351,8 @@ fn pty_stdin_with_redirected_stdout_uses_print_mode() {
         stdout_path.to_str().expect("UTF-8 stdout path"),
         stderr_path.to_str().expect("UTF-8 stderr path"),
     ]);
-    command.env("USERPROFILE", project.0.to_str().unwrap());
+    command.env("HOME", project.1.to_str().unwrap());
+    command.env("USERPROFILE", project.1.to_str().unwrap());
     command.env(
         "VANORA_MODELS_PATH",
         models_path.to_str().expect("UTF-8 model path"),
@@ -394,7 +404,7 @@ fn empty_print_and_text_mode_noop_with_success() {
     ] {
         let output = project
             .command()
-            .env("USERPROFILE", &project.0)
+            .env("USERPROFILE", &project.1)
             .env("VANORA_MODELS_PATH", &models_path)
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .args(args)
@@ -419,7 +429,7 @@ fn empty_print_and_text_mode_noop_with_success() {
 #[test]
 fn json_header_uses_resumed_session_metadata() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = store
         .create(SessionMetadata::new(json!({
             "provider": PROVIDER,
@@ -430,7 +440,7 @@ fn json_header_uses_resumed_session_metadata() {
     let models_path = project.write_model_config();
     let output = project
         .command()
-        .env("USERPROFILE", &project.0)
+        .env("USERPROFILE", &project.1)
         .env("VANORA_MODELS_PATH", &models_path)
         .env("AWS_EC2_METADATA_DISABLED", "true")
         .args(["--mode", "json", "--session", &session.id.to_string()])
@@ -476,7 +486,7 @@ fn vanora_cli_timestamp(timestamp_ms: u64) -> Value {
 #[test]
 fn resolves_sessions_by_unique_prefix_and_file_path() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = create_session(&store, Some("Resolve fixture"));
     let full_id = session.id.to_string();
     let prefix = &full_id[..8];
@@ -500,8 +510,8 @@ fn resolves_sessions_by_unique_prefix_and_file_path() {
     let stdout = successful_stdout(by_path);
     assert!(stdout.starts_with("Exported to: "), "{stdout}");
     assert!(
-        store
-            .sessions_dir()
+        project
+            .0
             .join(format!("vanora-session-{full_id}.html"))
             .is_file()
     );
@@ -510,7 +520,7 @@ fn resolves_sessions_by_unique_prefix_and_file_path() {
 #[tokio::test]
 async fn resumes_sessions_by_unique_prefix_and_file_path() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = create_session(&store, Some("Resume fixture"));
     let full_id = session.id.to_string();
     let prefix = full_id[..8].to_owned();
@@ -529,7 +539,7 @@ async fn resumes_sessions_by_unique_prefix_and_file_path() {
 #[tokio::test]
 async fn rpc_get_state_reports_session_file_and_in_memory_identity() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = create_session(&store, None);
     let state = project
         .rpc_state(&["--session", &session.id.to_string()])
@@ -553,7 +563,7 @@ async fn rpc_get_state_reports_session_file_and_in_memory_identity() {
 #[tokio::test]
 async fn rpc_get_messages_returns_pi_agent_messages() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let session = create_session(&store, None);
     for data in [
         json!(["message", {"type": "user", "payload": "plain"}]),
@@ -615,7 +625,7 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
 #[tokio::test]
 async fn rpc_switch_session_replaces_the_idle_session() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let first = create_session(&store, Some("First fixture"));
     append_message(&store, first.id, "first message");
     let second = create_session(&store, Some("Second fixture"));
@@ -681,7 +691,7 @@ async fn rpc_switch_session_replaces_the_idle_session() {
 #[tokio::test]
 async fn rpc_switch_session_rejects_invalid_files_without_replacing_the_session() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let current = create_session(&store, Some("Current fixture"));
     append_message(&store, current.id, "still here");
 
@@ -739,7 +749,7 @@ async fn rpc_switch_session_rejects_invalid_files_without_replacing_the_session(
 #[tokio::test]
 async fn rpc_switch_session_cancels_an_active_run_before_switching() {
     let project = TestProject::new();
-    let store = SessionStore::project(&project.0);
+    let store = project.store();
     let running = create_session(&store, Some("Running fixture"));
     let target = create_session(&store, Some("Target fixture"));
     append_message(&store, target.id, "target history");

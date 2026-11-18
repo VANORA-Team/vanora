@@ -3,7 +3,7 @@
 use std::{
     env,
     ffi::OsString,
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -170,15 +170,15 @@ struct Args {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
-    /// Continue the most recently modified project session, or start a new one.
+    /// Continue the most recently modified session, or start a new one.
     #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "no_session"])]
     continue_recent: bool,
 
-    /// List saved project sessions as JSONL without starting an agent.
+    /// List saved sessions as JSONL without starting an agent.
     #[arg(long)]
     list_sessions: bool,
 
-    /// Export a saved project session to standalone HTML and exit.
+    /// Export a saved session to standalone HTML and exit.
     #[arg(long, action = ArgAction::Set, num_args = 1..=2, value_names = ["SESSION_ID", "OUTPUT"])]
     export: Vec<OsString>,
 
@@ -302,13 +302,10 @@ async fn run_cli() -> Result<ExitCode> {
 
     let args = Args::parse_from(argv);
     let tool_dir = args.runtime.tool_dir();
-    let store = SessionStore::project(&tool_dir);
+    let store = SessionStore::user().context("locate ~/.vanora/sessions")?;
     if args.list_sessions {
         let mut output = io::stdout().lock();
-        for session in store
-            .list_sessions()
-            .context("list saved project sessions")?
-        {
+        for session in store.list_sessions().context("list saved sessions")? {
             write_json_line(
                 &mut output,
                 &serde_json::json!({
@@ -331,15 +328,7 @@ async fn run_cli() -> Result<ExitCode> {
             .context("session ID or path must be valid UTF-8")?;
         let selection = resolve_session_selection(&store, selection)?;
         let output_path = args.export.get(1).map(Path::new);
-        let working_directory = if output_path.is_none() {
-            selection
-                .file
-                .as_deref()
-                .and_then(Path::parent)
-                .unwrap_or(&tool_dir)
-        } else {
-            &tool_dir
-        };
+        let working_directory = tool_dir.as_path();
         let path = vanora_core::export_saved_session_html(
             &selection.store,
             selection.id,
@@ -396,7 +385,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     if args.continue_recent {
         session_id = session_store
             .most_recent_session_id()
-            .context("find most recent project session")?;
+            .context("find most recent session")?;
     }
     let explicit_tool_dir = args.runtime.tool_dir_is_explicit();
     if let Some(id) = session_id {
@@ -710,7 +699,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
 
-    let mut store = SessionStore::project(args.runtime.tool_dir());
+    let mut store = SessionStore::user().context("locate ~/.vanora/sessions")?;
     let mut startup_session_id = None;
     if let Some(selection) = args.runtime.session.as_deref() {
         let selection = resolve_session_selection(&store, selection)?;
@@ -728,6 +717,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         }
     }
     let user_config_dir = user_config_dir()?;
+    fs::create_dir_all(&user_config_dir)
+        .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
     let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
     refresh_model_catalog_for_run_config(&config).await;
@@ -738,7 +729,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     {
         config.thinking_selection = selection;
     }
-    let durable_path = args.runtime.tool_dir().join(".vanora/durable.sqlite");
+    let durable_path = user_config_dir.join("durable.sqlite");
     let durable = match vanora_server::DurableManager::open_with_agent(&durable_path, &config) {
         Ok(durable) => Some(durable),
         Err(error) => {
@@ -757,9 +748,14 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
     let templates = runtime_prompt_templates(&args.runtime, &settings, None);
     let skills = runtime_skill_catalog(&args.runtime, &settings, None);
-    let sessions =
-        vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills)
-            .with_session_defaults(settings.session_defaults);
+    let sessions = vanora_server::SessionManager::with_prompt_resources_at(
+        store,
+        user_config_dir.clone(),
+        config,
+        templates,
+        skills,
+    )
+    .with_session_defaults(settings.session_defaults);
     if let Some(id) = startup_session_id
         && !sessions.session_ids()?.contains(&id)
     {
@@ -808,7 +804,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
 
-    let grants_database = args.runtime.tool_dir().join(".vanora/grants.sqlite");
+    let grants_database = user_config_dir.join("grants.sqlite");
     match (tls, durable) {
         (Some(tls), Some(durable)) => {
             vanora_server::serve_tls(
@@ -1396,8 +1392,6 @@ fn prepare_prompt_input(
 struct SessionSelection {
     store: SessionStore,
     id: SessionId,
-    /// Set only when the caller supplied a session file path.
-    file: Option<PathBuf>,
 }
 
 fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<SessionSelection> {
@@ -1439,24 +1433,19 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
             .parent()
             .context("session file must live inside a sessions directory")?;
         let store = SessionStore::from_data_dir(data_dir);
-        return Ok(SessionSelection {
-            store,
-            id,
-            file: Some(path),
-        });
+        return Ok(SessionSelection { store, id });
     }
 
     if let Ok(id) = selection.parse::<SessionId>() {
         return Ok(SessionSelection {
             store: store.clone(),
             id,
-            file: None,
         });
     }
 
     let matches = store
         .list_session_ids()
-        .context("list saved project sessions")?
+        .context("list saved sessions")?
         .into_iter()
         .filter(|id| id.to_string().starts_with(selection))
         .collect::<Vec<_>>();
@@ -1464,7 +1453,6 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
         [id] => Ok(SessionSelection {
             store: store.clone(),
             id: *id,
-            file: None,
         }),
         [] => bail!("no session matches {selection:?}"),
         _ => bail!(

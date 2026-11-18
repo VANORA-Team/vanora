@@ -202,14 +202,12 @@ lazily when first opened through their WebSocket route. New sessions use the
 provider, model, tool directory, and other runtime configuration supplied at
 server startup.
 
-Project sessions are stored under `<tool-dir>/.vanora/sessions/`. Share grants
-are stored in `<tool-dir>/.vanora/grants.sqlite`; the database stores token
-hashes rather than bearer tokens. The SQLite database
-`<tool-dir>/.vanora/rpc-requests.sqlite` stores RPC idempotency metadata,
-HTTP session request reservations, prompt run state, and archive timestamps
-for project sessions. Server-owned
-Durable tasks use the separate SQLite database
-`<tool-dir>/.vanora/durable.sqlite`. Durable is optional: if that database
+Sessions are stored under `~/.vanora/sessions/`. Share grants are stored in
+`~/.vanora/grants.sqlite`; the database stores token hashes rather than bearer
+tokens. The SQLite database `~/.vanora/rpc-requests.sqlite` stores RPC
+idempotency metadata, HTTP session request reservations, prompt run state, and
+archive timestamps for sessions. Server-owned Durable tasks use the separate
+SQLite database `~/.vanora/durable.sqlite`. Durable is optional: if that database
 cannot be opened, `vanora serve` logs a warning and starts the HTTP/WebSocket
 server without `/v2/durable/*` routes and without the Durable scheduler.
 Session APIs continue to work. When the store opens, Vanora takes its exclusive

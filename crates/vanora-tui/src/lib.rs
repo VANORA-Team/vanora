@@ -137,7 +137,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PermissionModeArg::Ask)]
     permission_mode: PermissionModeArg,
 
-    /// Resume a session stored under the current project's .vanora directory.
+    /// Resume a session stored under `~/.vanora/sessions`.
     #[arg(long)]
     resume: Option<vanora_core::SessionId>,
 
@@ -9980,7 +9980,7 @@ pub async fn run() -> Result<()> {
         }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
-        let store = SessionStore::project(&tool_dir);
+        let store = SessionStore::user().context("locate ~/.vanora/sessions")?;
         if let Some(id) = args.resume {
             if !explicit_tool_dir {
                 let snapshot = store

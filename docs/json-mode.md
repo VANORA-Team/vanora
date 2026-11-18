@@ -30,7 +30,7 @@ working directory, and `parentSession` metadata instead of regenerating them.
 {"type":"session","version":3,"id":"<session-id>","timestamp":"2026-11-18T00:00:00.000Z","cwd":"/path/to/project"}
 ```
 
-## Saved project sessions
+## Saved sessions
 
 ```sh
 vanora --list-sessions --tool-dir /path/to/project
@@ -50,9 +50,10 @@ or a session file path. Pass a listed ID to resume a specific session, or to
 `--export` in place of `SESSION_ID`. `--export` prints
 `Exported to: <path>`.
 
-`--continue` (`-c`) resumes the most recently modified session in the project.
-It starts a fresh session if the project has no saved session to continue.
-With no `--tool-dir`, the project is the current directory.
+`--continue` (`-c`) resumes the most recently modified session in
+`~/.vanora/sessions`. It starts a fresh session if there is no saved session
+to continue. `--tool-dir` still selects the project directory for tools and
+project configuration.
 
 New sessions store their resolved working directory in session metadata.
 Resuming a session restores that directory for file tools, shell commands,
@@ -60,13 +61,12 @@ project settings, MCP configuration, and resource discovery. Pass `--tool-dir`
 explicitly to override the recorded directory. Sessions written before the
 working directory was recorded keep the current directory and print a warning.
 
-Listing and exporting read `<tool-dir>/.vanora/sessions/` and work without
-provider credentials or a network connection. An export writes the complete
-session tree as standalone HTML and prints `Exported to: <path>`. Relative
-output paths are resolved under `--tool-dir`. When the input is a session file
-path and no output is supplied, the default export is written next to that
-file. Otherwise the default is `vanora-session-<session-id>.html` in
-`<tool-dir>`. An existing export is replaced after rendering completes.
+Listing and exporting read `~/.vanora/sessions/` and work without provider
+credentials or a network connection. An export writes the complete session
+tree as standalone HTML and prints `Exported to: <path>`. Relative output
+paths are resolved under `--tool-dir`; the default is
+`vanora-session-<session-id>.html` in `<tool-dir>`. An existing export is
+replaced after rendering completes.
 
 ## Pi event mapping
 

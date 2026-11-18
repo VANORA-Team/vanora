@@ -1,7 +1,9 @@
 //! Versioned JSONL session storage for the Vanora implementation.
 //!
 //! Project sessions live below `<project>/.vanora/sessions/`; user sessions live
-//! below `~/.vanora/sessions/`. This crate intentionally does not inspect or
+//! below `~/.vanora/sessions/`. The CLI and TUI use the user-wide store; the
+//! project store remains available to callers that want per-project isolation.
+//! This crate intentionally does not inspect or
 //! import any legacy Pi data.
 
 use std::collections::{HashMap, HashSet};
