@@ -662,6 +662,26 @@ pub(super) fn is_checkpoint_message(message: &Message) -> bool {
     is_any_checkpoint_message(message)
 }
 
+/// Build the message context the next provider request would send.
+pub(super) fn project_context(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+    excluded_messages: &HashSet<usize>,
+) -> Vec<Message> {
+    project_context_with_source_indices(messages, identity, excluded_messages)
+        .into_iter()
+        .map(|(message, _)| message)
+        .collect()
+}
+
+/// Index of the newest compaction checkpoint that applies to `identity`.
+pub(super) fn context_checkpoint_index(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+) -> Option<usize> {
+    latest_checkpoint(messages, identity).map(|(index, _)| index)
+}
+
 fn estimate_context_tokens(
     messages: &[Message],
     projected: &[Message],

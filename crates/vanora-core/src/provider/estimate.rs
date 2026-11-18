@@ -164,28 +164,40 @@ fn assistant_turn_is_incomplete(
 /// local equivalent.
 fn last_assistant_usage(messages: &[Message]) -> Option<(usize, u64)> {
     for (index, message) in messages.iter().enumerate().rev() {
-        let Message::Assistant {
-            usage,
-            stop_reason,
-            replay,
-            ..
-        } = message
-        else {
-            continue;
-        };
-        if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
-            continue;
-        }
-        let tokens = replay
-            .as_ref()
-            .map(|replay| calculate_pi_usage_context_tokens(&replay.usage))
-            .filter(|tokens| *tokens > 0)
-            .or_else(|| usage.as_ref().map(calculate_context_tokens));
-        if let Some(tokens) = tokens.filter(|tokens| *tokens > 0) {
+        if let Some(tokens) = assistant_context_tokens(message) {
             return Some((index, tokens));
         }
     }
     None
+}
+
+/// Context tokens reported by one complete assistant turn, if any.
+///
+/// Incomplete turns (`error`, `aborted`) and turns without positive usage are
+/// ignored, matching Pi's `getLastAssistantUsageInfo`.
+pub(crate) fn assistant_context_tokens(message: &Message) -> Option<u64> {
+    let Message::Assistant {
+        usage,
+        stop_reason,
+        replay,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+        return None;
+    }
+    replay
+        .as_ref()
+        .map(|replay| calculate_pi_usage_context_tokens(&replay.usage))
+        .filter(|tokens| *tokens > 0)
+        .or_else(|| {
+            usage
+                .as_ref()
+                .map(calculate_context_tokens)
+                .filter(|tokens| *tokens > 0)
+        })
 }
 
 /// Pi `estimateContextTokens`: reported usage plus everything after it, or a

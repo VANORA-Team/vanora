@@ -113,6 +113,41 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 }
 
 #[tokio::test]
+async fn session_stats_report_an_estimated_context_usage() {
+    let server = TestServer::start().await;
+    let client = server.client(OWNER_TOKEN);
+    let session_id = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("connect client")
+        .into_parts();
+    let _ready = next_record(&mut reader).await;
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetSessionStats {
+            id: Some("stats".to_owned()),
+        }))
+        .await
+        .expect("request session stats");
+    let reply = next_success(&mut reader).await;
+    let data = reply.data.expect("session stats data");
+    let usage = &data["contextUsage"];
+    assert!(
+        usage["contextWindow"].as_u64().unwrap_or_default() > 0,
+        "{data}"
+    );
+    assert!(usage["tokens"].as_u64().unwrap_or_default() > 0, "{data}");
+    assert!(
+        usage["percent"].as_f64().unwrap_or_default() > 0.0,
+        "{data}"
+    );
+
+    writer.close().await.expect("close client");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn silent_websocket_closes_and_session_events_remain_replayable() {
     let server = TestServer::start().await;
     let client = server.client(OWNER_TOKEN);

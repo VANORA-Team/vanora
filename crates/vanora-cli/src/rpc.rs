@@ -914,6 +914,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                                 session_reader,
                                 queue,
                                 true,
+                                None,
                             )
                         }).expect("matched session read command");
                         write_response(output, response)?;
@@ -1206,8 +1207,14 @@ async fn handle_idle_command(
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, agent.session_read_handle().as_ref(), queue, false)
-                .expect("matched session read command"),
+            session_read_response(
+                &command,
+                agent.session_read_handle().as_ref(),
+                queue,
+                false,
+                agent.context_usage(),
+            )
+            .expect("matched session read command"),
         ),
         RpcCommand::Prompt { .. } => {
             unreachable!("prompt commands are handled by the session loop")
@@ -1659,7 +1666,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
             output,
-            session_read_response(&command, session_reader, queue, false)
+            session_read_response(&command, session_reader, queue, false, None)
                 .expect("matched session read command"),
         ),
     }
@@ -1670,6 +1677,7 @@ fn session_read_response(
     reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
     is_compacting: bool,
+    context_usage: Option<serde_json::Value>,
 ) -> Option<RpcResponse> {
     let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
     let (id, command_name, result) = match command {
@@ -1769,7 +1777,10 @@ fn session_read_response(
             id.clone(),
             "get_session_stats",
             session_read_value(reader, |snapshot| {
-                let stats = snapshot.stats;
+                let mut stats = snapshot.stats;
+                if context_usage.is_some() {
+                    stats.context_usage = context_usage;
+                }
                 let omit_session_file = stats.session_file.is_none();
                 let omit_context_usage = stats.context_usage.is_none();
                 let mut data = serde_json::to_value(GetSessionStatsResult {

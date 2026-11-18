@@ -4738,7 +4738,15 @@ async fn run_bash(params: RunBashParams<'_>) {
                         )) => send_response(
                             request.response,
                             model_read_response(&command, model_snapshot)
-                                .or_else(|| session_read_response(&command, session_reader, queue, events))
+                                .or_else(|| {
+                                    session_read_response(
+                                        &command,
+                                        session_reader,
+                                        queue,
+                                        events,
+                                        None,
+                                    )
+                                })
                                 .expect("matched session read command"),
                         ),
                         RpcInputRecord::Command(command) => send_failure(
@@ -4918,7 +4926,15 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     )) => send_response(
                         request.response,
                         model_read_response(&command, model_snapshot)
-                            .or_else(|| session_read_response(&command, session_reader, queue, events))
+                            .or_else(|| {
+                                session_read_response(
+                                    &command,
+                                    session_reader,
+                                    queue,
+                                    events,
+                                    None,
+                                )
+                            })
                             .expect("matched session read command"),
                     ),
                     RpcInputRecord::Command(command) => send_failure(
@@ -5338,8 +5354,14 @@ async fn handle_idle_command(
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => Ok(Some(RpcOutputRecord::Response(
-            session_read_response(&command, session_reader, queue, events)
-                .expect("matched session read command"),
+            session_read_response(
+                &command,
+                session_reader,
+                queue,
+                events,
+                agent.context_usage(),
+            )
+            .expect("matched session read command"),
         ))),
         RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
         unsupported => Ok(Some(failure(
@@ -5825,7 +5847,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => send_response(
             response,
-            session_read_response(&command, session_reader, queue, events)
+            session_read_response(&command, session_reader, queue, events, None)
                 .expect("matched session read command"),
         ),
         RpcCommand::NewSession { id, .. } => send_failure(
@@ -5934,6 +5956,7 @@ fn session_read_response(
     reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
     events: &SessionEventHub,
+    context_usage: Option<serde_json::Value>,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => (
@@ -6013,7 +6036,10 @@ fn session_read_response(
             id.clone(),
             "get_session_stats",
             session_read_value(reader, |snapshot| {
-                let stats = snapshot.stats;
+                let mut stats = snapshot.stats;
+                if context_usage.is_some() {
+                    stats.context_usage = context_usage;
+                }
                 Ok(serde_json::to_value(GetSessionStatsResult {
                     session_file: stats.session_file,
                     session_id: stats.session_id,

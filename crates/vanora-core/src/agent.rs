@@ -1944,6 +1944,23 @@ pub(crate) fn assistant_message_from_completion(
     )
 }
 
+/// Messages the next provider request would send, after compaction and context edits.
+pub(crate) fn context_projection(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+    excluded_messages: &HashSet<usize>,
+) -> Vec<Message> {
+    compaction::project_context(messages, identity, excluded_messages)
+}
+
+/// Index of the newest compaction checkpoint that applies to `identity`.
+pub(crate) fn context_checkpoint_index(
+    messages: &[Message],
+    identity: (&str, &str, &str),
+) -> Option<usize> {
+    compaction::context_checkpoint_index(messages, identity)
+}
+
 pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,

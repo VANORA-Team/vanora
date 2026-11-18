@@ -3294,6 +3294,7 @@ struct App {
     status: String,
     last_cache_hit_rate: Option<f64>,
     context_window: Option<u64>,
+    context_percent: Option<f64>,
     session_usage: Option<String>,
     spinner_frame: usize,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
@@ -3767,6 +3768,7 @@ impl App {
             status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · /name · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
+            context_percent: None,
             session_usage: None,
             spinner_frame: 0,
             streaming_tool_calls: BTreeMap::new(),
@@ -4692,6 +4694,7 @@ impl App {
                         sanitize_terminal_text(&error)
                     );
                 } else if let Some(stats) = stats {
+                    self.apply_context_usage(&stats);
                     self.session_usage = Some(session_usage_summary(&stats));
                     append_session_info(&mut self.transcript, session_name.as_deref(), &stats);
                     self.status = "Session information".to_owned();
@@ -5215,6 +5218,9 @@ impl App {
                 self.status = "Interrupted · queue clear is unconfirmed; check the remote queue before resubmitting".to_owned();
             }
             UiEvent::SessionStats(stats) => {
+                if let Some(stats) = stats.as_ref() {
+                    self.apply_context_usage(stats);
+                }
                 self.session_usage = stats.as_ref().map(session_usage_summary);
             }
             UiEvent::Interaction(request) => {
@@ -5760,6 +5766,16 @@ impl App {
 
     fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
+    }
+
+    fn apply_context_usage(&mut self, stats: &vanora_core::SessionStatsSnapshot) {
+        let Some(usage) = stats.context_usage.as_ref() else {
+            return;
+        };
+        if let Some(window) = usage.get("contextWindow").and_then(Value::as_u64) {
+            self.context_window = Some(window);
+        }
+        self.context_percent = usage.get("percent").and_then(Value::as_f64);
     }
 
     fn resolve_remote_interaction(&mut self, id: u64) {
@@ -10841,7 +10857,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 });
                             let (session_name, stats, error) = match result {
                                 Ok(snapshot) => {
-                                    (snapshot.session_name, Some(snapshot.stats), None)
+                                    (snapshot.session_name, Some(session.session_stats()), None)
                                 }
                                 Err(error) => (None, None, Some(format!("{error:#}"))),
                             };
@@ -11433,10 +11449,7 @@ fn send_agent_state(
             .send((tab_id, UiEvent::ModelInfo(model_info)))
             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
     }
-    let stats = session
-        .session_read_handle()
-        .and_then(|reader| reader.load().ok())
-        .map(|snapshot| snapshot.stats);
+    let stats = Some(session.session_stats());
     event_tx
         .send((tab_id, UiEvent::SessionStats(stats)))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
@@ -14610,11 +14623,19 @@ fn draw(
         } else {
             ""
         };
-        if window > 0 {
-            stats_parts.push(format!("?/{}{auto}", format_token_count(window)));
-        } else {
-            stats_parts.push(format!("?/?{auto}"));
-        }
+        let context_display = match (app.context_percent, window) {
+            (Some(percent), window) if window > 0 => {
+                format!("{percent:.1}%/{}{auto}", format_token_count(window))
+            }
+            (None, window) if window > 0 => format!("?/{}{auto}", format_token_count(window)),
+            _ => format!("?/?{auto}"),
+        };
+        let context_color = match app.context_percent {
+            Some(percent) if percent > 90.0 => "error",
+            Some(percent) if percent > 70.0 => "warning",
+            _ => "muted",
+        };
+        stats_parts.push(theme::foreground(context_color, &context_display));
         let stats_left = stats_parts.join(" ");
         let thinking = match app.thinking_selection {
             ThinkingSelection::Unspecified => String::new(),

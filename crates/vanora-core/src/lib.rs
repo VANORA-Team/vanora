@@ -2594,9 +2594,10 @@ pub enum SessionTreeOrder {
 
 /// Statistics that can be verified from message entries across the
 /// session tree. Local and Codex compaction usage is counted from persisted
-/// checkpoint records when the provider reports it. `session_file` and
-/// `context_usage` are `None`: Vanora stores sessions in its own managed store
-/// and this snapshot does not identify an active model context window.
+/// checkpoint records when the provider reports it. `session_file` is `None`
+/// because Vanora stores sessions in its own managed store. `context_usage` is
+/// filled by [`AgentSession::session_stats`]; a snapshot read without the live
+/// agent leaves it `None`.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatsSnapshot {
@@ -2623,7 +2624,7 @@ pub struct SessionStatsTokens {
     pub total: u64,
 }
 
-fn session_stats(
+fn compute_session_stats(
     snapshot: &vanora_session::SessionSnapshot,
     session_id: Option<SessionId>,
 ) -> SessionStatsSnapshot {
@@ -2853,7 +2854,7 @@ impl SessionReadHandle {
             SessionReadSource::Persistent { id, .. } => Some(*id),
             SessionReadSource::Memory(_) => None,
         };
-        let stats = session_stats(&snapshot, session_id);
+        let stats = compute_session_stats(&snapshot, session_id);
         let thinking_selection = persisted_thinking_selection(&snapshot)?;
         let agent_settings = persisted_session_settings(&snapshot)?;
         let model = persisted_model_selection(&snapshot)?
@@ -3391,6 +3392,65 @@ impl AgentSession {
             .flat_map(|provider| provider.models)
             .map(|model| model.to_pi_model_value().map_err(anyhow::Error::from))
             .collect()
+    }
+
+    /// Report Pi-shaped context usage for the next request.
+    ///
+    /// After a compaction the last assistant usage describes the context from
+    /// before the checkpoint, so `tokens` and `percent` stay `null` until a
+    /// later assistant response reports usage, matching Pi's `getContextUsage`.
+    pub fn context_usage(&self) -> Option<Value> {
+        let context_window = self.current_model_record().ok().flatten()?.context_window;
+        if context_window == 0 {
+            return None;
+        }
+        let identity = self.provider.history_identity();
+        if let Some(index) = agent::context_checkpoint_index(&self.messages, identity) {
+            let has_post_compaction_usage = self.messages[index.saturating_add(1)..]
+                .iter()
+                .any(|message| provider::estimate::assistant_context_tokens(message).is_some());
+            if !has_post_compaction_usage {
+                return Some(serde_json::json!({
+                    "tokens": Value::Null,
+                    "contextWindow": context_window,
+                    "percent": Value::Null,
+                }));
+            }
+        }
+        let context =
+            agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
+        let tools = agent::current_model_tool_specs(
+            &context,
+            &self.mcp,
+            None,
+            self.subagent_config.codemode_mode,
+            self.subagent_config.codemode_inline_budget,
+        )
+        .ok()?;
+        let tokens = provider::estimate::estimate_context_tokens(
+            &context,
+            &self.system_prompt_with_skills(),
+            &tools,
+        );
+        let percent = tokens as f64 / context_window as f64 * 100.0;
+        Some(serde_json::json!({
+            "tokens": tokens,
+            "contextWindow": context_window,
+            "percent": percent,
+        }))
+    }
+
+    /// Session statistics with the current context estimate attached.
+    pub fn session_stats(&self) -> SessionStatsSnapshot {
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let session_id = self.persistence.as_ref().map(|persistence| persistence.id);
+        let mut stats = compute_session_stats(&snapshot, session_id);
+        stats.context_usage = self.context_usage();
+        stats
     }
 
     /// Cycle to the next authenticated model in Pi provider/model order.
