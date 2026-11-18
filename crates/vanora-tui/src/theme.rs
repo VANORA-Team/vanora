@@ -711,6 +711,12 @@ fn resolve_color(
 
 fn parse_hex_color(value: &str) -> Result<TerminalColor> {
     let hex = value.strip_prefix('#').unwrap_or_default();
+    if !hex.is_ascii() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("hex color must contain only ASCII hexadecimal digits");
+    }
+    // Validation above guarantees every byte is ASCII, so byte slicing cannot
+    // land inside a multi-byte character. Keep the length check afterward so
+    // non-hex six-byte strings report the format error instead of panicking.
     let expanded = match hex.len() {
         3 => hex
             .chars()
@@ -926,4 +932,43 @@ fn parse_theme_pair(setting: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((light.trim(), dark.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_accepts_rgb_and_rrggbb() {
+        assert_eq!(
+            parse_hex_color("#abc").unwrap(),
+            TerminalColor::Rgb(0xaa, 0xbb, 0xcc)
+        );
+        assert_eq!(
+            parse_hex_color("#102030").unwrap(),
+            TerminalColor::Rgb(0x10, 0x20, 0x30)
+        );
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_non_ascii_six_byte_colors_without_panicking() {
+        let error = parse_hex_color("#ééé").expect_err("non-ASCII hex color must fail");
+        assert!(
+            format!("{error:#}").contains("ASCII hexadecimal"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn loading_a_non_ascii_theme_color_returns_an_error() {
+        let mut document: Value =
+            serde_json::from_str(include_str!("../themes/dark.json")).unwrap();
+        document["name"] = json!("invalid-hex-test");
+        document["colors"]["accent"] = json!("#ééé");
+        let error = parse_theme(&document.to_string(), "test theme", None)
+            .expect_err("non-ASCII six-byte color must fail to load");
+        let message = format!("{error:#}");
+        assert!(message.contains("accent"), "{message}");
+        assert!(message.contains("ASCII hexadecimal"), "{message}");
+    }
 }

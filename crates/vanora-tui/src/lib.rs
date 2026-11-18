@@ -533,6 +533,15 @@ enum UiEvent {
     RemoteInteractionResolved(u64),
     RemoteHistoryLoaded(Transcript),
     LastAssistantText(String),
+    ClipboardPasteFinished {
+        target: ClipboardPasteTarget,
+        payload: ClipboardPayload,
+    },
+    ClipboardCopyFinished {
+        text: String,
+        truncated: bool,
+        system_error: Option<String>,
+    },
     RemoteHistoryFailed(String),
     RemotePassEnded,
     RemoteObservedSettlement {
@@ -971,6 +980,11 @@ struct ModelPicker {
 
 struct ThemePicker {
     items: Vec<String>,
+    selected: usize,
+}
+
+struct ThinkingPicker {
+    items: Vec<PromptAutocompleteItem>,
     selected: usize,
 }
 
@@ -1425,6 +1439,7 @@ impl Transcript {
         width: usize,
         workspace_root: Option<&Path>,
         hide_thinking: bool,
+        tool_details_key: &str,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
@@ -1504,6 +1519,7 @@ impl Transcript {
                                 focused_detail == Some(detail_id),
                                 width,
                                 workspace_root,
+                                tool_details_key,
                             ));
                         } else {
                             rendered.push_str("[tool details unavailable]");
@@ -2100,6 +2116,12 @@ fn session_tree_entry_text(
     (text, label)
 }
 
+fn session_tree_text_is_bookkeeping(text: &str) -> bool {
+    ["[model:", "[thinking:", "[settings]", "[goal]", "[todos]"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
 fn session_tree_sort_active_first(ids: &mut [EntryId], active_path: &HashSet<EntryId>) {
     if let Some(position) = ids.iter().position(|id| active_path.contains(id)) {
         ids[..=position].rotate_right(1);
@@ -2117,6 +2139,29 @@ fn flatten_session_tree_node(
     let Some(node) = tree.nodes.get(&id) else {
         return;
     };
+    if session_tree_text_is_bookkeeping(&node.text) {
+        if tree.folded.contains(&id) {
+            return;
+        }
+        let child_prefix = if is_root {
+            prefix.to_owned()
+        } else if is_last {
+            format!("{prefix}   ")
+        } else {
+            format!("{prefix}│  ")
+        };
+        for (index, child) in node.children.iter().enumerate() {
+            flatten_session_tree_node(
+                tree,
+                *child,
+                &child_prefix,
+                index + 1 == node.children.len(),
+                is_root,
+                items,
+            );
+        }
+        return;
+    }
     let folded = tree.folded.contains(&id);
     let has_children = !node.children.is_empty();
     let connector = if is_root {
@@ -2405,26 +2450,221 @@ fn handle_tui_tree_command(
     true
 }
 
-enum ClipboardTarget {
-    System,
-    Terminal,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardPasteTarget {
+    Prompt,
+    Interaction,
 }
 
-fn write_clipboard_text(text: &str) -> std::result::Result<ClipboardTarget, String> {
-    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned())) {
-        Ok(()) => Ok(ClipboardTarget::System),
-        Err(system_error) => {
-            let encoded = STANDARD.encode(text.as_bytes());
-            let mut stdout = io::stdout();
-            if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
-                Err(format!(
-                    "system clipboard unavailable ({system_error}); OSC 52 clipboard write failed"
-                ))
-            } else {
-                Ok(ClipboardTarget::Terminal)
+#[derive(Clone, Debug)]
+enum ClipboardPayload {
+    Text(String),
+    Image(Vec<u8>),
+    Empty,
+    Error(String),
+}
+
+fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
+        .map_err(|error| error.to_string())
+}
+
+fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
+    let encoded = STANDARD.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
+        Err("OSC 52 clipboard write failed".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn is_question_interaction(app: &App) -> bool {
+    app.state == RunState::AwaitingInteraction
+        && app
+            .current_interaction()
+            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. }))
+}
+
+fn prompt_paste_target_available(app: &App) -> bool {
+    matches!(app.state, RunState::Editing | RunState::Running)
+        && app.current_interaction().is_none()
+        && !app.has_pending_session_operation()
+        && prompt_editor_active(app)
+}
+
+fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
+    if app.is_view_only() {
+        return None;
+    }
+    if is_question_interaction(app) {
+        return Some(ClipboardPasteTarget::Interaction);
+    }
+    if app.login.is_some()
+        || app.access_panel.is_some()
+        || app.model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
+        || app.session_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
+        || app.branch_picker.is_some()
+        || app.tool_detail_focus.is_some()
+        || app.show_todos
+    {
+        return None;
+    }
+    prompt_paste_target_available(app).then_some(ClipboardPasteTarget::Prompt)
+}
+
+fn choose_clipboard_payload(image: Option<Vec<u8>>, text: Option<String>) -> ClipboardPayload {
+    if let Some(image) = image {
+        return ClipboardPayload::Image(image);
+    }
+    match text.filter(|text| !text.is_empty()) {
+        Some(text) => ClipboardPayload::Text(text),
+        None => ClipboardPayload::Empty,
+    }
+}
+
+fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(error) => {
+            return ClipboardPayload::Error(format!(
+                "Could not open the system clipboard: {}",
+                sanitize_terminal_text(&error.to_string())
+            ));
+        }
+    };
+    let image = if allow_image {
+        match clipboard.get_image() {
+            Ok(image) => match clipboard_image_png(image) {
+                Ok(png) => Some(png),
+                Err(error) => {
+                    return ClipboardPayload::Error(format!(
+                        "Could not read the clipboard image: {}",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    ));
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let text = clipboard
+        .get_text()
+        .ok()
+        .filter(|text| !text.is_empty())
+        .map(|text| normalize_bracketed_paste(&text));
+    choose_clipboard_payload(image, text)
+}
+
+fn apply_clipboard_paste(
+    app: &mut App,
+    target: ClipboardPasteTarget,
+    payload: ClipboardPayload,
+) -> bool {
+    match payload {
+        ClipboardPayload::Image(png) => {
+            if target == ClipboardPasteTarget::Interaction {
+                app.status = "Clipboard images can only be attached to a prompt".to_owned();
+                return false;
+            }
+            if !prompt_paste_target_available(app) {
+                app.status =
+                    "Clipboard paste is available while editing or answering a question".to_owned();
+                return false;
+            }
+            attach_clipboard_image(app, png)
+        }
+        ClipboardPayload::Text(text) => {
+            let text = normalize_bracketed_paste(&text);
+            if text.is_empty() {
+                app.status = "Clipboard is empty or contains no supported text or image".to_owned();
+                return false;
+            }
+            match target {
+                ClipboardPasteTarget::Interaction => {
+                    if !is_question_interaction(app) {
+                        app.status = "The interaction changed before the clipboard paste completed"
+                            .to_owned();
+                        return false;
+                    }
+                    for character in text.chars() {
+                        app.insert_interaction_char(character);
+                    }
+                    app.status = "Pasted clipboard text".to_owned();
+                    false
+                }
+                ClipboardPasteTarget::Prompt => {
+                    if !prompt_paste_target_available(app) {
+                        app.status =
+                            "Clipboard paste is available while editing or answering a question"
+                                .to_owned();
+                        return false;
+                    }
+                    app.insert_prompt_paste(&text);
+                    app.pending_paste_autocomplete = true;
+                    app.status = "Pasted clipboard text".to_owned();
+                    true
+                }
             }
         }
+        ClipboardPayload::Empty => {
+            app.status = "Clipboard is empty or contains no supported text or image".to_owned();
+            false
+        }
+        ClipboardPayload::Error(message) => {
+            app.status = sanitize_terminal_text(&message);
+            false
+        }
     }
+}
+
+fn spawn_clipboard_paste(
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    tab_id: usize,
+    target: ClipboardPasteTarget,
+) {
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let payload = tokio::task::spawn_blocking(move || {
+            read_clipboard_payload(target == ClipboardPasteTarget::Prompt)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            ClipboardPayload::Error(format!("Clipboard read task failed: {error}"))
+        });
+        let _ = event_tx.send((tab_id, UiEvent::ClipboardPasteFinished { target, payload }));
+    });
+}
+
+fn spawn_clipboard_copy(
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    tab_id: usize,
+    text: String,
+    truncated: bool,
+) {
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let write_text = text.clone();
+        let system_error = tokio::task::spawn_blocking(move || write_clipboard_system(&write_text))
+            .await
+            .unwrap_or_else(|error| Err(format!("Clipboard write task failed: {error}")))
+            .err();
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::ClipboardCopyFinished {
+                text,
+                truncated,
+                system_error,
+            },
+        ));
+    });
 }
 
 fn clipboard_image_png(image: arboard::ImageData<'_>) -> Result<Vec<u8>> {
@@ -2472,79 +2712,12 @@ fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
     }
 }
 
-fn paste_clipboard(app: &mut App) -> bool {
-    if app.access_panel.is_some()
-        || app.model_picker.is_some()
-        || app.scoped_models_editor.is_some()
-        || app.durable_panel.is_some()
-    {
-        return false;
-    }
-    if app.is_view_only() {
-        app.status = "View-only guest · clipboard paste is disabled".to_owned();
-        return false;
-    }
-    let interaction_target = app.state == RunState::AwaitingInteraction
-        && app
-            .current_interaction()
-            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. }));
-    let prompt_target = matches!(app.state, RunState::Editing | RunState::Running)
-        && app.current_interaction().is_none()
-        && !app.has_pending_session_operation();
-    if !interaction_target && !prompt_target {
-        app.status =
-            "Clipboard paste is available while editing or answering a question".to_owned();
-        return false;
-    }
-
-    let mut clipboard = match arboard::Clipboard::new() {
-        Ok(clipboard) => clipboard,
-        Err(error) => {
-            app.status = format!(
-                "Could not open the system clipboard: {}",
-                sanitize_terminal_text(&error.to_string())
-            );
-            return false;
-        }
-    };
-    match clipboard.get_text() {
-        Ok(text) if !text.is_empty() => {
-            let text = normalize_bracketed_paste(&text);
-            if interaction_target {
-                for character in text.chars() {
-                    app.insert_interaction_char(character);
-                }
-                app.status = "Pasted clipboard text".to_owned();
-                return false;
-            }
-            app.insert_prompt_paste(&text);
-            app.status = "Pasted clipboard text".to_owned();
-            return true;
-        }
-        Ok(_) | Err(_) => {}
-    }
-    if prompt_target && let Ok(image) = clipboard.get_image() {
-        match clipboard_image_png(image) {
-            Ok(png) => {
-                return attach_clipboard_image(app, png);
-            }
-            Err(error) => {
-                app.status = format!(
-                    "Could not read the clipboard image: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
-                );
-                return false;
-            }
-        }
-    }
-    app.status = "Clipboard is empty or contains no supported text or image".to_owned();
-    false
-}
-
 fn handle_tui_copy_command(
     app: &mut App,
     session_reader: Option<&SessionReadHandle>,
     prompt: &str,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> bool {
     if prompt.trim() != "/copy" {
         return false;
@@ -2578,20 +2751,9 @@ fn handle_tui_copy_command(
     } else {
         (text.as_str(), false)
     };
-    app.status = match write_clipboard_text(text) {
-        Ok(target) => {
-            let target = match target {
-                ClipboardTarget::System => "system clipboard",
-                ClipboardTarget::Terminal => "terminal clipboard (OSC 52)",
-            };
-            if truncated {
-                format!("Copied last assistant message to the {target} (truncated to 100 KB)")
-            } else {
-                format!("Copied last assistant message to the {target}")
-            }
-        }
-        Err(error) => format!("Could not copy the last assistant message: {error}"),
-    };
+    let text = text.to_owned();
+    app.status = "Copying last assistant message…".to_owned();
+    spawn_clipboard_copy(event_tx, tab_id, text, truncated);
     clear_submitted_command(app, prompt);
     true
 }
@@ -3902,6 +4064,103 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     }
 }
 
+fn open_thinking_picker(app: &mut App) {
+    let items = if app.thinking_autocomplete_items.is_empty() {
+        prompt_model_thinking_items(false, None)
+    } else {
+        app.thinking_autocomplete_items.clone()
+    };
+    let current = match app.thinking_selection {
+        ThinkingSelection::Unspecified => None,
+        selection => Some(thinking_selection_label(selection)),
+    };
+    let selected = current
+        .and_then(|current| items.iter().position(|item| item.value == current))
+        .unwrap_or(0);
+    app.thinking_picker = Some(ThinkingPicker { items, selected });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status = format!(
+        "Thinking level · current: {} · ↑/↓ select · Enter apply · Esc cancel",
+        thinking_selection_label(app.thinking_selection)
+    );
+}
+
+fn close_thinking_picker(app: &mut App) {
+    app.thinking_picker = None;
+    app.status = format!(
+        "Thinking level: {} · Enter opens the level selector",
+        thinking_selection_label(app.thinking_selection)
+    );
+}
+
+fn request_thinking_selection(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    selection: ThinkingSelection,
+    command: &str,
+) -> bool {
+    if app.is_view_only() {
+        app.status = "View-only guest · thinking level changes are disabled".to_owned();
+        return false;
+    }
+    if app.has_pending_session_operation() {
+        app.status =
+            "Wait for the current session operation to finish before changing it".to_owned();
+        return false;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Thinking level changes are available after the current turn and interaction settle"
+                .to_owned();
+        return false;
+    }
+    match setting_tx.send(SessionSettingRequest::Thinking(ThinkingLevelRequest {
+        command: command.to_owned(),
+        selection,
+    })) {
+        Ok(()) => {
+            app.thinking_switch_pending = true;
+            app.status = format!(
+                "Setting thinking level to {}…",
+                thinking_selection_label(selection)
+            );
+            true
+        }
+        Err(_) => {
+            app.status = "Session unavailable · thinking level change was not sent".to_owned();
+            false
+        }
+    }
+}
+
+fn thinking_save_status(app: &App) -> String {
+    format!(
+        "Thinking level is {} for this session. Saving it as the defaultThinkingLevel setting is not supported: the TUI has no settings-file writer. Add defaultThinkingLevel to ~/.vanora/settings.json manually.",
+        thinking_selection_label(app.thinking_selection)
+    )
+}
+
+fn default_status_hint(keymap: &keymap::Keymap) -> String {
+    let keys = |action| keymap.display_keys(action);
+    format!(
+        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
+        keys(keymap::THINKING_CYCLE),
+        keys(keymap::MODEL_CYCLE_FORWARD),
+        keys(keymap::MODEL_CYCLE_BACKWARD),
+        keys(keymap::MODEL_SELECT),
+        keys(keymap::CLIPBOARD_PASTE_IMAGE),
+        keys(keymap::THINKING_TOGGLE),
+        keys(keymap::MESSAGE_FOLLOW_UP),
+        keys(keymap::MESSAGE_DEQUEUE),
+        keys(keymap::TOOLS_EXPAND),
+        keys(keymap::PROGRESS_TOGGLE),
+        keys(keymap::TAB_NEW),
+        keys(keymap::TAB_NEXT),
+        keys(keymap::TAB_CLOSE),
+    )
+}
+
 fn handle_tui_thinking_command(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
@@ -3913,10 +4172,7 @@ fn handle_tui_thinking_command(
     let raw_command = prompt.trim().to_owned();
     let selection = match parsed {
         Ok(ThinkingCommand::Show) => {
-            app.status = format!(
-                "Thinking level: {} · use /thinking <off|minimal|low|medium|high|xhigh|max> to change",
-                thinking_selection_label(app.thinking_selection)
-            );
+            open_thinking_picker(app);
             if app.prompt_matches(&raw_command) {
                 app.clear_prompt_text();
                 app.cursor = 0;
@@ -3931,36 +4187,7 @@ fn handle_tui_thinking_command(
             return true;
         }
     };
-    if app.is_view_only() {
-        app.status = "View-only guest · thinking level changes are disabled".to_owned();
-        return true;
-    }
-    if app.has_pending_session_operation() {
-        app.status =
-            "Wait for the current session operation to finish before changing it".to_owned();
-        return true;
-    }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Thinking level changes are available after the current turn and interaction settle"
-                .to_owned();
-        return true;
-    }
-    match setting_tx.send(SessionSettingRequest::Thinking(ThinkingLevelRequest {
-        command: prompt.trim().to_owned(),
-        selection,
-    })) {
-        Ok(()) => {
-            app.thinking_switch_pending = true;
-            app.status = format!(
-                "Setting thinking level to {}…",
-                thinking_selection_label(selection)
-            );
-        }
-        Err(_) => {
-            app.status = "Session unavailable · thinking level change was not sent".to_owned();
-        }
-    }
+    request_thinking_selection(app, setting_tx, selection, prompt.trim());
     true
 }
 
@@ -4616,7 +4843,11 @@ fn collapsed_todo_list_preview(output: &str) -> Option<(Vec<&str>, usize)> {
     Some((preview, omitted_items))
 }
 
-fn collapsed_bash_preview(output: &str, width: usize) -> (Vec<String>, Option<String>) {
+fn collapsed_bash_preview(
+    output: &str,
+    width: usize,
+    tool_details_key: &str,
+) -> (Vec<String>, Option<String>) {
     const MAX_VISUAL_LINES: usize = 5;
 
     if output.is_empty() {
@@ -4633,12 +4864,16 @@ fn collapsed_bash_preview(output: &str, width: usize) -> (Vec<String>, Option<St
         .into_iter()
         .skip(omitted_lines)
         .collect::<Vec<_>>();
-    let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} earlier lines · Ctrl+O to expand"));
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} earlier lines · {tool_details_key} to expand"));
     (preview, notice)
 }
 
-fn collapsed_search_preview(output: &str, max_lines: usize) -> (Vec<String>, Option<String>) {
+fn collapsed_search_preview(
+    output: &str,
+    max_lines: usize,
+    tool_details_key: &str,
+) -> (Vec<String>, Option<String>) {
     if output.is_empty() {
         return (Vec::new(), None);
     }
@@ -4649,12 +4884,15 @@ fn collapsed_search_preview(output: &str, max_lines: usize) -> (Vec<String>, Opt
         .map(|line| sanitize_terminal_text(line))
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(max_lines);
-    let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+O to expand"));
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
     (preview, notice)
 }
 
-fn collapsed_write_preview(detail: &ToolCallDetails) -> (Vec<String>, Option<String>) {
+fn collapsed_write_preview(
+    detail: &ToolCallDetails,
+    tool_details_key: &str,
+) -> (Vec<String>, Option<String>) {
     let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
         return (Vec::new(), None);
     };
@@ -4672,12 +4910,17 @@ fn collapsed_write_preview(detail: &ToolCallDetails) -> (Vec<String>, Option<Str
         .map(|line| sanitize_terminal_text(line))
         .collect::<Vec<_>>();
     let remaining = total_lines.saturating_sub(preview.len());
-    let notice = (remaining > 0)
-        .then(|| format!("… {remaining} more lines, {total_lines} total · Ctrl+O to expand"));
+    let notice = (remaining > 0).then(|| {
+        format!("… {remaining} more lines, {total_lines} total · {tool_details_key} to expand")
+    });
     (preview, notice)
 }
 
-fn collapsed_read_preview(output: &str, is_error: bool) -> (Vec<String>, Option<String>) {
+fn collapsed_read_preview(
+    output: &str,
+    is_error: bool,
+    tool_details_key: &str,
+) -> (Vec<String>, Option<String>) {
     const MAX_ERROR_LINES: usize = 10;
 
     if !is_error || output.is_empty() {
@@ -4690,8 +4933,8 @@ fn collapsed_read_preview(output: &str, is_error: bool) -> (Vec<String>, Option<
         .map(|line| sanitize_terminal_text(line))
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
-    let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+O to expand"));
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
     (preview, notice)
 }
 
@@ -4772,6 +5015,7 @@ fn render_tool_call_details(
     focused: bool,
     width: usize,
     workspace_root: Option<&Path>,
+    tool_details_key: &str,
 ) -> String {
     let (status, status_color, background) = match (detail.finished, detail.is_error) {
         (false, _) => ("running", "warning", "toolPendingBg"),
@@ -4808,22 +5052,27 @@ fn render_tool_call_details(
                 (None, generic_preview_lines, more_notice)
             }
         } else if detail.name == "bash" {
-            let (preview, omitted_notice) = collapsed_bash_preview(output_preview, width);
+            let (preview, omitted_notice) =
+                collapsed_bash_preview(output_preview, width, tool_details_key);
             (omitted_notice, preview, None)
         } else if detail.name == "read" {
-            let (preview, omitted_notice) = collapsed_read_preview(output_preview, detail.is_error);
+            let (preview, omitted_notice) =
+                collapsed_read_preview(output_preview, detail.is_error, tool_details_key);
             (None, preview, omitted_notice)
         } else if detail.name == "find" {
-            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 20);
+            let (preview, omitted_notice) =
+                collapsed_search_preview(output_preview, 20, tool_details_key);
             (None, preview, omitted_notice)
         } else if detail.name == "grep" {
-            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 15);
+            let (preview, omitted_notice) =
+                collapsed_search_preview(output_preview, 15, tool_details_key);
             (None, preview, omitted_notice)
         } else if detail.name == "ls" {
-            let (preview, omitted_notice) = collapsed_search_preview(output_preview, 20);
+            let (preview, omitted_notice) =
+                collapsed_search_preview(output_preview, 20, tool_details_key);
             (None, preview, omitted_notice)
         } else if detail.name == "write" {
-            let (preview, omitted_notice) = collapsed_write_preview(detail);
+            let (preview, omitted_notice) = collapsed_write_preview(detail, tool_details_key);
             (None, preview, omitted_notice)
         } else {
             let more_notice =
@@ -4875,7 +5124,7 @@ fn render_tool_call_details(
             && detail.is_error
             && let Some(output) = detail.output.as_deref().filter(|output| !output.is_empty())
         {
-            let (preview, notice) = collapsed_search_preview(output, 10);
+            let (preview, notice) = collapsed_search_preview(output, 10, tool_details_key);
             if !preview.is_empty() {
                 collapsed.push('\n');
                 collapsed.push_str(
@@ -5196,6 +5445,7 @@ struct App {
     prompt_autocomplete_request_id: u64,
     prompt_autocomplete_task: Option<tokio::task::AbortHandle>,
     prompt_autocomplete_menu: Option<PromptAutocompleteMenu>,
+    pending_paste_autocomplete: bool,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     prompt_resource_items: Vec<PromptAutocompleteItem>,
@@ -5237,6 +5487,7 @@ struct App {
     access_panel: Option<AccessPanel>,
     model_picker: Option<ModelPicker>,
     theme_picker: Option<ThemePicker>,
+    thinking_picker: Option<ThinkingPicker>,
     login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
     settings_picker: Option<SettingsPicker>,
@@ -5691,6 +5942,11 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     }
 }
 
+fn reset_double_key_timers(app: &mut App) {
+    app.last_ctrl_c = None;
+    app.last_escape = None;
+}
+
 impl App {
     fn new(
         provider_label: impl AsRef<str>,
@@ -5704,6 +5960,8 @@ impl App {
         if let Some(id) = session_id.as_deref() {
             transcript.push_str(&format!("[session id: {}]\n\n", sanitize_terminal_text(id)));
         }
+        let keymap = keymap::KeymapCell::default();
+        let initial_status = default_status_hint(&keymap.current());
         Self {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
@@ -5728,7 +5986,7 @@ impl App {
             pending_queue_input: None,
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
-            keymap: keymap::KeymapCell::default(),
+            keymap,
             show_thinking_blocks: true,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
@@ -5750,6 +6008,7 @@ impl App {
             prompt_autocomplete_request_id: 0,
             prompt_autocomplete_task: None,
             prompt_autocomplete_menu: None,
+            pending_paste_autocomplete: false,
             model_autocomplete_items: Vec::new(),
             thinking_autocomplete_items: Vec::new(),
             prompt_resource_items: Vec::new(),
@@ -5759,7 +6018,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · Ctrl+T thinking · Alt+Enter follow-up · Alt+Up restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+O tool details · Alt+O goal/TODO · Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: initial_status,
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -5792,6 +6051,7 @@ impl App {
             access_panel: None,
             model_picker: None,
             theme_picker: None,
+            thinking_picker: None,
             login: None,
             session_picker: None,
             settings_picker: None,
@@ -7409,12 +7669,44 @@ impl App {
             UiEvent::LastAssistantText(text) => {
                 self.last_assistant_text = Some(text);
             }
+            UiEvent::ClipboardPasteFinished { target, payload } => {
+                apply_clipboard_paste(self, target, payload);
+            }
+            UiEvent::ClipboardCopyFinished {
+                text,
+                truncated,
+                system_error,
+            } => {
+                self.status = match system_error {
+                    None => {
+                        if truncated {
+                            "Copied last assistant message to the system clipboard (truncated to 100 KB)"
+                                .to_owned()
+                        } else {
+                            "Copied last assistant message to the system clipboard".to_owned()
+                        }
+                    }
+                    Some(system_error) => match write_osc52_clipboard(&text) {
+                        Ok(()) => {
+                            if truncated {
+                                "Copied last assistant message to the terminal clipboard (OSC 52) (truncated to 100 KB)"
+                                    .to_owned()
+                            } else {
+                                "Copied last assistant message to the terminal clipboard (OSC 52)"
+                                    .to_owned()
+                            }
+                        }
+                        Err(osc_error) => format!(
+                            "Could not copy the last assistant message: system clipboard unavailable ({system_error}); {osc_error}"
+                        ),
+                    },
+                };
+            }
             UiEvent::RemoteHistoryLoaded(history) => {
                 self.transcript.merge_history_after_header(history);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
-                    self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · Ctrl+T thinking · Alt+Enter follow-up · Alt+Up restore · /scoped-models · /durable · /login · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+O tool details · Alt+O goal/TODO · Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                    self.status = default_status_hint(&self.keymap.current());
                 }
                 self.follow_output();
             }
@@ -7784,28 +8076,27 @@ impl App {
         let selected = self
             .tool_detail_focus
             .and_then(|index| ids.get(index).copied());
+        let key = self.keymap.current().display_keys(keymap::TOOLS_EXPAND);
         if let Some(id) = selected {
             if !self.expanded_tool_details.remove(&id) {
                 self.expanded_tool_details.insert(id);
-                self.status = "Tool details shown · Ctrl+O to hide · F4 to browse calls".to_owned();
+                self.status = format!("Tool details shown · {key} to hide · F4 to browse calls");
             } else {
-                self.status =
-                    "Tool details hidden · Ctrl+O to show · F4 to browse calls".to_owned();
+                self.status = format!("Tool details hidden · {key} to show · F4 to browse calls");
             }
         } else if !self.streaming_tool_calls.is_empty() {
             self.show_streaming_tool_details = !self.show_streaming_tool_details;
             self.status = if self.show_streaming_tool_details {
-                "Streaming tool details shown · Ctrl+O to hide".to_owned()
+                format!("Streaming tool details shown · {key} to hide")
             } else {
-                "Streaming tool details hidden · Ctrl+O to show".to_owned()
+                format!("Streaming tool details hidden · {key} to show")
             };
         } else if let Some(id) = ids.last().copied() {
             if !self.expanded_tool_details.remove(&id) {
                 self.expanded_tool_details.insert(id);
-                self.status = "Tool details shown · Ctrl+O to hide · F4 to browse calls".to_owned();
+                self.status = format!("Tool details shown · {key} to hide · F4 to browse calls");
             } else {
-                self.status =
-                    "Tool details hidden · Ctrl+O to show · F4 to browse calls".to_owned();
+                self.status = format!("Tool details hidden · {key} to show · F4 to browse calls");
             }
         } else {
             self.status = "No tool call details available".to_owned();
@@ -7818,7 +8109,10 @@ impl App {
             self.status = if self.streaming_tool_calls.is_empty() {
                 "No tool calls to browse".to_owned()
             } else {
-                "Tool call is still streaming · Ctrl+O toggles its preview".to_owned()
+                format!(
+                    "Tool call is still streaming · {} toggles its preview",
+                    self.keymap.current().display_keys(keymap::TOOLS_EXPAND)
+                )
             };
             return;
         }
@@ -9448,6 +9742,20 @@ pub async fn run() -> Result<()> {
             dispatch_worker_event(&mut tabs, tab_id, event);
         }
         for tab in &mut tabs {
+            if tab.app.pending_paste_autocomplete {
+                tab.app.pending_paste_autocomplete = false;
+                let tab_id = tab.id;
+                let autocomplete_root = tab.autocomplete_root.clone();
+                schedule_prompt_autocomplete(
+                    &mut tab.app,
+                    tab_id,
+                    autocomplete_root,
+                    &event_tx,
+                    false,
+                );
+            }
+        }
+        for tab in &mut tabs {
             login::poll(&mut tab.app);
         }
         let mut unresolved_agent_settings = Vec::new();
@@ -9965,11 +10273,14 @@ pub async fn run() -> Result<()> {
                             }
                         }
                         Action::CopyLastMessage => {
+                            let tab_id = tabs[active_tab].id;
                             let session_reader = tabs[active_tab].session_reader.clone();
                             handle_tui_copy_command(
                                 &mut tabs[active_tab].app,
                                 session_reader.as_ref(),
                                 "/copy",
+                                tab_id,
+                                &event_tx,
                             );
                         }
                         Action::OpenTree => {
@@ -9999,9 +10310,13 @@ pub async fn run() -> Result<()> {
                                 break;
                             }
                         }
-                        Action::NextTab => active_tab = (active_tab + 1) % tabs.len(),
+                        Action::NextTab => {
+                            active_tab = (active_tab + 1) % tabs.len();
+                            reset_double_key_timers(&mut tabs[active_tab].app);
+                        }
                         Action::PreviousTab => {
-                            active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1)
+                            active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1);
+                            reset_double_key_timers(&mut tabs[active_tab].app);
                         }
                         Action::CycleModel(direction) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
@@ -10117,17 +10432,16 @@ pub async fn run() -> Result<()> {
                             select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value);
                         }
                         Action::PasteClipboard => {
-                            let inserted = paste_clipboard(&mut tabs[active_tab].app);
-                            if inserted {
-                                let tab_id = tabs[active_tab].id;
-                                let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
-                                schedule_prompt_autocomplete(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    autocomplete_root,
-                                    &event_tx,
-                                    false,
-                                );
+                            match clipboard_paste_target(&tabs[active_tab].app) {
+                                Some(target) => {
+                                    tabs[active_tab].app.status = "Reading clipboard…".to_owned();
+                                    spawn_clipboard_paste(&event_tx, tabs[active_tab].id, target);
+                                }
+                                None => {
+                                    tabs[active_tab].app.status =
+                                        "Clipboard paste is available while editing or answering a question"
+                                            .to_owned();
+                                }
                             }
                         }
                         Action::CycleThinkingLevel => {
@@ -10135,14 +10449,14 @@ pub async fn run() -> Result<()> {
                             cycle_tui_thinking_level(&mut tabs[active_tab].app, &setting_tx);
                         }
                         Action::ToggleProgressDetails => {
-                            tabs[active_tab].app.show_progress_details =
-                                !tabs[active_tab].app.show_progress_details;
-                            tabs[active_tab].app.status =
-                                if tabs[active_tab].app.show_progress_details {
-                                    "Goal/TODO details shown · Alt+O to hide".to_owned()
-                                } else {
-                                    "Goal/TODO details hidden · Alt+O to show".to_owned()
-                                };
+                            let app = &mut tabs[active_tab].app;
+                            app.show_progress_details = !app.show_progress_details;
+                            let key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
+                            app.status = if app.show_progress_details {
+                                format!("Goal/TODO details shown · {key} to hide")
+                            } else {
+                                format!("Goal/TODO details hidden · {key} to show")
+                            };
                         }
                         Action::ToggleToolDetails => {
                             tabs[active_tab].app.toggle_tool_details();
@@ -10157,12 +10471,21 @@ pub async fn run() -> Result<()> {
                                 format!("Thinking blocks hidden · {key} to show")
                             };
                         }
+                        Action::SetThinking(selection) => {
+                            tabs[active_tab].app.thinking_picker = None;
+                            let setting_tx = tabs[active_tab].setting_tx.clone();
+                            let command =
+                                format!("/thinking {}", thinking_selection_label(selection));
+                            request_thinking_selection(
+                                &mut tabs[active_tab].app,
+                                &setting_tx,
+                                selection,
+                                &command,
+                            );
+                        }
                         Action::SaveThinkingLevel => {
                             let app = &mut tabs[active_tab].app;
-                            app.status = format!(
-                                "Thinking level is {} for this session · saving a default level is not supported yet (set defaultThinkingLevel in ~/.vanora/settings.json)",
-                                thinking_selection_label(app.thinking_selection)
-                            );
+                            app.status = thinking_save_status(app);
                         }
                         Action::QueueFollowUp => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
@@ -10388,6 +10711,7 @@ pub async fn run() -> Result<()> {
                                 }
                             } else {
                                 active_tab = index;
+                                reset_double_key_timers(&mut tabs[active_tab].app);
                             }
                         } else if let Some((detail_id, _)) =
                             tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
@@ -10405,26 +10729,9 @@ pub async fn run() -> Result<()> {
                     }
                     _ => {}
                 },
-                Event::Paste(text)
-                    if tabs[active_tab].app.access_panel.is_none()
-                        && tabs[active_tab].app.scoped_models_editor.is_none()
-                        && tabs[active_tab].app.durable_panel.is_none()
-                        && !tabs[active_tab].app.is_view_only()
-                        && (tabs[active_tab].app.state == RunState::Editing
-                            || (tabs[active_tab].app.state == RunState::Running
-                                && !tabs[active_tab].app.has_pending_session_operation())
-                            || (tabs[active_tab].app.state == RunState::AwaitingInteraction
-                                && tabs[active_tab].app.current_interaction().is_some_and(
-                                    |request| {
-                                        matches!(request.kind(), InteractionKind::Question { .. })
-                                    },
-                                ))) =>
-                {
-                    if matches!(
-                        tabs[active_tab].app.state,
-                        RunState::Editing | RunState::Running
-                    ) {
-                        tabs[active_tab].app.insert_prompt_paste(&text);
+                Event::Paste(text) => {
+                    let inserted_prompt = route_bracketed_paste(&mut tabs[active_tab].app, &text);
+                    if inserted_prompt {
                         let tab_id = tabs[active_tab].id;
                         let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
                         schedule_prompt_autocomplete(
@@ -10434,10 +10741,6 @@ pub async fn run() -> Result<()> {
                             &event_tx,
                             false,
                         );
-                    } else {
-                        for ch in normalize_bracketed_paste(&text).chars() {
-                            tabs[active_tab].app.insert_interaction_char(ch);
-                        }
                     }
                 }
                 _ => {}
@@ -14671,6 +14974,7 @@ enum Action {
     ToggleProgressDetails,
     ToggleToolDetails,
     ToggleThinkingBlocks,
+    SetThinking(ThinkingSelection),
     SaveThinkingLevel,
     QueueFollowUp,
     Dequeue,
@@ -14826,6 +15130,7 @@ fn prompt_editor_active(app: &App) -> bool {
         || app.login.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.branch_picker.is_some()
@@ -16101,10 +16406,12 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 if let Some(row) = picker.items.get(picker.selected).copied() {
                     match row {
                         SettingsRow::Model => {
+                            app.settings_picker = Some(picker);
                             open_model_picker(app);
                             return Action::None;
                         }
                         SettingsRow::Theme => {
+                            app.settings_picker = Some(picker);
                             handle_tui_theme_command(app, "/theme");
                             return Action::None;
                         }
@@ -16199,6 +16506,38 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         return Action::None;
     }
 
+    if let Some(mut picker) = app.thinking_picker.take() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = picker.items.get(picker.selected)
+                    && let Some(selection) = parse_thinking_level_name(&item.value)
+                {
+                    return Action::SetThinking(selection);
+                }
+                app.thinking_picker = Some(picker);
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                close_thinking_picker(app);
+                return Action::None;
+            }
+            _ => {
+                app.thinking_picker = Some(picker);
+                return Action::None;
+            }
+        }
+        app.thinking_picker = Some(picker);
+        return Action::None;
+    }
+
     if let Some(mut picker) = app.session_picker.take() {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -16275,6 +16614,18 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
             KeyCode::Enter => {
                 if let Some(item) = picker.items.get(picker.selected) {
+                    let is_current_leaf = matches!(picker.kind, BranchPickerKind::Tree)
+                        && picker
+                            .tree
+                            .as_ref()
+                            .is_some_and(|tree| tree.leaf == item.entry_id);
+                    if is_current_leaf {
+                        app.status =
+                            "Already at the current session leaf · choose another entry to branch"
+                                .to_owned();
+                        app.branch_picker = Some(picker);
+                        return Action::None;
+                    }
                     app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
                     app.status = "Opening branch…".to_owned();
                     return Action::None;
@@ -16315,65 +16666,70 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     let keymap = app.keymap.current();
-    if keymap.matches(&key, keymap::TAB_NEXT) {
-        return Action::NextTab;
-    }
-    if keymap.matches(&key, keymap::TAB_PREVIOUS) {
-        return Action::PreviousTab;
-    }
-    if keymap.matches(&key, keymap::TAB_NEW) {
-        return Action::NewTab;
-    }
-    if keymap.matches(&key, keymap::TAB_CLOSE)
-        && (!prompt_editor_active(app) || key.modifiers.contains(KeyModifiers::SHIFT))
-    {
-        return Action::CloseTab;
-    }
-    if keymap.matches(&key, keymap::TOOLS_EXPAND) {
-        return Action::ToggleToolDetails;
-    }
-    if keymap.matches(&key, keymap::THINKING_TOGGLE) {
-        return Action::ToggleThinkingBlocks;
-    }
-    if keymap.matches(&key, keymap::MODEL_SELECT) {
-        return Action::OpenModelPicker;
-    }
-    if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
-        return Action::PasteClipboard;
-    }
-    if keymap.matches(&key, keymap::MESSAGE_COPY) {
-        return Action::CopyLastMessage;
-    }
-    if keymap.matches(&key, keymap::THINKING_SAVE) {
-        return Action::SaveThinkingLevel;
-    }
-    if keymap.matches(&key, keymap::PROGRESS_TOGGLE) {
-        return Action::ToggleProgressDetails;
-    }
-    if keymap.matches(&key, keymap::SUSPEND) {
-        return Action::Suspend;
-    }
-    if matches!(app.state, RunState::Running) {
-        if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
-            return Action::QueueFollowUp;
+    // Tab and global shortcuts only apply to the base prompt editor. Panels,
+    // pickers, login, and interactions handle their own keys below.
+    if prompt_editor_active(app) {
+        if keymap.matches(&key, keymap::TAB_NEXT) {
+            return Action::NextTab;
         }
-        if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
-            return Action::Dequeue;
+        if keymap.matches(&key, keymap::TAB_PREVIOUS) {
+            return Action::PreviousTab;
         }
-    }
-    if keymap.matches(&key, keymap::EDITOR_EXTERNAL) && prompt_editor_active(app) {
-        return Action::ExternalEditor;
-    }
-    if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
-        return if app.access_panel.is_some() {
-            Action::Access(AccessAction::Close)
-        } else {
-            Action::ToggleAccess
-        };
+        if keymap.matches(&key, keymap::TAB_NEW) {
+            return Action::NewTab;
+        }
+        if keymap.matches(&key, keymap::TAB_CLOSE) {
+            return Action::CloseTab;
+        }
+        if keymap.matches(&key, keymap::TOOLS_EXPAND) {
+            return Action::ToggleToolDetails;
+        }
+        if keymap.matches(&key, keymap::THINKING_TOGGLE) {
+            return Action::ToggleThinkingBlocks;
+        }
+        if keymap.matches(&key, keymap::MODEL_SELECT) {
+            return Action::OpenModelPicker;
+        }
+        if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+            return Action::PasteClipboard;
+        }
+        if keymap.matches(&key, keymap::MESSAGE_COPY) {
+            return Action::CopyLastMessage;
+        }
+        if keymap.matches(&key, keymap::THINKING_SAVE) {
+            return Action::SaveThinkingLevel;
+        }
+        if keymap.matches(&key, keymap::PROGRESS_TOGGLE) {
+            return Action::ToggleProgressDetails;
+        }
+        if keymap.matches(&key, keymap::SUSPEND) {
+            return Action::Suspend;
+        }
+        if matches!(app.state, RunState::Running) {
+            if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+                return Action::QueueFollowUp;
+            }
+            if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
+                return Action::Dequeue;
+            }
+        }
+        if keymap.matches(&key, keymap::EDITOR_EXTERNAL) {
+            return Action::ExternalEditor;
+        }
+        if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
+            return if app.access_panel.is_some() {
+                Action::Access(AccessAction::Close)
+            } else {
+                Action::ToggleAccess
+            };
+        }
     }
 
     if let Some(panel) = app.access_panel.as_ref() {
-        if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
+        if key.code == KeyCode::Esc
+            || key.code == KeyCode::Char('q')
+            || keymap.matches(&key, keymap::ACCESS_TOGGLE)
+        {
             return Action::Access(AccessAction::Close);
         }
         if panel.revoke_confirmation.is_some() {
@@ -16424,7 +16780,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 app.reveal_focused_tool_detail = false;
                 return Action::None;
             }
-            _ => {}
+            _ => return Action::None,
         }
     }
 
@@ -16440,6 +16796,9 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if app.is_view_only() {
+        if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
+            return Action::ToggleAccess;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return match app.state {
                 RunState::Editing => Action::Quit,
@@ -16568,7 +16927,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
 
     match app.state {
         RunState::Editing | RunState::Running => match key.code {
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Enter
+                if key.modifiers.contains(KeyModifiers::SHIFT)
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && keymap::ctrl_enter_inserts_newline()) =>
+            {
                 app.insert_char('\n');
                 Action::None
             }
@@ -16623,6 +16986,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
             {
                 app.redo_prompt();
+                Action::None
+            }
+            KeyCode::Char('z')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && keymap::use_windows_keybindings() =>
+            {
+                app.undo_prompt();
                 Action::None
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -16840,7 +17210,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             match kind {
                 Some(InteractionKind::Question { choices, .. }) => match key.code {
                     KeyCode::Esc => Action::Cancel,
-                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    KeyCode::Enter
+                        if key.modifiers.contains(KeyModifiers::SHIFT)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && keymap::ctrl_enter_inserts_newline()) =>
+                    {
                         app.insert_interaction_char('\n');
                         Action::None
                     }
@@ -17024,10 +17398,11 @@ fn render_progress_summary(app: &App) -> String {
             )
         },
     );
+    let details_key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
     let details = if app.show_progress_details {
-        "Alt+O hide"
+        format!("{details_key} hide")
     } else {
-        "Alt+O details"
+        format!("{details_key} details")
     };
     format!(
         " {goal} · Plan {completed}/{} · {details} ",
@@ -17518,6 +17893,9 @@ async fn close_tab_at(
         }
         *active_tab = (*active_tab).min(tabs.len() - 1);
     }
+    if let Some(tab) = tabs.get_mut(*active_tab) {
+        reset_double_key_timers(&mut tab.app);
+    }
 
     Ok(false)
 }
@@ -17713,12 +18091,14 @@ fn draw(
         } else if let Some(panel) = &app.access_panel {
             (render_access_panel(panel), None, Vec::new())
         } else {
+            let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
             app.transcript.render(
                 &app.expanded_tool_details,
                 app.focused_tool_detail_id(),
                 safe_width,
                 app.workspace_root.as_deref(),
                 !app.show_thinking_blocks,
+                &tool_details_key,
             )
         };
     if app.access_panel.is_none() && app.durable_panel.is_none() {
@@ -17731,8 +18111,9 @@ fn draw(
                         Some("toolTitle"),
                         Some("toolPendingBg"),
                         &format!(
-                            "[preparing tool] {} · Hide details (Ctrl+O)",
-                            sanitize_terminal_text(&call.name)
+                            "[preparing tool] {} · Hide details ({})",
+                            sanitize_terminal_text(&call.name),
+                            app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
                         )
                     ),
                     theme::styled(
@@ -17748,8 +18129,9 @@ fn draw(
                         Some("toolTitle"),
                         Some("toolPendingBg"),
                         &format!(
-                            "[preparing tool] {} · Show details (Ctrl+O)",
-                            sanitize_terminal_text(&call.name)
+                            "[preparing tool] {} · Show details ({})",
+                            sanitize_terminal_text(&call.name),
+                            app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
                         )
                     )
                 ));
@@ -17798,6 +18180,33 @@ fn draw(
                 }
                 display_text.push_str("Press a/s/d or ↑/↓ and Enter.\n");
             }
+        }
+    }
+    if let Some(picker) = &app.thinking_picker {
+        display_text.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
+        let current = match app.thinking_selection {
+            ThinkingSelection::Unspecified => None,
+            selection => Some(thinking_selection_label(selection)),
+        };
+        for (index, item) in picker.items.iter().enumerate() {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let current_marker = if current == Some(item.value.as_str()) {
+                " · current"
+            } else {
+                ""
+            };
+            let line = format!("{marker} {}{current_marker}", item.value);
+            if index == picker.selected {
+                let padding = safe_width.saturating_sub(display_width(&line));
+                let line = format!("{line}{}", " ".repeat(padding));
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &line),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &line));
+            }
+            display_text.push('\n');
         }
     }
     if let Some(picker) = &app.theme_picker {
@@ -17919,7 +18328,11 @@ fn draw(
             display_text.push('\n');
         }
     }
-    if let Some(picker) = &app.settings_picker {
+    if let Some(picker) = &app.settings_picker
+        && app.model_picker.is_none()
+        && app.theme_picker.is_none()
+        && app.thinking_picker.is_none()
+    {
         display_text.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
         const VISIBLE_PICKER_ITEMS: usize = 10;
         let start = picker
@@ -18174,43 +18587,63 @@ fn draw(
         })
         .collect::<Vec<_>>();
     let editor_hint = if app.login.is_some() {
-        login::editor_hint(app).unwrap_or(" · Esc cancel")
+        login::editor_hint(app)
+            .unwrap_or(" · Esc cancel")
+            .to_owned()
     } else if app.scoped_models_editor.is_some() {
-        " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close"
+        " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close".to_owned()
     } else if app
         .durable_panel
         .as_ref()
         .is_some_and(|panel| panel.detail.is_some())
     {
-        " · ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only"
+        " · ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only".to_owned()
     } else if app.durable_panel.is_some() {
-        " · ↑/↓ select · Enter details · r refresh · Esc close · read-only"
+        " · ↑/↓ select · Enter details · r refresh · Esc close · read-only".to_owned()
     } else if app.model_picker.is_some() {
-        " · type to filter · ↑/↓ select · Enter switch · Esc cancel"
+        " · type to filter · ↑/↓ select · Enter switch · Esc cancel".to_owned()
     } else if app.theme_picker.is_some() {
-        " · ↑/↓ preview · Enter save · Esc cancel"
+        " · ↑/↓ preview · Enter save · Esc cancel".to_owned()
+    } else if app.thinking_picker.is_some() {
+        " · ↑/↓ select · Enter apply · Esc cancel".to_owned()
     } else if app.settings_picker.is_some() {
-        " · ↑/↓ select · Enter/Space change · Esc close"
+        " · ↑/↓ select · Enter/Space change · Esc close".to_owned()
     } else if app.branch_picker.is_some() {
-        " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
+        " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel".to_owned()
     } else if app.session_picker.is_some() {
-        " · ↑/↓ select · Enter open · Esc cancel"
+        " · ↑/↓ select · Enter open · Esc cancel".to_owned()
     } else if app.prompt_autocomplete_menu.is_some() {
-        " · ↑/↓ select · Tab/Enter complete · Esc dismiss"
+        " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
     } else if app.tool_detail_focus.is_some() {
         " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
+            .to_owned()
     } else if app.manual_compaction_pending {
-        " · Esc/Ctrl+C interrupt compaction"
+        " · Esc/Ctrl+C interrupt compaction".to_owned()
     } else if app.state == RunState::Editing {
-        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline"
+        format!(
+            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline",
+            keymap.display_keys(keymap::THINKING_CYCLE),
+            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
+            keymap.display_keys(keymap::MODEL_SELECT),
+            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
+        )
     } else if app.state == RunState::Running {
-        " · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · while running: /steer or /follow-up · Esc interrupt"
+        format!(
+            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · while running: /steer or /follow-up · Esc interrupt",
+            keymap.display_keys(keymap::THINKING_CYCLE),
+            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
+            keymap.display_keys(keymap::MODEL_SELECT),
+            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
+        )
     } else {
-        ""
+        String::new()
     };
     let tool_detail_hint = if app.login.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
         || app.settings_picker.is_some()
         || app.session_picker.is_some()
         || app.branch_picker.is_some()
@@ -18218,20 +18651,24 @@ fn draw(
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
     {
-        ""
+        String::new()
     } else {
-        " · click tool details · Ctrl+O latest tool · F4 browse tools"
+        format!(
+            " · click tool details · {} latest tool · F4 browse tools",
+            keymap.display_keys(keymap::TOOLS_EXPAND)
+        )
     };
+    let access_key = keymap.display_keys(keymap::ACCESS_TOGGLE);
     let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
         format!(
-            "{} · view-only · Ctrl+Shift+A access{tool_detail_hint}",
+            "{} · view-only · {access_key} access{tool_detail_hint}",
             app.status
         )
     } else if app.provider_label == "Remote server" {
         format!(
-            "{}{editor_hint}{tool_detail_hint} · Ctrl+Shift+A access",
+            "{}{editor_hint}{tool_detail_hint} · {access_key} access",
             app.status
         )
     } else {
@@ -18241,8 +18678,9 @@ fn draw(
         format!(" {}", app_status)
     } else {
         format!(
-            " Reply needed: {} · Ctrl+Tab to switch · {}",
+            " Reply needed: {} · {} to switch · {}",
             pending_other_tabs.join(", "),
+            keymap.display_keys(keymap::TAB_NEXT),
             app_status
         )
     };
@@ -18426,7 +18864,9 @@ fn draw(
         queue!(
             stdout,
             MoveTo(0, input_row),
-            Print(" View-only guest · prompts and cancellation disabled · Ctrl+Shift+A access ")
+            Print(&format!(
+                " View-only guest · prompts and cancellation disabled · {access_key} access "
+            ))
         )?;
     } else {
         match app.state {
@@ -18553,9 +18993,12 @@ fn draw(
                 queue!(
                     stdout,
                     MoveTo(0, input_row),
-                    Print(
-                        " Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word · Esc/q close "
-                    )
+                    Print(&format!(
+                        " {} new · {} switch · {} close · Ctrl+W delete word · Esc/q close ",
+                        keymap.display_keys(keymap::TAB_NEW),
+                        keymap.display_keys(keymap::TAB_NEXT),
+                        keymap.display_keys(keymap::TAB_CLOSE),
+                    ))
                 )?;
             }
         }
@@ -21757,6 +22200,74 @@ fn is_ascii_word_character(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BracketedPasteTarget {
+    Login,
+    ModelPicker,
+    Prompt,
+    Interaction,
+    Ignored,
+}
+
+fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
+    if app.login.is_some() {
+        return BracketedPasteTarget::Login;
+    }
+    if app.model_picker.is_some() {
+        return BracketedPasteTarget::ModelPicker;
+    }
+    if app.access_panel.is_some()
+        || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
+        || app.session_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.branch_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
+        || app.tool_detail_focus.is_some()
+        || app.show_todos
+    {
+        return BracketedPasteTarget::Ignored;
+    }
+    if is_question_interaction(app) {
+        return BracketedPasteTarget::Interaction;
+    }
+    if prompt_paste_target_available(app) {
+        return BracketedPasteTarget::Prompt;
+    }
+    BracketedPasteTarget::Ignored
+}
+
+/// Route a bracketed paste without bypassing login, pickers, panels, or the
+/// permission interaction. Returns whether prompt autocomplete should refresh.
+fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
+    match bracketed_paste_target(app) {
+        BracketedPasteTarget::Login => {
+            login::handle_paste(app, text);
+            false
+        }
+        BracketedPasteTarget::ModelPicker => {
+            let pasted = normalize_bracketed_paste(text).replace('\n', " ");
+            if let Some(picker) = app.model_picker.as_mut() {
+                picker.query.push_str(&pasted);
+                picker.selected = 0;
+            }
+            false
+        }
+        BracketedPasteTarget::Prompt => {
+            app.insert_prompt_paste(text);
+            true
+        }
+        BracketedPasteTarget::Interaction => {
+            for character in normalize_bracketed_paste(text).chars() {
+                app.insert_interaction_char(character);
+            }
+            false
+        }
+        BracketedPasteTarget::Ignored => false,
+    }
+}
+
 fn normalize_bracketed_paste(text: &str) -> String {
     let decoded = decode_tmux_csi_u_control_keys(text);
     let normalized = decoded
@@ -22033,7 +22544,7 @@ mod tests {
 
     #[test]
     fn collapsed_bash_preview_keeps_last_five_logical_lines() {
-        let (preview, notice) = collapsed_bash_preview("1\n2\n3\n4\n5\n6\n7", 80);
+        let (preview, notice) = collapsed_bash_preview("1\n2\n3\n4\n5\n6\n7", 80, "Ctrl+O");
 
         assert_eq!(preview, ["3", "4", "5", "6", "7"]);
         assert_eq!(
@@ -22044,7 +22555,7 @@ mod tests {
 
     #[test]
     fn collapsed_bash_preview_counts_wrapped_visual_lines() {
-        let (preview, notice) = collapsed_bash_preview("abcdefghi\n2\n3\n4\n5\n6", 4);
+        let (preview, notice) = collapsed_bash_preview("abcdefghi\n2\n3\n4\n5\n6", 4, "Ctrl+O");
 
         assert_eq!(preview, ["2", "3", "4", "5", "6"]);
         assert_eq!(
@@ -22055,7 +22566,7 @@ mod tests {
 
     #[test]
     fn collapsed_read_preview_hides_success_output() {
-        let (preview, notice) = collapsed_read_preview("line 1\nline 2", false);
+        let (preview, notice) = collapsed_read_preview("line 1\nline 2", false, "Ctrl+O");
 
         assert!(preview.is_empty());
         assert!(notice.is_none());
@@ -22317,7 +22828,7 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let (preview, notice) = collapsed_read_preview(&output, true);
+        let (preview, notice) = collapsed_read_preview(&output, true, "Ctrl+O");
 
         assert_eq!(preview, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
         assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+O to expand"));
@@ -22386,13 +22897,13 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let (preview, notice) = collapsed_search_preview(&output, 20);
+        let (preview, notice) = collapsed_search_preview(&output, 20, "Ctrl+O");
         assert_eq!(preview.len(), 20);
         assert_eq!(preview[0], "1");
         assert_eq!(preview[19], "20");
         assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+O to expand"));
 
-        let (preview, notice) = collapsed_search_preview(&output, 15);
+        let (preview, notice) = collapsed_search_preview(&output, 15, "Ctrl+O");
         assert_eq!(preview.len(), 15);
         assert_eq!(
             notice.as_deref(),
@@ -22408,7 +22919,7 @@ mod tests {
             .join("\n")
             + "\n\n";
         let detail = tool_detail("write", json!({"path": "out.txt", "content": content}));
-        let (preview, notice) = collapsed_write_preview(&detail);
+        let (preview, notice) = collapsed_write_preview(&detail, "Ctrl+O");
 
         assert_eq!(preview.len(), 10);
         assert_eq!(preview[0], "1");
@@ -22556,12 +23067,12 @@ mod tests {
         transcript.push_str("after\n");
 
         let expanded = HashSet::new();
-        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false);
+        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, "Ctrl+O");
         assert!(shown.contains("private reasoning"));
         assert!(shown.contains("before"));
         assert!(shown.contains("after"));
 
-        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true);
+        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, "Ctrl+O");
         assert!(!hidden.contains("private reasoning"));
         assert!(!hidden.contains("[thinking]"));
         assert!(hidden.contains("before"));
@@ -22925,6 +23436,450 @@ mod tests {
         assert_eq!(detail.next_after, None);
         assert!(!detail.loading);
         assert_eq!(durable_detail_begin_next_page(&mut detail), None);
+    }
+
+    fn question_interaction() -> UiInteractionRequest {
+        UiInteractionRequest::Remote {
+            id: 1,
+            kind: InteractionKind::Question {
+                question: "Continue?".to_owned(),
+                choices: Vec::new(),
+            },
+        }
+    }
+
+    fn access_panel_for_test() -> AccessPanel {
+        AccessPanel {
+            identity: RemoteAccess::Grant {
+                grant_id: "grant".to_owned(),
+                session_id: "session".to_owned(),
+                permission: RemoteGrantPermission::View,
+                expires_at_ms: None,
+            },
+            session_id: "session".to_owned(),
+            grants: Vec::new(),
+            selected: 0,
+            created_token: None,
+            revoke_confirmation: None,
+            status: "access".to_owned(),
+        }
+    }
+
+    #[test]
+    fn global_and_tab_shortcuts_do_not_leak_into_interactions_or_panels() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+
+        let mut app = test_app();
+        app.tool_detail_focus = Some(0);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+
+        let mut app = test_app();
+        app.access_panel = Some(access_panel_for_test());
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::Access(AccessAction::Close)
+        ));
+
+        let mut app = test_app();
+        app.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn ctrl_w_deletes_a_word_and_shift_ctrl_w_closes_the_tab() {
+        let mut app = test_app();
+        app.prompt = "alpha beta".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(app.prompt, "alpha ");
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(
+                    KeyCode::Char('W'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::CloseTab
+        ));
+    }
+
+    #[test]
+    fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
+        let mut app = test_app();
+        assert!(route_bracketed_paste(&mut app, "hello\nworld"));
+        assert_eq!(app.prompt, "hello\nworld");
+
+        let mut app = test_app();
+        app.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        assert!(!route_bracketed_paste(&mut app, "gpt\r\n4"));
+        assert_eq!(
+            app.model_picker
+                .as_ref()
+                .map(|picker| picker.query.as_str()),
+            Some("gpt 4")
+        );
+        assert!(app.prompt.is_empty());
+
+        let mut app = test_app();
+        app.access_panel = Some(access_panel_for_test());
+        assert!(!route_bracketed_paste(&mut app, "hidden"));
+        assert!(app.prompt.is_empty());
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.theme_picker = Some(ThemePicker {
+            items: Vec::new(),
+            selected: 0,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.session_picker = Some(SessionPicker {
+            items: Vec::new(),
+            selected: 0,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.settings_picker = Some(SettingsPicker {
+            items: Vec::new(),
+            selected: 0,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Fork,
+            items: Vec::new(),
+            selected: 0,
+            tree: None,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.scoped_models_editor = Some(ScopedModelsEditor {
+            items: Vec::new(),
+            selected: 0,
+            enabled_ids: None,
+            dirty: false,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.durable_panel = Some(DurablePanel {
+            tasks: Vec::new(),
+            selected: 0,
+            loading: false,
+            detail: None,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.show_todos = true;
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+        assert_eq!(
+            bracketed_paste_target(&app),
+            BracketedPasteTarget::Interaction
+        );
+        assert!(!route_bracketed_paste(&mut app, "yes"));
+        assert_eq!(app.interaction_input, "yes");
+    }
+
+    #[test]
+    fn clipboard_paste_prefers_images_and_handles_failures() {
+        assert!(matches!(
+            choose_clipboard_payload(Some(vec![1, 2, 3]), Some("text".to_owned())),
+            ClipboardPayload::Image(image) if image == vec![1, 2, 3]
+        ));
+        assert!(
+            matches!(choose_clipboard_payload(None, Some("text".to_owned())), ClipboardPayload::Text(text) if text == "text")
+        );
+        assert!(matches!(
+            choose_clipboard_payload(None, None),
+            ClipboardPayload::Empty
+        ));
+
+        let mut app = test_app();
+        assert!(apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::Prompt,
+            ClipboardPayload::Text("pasted".to_owned())
+        ));
+        assert_eq!(app.prompt, "pasted");
+
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::Interaction,
+            ClipboardPayload::Image(vec![1])
+        ));
+        assert!(app.status.contains("only be attached to a prompt"));
+        assert!(app.pending_images.is_empty());
+
+        let mut app = test_app();
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::Prompt,
+            ClipboardPayload::Error("clipboard exploded".to_owned())
+        ));
+        assert!(app.status.contains("clipboard exploded"));
+        assert!(app.prompt.is_empty());
+    }
+
+    #[test]
+    fn status_helpers_follow_keymap_overrides() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-status-keymap-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+                "app.tools.expand": "ctrl+n",
+                "app.thinking.toggle": "f6",
+                "app.thinking.cycle": "f7",
+                "vanora.tab.new": "f8",
+                "vanora.tab.next": "f9",
+                "vanora.tab.close": "f10",
+                "vanora.progress.toggle": "f11"
+            }"#,
+        )
+        .unwrap();
+        let keymap = keymap::KeymapCell::new(Some(path.clone()));
+        let status = default_status_hint(&keymap.current());
+        assert!(status.contains("Ctrl+N tool details"), "{status}");
+        assert!(status.contains("F6 thinking blocks"), "{status}");
+        assert!(status.contains("F7 thinking"), "{status}");
+        assert!(status.contains("F8 new"), "{status}");
+        assert!(status.contains("F9 switch"), "{status}");
+        assert!(status.contains("F10 close"), "{status}");
+        assert!(status.contains("F11 goal/TODO"), "{status}");
+        let (_, notice) = collapsed_bash_preview("1\n2\n3\n4\n5\n6", 80, "F12");
+        assert_eq!(notice.as_deref(), Some("… 1 earlier lines · F12 to expand"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn settings_picker_survives_child_picker_cancel() {
+        let mut app = test_app();
+        app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+            "test-provider",
+            "test-model",
+            Some("Test Model"),
+        )];
+        open_settings_picker(&mut app);
+        assert!(app.settings_picker.is_some());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.model_picker.is_some());
+        assert!(app.settings_picker.is_some());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.model_picker.is_none());
+        assert!(app.settings_picker.is_some());
+    }
+
+    #[test]
+    fn reset_double_key_timers_clears_pending_quit_and_tree_actions() {
+        let mut app = test_app();
+        app.last_ctrl_c = Some(Instant::now());
+        app.last_escape = Some(Instant::now());
+        reset_double_key_timers(&mut app);
+        assert!(app.last_ctrl_c.is_none());
+        assert!(app.last_escape.is_none());
+    }
+
+    #[test]
+    fn thinking_without_argument_opens_a_model_level_picker() {
+        let mut app = test_app();
+        app.thinking_autocomplete_items = prompt_model_thinking_items(true, None);
+        app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
+        let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+        assert!(handle_tui_thinking_command(
+            &mut app,
+            &setting_tx,
+            "/thinking"
+        ));
+        let picker = app.thinking_picker.as_ref().expect("picker opens");
+        assert_eq!(
+            picker
+                .items
+                .get(picker.selected)
+                .map(|item| item.value.as_str()),
+            Some("low")
+        );
+        assert!(app.status.contains("current: low"));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::SetThinking(ThinkingSelection::Level(ThinkingLevel::Medium))
+        ));
+    }
+
+    #[test]
+    fn saving_thinking_reports_missing_settings_writer() {
+        let mut app = test_app();
+        app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        let status = thinking_save_status(&app);
+        assert!(status.contains("Thinking level is high for this session"));
+        assert!(status.contains("not supported"));
+        assert!(status.contains("no settings-file writer"));
+        assert!(status.contains("~/.vanora/settings.json"));
+    }
+
+    #[test]
+    fn session_tree_hides_bookkeeping_entries_by_default() {
+        let root = EntryId::new();
+        let model = EntryId::new();
+        let assistant = EntryId::new();
+        let mut nodes = HashMap::new();
+        nodes.insert(root, tree_node(root, None, "user: hello"));
+        nodes.insert(model, tree_node(model, Some(root), "[model: claude]"));
+        nodes.insert(
+            assistant,
+            tree_node(assistant, Some(model), "assistant: done"),
+        );
+        nodes.get_mut(&root).unwrap().children = vec![model];
+        nodes.get_mut(&model).unwrap().children = vec![assistant];
+        let mut active_path = HashSet::new();
+        active_path.insert(root);
+        active_path.insert(model);
+        active_path.insert(assistant);
+        let tree = SessionTreeState {
+            nodes,
+            roots: vec![root],
+            active_path,
+            folded: HashSet::new(),
+            leaf: Some(assistant),
+        };
+        let items = flatten_session_tree(&tree);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| !item.label.contains("[model:")));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label.contains("assistant: done"))
+        );
+        assert!(session_tree_text_is_bookkeeping("[thinking: high]"));
+        assert!(session_tree_text_is_bookkeeping("[settings]"));
+        assert!(session_tree_text_is_bookkeeping("[goal]"));
+        assert!(session_tree_text_is_bookkeeping("[todos]"));
+        assert!(!session_tree_text_is_bookkeeping("user: hello"));
+    }
+
+    #[test]
+    fn selecting_the_current_leaf_does_not_create_a_branch() {
+        let (tree, _root, assistant, _sibling) = sample_session_tree();
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: flatten_session_tree(&tree)
+                .iter()
+                .position(|item| item.entry_id == Some(assistant))
+                .unwrap(),
+            tree: Some(tree),
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.pending_branch.is_none());
+        assert!(app.status.contains("current session leaf"));
+        assert!(app.branch_picker.is_some());
     }
 
     fn test_app() -> App {

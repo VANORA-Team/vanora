@@ -21,8 +21,8 @@ use vanora_core::{
 };
 
 use super::{
-    App, PromptAutocompleteItem, clear_submitted_command, prompt_model_autocomplete_item,
-    sanitize_single_line, sanitize_terminal_text,
+    App, PromptAutocompleteItem, clear_submitted_command, normalize_bracketed_paste,
+    prompt_model_autocomplete_item, sanitize_single_line, sanitize_terminal_text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -633,6 +633,32 @@ fn empty_input_cancels(prompt: &LoginPrompt) -> bool {
         LoginPrompt::Secret { .. } | LoginPrompt::ManualCode { .. } => true,
         LoginPrompt::Text { .. } | LoginPrompt::Select { .. } => false,
     }
+}
+
+/// Route a bracketed paste into the active login text prompt. Picker phases and
+/// select prompts have no text field, so the paste is ignored there.
+pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
+    let Some(login) = app.login.as_mut() else {
+        return false;
+    };
+    let Phase::Running {
+        prompt: Some(active),
+        ..
+    } = &mut login.phase
+    else {
+        return false;
+    };
+    if matches!(active.prompt, LoginPrompt::Select { .. }) {
+        return false;
+    }
+    let text = normalize_bracketed_paste(text);
+    for character in text
+        .chars()
+        .filter(|character| accepts_text(*character, KeyModifiers::NONE))
+    {
+        active.insert(character);
+    }
+    true
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
@@ -1248,6 +1274,49 @@ mod tests {
         let second = get_or_create_device_id_at(&path).expect("reuse device id");
         assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn bracketed_paste_enters_the_active_login_prompt_only() {
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        assert!(!handle_paste(&mut app, "ignored"));
+        app.login = Some(LoginUi {
+            phase: Phase::Running {
+                prompt: Some(ActivePrompt::new(1, LoginPrompt::text("Workspace"))),
+                notices: Vec::new(),
+                status: String::new(),
+            },
+            provider: "OpenAI".to_owned(),
+            worker: None,
+        });
+        assert!(handle_paste(&mut app, "company\r\nghe.com"));
+        let Some(LoginUi {
+            phase:
+                Phase::Running {
+                    prompt: Some(active),
+                    ..
+                },
+            ..
+        }) = &app.login
+        else {
+            panic!("login prompt should remain active")
+        };
+        assert_eq!(active.value(), "companyghe.com");
+
+        if let Some(LoginUi {
+            phase: Phase::Running { prompt, .. },
+            ..
+        }) = app.login.as_mut()
+        {
+            *prompt = Some(ActivePrompt::new(
+                2,
+                LoginPrompt::Select {
+                    message: "Choose".to_owned(),
+                    options: Vec::new(),
+                },
+            ));
+        }
+        assert!(!handle_paste(&mut app, "ignored"));
     }
 
     #[test]

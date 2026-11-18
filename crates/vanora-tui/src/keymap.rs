@@ -7,6 +7,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -41,12 +43,84 @@ pub(crate) struct KeyBindingDefinition {
     pub default_keys: Vec<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeybindingPlatform {
+    Standard,
+    Windows,
+}
+
+/// Pi uses Windows Terminal-style keybindings on Windows and inside WSL.
+pub(crate) fn use_windows_keybindings() -> bool {
+    cfg!(windows) || is_wsl()
+}
+
+pub(crate) fn keybinding_platform() -> KeybindingPlatform {
+    if use_windows_keybindings() {
+        KeybindingPlatform::Windows
+    } else {
+        KeybindingPlatform::Standard
+    }
+}
+
+fn is_wsl() -> bool {
+    wsl_from_environment(
+        env::var_os("WSL_DISTRO_NAME").as_deref(),
+        env::var_os("WSL_INTEROP").as_deref(),
+        fs::read_to_string("/proc/version").ok().as_deref(),
+    )
+}
+
+fn wsl_from_environment(
+    distro_name: Option<&OsStr>,
+    interop: Option<&OsStr>,
+    proc_version: Option<&str>,
+) -> bool {
+    distro_name.is_some()
+        || interop.is_some()
+        || proc_version.is_some_and(|version| version.to_ascii_lowercase().contains("microsoft"))
+}
+
+/// Ctrl+Enter is delivered as a distinct key in Windows Terminal; on other
+/// terminals it is indistinguishable from Enter. Pi treats it as a newline.
+pub(crate) fn ctrl_enter_inserts_newline() -> bool {
+    ctrl_enter_newline(
+        use_windows_keybindings(),
+        env::var_os("WT_SESSION").is_some(),
+    )
+}
+
+fn ctrl_enter_newline(windows_keybindings: bool, windows_terminal: bool) -> bool {
+    windows_keybindings && windows_terminal
+}
+
 pub(crate) fn definitions() -> Vec<KeyBindingDefinition> {
-    let backward_model = if cfg!(windows) {
+    definitions_for(keybinding_platform())
+}
+
+pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDefinition> {
+    let windows = platform == KeybindingPlatform::Windows;
+    let backward_model = if windows {
         vec!["alt+p"]
     } else {
         vec!["shift+ctrl+p"]
     };
+    let follow_up = if windows {
+        vec!["ctrl+q"]
+    } else {
+        vec!["alt+enter"]
+    };
+    let dequeue = if windows {
+        vec!["alt+q"]
+    } else {
+        vec!["alt+up"]
+    };
+    let paste = if windows {
+        vec!["alt+v", "ctrl+v"]
+    } else {
+        vec!["ctrl+v"]
+    };
+    // Windows terminals reserve Ctrl+Z for undo, so Pi does not bind suspend.
+    let suspend = if windows { Vec::new() } else { vec!["ctrl+z"] };
     vec![
         KeyBindingDefinition {
             action: MODEL_CYCLE_FORWARD,
@@ -82,15 +156,15 @@ pub(crate) fn definitions() -> Vec<KeyBindingDefinition> {
         },
         KeyBindingDefinition {
             action: MESSAGE_FOLLOW_UP,
-            default_keys: vec!["alt+enter"],
+            default_keys: follow_up,
         },
         KeyBindingDefinition {
             action: MESSAGE_DEQUEUE,
-            default_keys: vec!["alt+up"],
+            default_keys: dequeue,
         },
         KeyBindingDefinition {
             action: CLIPBOARD_PASTE_IMAGE,
-            default_keys: vec!["ctrl+v"],
+            default_keys: paste,
         },
         KeyBindingDefinition {
             action: EDITOR_EXTERNAL,
@@ -98,7 +172,7 @@ pub(crate) fn definitions() -> Vec<KeyBindingDefinition> {
         },
         KeyBindingDefinition {
             action: SUSPEND,
-            default_keys: vec!["ctrl+z"],
+            default_keys: suspend,
         },
         KeyBindingDefinition {
             action: TAB_NEW,
@@ -106,7 +180,7 @@ pub(crate) fn definitions() -> Vec<KeyBindingDefinition> {
         },
         KeyBindingDefinition {
             action: TAB_CLOSE,
-            default_keys: vec!["ctrl+shift+w", "ctrl+w"],
+            default_keys: vec!["ctrl+shift+w"],
         },
         KeyBindingDefinition {
             action: TAB_NEXT,
@@ -346,8 +420,12 @@ pub(crate) struct Keymap {
 
 impl Keymap {
     pub(crate) fn defaults() -> Self {
+        Self::from_definitions(definitions())
+    }
+
+    fn from_definitions(definitions: Vec<KeyBindingDefinition>) -> Self {
         let mut bindings = BTreeMap::new();
-        for definition in definitions() {
+        for definition in definitions {
             let keys = definition
                 .default_keys
                 .iter()
@@ -780,5 +858,57 @@ mod tests {
         assert_eq!(reloaded.action_keys(TOOLS_EXPAND), ["F3"]);
         assert_eq!(cell.current().action_keys(TOOLS_EXPAND), ["F3"]);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn tab_close_only_uses_ctrl_shift_w_so_ctrl_w_stays_delete_word() {
+        let keymap = Keymap::defaults();
+        assert_eq!(keymap.action_keys(TAB_CLOSE), ["Ctrl+Shift+W"]);
+        assert!(!keymap.matches(&event(KeyCode::Char('w'), KeyModifiers::CONTROL), TAB_CLOSE));
+        assert!(keymap.matches(
+            &event(
+                KeyCode::Char('W'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            TAB_CLOSE
+        ));
+    }
+
+    #[test]
+    fn windows_keybindings_match_pi() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Windows));
+        assert_eq!(keymap.action_keys(MODEL_CYCLE_BACKWARD), ["Alt+P"]);
+        assert_eq!(keymap.action_keys(MESSAGE_FOLLOW_UP), ["Ctrl+Q"]);
+        assert_eq!(keymap.action_keys(MESSAGE_DEQUEUE), ["Alt+Q"]);
+        assert_eq!(
+            keymap.action_keys(CLIPBOARD_PASTE_IMAGE),
+            ["Alt+V", "Ctrl+V"]
+        );
+        assert!(keymap.action_keys(SUSPEND).is_empty());
+        assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn standard_keybindings_keep_pi_defaults() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        assert_eq!(keymap.action_keys(MODEL_CYCLE_BACKWARD), ["Ctrl+Shift+P"]);
+        assert_eq!(keymap.action_keys(MESSAGE_FOLLOW_UP), ["Alt+Enter"]);
+        assert_eq!(keymap.action_keys(MESSAGE_DEQUEUE), ["Alt+Up"]);
+        assert_eq!(keymap.action_keys(CLIPBOARD_PASTE_IMAGE), ["Ctrl+V"]);
+        assert_eq!(keymap.action_keys(SUSPEND), ["Ctrl+Z"]);
+    }
+
+    #[test]
+    fn detects_wsl_and_windows_terminal_ctrl_enter() {
+        assert!(wsl_from_environment(Some(OsStr::new("Ubuntu")), None, None));
+        assert!(wsl_from_environment(
+            None,
+            None,
+            Some("5.15.0-microsoft-standard-WSL2")
+        ));
+        assert!(!wsl_from_environment(None, None, Some("6.8.0-generic")));
+        assert!(ctrl_enter_newline(true, true));
+        assert!(!ctrl_enter_newline(true, false));
+        assert!(!ctrl_enter_newline(false, true));
     }
 }
