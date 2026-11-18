@@ -170,3 +170,44 @@ fn assert_messages(actual: &[Message], expected: &[&Message]) {
         serde_json::to_value(expected).unwrap(),
     );
 }
+
+#[test]
+fn summary_transcript_truncates_long_tool_results_to_the_head() {
+    let content = format!("{}TAIL", "x".repeat(2_100));
+    let messages = [Message::ToolResult {
+        id: CALL_ID.to_owned(),
+        content,
+        is_error: false,
+        replay: None,
+    }];
+
+    let transcript = serialize_transcript(&messages);
+
+    assert!(transcript.starts_with("Tool result call_read_fixture: "));
+    assert!(transcript.contains(&"x".repeat(2_000)));
+    assert!(transcript.contains("[... 104 more characters truncated]"));
+    assert!(!transcript.contains("TAIL"));
+}
+
+#[test]
+fn summary_request_options_match_pis_standalone_request_shape() {
+    let main_options = crate::ProviderRequestOptions {
+        max_tokens: Some(32_000),
+        cache_retention: Some(crate::CacheRetention::Long),
+        session_id: Some("main-session".to_owned()),
+        deferred: Some(crate::DeferredOptions::Enabled(true)),
+        tool_choice: Some(crate::ToolChoice::Auto),
+        temperature: Some(0.7),
+        ..crate::ProviderRequestOptions::default()
+    };
+
+    let summary = summary_request_options(&main_options);
+
+    assert_eq!(summary.max_tokens, None);
+    assert_eq!(summary.cache_retention, Some(crate::CacheRetention::None));
+    assert_eq!(summary.session_id, None);
+    assert_eq!(summary.deferred, None);
+    assert_eq!(summary.tool_choice, None);
+    // Other request settings are inherited except the ones Pi replaces.
+    assert_eq!(summary.temperature, Some(0.7));
+}

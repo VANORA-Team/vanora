@@ -1691,6 +1691,7 @@ async fn configured_model_for_selection(
 struct PreparedModelSwitch {
     provider: ProviderKind,
     api: ProviderApi,
+    model: ModelRecord,
     model_id: String,
     model_value: Value,
     provider_client: provider::ProviderClient,
@@ -1776,6 +1777,7 @@ async fn prepare_model_switch(
     Ok(PreparedModelSwitch {
         provider,
         api,
+        model,
         model_id: model_id.to_owned(),
         model_value,
         provider_client,
@@ -1801,7 +1803,7 @@ async fn apply_pending_switches(
 ) -> Result<()> {
     let state = pending.take();
     if let Some(request) = state.model {
-        let switch = prepare_model_switch(
+        let mut switch = prepare_model_switch(
             &request.provider_id,
             &request.model_id,
             request_options,
@@ -1810,11 +1812,19 @@ async fn apply_pending_switches(
             subagent_config,
         )
         .await?;
+        let effective_selection =
+            normalized_thinking_selection(*thinking_selection, Some(&switch.model));
+        apply_thinking_selection(
+            &mut switch.request_options,
+            effective_selection,
+            switch.configured_reasoning,
+        );
+        switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
         let identity = provider.history_identity();
-        if identity.0 != switch.provider.id()
+        let identity_changed = identity.0 != switch.provider.id()
             || identity.1 != switch.api.as_str()
-            || identity.2 != switch.model_id
-        {
+            || identity.2 != switch.model_id;
+        if identity_changed {
             append_session_entry(
                 persistence,
                 read_snapshot,
@@ -1828,6 +1838,20 @@ async fn apply_pending_switches(
             *subagent_config = switch.subagent_config;
             *configured_reasoning = switch.configured_reasoning;
             *request_options = switch.request_options;
+        }
+        if effective_selection != *thinking_selection {
+            if let Some(data) = thinking_selection_entry(effective_selection) {
+                append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
+            }
+            *thinking_selection = effective_selection;
+            if !identity_changed {
+                apply_thinking_selection(
+                    request_options,
+                    effective_selection,
+                    *configured_reasoning,
+                );
+                subagent_config.request_options.reasoning = request_options.reasoning;
+            }
         }
     }
     if let Some(selection) = state.thinking {
@@ -2636,12 +2660,11 @@ where
         completed.command
     ));
     let message_index = messages.len();
-    let message_entry = append_session_entry(
-        persistence,
-        read_snapshot,
-        "message",
-        serde_json::to_value(&message)?,
-    )?;
+    let mut entry_data = serde_json::to_value(&message)?;
+    if let Some(object) = entry_data.as_object_mut() {
+        object.insert(model::RPC_BASH_ENTRY_FIELD.to_owned(), Value::Bool(true));
+    }
+    let message_entry = append_session_entry(persistence, read_snapshot, "message", entry_data)?;
     messages.push(message.clone());
     if completed.exclude_from_context {
         append_session_entry(
@@ -2975,16 +2998,35 @@ fn compute_session_stats(
         if entry.kind != "message" {
             continue;
         }
-        stats.total_messages = stats.total_messages.saturating_add(1);
-        let Some(kind) = entry.data.get("type").and_then(Value::as_str) else {
-            continue;
-        };
         let payload = entry.data.get("payload");
-        match kind {
-            "user" | "user_with_images" => {
+        let message_type = entry.data.get("type").and_then(Value::as_str);
+        if let Some(user) = model::user_entry_content(&entry.data) {
+            stats.total_messages = stats.total_messages.saturating_add(1);
+            // Pi records RPC bash output as a bashExecution message rather than
+            // user input, so it contributes to the total but not user_messages.
+            if !user.rpc_bash {
                 stats.user_messages = stats.user_messages.saturating_add(1);
             }
-            "assistant" => {
+            continue;
+        }
+        if message_type == Some("assistant") && is_compaction_checkpoint_payload(payload) {
+            // Checkpoint envelopes are internal storage records, not assistant
+            // responses, but their summary request usage was still billed.
+            if let Some(payload) = payload {
+                let usage = payload
+                    .get("usage")
+                    .filter(|usage| usage.is_object())
+                    .cloned()
+                    .or_else(|| compaction_checkpoint_usage(Some(payload)));
+                if let Some(usage) = usage {
+                    add_session_usage(&mut stats, &usage);
+                }
+            }
+            continue;
+        }
+        stats.total_messages = stats.total_messages.saturating_add(1);
+        match message_type {
+            Some("assistant") => {
                 stats.assistant_messages = stats.assistant_messages.saturating_add(1);
                 let tool_call_count = payload
                     .and_then(|payload| payload.get("replay"))
@@ -3016,11 +3058,9 @@ fn compute_session_stats(
                     });
                 if let Some(usage) = usage {
                     add_session_usage(&mut stats, usage);
-                } else if let Some(usage) = compaction_checkpoint_usage(payload) {
-                    add_session_usage(&mut stats, &usage);
                 }
             }
-            "tool_result" => {
+            Some("tool_result") => {
                 stats.tool_results = stats.tool_results.saturating_add(1);
                 if let Some(usage) = payload
                     .and_then(|payload| payload.get("replay"))
@@ -3039,6 +3079,16 @@ fn compute_session_stats(
         .saturating_add(stats.tokens.cache_read)
         .saturating_add(stats.tokens.cache_write);
     stats
+}
+
+fn is_compaction_checkpoint_payload(payload: Option<&Value>) -> bool {
+    payload
+        .and_then(|payload| payload.get("stop_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|stop_reason| {
+            stop_reason == crate::model::COMPACTION_CHECKPOINT_STOP_REASON
+                || stop_reason == crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+        })
 }
 
 fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
@@ -3340,27 +3390,17 @@ fn session_fork_messages<'a>(
         if entry.kind != "message" {
             continue;
         }
-        let message_type = entry.data.get("type").and_then(Value::as_str);
-        if !matches!(message_type, Some("user" | "user_with_images")) {
+        let Some(user) = model::user_entry_content(&entry.data) else {
+            continue;
+        };
+        if user.rpc_bash {
             continue;
         }
-        let payload = entry.data.get("payload");
-        let text = payload.and_then(Value::as_str).or_else(|| {
-            payload
-                .and_then(|payload| payload.get("text"))
-                .and_then(Value::as_str)
-        });
-        let images = payload
-            .and_then(|payload| payload.get("images"))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
-        if text.is_some_and(|text| !text.is_empty())
-            || images.as_array().is_some_and(|v| !v.is_empty())
-        {
+        if user.text.is_some_and(|text| !text.is_empty()) || !user.images.is_empty() {
             fork_messages.push(serde_json::json!({
                 "entryId": entry.id.to_string(),
-                "text": text.unwrap_or_default(),
-                "images": images,
+                "text": user.text.unwrap_or_default(),
+                "images": user.images,
             }));
         }
     }
@@ -3457,9 +3497,13 @@ impl AgentSession {
             defaults,
         } = config.into();
         let configured_reasoning = config.request_options.reasoning;
+        let thinking_selection = normalized_thinking_selection(
+            config.thinking_selection,
+            model_record_for_identity(config.provider.id(), &config.model)?.as_ref(),
+        );
         apply_thinking_selection(
             &mut config.request_options,
-            config.thinking_selection,
+            thinking_selection,
             configured_reasoning,
         );
         let tool_dir = config.tool_dir.canonicalize().with_context(|| {
@@ -3528,7 +3572,7 @@ impl AgentSession {
             mid_convo_state: agent::MidConvoState::default(),
             request_options: config.request_options,
             configured_reasoning,
-            thinking_selection: config.thinking_selection,
+            thinking_selection,
             scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
@@ -3767,12 +3811,24 @@ impl AgentSession {
 
     /// Session statistics with the current context estimate attached.
     pub fn session_stats(&self) -> SessionStatsSnapshot {
-        let snapshot = self
-            .read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let session_id = self.persistence.as_ref().map(|persistence| persistence.id);
+        let (snapshot, session_id) = match &self.persistence {
+            Some(persistence) => (
+                persistence.store.load(persistence.id).unwrap_or_else(|_| {
+                    self.read_snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                }),
+                Some(persistence.id),
+            ),
+            None => (
+                self.read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                None,
+            ),
+        };
         let mut stats = compute_session_stats(&snapshot, session_id);
         stats.context_usage = self.context_usage();
         stats
@@ -3949,7 +4005,7 @@ impl AgentSession {
         }
 
         self.pending_switch.clear_model();
-        let switch = prepare_model_switch(
+        let mut switch = prepare_model_switch(
             provider_id,
             model_id,
             &self.request_options,
@@ -3958,11 +4014,22 @@ impl AgentSession {
             &self.subagent_config,
         )
         .await?;
+        let effective_selection =
+            normalized_thinking_selection(self.thinking_selection, Some(&switch.model));
+        apply_thinking_selection(
+            &mut switch.request_options,
+            effective_selection,
+            switch.configured_reasoning,
+        );
+        switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
         let identity = self.provider.history_identity();
         if identity.0 == switch.provider.id()
             && identity.1 == switch.api.as_str()
             && identity.2 == switch.model_id
         {
+            if effective_selection != self.thinking_selection {
+                self.set_thinking_selection(effective_selection)?;
+            }
             return Ok(switch.model_value);
         }
 
@@ -3972,11 +4039,22 @@ impl AgentSession {
             "model_change",
             serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
         )?;
+        if effective_selection != self.thinking_selection
+            && let Some(data) = thinking_selection_entry(effective_selection)
+        {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "thinking_level_change",
+                data,
+            )?;
+        }
 
         self.provider = switch.provider_client;
         self.subagent_config = switch.subagent_config;
         self.configured_reasoning = switch.configured_reasoning;
         self.request_options = switch.request_options;
+        self.thinking_selection = effective_selection;
         Ok(switch.model_value)
     }
 
@@ -4063,12 +4141,12 @@ impl AgentSession {
             ThinkingSelection::Unspecified => persisted_selection,
             explicit => explicit,
         };
-        let selection_changed = requested_selection != ThinkingSelection::Unspecified
-            && requested_selection != persisted_selection;
         let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&snapshot)?;
 
         let mut session = Self::new(config.with_session_defaults(settings))?;
+        let selection_changed = requested_selection != ThinkingSelection::Unspecified
+            && session.thinking_selection() != persisted_selection;
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;
@@ -4144,7 +4222,7 @@ impl AgentSession {
 
     /// Fork this session into an independent persisted branch. The source
     /// session is unchanged and this agent continues from the new branch.
-    pub fn fork_session(
+    pub async fn fork_session(
         &mut self,
         entry_id: Option<EntryId>,
         position: SessionForkPosition,
@@ -4169,28 +4247,25 @@ impl AgentSession {
                 let entry = source
                     .entry(entry_id)
                     .ok_or_else(|| anyhow::anyhow!("session entry {entry_id} was not found"))?;
-                let message_type = entry.data.get("type").and_then(Value::as_str);
-                if entry.kind != "message"
-                    || !matches!(message_type, Some("user" | "user_with_images"))
-                {
+                if entry.kind != "message" {
                     anyhow::bail!("fork-before requires a user message entry");
                 }
-                let payload = entry.data.get("payload");
-                let selected_text = payload
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        payload
-                            .and_then(|payload| payload.get("text"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::to_owned);
-                let selected_images = payload
-                    .and_then(|payload| payload.get("images"))
+                let user = model::user_entry_content(&entry.data)
+                    .filter(|user| !user.rpc_bash)
+                    .ok_or_else(|| anyhow::anyhow!("fork-before requires a user message entry"))?;
+                let selected_images = user
+                    .images
+                    .iter()
                     .cloned()
-                    .map(serde_json::from_value::<Vec<ImageContent>>)
-                    .transpose()?
-                    .unwrap_or_default();
-                (entry.parent_id, selected_text, selected_images)
+                    .map(|image| {
+                        serde_json::from_value::<ImageContent>(image).map_err(anyhow::Error::from)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    entry.parent_id,
+                    user.text.map(str::to_owned),
+                    selected_images,
+                )
             }
             (None, SessionForkPosition::At) => (
                 Some(
@@ -4207,9 +4282,36 @@ impl AgentSession {
         };
         let branch = store.create_branch(source_id, fork_at)?;
         let branch_name = branch.display_name().map(str::to_owned);
+        let branch_model = persisted_model_selection(&branch)?;
         let branch_thinking_selection = persisted_thinking_selection(&branch)?;
         let (messages, retry_excluded_messages, goal, todos, codemode_store, settings) =
             decode_persisted_session(&branch)?;
+
+        let switch = match branch_model {
+            Some(selection) => {
+                let identity = self.provider.history_identity();
+                let same_identity = identity.0 == selection.provider
+                    && identity.2 == selection.model_id
+                    && selection.api.as_deref().is_none_or(|api| identity.1 == api);
+                if same_identity {
+                    None
+                } else {
+                    Some(
+                        prepare_model_switch(
+                            &selection.provider,
+                            &selection.model_id,
+                            &self.request_options,
+                            branch_thinking_selection,
+                            &self.runtime_provider_overrides,
+                            &self.subagent_config,
+                        )
+                        .await?,
+                    )
+                }
+            }
+            None => None,
+        };
+
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
@@ -4217,14 +4319,53 @@ impl AgentSession {
         self.codemode_store = codemode_store;
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;
-        self.apply_thinking_selection(branch_thinking_selection);
         self.session_allowed_tools.clear();
+        self.pending_switch.take();
+        self.queue.clear_queue();
+        self.queue.restore_modes(settings);
+        self.mid_convo_state = agent::MidConvoState::default();
         self.persistence
             .as_mut()
             .expect("persistent session checked above")
             .id = branch.id;
+
+        let effective_selection = match switch {
+            Some(mut switch) => {
+                let effective =
+                    normalized_thinking_selection(branch_thinking_selection, Some(&switch.model));
+                apply_thinking_selection(
+                    &mut switch.request_options,
+                    effective,
+                    switch.configured_reasoning,
+                );
+                switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
+                self.provider = switch.provider_client;
+                self.subagent_config = switch.subagent_config;
+                self.configured_reasoning = switch.configured_reasoning;
+                self.request_options = switch.request_options;
+                effective
+            }
+            None => normalized_thinking_selection(
+                branch_thinking_selection,
+                self.current_model_record()?.as_ref(),
+            ),
+        };
+        self.apply_thinking_selection(effective_selection);
+        if effective_selection != branch_thinking_selection
+            && let Some(data) = thinking_selection_entry(effective_selection)
+        {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "thinking_level_change",
+                data,
+            )?;
+        }
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store.load(branch.id)?;
         self.sync_session_name_state(branch_name);
-        self.queue.restore_modes(settings);
         Ok(SessionForkResult {
             session_id: branch.id,
             selected_text,
@@ -4813,7 +4954,10 @@ impl AgentSession {
                     // Pi emits `agent_end` after an aborted run as well. Keep
                     // that completion marker before releasing idle waiters so
                     // headless consumers can settle the prompt consistently.
-                    tracked_sink(AgentEvent::AgentEnd)?;
+                    // A cancelled retry already closed its failed pass.
+                    if pass_open.load(Ordering::Relaxed) {
+                        tracked_sink(AgentEvent::AgentEnd)?;
+                    }
                     persist_completed_rpc_bash_results(
                         bash_control,
                         messages,
@@ -4825,7 +4969,9 @@ impl AgentSession {
                     return Ok(true);
                 }
 
-                tracked_sink(AgentEvent::AgentEnd)?;
+                if pass_open.load(Ordering::Relaxed) {
+                    tracked_sink(AgentEvent::AgentEnd)?;
+                }
                 persist_completed_rpc_bash_results(
                     bash_control,
                     messages,
@@ -5192,6 +5338,7 @@ mod queue_tests {
 mod session_initialization_tests {
     use super::*;
     use serde_json::json;
+    use vanora_session::SessionEntry;
 
     fn run_config(directory: &Path) -> RunConfig {
         RunConfig {
@@ -5303,8 +5450,8 @@ mod session_initialization_tests {
         );
     }
 
-    #[test]
-    fn reserved_session_defaults_restore_including_at_earlier_fork_points() {
+    #[tokio::test]
+    async fn reserved_session_defaults_restore_including_at_earlier_fork_points() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
@@ -5350,6 +5497,7 @@ mod session_initialization_tests {
         resumed.queue_handle().set_steering_mode(QueueMode::All);
         let fork = resumed
             .fork_session(Some(first.id), SessionForkPosition::At)
+            .await
             .unwrap();
         assert_runtime_settings(&resumed, defaults);
         assert_eq!(
@@ -5403,6 +5551,7 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
+        config.model = "gpt-5.4".to_owned();
         config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
 
         let id = SessionId::new();
@@ -5441,6 +5590,320 @@ mod session_initialization_tests {
         assert_eq!(resumed.thinking_selection(), ThinkingSelection::Off);
         assert_eq!(store.load(target).unwrap(), fork);
         assert_eq!(store.load(id).unwrap(), source);
+    }
+
+    #[test]
+    fn persistent_session_stats_read_the_store_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        assert_eq!(session.session_stats().total_messages, 0);
+
+        store
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "stored prompt"}),
+            )
+            .unwrap();
+        let stats = session.session_stats();
+        assert_eq!(stats.user_messages, 1);
+        assert_eq!(stats.total_messages, 1);
+
+        let resumed = AgentSession::resume(config, store, id).unwrap();
+        let resumed_stats = resumed.session_stats();
+        assert_eq!(resumed_stats.user_messages, 1);
+        assert_eq!(resumed_stats.total_messages, 1);
+    }
+
+    #[test]
+    fn compaction_checkpoints_and_rpc_bash_are_classified_separately() {
+        let checkpoint_response_id = json!({
+            "version": 1,
+            "summary": "Earlier work",
+            "tokensBefore": 50_000,
+            "retainedMessages": 0,
+            "usage": {"input_tokens": 100, "output_tokens": 20}
+        })
+        .to_string();
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "user_at",
+                    "payload": {"text": "hello", "timestamp": 1}
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "response",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "tool_result",
+                    "payload": {
+                        "id": "call",
+                        "content": "result",
+                        "is_error": false,
+                        "replay": {"usage": {"cacheRead": 3}}
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "",
+                        "tool_calls": [],
+                        "stop_reason": crate::model::COMPACTION_CHECKPOINT_STOP_REASON,
+                        "response_id": checkpoint_response_id
+                    }
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "user",
+                    "payload": "Ran `pwd`\n```\n/tmp\n```",
+                    "vanoraRpcBash": true
+                }),
+            },
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.user_messages, 1);
+        assert_eq!(stats.assistant_messages, 1);
+        assert_eq!(stats.tool_results, 1);
+        assert_eq!(stats.total_messages, 4);
+        assert_eq!(stats.tokens.input, 110);
+        assert_eq!(stats.tokens.output, 25);
+        assert_eq!(stats.tokens.cache_read, 3);
+        assert_eq!(stats.tokens.total, 138);
+    }
+
+    #[test]
+    fn user_at_entries_are_fork_messages() {
+        let id = EntryId::new();
+        let entries = [SessionEntry {
+            id,
+            parent_id: None,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({
+                "type": "user_at",
+                "payload": {"text": "fork this", "timestamp": 7}
+            }),
+        }];
+
+        let messages = session_fork_messages(entries.iter());
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["entryId"], id.to_string());
+        assert_eq!(messages[0]["text"], "fork this");
+    }
+
+    #[tokio::test]
+    async fn set_model_clamps_thinking_and_persists_the_effective_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-5.4".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        assert_eq!(
+            session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::High)
+        );
+
+        let model = session.set_model("openai", "gpt-4o-mini").await.unwrap();
+
+        assert_eq!(model["id"], "gpt-4o-mini");
+        assert_eq!(session.thinking_selection(), ThinkingSelection::Off);
+        assert_eq!(session.request_options.reasoning, None);
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        let thinking = snapshot
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "thinking_level_change")
+            .unwrap();
+        assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
+    }
+
+    #[tokio::test]
+    async fn pending_model_switch_clamps_and_persists_the_effective_thinking_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-5.4".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let pending = session.pending_switch_handle();
+        pending.request_model("openai", "gpt-4o-mini").unwrap();
+        pending.request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
+
+        apply_pending_switches(
+            &mut session.provider,
+            &mut session.subagent_config,
+            &mut session.request_options,
+            &mut session.thinking_selection,
+            &mut session.configured_reasoning,
+            &session.runtime_provider_overrides,
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            &pending,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(session.model_info().unwrap()["id"], "gpt-4o-mini");
+        assert_eq!(session.thinking_selection(), ThinkingSelection::Off);
+        assert!(!pending.has_pending());
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        let thinking = snapshot
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "thinking_level_change")
+            .unwrap();
+        assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
+    }
+
+    #[test]
+    fn new_and_resume_clamp_explicit_thinking_to_the_model_levels() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-4o-mini".to_owned();
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+
+        let memory = AgentSession::new(config.clone()).unwrap();
+        assert_eq!(memory.thinking_selection(), ThinkingSelection::Off);
+
+        let id = SessionId::new();
+        let created = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();
+        assert_eq!(created.thinking_selection(), ThinkingSelection::Off);
+        drop(created);
+
+        let resumed = AgentSession::resume(config, store, id).unwrap();
+        assert_eq!(resumed.thinking_selection(), ThinkingSelection::Off);
+    }
+
+    #[tokio::test]
+    async fn in_place_fork_restores_branch_model_and_clears_transient_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-5.4".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let fork_point = store
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "branch from here"}),
+            )
+            .unwrap();
+        session.set_model("openai", "gpt-4o-mini").await.unwrap();
+        assert_eq!(session.thinking_selection(), ThinkingSelection::Off);
+        session.queue_handle().steer("queued steering");
+        session.queue_handle().follow_up("queued follow-up");
+        session
+            .pending_switch_handle()
+            .request_model("openai", "gpt-4o-mini")
+            .unwrap();
+        session
+            .pending_switch_handle()
+            .request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
+        session.mid_convo_state = crate::agent::MidConvoState {
+            system_prompt: Some("previous prompt".to_owned()),
+            tools: Vec::new(),
+        };
+
+        let result = session
+            .fork_session(Some(fork_point.id), SessionForkPosition::At)
+            .await
+            .unwrap();
+
+        assert_eq!(result.session_id, session.session_id().unwrap());
+        assert_eq!(session.model_info().unwrap()["id"], "gpt-5.4");
+        assert_eq!(
+            session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::High)
+        );
+        let queue = session.queue_handle().snapshot();
+        assert!(queue.steering.is_empty());
+        assert!(queue.follow_up.is_empty());
+        assert!(!session.pending_switch_handle().has_pending());
+        assert!(session.mid_convo_state.system_prompt.is_none());
+        assert!(session.mid_convo_state.tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_before_accepts_user_at_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let entry = store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "user_at",
+                    "payload": {"text": "fork from user_at", "timestamp": 1}
+                }),
+            )
+            .unwrap();
+
+        let result = session
+            .fork_session(Some(entry.id), SessionForkPosition::Before)
+            .await
+            .unwrap();
+
+        assert_eq!(result.selected_text.as_deref(), Some("fork from user_at"));
+        assert!(result.selected_images.is_empty());
     }
 }
 

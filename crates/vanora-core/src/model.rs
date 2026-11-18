@@ -260,6 +260,43 @@ pub(crate) enum Message {
     },
 }
 
+/// Persisted entry marker for an RPC bash result recorded as synthetic user text.
+pub(crate) const RPC_BASH_ENTRY_FIELD: &str = "vanoraRpcBash";
+
+/// User text and images decoded from a persisted message entry.
+pub(crate) struct UserEntryContent<'a> {
+    pub text: Option<&'a str>,
+    pub images: &'a [Value],
+    pub rpc_bash: bool,
+}
+
+/// Decode the user-message variants accepted by persisted sessions. `user_at`
+/// carries a timestamp object where the older `user` variant stores plain text;
+/// both are user input for forks, statistics, and HTML export.
+pub(crate) fn user_entry_content(data: &Value) -> Option<UserEntryContent<'_>> {
+    let message_type = data.get("type").and_then(Value::as_str)?;
+    if !matches!(message_type, "user" | "user_at" | "user_with_images") {
+        return None;
+    }
+    let payload = data.get("payload").unwrap_or(data);
+    let text = payload
+        .as_str()
+        .or_else(|| payload.get("text").and_then(Value::as_str));
+    let images = payload
+        .get("images")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Some(UserEntryContent {
+        text,
+        images,
+        rpc_bash: data
+            .get(RPC_BASH_ENTRY_FIELD)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 impl Message {
     /// Convert a runtime transcript message to Pi's public AgentMessage wire shape.
     pub(crate) fn pi_event_value(&self, timestamp: u64) -> anyhow::Result<Value> {
@@ -1318,7 +1355,7 @@ fn repair_json_strings(raw: &str) -> String {
                     for digit in &chars[index + 2..index + 6] {
                         repaired.push(*digit);
                     }
-                    index += 5;
+                    index += 6;
                     continue;
                 }
                 if VALID_ESCAPES.contains(next) {
@@ -1553,7 +1590,55 @@ fn pi_tool_call_content(call: &ToolCall) -> PiAssistantContent {
 mod tests {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
-    use super::{RawImageContent, normalize_raw_images, prepare_queued_input};
+    use super::{
+        RawImageContent, normalize_raw_images, prepare_queued_input, repair_json_strings,
+        user_entry_content,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn json_repair_does_not_reprocess_the_last_unicode_escape_digit() {
+        let raw = "{\"text\":\"line\n\\u0041\"}";
+        let repaired = repair_json_strings(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(parsed["text"], "line\nA");
+    }
+
+    #[test]
+    fn persisted_user_variants_share_one_decoder() {
+        let plain_entry = json!({"type": "user", "payload": "hello"});
+        let plain = user_entry_content(&plain_entry).unwrap();
+        assert_eq!(plain.text, Some("hello"));
+        assert!(plain.images.is_empty());
+        assert!(!plain.rpc_bash);
+
+        let timed_entry = json!({
+            "type": "user_at",
+            "payload": {"text": "hello", "timestamp": 42}
+        });
+        let timed = user_entry_content(&timed_entry).unwrap();
+        assert_eq!(timed.text, Some("hello"));
+
+        let images = json!([{"type": "image", "data": "AA==", "mimeType": "image/png"}]);
+        let with_images_entry = json!({
+            "type": "user_with_images",
+            "payload": {"text": "look", "images": images}
+        });
+        let with_images = user_entry_content(&with_images_entry).unwrap();
+        assert_eq!(with_images.text, Some("look"));
+        assert_eq!(with_images.images.len(), 1);
+
+        let assistant_entry = json!({"type": "assistant", "payload": {}});
+        assert!(user_entry_content(&assistant_entry).is_none());
+
+        let rpc_entry = json!({
+            "type": "user",
+            "payload": "Ran `pwd`",
+            "vanoraRpcBash": true
+        });
+        let rpc: super::Message = serde_json::from_value(rpc_entry).unwrap();
+        assert!(matches!(rpc, super::Message::User(text) if text == "Ran `pwd`"));
+    }
 
     #[test]
     fn queued_input_keeps_valid_images_within_the_strictest_group_limit() {

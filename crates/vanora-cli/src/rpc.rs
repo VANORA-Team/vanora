@@ -1178,7 +1178,10 @@ async fn handle_idle_command(
                 Ok(entry_id) => entry_id,
                 Err(error) => return write_failure(output, id, "fork", error.to_string()),
             };
-            match agent.fork_session(Some(entry_id), SessionForkPosition::Before) {
+            match agent
+                .fork_session(Some(entry_id), SessionForkPosition::Before)
+                .await
+            {
                 Ok(result) => {
                     let mut data = json!({
                         "cancelled": false,
@@ -1195,7 +1198,7 @@ async fn handle_idle_command(
                 Err(error) => write_failure(output, id, "fork", format!("{error:#}")),
             }
         }
-        RpcCommand::Clone { id } => match agent.fork_session(None, SessionForkPosition::At) {
+        RpcCommand::Clone { id } => match agent.fork_session(None, SessionForkPosition::At).await {
             Ok(result) => write_response(
                 output,
                 RpcResponse::success(

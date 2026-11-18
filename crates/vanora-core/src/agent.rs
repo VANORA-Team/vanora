@@ -197,6 +197,49 @@ fn retry_delay_ms(
     Some(backoff)
 }
 
+fn emit_retry_start<F>(
+    sink: &mut F,
+    attempt: u32,
+    delay_ms: u64,
+    error_message: String,
+) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    // Pi ends the failed pass before scheduling the retry delay.
+    sink(AgentEvent::AgentEnd)?;
+    sink(AgentEvent::AutoRetryStart {
+        attempt,
+        max_attempts: MAX_AGENT_RETRIES,
+        delay_ms,
+        error_message,
+    })
+}
+
+fn emit_retry_exhausted<F>(sink: &mut F, attempt: u32, final_error: Option<String>) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    // Pi emits the final failed pass before its post-run retry failure.
+    sink(AgentEvent::AgentEnd)?;
+    sink(AgentEvent::AutoRetryEnd {
+        success: false,
+        attempt,
+        final_error,
+    })
+}
+
+fn emit_retry_aborted<F>(sink: &mut F, attempt: u32, final_error: &str) -> Result<()>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    sink(AgentEvent::AutoRetryEnd {
+        success: false,
+        attempt,
+        final_error: Some(final_error.to_owned()),
+    })
+}
+
 fn is_permanent_provider_limit_error(error_text: &str) -> bool {
     // Mirrors pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN: subscription,
     // quota, and billing limits reset over hours, so retrying them is pointless.
@@ -323,9 +366,9 @@ fn contains_numeric_code(value: &Value, expected: u32) -> bool {
 }
 
 fn is_context_overflow_error(error_text: &str, response: Option<&ProviderResponse>) -> bool {
-    if response.is_some_and(|response| response.status == 413) {
-        return true;
-    }
+    let error_text = error_text.to_ascii_lowercase();
+    // Non-overflow errors can mention tokens (for example Bedrock throttling),
+    // so Pi checks these exclusions before any overflow pattern, including 413.
     if error_text.starts_with("throttling error:")
         || error_text.starts_with("service unavailable:")
         || error_text.contains("rate limit")
@@ -333,21 +376,22 @@ fn is_context_overflow_error(error_text: &str, response: Option<&ProviderRespons
     {
         return false;
     }
+    if response.is_some_and(|response| response.status == 413) {
+        return true;
+    }
     const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
         "prompt is too long",
         "prompt too long",
+        "prompt exceeds max length",
         "request_too_large",
         "input is too long for requested model",
         "exceeds the context window",
-        "maximum context length",
+        "exceeds the model's maximum context length",
+        "exceeds the models maximum context length",
+        "maximum context length is",
         "context window exceeded",
-        "input token count",
-        "exceeds the maximum number of tokens allowed",
-        "maximum prompt length is",
-        "reduce the length of the messages",
-        "maximum allowed input length",
-        "longer than the model's context length",
-        "exceeds the available context size",
+        "exceeds the maximum allowed input length of",
+        "is longer than the model's context length",
         "greater than the context length",
         "context window exceeds limit",
         "exceeded model token limit",
@@ -356,6 +400,8 @@ fn is_context_overflow_error(error_text: &str, response: Option<&ProviderRespons
         "model_context_window_exceeded",
         "prompt too long; exceeded max context length",
         "range of input length should be",
+        "reduce the length of the messages",
+        "exceeds the available context size",
         "context_length_exceeded",
         "context_window_exceeded",
         "too many tokens",
@@ -365,6 +411,20 @@ fn is_context_overflow_error(error_text: &str, response: Option<&ProviderRespons
         .iter()
         .any(|pattern| error_text.contains(pattern))
     {
+        return true;
+    }
+    static EXTRA_PATTERNS: OnceLock<Regex> = OnceLock::new();
+    let extra_patterns = EXTRA_PATTERNS.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:[a-z0-9_ -]+ api error \(413\):|413(?:\s|:|$))",
+            r"|^4(?:00|13)\s*(?:status code)?\s*\(no body\)",
+            r"|exceeds the limit of \d+",
+            r"|maximum prompt length is \d+",
+            r"|input token count.*exceeds the maximum",
+        ))
+        .expect("valid overflow provider error pattern")
+    });
+    if extra_patterns.is_match(&error_text) {
         return true;
     }
 
@@ -609,8 +669,8 @@ pub(super) async fn compact_manually(
 /// emits no update on its first turn.
 #[derive(Default)]
 pub(crate) struct MidConvoState {
-    system_prompt: Option<String>,
-    tools: Vec<Value>,
+    pub(crate) system_prompt: Option<String>,
+    pub(crate) tools: Vec<Value>,
 }
 
 /// Compare the current prompt and tool loadout with the previous declaration and
@@ -1331,14 +1391,14 @@ where
                 })?;
                 retry_attempt = retry_attempt.saturating_add(1);
                 let retry_cancellation = retry_control.begin_retry_delay();
-                if let Err(error) = sink(AgentEvent::AutoRetryStart {
-                    attempt: retry_attempt,
-                    max_attempts: MAX_AGENT_RETRIES,
+                if let Err(error) = emit_retry_start(
+                    sink,
+                    retry_attempt,
                     delay_ms,
-                    error_message: error_message
+                    error_message
                         .clone()
                         .unwrap_or_else(|| "provider request failed".to_owned()),
-                }) {
+                ) {
                     retry_control.clear_retry_delay();
                     return Err(error);
                 }
@@ -1351,20 +1411,12 @@ where
                 retry_control.clear_retry_delay();
                 match delay_result {
                     0 => {
-                        sink(AgentEvent::AutoRetryEnd {
-                            success: false,
-                            attempt: retry_attempt,
-                            final_error: Some("Request was aborted".to_owned()),
-                        })?;
+                        emit_retry_aborted(sink, retry_attempt, "Request was aborted")?;
                         sink(AgentEvent::AgentCancelled)?;
                         return Ok(RunPromptOutcome::Completed(true));
                     }
                     1 => {
-                        sink(AgentEvent::AutoRetryEnd {
-                            success: false,
-                            attempt: retry_attempt,
-                            final_error: Some("Retry was aborted".to_owned()),
-                        })?;
+                        emit_retry_aborted(sink, retry_attempt, "Retry was aborted")?;
                         return Ok(RunPromptOutcome::Completed(false));
                     }
                     _ => {}
@@ -1373,13 +1425,8 @@ where
                 sink(AgentEvent::AgentStart)?;
                 continue;
             }
-            if retry_attempt > 0 {
-                sink(AgentEvent::AutoRetryEnd {
-                    success: false,
-                    attempt: retry_attempt,
-                    final_error: error_message.clone(),
-                })?;
-            }
+            let retry_exhausted = retry_attempt > 0;
+            let final_error = retry_exhausted.then(|| error_message.clone()).flatten();
             sink(AgentEvent::TurnEnd {
                 turn,
                 tool_calls: 0,
@@ -1390,6 +1437,9 @@ where
                 message: Some(assistant_event_value),
                 tool_results: Vec::new(),
             })?;
+            if retry_exhausted {
+                emit_retry_exhausted(sink, retry_attempt, final_error)?;
+            }
             return Ok(RunPromptOutcome::Completed(false));
         }
         if retry_attempt > 0 {
@@ -2799,5 +2849,84 @@ mod compaction_event_tests {
             result.first_kept_entry_id.as_deref(),
             Some(expected_entry_id.as_str())
         );
+    }
+
+    #[test]
+    fn retry_lifecycle_ends_the_pass_before_retry_events() {
+        let mut events = Vec::new();
+        let mut sink = |event| {
+            events.push(match event {
+                AgentEvent::AgentEnd => "agent_end",
+                AgentEvent::AutoRetryStart { .. } => "auto_retry_start",
+                AgentEvent::AutoRetryEnd { success, .. } => {
+                    if success {
+                        "auto_retry_end_success"
+                    } else {
+                        "auto_retry_end_failure"
+                    }
+                }
+                _ => "other",
+            });
+            Ok(())
+        };
+
+        emit_retry_start(&mut sink, 1, 2_000, "transient failure".to_owned()).unwrap();
+        emit_retry_aborted(&mut sink, 1, "Retry was aborted").unwrap();
+        emit_retry_exhausted(&mut sink, 2, Some("final failure".to_owned())).unwrap();
+
+        assert_eq!(
+            events,
+            [
+                "agent_end",
+                "auto_retry_start",
+                "auto_retry_end_failure",
+                "agent_end",
+                "auto_retry_end_failure",
+            ]
+        );
+    }
+
+    #[test]
+    fn context_overflow_detection_matches_pi_provider_phrases() {
+        for message in [
+            "prompt exceeds max length",
+            "prompt token count of 12345 exceeds the limit of 8000",
+            "400 status code (no body)",
+            "413 status code (no body)",
+            "github-copilot API error (413): failed to parse request",
+            "openai API error (413): request too large",
+            "413: request too large",
+            "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
+            "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+            "Input length 265330 exceeds the maximum allowed input length of 262144 tokens",
+        ] {
+            assert!(
+                is_context_overflow_error(message, None),
+                "expected overflow for {message:?}"
+            );
+        }
+
+        assert!(!is_context_overflow_error(
+            "input token count is 120000",
+            None
+        ));
+        assert!(!is_context_overflow_error("bad request", None));
+    }
+
+    #[test]
+    fn non_overflow_errors_win_before_the_413_shortcut() {
+        let response = ProviderResponse {
+            status: 413,
+            status_text: None,
+            headers: Default::default(),
+        };
+        assert!(!is_context_overflow_error(
+            "Throttling error: Too many tokens, please wait",
+            Some(&response)
+        ));
+        assert!(is_context_overflow_error(
+            "request_too_large",
+            Some(&response)
+        ));
     }
 }

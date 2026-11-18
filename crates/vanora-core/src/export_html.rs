@@ -14,6 +14,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use vanora_session::{SessionEntry, SessionId, SessionSnapshot, SessionStore};
 
+use crate::model::user_entry_content;
+
 /// Export a saved session without starting an agent. The output file is
 /// replaced only after rendering completes.
 pub fn export_saved_session_html(
@@ -243,36 +245,35 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
 fn entry_preview(entry: &SessionEntry) -> String {
     let data = &entry.data;
     let payload = data.get("payload").unwrap_or(data);
-    let preview = match data.get("type").and_then(Value::as_str) {
-        Some("user") => payload.as_str().map(str::to_owned),
-        Some("user_with_images") => payload
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Some("assistant") => payload
-            .get("replay")
-            .and_then(|replay| replay.get("content"))
-            .and_then(Value::as_array)
-            .and_then(|content| {
-                content
-                    .iter()
-                    .find(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                    .and_then(|block| block.get("text"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                payload
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }),
-        Some("tool_result") => payload
-            .get("replay")
-            .and_then(|replay| replay.get("toolName"))
-            .and_then(Value::as_str)
-            .map(|name| format!("{name} result")),
-        _ => None,
+    let preview = if let Some(user) = user_entry_content(data) {
+        user.text.map(str::to_owned)
+    } else {
+        match data.get("type").and_then(Value::as_str) {
+            Some("assistant") => payload
+                .get("replay")
+                .and_then(|replay| replay.get("content"))
+                .and_then(Value::as_array)
+                .and_then(|content| {
+                    content
+                        .iter()
+                        .find(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                        .and_then(|block| block.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }),
+            Some("tool_result") => payload
+                .get("replay")
+                .and_then(|replay| replay.get("toolName"))
+                .and_then(Value::as_str)
+                .map(|name| format!("{name} result")),
+            _ => None,
+        }
     }
     .unwrap_or_else(|| compact_json(payload));
     truncate_chars(&preview, 90)
@@ -332,33 +333,29 @@ fn render_message(html: &mut String, data: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("message");
     let payload = data.get("payload").unwrap_or(data);
-    let role = match message_type {
-        "user" | "user_with_images" => "user",
-        "assistant" => "assistant",
-        "tool_result" => "tool_result",
-        _ => "system",
+    let user = user_entry_content(data);
+    let role = if user.is_some() {
+        "user"
+    } else {
+        match message_type {
+            "assistant" => "assistant",
+            "tool_result" => "tool_result",
+            _ => "system",
+        }
     };
     let _ = write!(html, "<div class=\"role-{role}\">");
 
-    match message_type {
-        "user" => {
-            if let Some(text) = payload.as_str() {
-                render_text(html, text);
-            } else if let Some(text) = payload.get("text").and_then(Value::as_str) {
-                render_text(html, text);
-            }
+    if let Some(user) = user {
+        if let Some(text) = user.text {
+            render_text(html, text);
         }
-        "user_with_images" => {
-            if let Some(text) = payload.get("text").and_then(Value::as_str) {
-                render_text(html, text);
-            }
-            if let Some(images) = payload.get("images").and_then(Value::as_array) {
-                render_images(html, images);
-            }
+        render_images(html, user.images);
+    } else {
+        match message_type {
+            "assistant" => render_assistant(html, payload),
+            "tool_result" => render_tool_result(html, payload),
+            _ => render_json_details(html, "Message data", data),
         }
-        "assistant" => render_assistant(html, payload),
-        "tool_result" => render_tool_result(html, payload),
-        _ => render_json_details(html, "Message data", data),
     }
 
     html.push_str("</div>");
@@ -657,6 +654,34 @@ mod tests {
                 .unwrap()
                 .starts_with("<!doctype html>")
         );
+    }
+
+    #[test]
+    fn renders_user_at_entries_in_navigation_and_content() {
+        let entry = SessionEntry {
+            id: EntryId::new(),
+            parent_id: None,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({
+                "type": "user_at",
+                "payload": {"text": "hello from user_at", "timestamp": 1}
+            }),
+        };
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            active_leaf: Some(entry.id),
+            entries: vec![entry],
+        };
+
+        let mut output = Vec::new();
+        write_session_html(&snapshot, &mut output).unwrap();
+        let html = String::from_utf8(output).unwrap();
+
+        assert!(html.contains("hello from user_at"));
+        assert!(html.contains("<div class=\"role-user\"><p>hello from user_at</p></div>"));
     }
 
     #[test]
