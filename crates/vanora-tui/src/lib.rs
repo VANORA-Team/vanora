@@ -2747,10 +2747,25 @@ const GOAL_USAGE: &str = "Usage: /goal [<objective>|clear|edit|pause|resume]";
 enum TuiGoalCommand {
     Show,
     Set(String),
-    Edit,
+    /// `edit` without an objective prefills the prompt; with one it replaces it.
+    Edit(Option<String>),
     Pause,
     Resume,
     Clear,
+}
+
+/// Split `key <rest>` case-insensitively, returning the trimmed remainder.
+fn strip_goal_subcommand<'a>(argument: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = argument.get(..key.len())?;
+    if !prefix.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let rest = argument.get(key.len()..)?;
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn parse_tui_goal_command(prompt: &str) -> Option<std::result::Result<TuiGoalCommand, String>> {
@@ -2765,7 +2780,9 @@ fn parse_tui_goal_command(prompt: &str) -> Option<std::result::Result<TuiGoalCom
     } else if argument.eq_ignore_ascii_case("help") {
         return Some(Err(GOAL_USAGE.to_owned()));
     } else if argument.eq_ignore_ascii_case("edit") {
-        TuiGoalCommand::Edit
+        TuiGoalCommand::Edit(None)
+    } else if let Some(objective) = strip_goal_subcommand(argument, "edit") {
+        TuiGoalCommand::Edit(Some(objective.to_owned()))
     } else if argument.eq_ignore_ascii_case("clear") {
         TuiGoalCommand::Clear
     } else if argument.eq_ignore_ascii_case("pause") {
@@ -2831,9 +2848,9 @@ fn handle_tui_goal_command(
             app.todos_scroll_from_bottom = 0;
             app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
-        TuiGoalCommand::Edit => match app.goal_state.current() {
+        TuiGoalCommand::Edit(None) => match app.goal_state.current() {
             Some(goal) => {
-                let objective = format!("/goal {}", goal.title);
+                let objective = format!("/goal edit {}", goal.title);
                 app.set_prompt(objective);
                 let end = app.prompt.len();
                 app.cursor = end;
@@ -2842,6 +2859,19 @@ fn handle_tui_goal_command(
             }
             None => app.status = "Create a goal before editing it.".to_owned(),
         },
+        TuiGoalCommand::Edit(Some(objective)) => {
+            if app.goal_state.current().is_none() {
+                app.status = "Create a goal before editing it.".to_owned();
+                clear_submitted_command(app, prompt);
+                return true;
+            }
+            request_goal_change(
+                app,
+                setting_tx,
+                serde_json::json!({ "action": "edit", "objective": objective }),
+                "Updating goal objective…",
+            );
+        }
         TuiGoalCommand::Set(objective) => request_goal_change(
             app,
             setting_tx,
@@ -27170,16 +27200,24 @@ mod tests {
                 .expect("valid goal subcommand");
             let matched = match parsed {
                 TuiGoalCommand::Clear => 0,
-                TuiGoalCommand::Edit => 1,
+                TuiGoalCommand::Edit(None) => 1,
                 TuiGoalCommand::Pause => 2,
                 TuiGoalCommand::Resume => 3,
-                TuiGoalCommand::Show | TuiGoalCommand::Set(_) => 4,
+                TuiGoalCommand::Show | TuiGoalCommand::Set(_) | TuiGoalCommand::Edit(Some(_)) => 4,
             };
             assert_eq!(matched, expected, "{argument}");
         }
         assert!(matches!(
             parse_tui_goal_command("/goal improve benchmark coverage"),
             Some(Ok(TuiGoalCommand::Set(objective))) if objective == "improve benchmark coverage"
+        ));
+        assert!(matches!(
+            parse_tui_goal_command("/goal edit keep the scope"),
+            Some(Ok(TuiGoalCommand::Edit(Some(objective)))) if objective == "keep the scope"
+        ));
+        assert!(matches!(
+            parse_tui_goal_command("/goal editor"),
+            Some(Ok(TuiGoalCommand::Set(objective))) if objective == "editor"
         ));
         assert!(matches!(
             parse_tui_goal_command("/goal help"),
@@ -27277,6 +27315,20 @@ mod tests {
             }
             _ => panic!("expected a goal request"),
         }
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal edit tighten the scope"
+        ));
+        match setting_rx.try_recv().expect("edit request") {
+            SessionSettingRequest::Goal(input) => {
+                assert_eq!(input["action"], "edit");
+                assert_eq!(input["objective"], "tighten the scope");
+            }
+            _ => panic!("expected a goal request"),
+        }
+        assert_eq!(app.status, "Updating goal objective…");
     }
 
     #[test]
@@ -27304,7 +27356,7 @@ mod tests {
             Some(&setting_tx),
             "/goal edit"
         ));
-        assert_eq!(app.prompt, "/goal Ship /goal");
+        assert_eq!(app.prompt, "/goal edit Ship /goal");
         assert_eq!(app.cursor, app.prompt.len());
         assert!(setting_rx.try_recv().is_err());
 

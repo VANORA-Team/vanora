@@ -62,11 +62,18 @@ The command surface follows Codex's goal command:
 
 ```text
 /goal                                  open the goal panel
-/goal <objective>                      set or replace the objective
+/goal <objective>                      create a goal (replacing a completed one)
 /goal edit                             prefill the prompt with the objective
+/goal edit <objective>                 replace the current objective
 /goal pause | resume | clear           user-requested lifecycle changes
 Usage: /goal [<objective>|clear|edit|pause|resume]
 ```
+
+Creating a second goal while the current goal is unfinished (active or paused) is
+refused, matching Codex: `cannot create a new goal because this session has an
+unfinished goal; complete the existing goal first, or use /goal edit to change
+the objective`. `/goal edit` keeps the goal ID and lifecycle state and replaces
+only the objective, so it is the way to steer an in-flight goal.
 
 The panel lists the `Objective` plus description, progress, success criteria,
 verification, constraints, evidence, and the commands that apply to the current

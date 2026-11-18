@@ -868,11 +868,11 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
         .expect("persisted goal_state entry");
     assert_eq!(goal_entry.data["goal"]["title"], "Align /goal with Codex");
 
-    // Invalid input is reported as a failure without dropping the stored goal.
+    // A second goal is refused, like Codex, without touching the stored goal.
     let records = project
         .rpc_records(
             &["--session", &session.id.to_string()],
-            br#"{"type":"set_goal","id":"goal-bad","input":{"action":"set","objective":""}}
+            br#"{"type":"set_goal","id":"goal-bad","input":{"action":"set","objective":"Replace it"}}
 "#,
         )
         .await;
@@ -882,7 +882,10 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
         .expect("failed set_goal response");
     assert_eq!(failed["success"], false, "{failed}");
     assert!(
-        failed["error"].as_str().unwrap().contains("title"),
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("unfinished goal"),
         "{failed}"
     );
     let persisted = store.load(session.id).expect("load persisted session");

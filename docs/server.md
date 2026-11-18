@@ -839,10 +839,12 @@ includes `sessionName` when a name has been set; starting a fresh session clears
 the name, while a fork inherits the copied session metadata.
 
 `set_goal` accepts the `goal` tool input under `input`, for example
-`{"action":"set","objective":"Ship the release"}` or `{"action":"pause"}`. It
-applies the change through the owning session only while the session is idle, so
-the persisted `goal_state` entry is written exactly like a model-driven goal
-change. The response returns `message` and the complete `goal` state, and the
+`{"action":"set","objective":"Ship the release"}`, `{"action":"edit","objective":"…"}`,
+or `{"action":"pause"}`. It applies the change through the owning session only
+while the session is idle, so the persisted `goal_state` entry is written exactly
+like a model-driven goal change. Matching Codex, `set` is refused while the
+current goal is unfinished, and `edit` replaces only the objective of the current
+goal while keeping its identity and status. The response returns `message` and the complete `goal` state, and the
 server broadcasts `goal_todo_state_changed`. While a turn is running the command
 fails instead of racing the session; Goal/TODO snapshots are otherwise delivered
 by `get_state`.

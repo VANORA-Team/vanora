@@ -5059,6 +5059,10 @@ impl AgentSession {
     /// tool, so a user-driven change persists exactly like a tool-driven one.
     /// Codex names the objective `objective`; that key is accepted as an alias
     /// for Vanora's `title` so the command surface stays aligned.
+    ///
+    /// Like Codex's goal command, creating a goal refuses while an unfinished
+    /// goal exists: only a completed goal can be replaced. `edit` changes the
+    /// objective of the current goal and keeps its identity and status.
     pub fn apply_goal_action(&mut self, input: &serde_json::Value) -> Result<GoalActionResult> {
         let mut input = input.clone();
         let object = input
@@ -5070,9 +5074,44 @@ impl AgentSession {
             object.insert("title".to_owned(), objective);
         }
         object.remove("objective");
+        let action = input
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
 
         let previous = self.goal.clone();
-        let message = self.goal.execute(&input)?;
+        let message = match action.as_str() {
+            "set" => {
+                if self
+                    .goal
+                    .current()
+                    .is_some_and(|goal| goal.status != GoalStatus::Completed)
+                {
+                    anyhow::bail!(
+                        "cannot create a new goal because this session has an unfinished goal; complete the existing goal first, or use /goal edit to change the objective"
+                    );
+                }
+                self.goal.execute(&input)?
+            }
+            "edit" => {
+                let title = input
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("goal objective must not be empty"))?
+                    .to_owned();
+                let goal = self
+                    .goal
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("cannot edit: no current goal"))?;
+                goal.title = title.clone();
+                format!("Goal #{} objective updated: {title}", goal.id)
+            }
+            _ => self.goal.execute(&input)?,
+        };
         if self.goal != previous
             && let Err(error) = append_session_entry(
                 self.persistence.as_ref(),
@@ -6009,8 +6048,43 @@ mod session_initialization_tests {
         let snapshot = session.session_read_handle().unwrap().load().unwrap();
         assert_eq!(snapshot.goal["goal"]["title"], "Align /goal with Codex");
 
+        // Codex refuses a second goal while the first one is unfinished.
+        let error = session
+            .apply_goal_action(&json!({"action": "set", "objective": "Replace it"}))
+            .unwrap_err();
+        assert!(error.to_string().contains("unfinished goal"), "{error:#}");
+        assert_eq!(
+            session.goal_state().current().unwrap().title,
+            "Align /goal with Codex"
+        );
+
+        // `edit` keeps the goal identity and replaces only the objective.
+        let first_id = session.goal_state().current().unwrap().id;
+        let edited = session
+            .apply_goal_action(&json!({"action": "edit", "objective": "Align /goal exactly"}))
+            .unwrap();
+        assert!(edited.message.contains("objective updated"), "{edited:?}");
+        assert_eq!(session.goal_state().current().unwrap().id, first_id);
+        assert_eq!(
+            session.goal_state().current().unwrap().title,
+            "Align /goal exactly"
+        );
+
+        let error = session
+            .apply_goal_action(&json!({"action": "edit", "objective": "  "}))
+            .unwrap_err();
+        assert!(error.to_string().contains("must not be empty"), "{error:#}");
+
+        // Editing a paused goal keeps it paused.
         session
             .apply_goal_action(&json!({"action": "pause"}))
+            .unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        session
+            .apply_goal_action(&json!({"action": "edit", "objective": "Paused objective"}))
             .unwrap();
         assert_eq!(
             session.goal_state().current().unwrap().status,
@@ -6024,19 +6098,30 @@ mod session_initialization_tests {
             GoalStatus::Active
         );
 
-        let error = session
-            .apply_goal_action(&json!({"action": "set", "objective": ""}))
-            .unwrap_err();
-        assert!(error.to_string().contains("title"), "{error:#}");
-        assert_eq!(
-            session.goal_state().current().unwrap().title,
-            "Align /goal with Codex"
-        );
+        // A completed goal can be replaced by a new one.
+        session
+            .apply_goal_action(&json!({"action": "complete", "evidence": "checked"}))
+            .unwrap();
+        let replacement = session
+            .apply_goal_action(&json!({"action": "set", "objective": "Next objective"}))
+            .unwrap();
+        assert!(replacement.message.contains("Next objective"));
+        assert_ne!(session.goal_state().current().unwrap().id, first_id);
 
         session
             .apply_goal_action(&json!({"action": "clear"}))
             .unwrap();
         assert!(session.goal_state().current().is_none());
+        let error = session
+            .apply_goal_action(&json!({"action": "edit", "objective": "Nothing to edit"}))
+            .unwrap_err();
+        assert!(error.to_string().contains("no current goal"), "{error:#}");
+
+        let error = session
+            .apply_goal_action(&json!({"action": "set", "objective": ""}))
+            .unwrap_err();
+        assert!(error.to_string().contains("title"), "{error:#}");
+
         let snapshot = session.session_read_handle().unwrap().load().unwrap();
         assert_eq!(snapshot.goal["goal"], Value::Null);
     }
