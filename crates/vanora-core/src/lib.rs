@@ -4109,6 +4109,10 @@ impl AgentSession {
         )]);
         subagent_config.provider_overrides = runtime_provider_overrides.clone();
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
+        let background_task_store = tool_dir
+            .join(".vanora")
+            .join("subagents")
+            .join("tasks.json");
         let session = Self {
             provider,
             tool_dir,
@@ -4134,7 +4138,9 @@ impl AgentSession {
             session_allowed_tools: std::collections::HashSet::new(),
             subagent_config,
             runtime_provider_overrides,
-            background_subagents: BackgroundSubagentManager::new(),
+            background_subagents: BackgroundSubagentManager::with_persistence(
+                background_task_store,
+            ),
             mid_convo_state: agent::MidConvoState::default(),
             request_options: config.request_options,
             configured_reasoning,

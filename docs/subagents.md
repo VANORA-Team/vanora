@@ -1,0 +1,37 @@
+# Subagents
+
+Vanora discovers Markdown subagent definitions from the user and project
+directories. The `subagent` tool can list definitions, inspect retained
+workspaces, run work synchronously, or start a background invocation.
+
+## Background tasks
+
+Use `{"action":"start", ...}` to run a single, parallel, or chained invocation
+in the background. The returned `taskId` is used with `status`, `wait`,
+`cancel`, and `result`. At most eight background invocations run at once, and
+up to 64 task records are retained. The task continues when `wait` times out;
+cancelling a wait only stops waiting.
+
+Each background task record includes its ID, invocation kind (`single`,
+`parallel`, or `chain`), status, requested agents and prompts, optional working
+directories, parent session ID when available, start/end timestamps, and a
+truncated result or error summary. Worktree branch/path and delivery details
+continue to live in the managed `subagent-worktrees` delivery manifest.
+
+## Persistence and interruption
+
+Task metadata is written atomically to
+`<workspace>/.vanora/subagents/tasks.json`. The file is bounded to the same 64
+records; when it grows, the oldest terminal records are pruned. Persisted
+prompts and results are capped at 4,000 characters each.
+
+On startup the task store is loaded into the new session. A task persisted as
+`running` or `cancelling` is restored as `interrupted`: `status` and `result`
+show the retained metadata and an explanatory error, but the task is not
+resumed, and its process and workspace work are not restarted. Terminal
+records (`completed`, `failed`, `cancelled`, and `interrupted`) are restored as
+is.
+
+A malformed or unreadable store is ignored with a warning rather than blocking
+the session. Writes are best effort: a persistence failure emits a warning and
+does not prevent the background job from running.

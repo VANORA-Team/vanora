@@ -28,7 +28,7 @@ use crate::{
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentResult, BackgroundSubagentSnapshot,
-        BackgroundSubagentStatus, execute_subagent_invocation,
+        BackgroundSubagentStart, BackgroundSubagentStatus, execute_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agents},
@@ -445,7 +445,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. At most 8 background invocations run at once; up to 64 session-local task records are retained in memory. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -1353,7 +1353,9 @@ async fn run_subagents(
             let snapshot = manager.snapshot(background_task_id(input)?)?;
             let is_error = matches!(
                 snapshot.status,
-                BackgroundSubagentStatus::Failed | BackgroundSubagentStatus::Cancelled
+                BackgroundSubagentStatus::Failed
+                    | BackgroundSubagentStatus::Cancelled
+                    | BackgroundSubagentStatus::Interrupted
             );
             return Ok((format_background_snapshot(&snapshot, true), is_error));
         }
@@ -1406,7 +1408,9 @@ async fn run_subagents(
             };
             let is_error = matches!(
                 snapshot.status,
-                BackgroundSubagentStatus::Failed | BackgroundSubagentStatus::Cancelled
+                BackgroundSubagentStatus::Failed
+                    | BackgroundSubagentStatus::Cancelled
+                    | BackgroundSubagentStatus::Interrupted
             );
             return Ok((format_background_snapshot(&snapshot, true), is_error));
         }
@@ -1481,11 +1485,15 @@ async fn run_subagents(
             bail!("background subagent start was cancelled before launch");
         }
         let invocation = parsed.invocation;
+        let start = BackgroundSubagentStart::from_invocation(
+            &invocation,
+            config.request_options.session_id.clone(),
+        );
         let config = config.clone();
         let root = root.to_path_buf();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(command_executor);
-        let task_id = manager.start(move |task_cancellation| async move {
+        let task_id = manager.start(start, move |task_cancellation| async move {
             let (output, is_error) = execute_subagent_work(
                 invocation,
                 definitions,

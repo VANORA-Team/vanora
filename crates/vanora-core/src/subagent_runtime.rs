@@ -1,14 +1,17 @@
 //! In-process orchestration for synchronous and background subagent work.
 //!
-//! Execution is supplied by the caller. The background registry retains
-//! process-local state and uses the active Tokio runtime; it does not create
-//! processes, files, or directories.
+//! Execution is supplied by the caller. The background registry uses the
+//! active Tokio runtime and optionally mirrors bounded task metadata to a JSON
+//! store so records survive process restarts. Restored tasks are reported as
+//! interrupted; execution is never resumed.
 
 use std::{
     collections::BTreeMap,
     fmt::Display,
     future::{Future, pending},
+    io::Write,
     panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -19,6 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
     sync::watch,
@@ -42,16 +46,29 @@ pub const MAX_BACKGROUND_SUBAGENT_TASKS: usize = 64;
 /// Maximum number of background invocations running at once in one session.
 pub const MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS: usize = 8;
 
+/// Maximum number of characters retained for a persisted prompt.
+const MAX_PERSISTED_SUBAGENT_PROMPT_CHARS: usize = 4_000;
+
+/// Maximum number of characters retained for a persisted result or error.
+const MAX_PERSISTED_SUBAGENT_RESULT_CHARS: usize = 4_000;
+
+const PERSISTED_SUBAGENT_TASK_VERSION: u32 = 1;
+
 static NEXT_BACKGROUND_SUBAGENT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Current state of one background subagent invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum BackgroundSubagentStatus {
     Running,
     Cancelling,
     Completed,
     Failed,
     Cancelled,
+    /// The process stopped while the task was still running. The record is
+    /// retained for inspection, but execution is not resumed.
+    Interrupted,
 }
 
 impl BackgroundSubagentStatus {
@@ -62,12 +79,382 @@ impl BackgroundSubagentStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
         }
     }
 
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
     }
+}
+
+/// Shape of the invocation retained with a background task record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BackgroundSubagentKind {
+    Single,
+    Parallel,
+    Chain,
+}
+
+/// One requested child task retained with a background task record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackgroundSubagentTaskSpec {
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
+/// Caller-supplied metadata persisted before a background job is spawned.
+#[derive(Clone, Debug)]
+pub(crate) struct BackgroundSubagentStart {
+    pub kind: BackgroundSubagentKind,
+    pub tasks: Vec<BackgroundSubagentTaskSpec>,
+    pub parent_session_id: Option<String>,
+}
+
+impl BackgroundSubagentStart {
+    pub(crate) fn from_invocation(
+        invocation: &SubagentInvocation,
+        parent_session_id: Option<String>,
+    ) -> Self {
+        let (kind, tasks) = match invocation {
+            SubagentInvocation::Single(task) => {
+                (BackgroundSubagentKind::Single, vec![task.clone()])
+            }
+            SubagentInvocation::Parallel(tasks) => {
+                (BackgroundSubagentKind::Parallel, tasks.clone())
+            }
+            SubagentInvocation::Chain(tasks) => (BackgroundSubagentKind::Chain, tasks.clone()),
+        };
+        Self {
+            kind,
+            tasks: tasks
+                .into_iter()
+                .map(|task| BackgroundSubagentTaskSpec {
+                    agent: task.agent,
+                    prompt: task.task,
+                    cwd: task.cwd,
+                })
+                .collect(),
+            parent_session_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedBackgroundSubagentTask {
+    task_id: String,
+    kind: BackgroundSubagentKind,
+    status: BackgroundSubagentStatus,
+    tasks: Vec<BackgroundSubagentTaskSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
+    started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl PersistedBackgroundSubagentTask {
+    fn from_start(task_id: String, start: BackgroundSubagentStart, started_at_ms: u64) -> Self {
+        Self {
+            task_id,
+            kind: start.kind,
+            status: BackgroundSubagentStatus::Running,
+            tasks: start
+                .tasks
+                .into_iter()
+                .map(|task| BackgroundSubagentTaskSpec {
+                    agent: task.agent,
+                    prompt: truncate_persisted_text(
+                        &task.prompt,
+                        MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
+                    ),
+                    cwd: task.cwd,
+                })
+                .collect(),
+            parent_session_id: start.parent_session_id,
+            started_at_ms,
+            ended_at_ms: None,
+            result: None,
+            error: None,
+        }
+    }
+
+    fn snapshot(&self) -> BackgroundSubagentSnapshot {
+        BackgroundSubagentSnapshot {
+            task_id: self.task_id.clone(),
+            status: self.status,
+            output: self.result.clone(),
+            error: self.error.clone(),
+        }
+    }
+
+    fn mark_interrupted(&mut self, path: &Path, restored_at_ms: u64) {
+        if self.status.is_terminal() {
+            return;
+        }
+        self.status = BackgroundSubagentStatus::Interrupted;
+        self.ended_at_ms = Some(restored_at_ms);
+        self.error = Some(format!(
+            "Background subagent task was interrupted when the previous process stopped; metadata was restored from {} but execution was not resumed.",
+            path.display()
+        ));
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedBackgroundSubagentFile {
+    #[serde(default = "persisted_subagent_task_version")]
+    version: u32,
+    #[serde(default)]
+    tasks: Vec<PersistedBackgroundSubagentTask>,
+}
+
+fn persisted_subagent_task_version() -> u32 {
+    PERSISTED_SUBAGENT_TASK_VERSION
+}
+
+/// In-memory mirror of the on-disk task store. The mutex serializes task
+/// starts, terminal updates, and file writes within one manager.
+struct BackgroundSubagentPersistence {
+    path: PathBuf,
+    records: Mutex<BTreeMap<String, PersistedBackgroundSubagentTask>>,
+}
+
+impl BackgroundSubagentPersistence {
+    fn load(path: PathBuf, restored_at_ms: u64) -> Self {
+        let mut records = BTreeMap::new();
+        match std::fs::read_to_string(&path) {
+            Ok(source) => match serde_json::from_str::<PersistedBackgroundSubagentFile>(&source) {
+                Ok(file) if file.version == PERSISTED_SUBAGENT_TASK_VERSION => {
+                    for record in file.tasks {
+                        if record.task_id.trim().is_empty() {
+                            eprintln!(
+                                "vanora: warning: ignoring background subagent task with an empty ID in {}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                        records.insert(record.task_id.clone(), record);
+                    }
+                }
+                Ok(file) => eprintln!(
+                    "vanora: warning: ignoring background subagent task store {} with unsupported version {}",
+                    path.display(),
+                    file.version
+                ),
+                Err(error) => eprintln!(
+                    "vanora: warning: ignoring malformed background subagent task store {}: {error}",
+                    path.display()
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "vanora: warning: could not read background subagent task store {}: {error}",
+                path.display()
+            ),
+        }
+
+        let mut changed = false;
+        for record in records.values_mut() {
+            if !record.status.is_terminal() {
+                record.mark_interrupted(&path, restored_at_ms);
+                changed = true;
+            }
+        }
+        changed |= prune_persisted_records(&mut records);
+
+        let persistence = Self {
+            path,
+            records: Mutex::new(records),
+        };
+        if changed {
+            let records = lock(&persistence.records);
+            persistence.persist(&records);
+        }
+        persistence
+    }
+
+    fn upsert(&self, record: PersistedBackgroundSubagentTask) {
+        let mut records = lock(&self.records);
+        records.insert(record.task_id.clone(), record);
+        prune_persisted_records(&mut records);
+        self.persist(&records);
+    }
+
+    fn settle(&self, task_id: &str, snapshot: &BackgroundSubagentSnapshot, ended_at_ms: u64) {
+        let mut records = lock(&self.records);
+        let Some(record) = records.get_mut(task_id) else {
+            return;
+        };
+        record.status = snapshot.status;
+        record.ended_at_ms = Some(ended_at_ms);
+        record.result = snapshot
+            .output
+            .as_deref()
+            .map(|output| truncate_persisted_text(output, MAX_PERSISTED_SUBAGENT_RESULT_CHARS));
+        record.error = snapshot
+            .error
+            .as_deref()
+            .map(|error| truncate_persisted_text(error, MAX_PERSISTED_SUBAGENT_RESULT_CHARS));
+        prune_persisted_records(&mut records);
+        self.persist(&records);
+    }
+
+    fn persist(&self, records: &BTreeMap<String, PersistedBackgroundSubagentTask>) {
+        let file = PersistedBackgroundSubagentFile {
+            version: PERSISTED_SUBAGENT_TASK_VERSION,
+            tasks: records.values().cloned().collect(),
+        };
+        if let Err(error) = write_persisted_file(&self.path, &file) {
+            eprintln!(
+                "vanora: warning: could not save background subagent task store {}: {error:#}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn prune_persisted_records(
+    records: &mut BTreeMap<String, PersistedBackgroundSubagentTask>,
+) -> bool {
+    let mut changed = false;
+    while records.len() > MAX_BACKGROUND_SUBAGENT_TASKS {
+        let removable = records
+            .iter()
+            .filter(|(_, record)| record.status.is_terminal())
+            .min_by_key(|(_, record)| record.started_at_ms)
+            .map(|(task_id, _)| task_id.clone());
+        let Some(task_id) = removable else {
+            break;
+        };
+        records.remove(&task_id);
+        changed = true;
+    }
+    changed
+}
+
+fn truncate_persisted_text(text: &str, max_chars: usize) -> String {
+    let mut characters = text.chars();
+    let retained = characters.by_ref().take(max_chars).collect::<String>();
+    if characters.next().is_some() {
+        format!("{retained}\n[truncated]")
+    } else {
+        retained
+    }
+}
+
+fn write_persisted_file(path: &Path, file: &PersistedBackgroundSubagentFile) -> Result<()> {
+    let serialized =
+        serde_json::to_vec_pretty(file).context("serialize background subagent task store")?;
+    let parent = path
+        .parent()
+        .context("background subagent task store has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "create background subagent task directory {}",
+            parent.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "restrict permissions on background subagent task directory {}",
+                    parent.display()
+                )
+            },
+        )?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("background subagent task store has an invalid file name")?;
+
+    let mut staged = None;
+    let mut temporary_path = PathBuf::new();
+    for _ in 0..16 {
+        let sequence = NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        temporary_path = parent.join(format!(
+            ".{file_name}.vanora-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary_path) {
+            Ok(created) => {
+                staged = Some(created);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "create temporary background subagent task store {}",
+                        temporary_path.display()
+                    )
+                });
+            }
+        }
+    }
+    let mut staged = staged.context("could not allocate a background subagent task store")?;
+    let write_result = staged
+        .write_all(&serialized)
+        .and_then(|()| staged.sync_all())
+        .with_context(|| {
+            format!(
+                "write background subagent task store {}",
+                temporary_path.display()
+            )
+        });
+    drop(staged);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary_path, path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(error)
+            .with_context(|| format!("replace background subagent task store {}", path.display()));
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| {
+            format!(
+                "sync background subagent task directory {}",
+                parent.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// Queryable snapshot retained for a background invocation.
@@ -97,20 +484,49 @@ struct BackgroundSubagentTask {
 #[derive(Clone)]
 pub(crate) struct BackgroundSubagentManager {
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
+    persistence: Option<std::sync::Arc<BackgroundSubagentPersistence>>,
     namespace: std::sync::Arc<str>,
     next_id: std::sync::Arc<AtomicU64>,
     handle: Option<Handle>,
 }
 
 impl BackgroundSubagentManager {
+    /// Create an in-memory manager without restoring persisted task records.
     pub(crate) fn new() -> Self {
+        Self::new_with_persistence(None)
+    }
+
+    /// Create a manager that restores records from `persistence_path`.
+    /// Restored non-terminal records become [`BackgroundSubagentStatus::Interrupted`];
+    /// their execution is never resumed.
+    pub(crate) fn with_persistence(persistence_path: PathBuf) -> Self {
+        Self::new_with_persistence(Some(persistence_path))
+    }
+
+    fn new_with_persistence(persistence_path: Option<PathBuf>) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let manager_id = NEXT_BACKGROUND_SUBAGENT_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
+        let persistence = persistence_path
+            .map(|path| std::sync::Arc::new(BackgroundSubagentPersistence::load(path, now_ms())));
+        let mut tasks = BTreeMap::new();
+        if let Some(persistence) = &persistence {
+            for (task_id, record) in lock(&persistence.records).iter() {
+                let (state, _) = watch::channel(record.snapshot());
+                tasks.insert(
+                    task_id.clone(),
+                    BackgroundSubagentTask {
+                        cancellation: CancellationToken::new(),
+                        state,
+                    },
+                );
+            }
+        }
         Self {
-            tasks: std::sync::Arc::new(Mutex::new(BTreeMap::new())),
+            tasks: std::sync::Arc::new(Mutex::new(tasks)),
+            persistence,
             namespace: std::sync::Arc::from(format!(
                 "{:x}-{now:x}-{manager_id:x}",
                 std::process::id()
@@ -126,7 +542,7 @@ impl BackgroundSubagentManager {
     /// background subagent use local callback state without imposing `Send` on
     /// the whole agent/provider future; the task entry point itself still must
     /// be safe to transfer to that worker.
-    pub(crate) fn start<F, Fut>(&self, job: F) -> Result<String>
+    pub(crate) fn start<F, Fut>(&self, start: BackgroundSubagentStart, job: F) -> Result<String>
     where
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
@@ -180,9 +596,19 @@ impl BackgroundSubagentManager {
             );
         }
 
+        if let Some(persistence) = &self.persistence {
+            persistence.upsert(PersistedBackgroundSubagentTask::from_start(
+                task_id.clone(),
+                start,
+                now_ms(),
+            ));
+        }
+
         let task_state = state;
         let task_cancel = cancellation.clone();
         let task_id_for_task = task_id.clone();
+        let task_id_for_persistence = task_id.clone();
+        let task_persistence = self.persistence.clone();
         let task_runtime = runtime.clone();
         drop(runtime.spawn_blocking(move || {
             let execution =
@@ -231,6 +657,9 @@ impl BackgroundSubagentManager {
                     error: Some("background subagent task panicked".to_owned()),
                 },
             };
+            if let Some(persistence) = &task_persistence {
+                persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
+            }
             task_state.send_replace(snapshot);
         }));
 
@@ -503,4 +932,217 @@ where
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod background_persistence_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tokio::sync::Notify;
+
+    fn test_start(
+        kind: BackgroundSubagentKind,
+        parent_session_id: Option<&str>,
+    ) -> BackgroundSubagentStart {
+        BackgroundSubagentStart {
+            kind,
+            tasks: vec![
+                BackgroundSubagentTaskSpec {
+                    agent: "reviewer".to_owned(),
+                    prompt: "Review the change".to_owned(),
+                    cwd: None,
+                },
+                BackgroundSubagentTaskSpec {
+                    agent: "tester".to_owned(),
+                    prompt: "Test {previous}".to_owned(),
+                    cwd: Some(PathBuf::from("crates/vanora-core")),
+                },
+            ],
+            parent_session_id: parent_session_id.map(str::to_owned),
+        }
+    }
+
+    fn store_path(directory: &Path) -> PathBuf {
+        directory.join(".vanora/subagents/tasks.json")
+    }
+
+    fn read_store(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_task_is_restored_as_interrupted_with_metadata() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let notify = Arc::new(Notify::new());
+        let job_notify = Arc::clone(&notify);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Chain, Some("parent-session")),
+                move |_| async move {
+                    job_notify.notified().await;
+                    Ok(BackgroundSubagentResult {
+                        output: "finished after the restart check".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Running
+        );
+
+        let restored = BackgroundSubagentManager::with_persistence(path.clone());
+        let snapshot = restored.snapshot(&task_id).unwrap();
+        assert_eq!(snapshot.status, BackgroundSubagentStatus::Interrupted);
+        assert_eq!(snapshot.output, None);
+        assert!(
+            snapshot
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution was not resumed")
+        );
+
+        let store = read_store(&path);
+        let records = store["tasks"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["taskId"], task_id);
+        assert_eq!(records[0]["kind"], "chain");
+        assert_eq!(records[0]["status"], "interrupted");
+        assert_eq!(records[0]["parentSessionId"], "parent-session");
+        assert_eq!(records[0]["tasks"][0]["agent"], "reviewer");
+        assert_eq!(records[0]["tasks"][1]["prompt"], "Test {previous}");
+        assert_eq!(records[0]["tasks"][1]["cwd"], "crates/vanora-core");
+        assert!(records[0]["startedAtMs"].as_u64().is_some());
+        assert!(records[0]["endedAtMs"].as_u64().is_some());
+
+        notify.notify_one();
+        let terminal = manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap()
+            .expect("task should settle");
+        assert_eq!(terminal.status, BackgroundSubagentStatus::Completed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_result_is_restored() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, None),
+                |_| async {
+                    Ok(BackgroundSubagentResult {
+                        output: "persisted result".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+        let terminal = manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap()
+            .expect("task should settle");
+        assert_eq!(terminal.status, BackgroundSubagentStatus::Completed);
+
+        let restored = BackgroundSubagentManager::with_persistence(path);
+        let snapshot = restored.snapshot(&task_id).unwrap();
+        assert_eq!(snapshot.status, BackgroundSubagentStatus::Completed);
+        assert_eq!(snapshot.output.as_deref(), Some("persisted result"));
+        assert_eq!(snapshot.error, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cap_prunes_the_oldest_terminal_record() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let persistence = BackgroundSubagentPersistence::load(path.clone(), now_ms());
+        for index in 0..MAX_BACKGROUND_SUBAGENT_TASKS {
+            persistence.upsert(PersistedBackgroundSubagentTask {
+                task_id: format!("old-{index:02}"),
+                kind: BackgroundSubagentKind::Single,
+                status: BackgroundSubagentStatus::Completed,
+                tasks: Vec::new(),
+                parent_session_id: None,
+                started_at_ms: index as u64,
+                ended_at_ms: Some(index as u64 + 1),
+                result: Some(format!("result {index}")),
+                error: None,
+            });
+        }
+        assert_eq!(
+            read_store(&path)["tasks"].as_array().unwrap().len(),
+            MAX_BACKGROUND_SUBAGENT_TASKS
+        );
+
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        assert!(manager.snapshot("old-00").is_ok());
+        let notify = Arc::new(Notify::new());
+        let job_notify = Arc::clone(&notify);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, None),
+                move |_| async move {
+                    job_notify.notified().await;
+                    Ok(BackgroundSubagentResult {
+                        output: "new task".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+
+        assert!(manager.snapshot("old-00").is_err());
+        assert!(manager.snapshot(&task_id).is_ok());
+        let store = read_store(&path);
+        let records = store["tasks"].as_array().unwrap();
+        assert_eq!(records.len(), MAX_BACKGROUND_SUBAGENT_TASKS);
+        assert!(
+            records.iter().all(|record| record["taskId"] != "old-00"),
+            "oldest terminal record should be pruned"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["taskId"] == task_id.as_str())
+        );
+
+        notify.notify_one();
+        let _ = manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn malformed_store_is_ignored() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ this is not valid JSON").unwrap();
+
+        let manager = BackgroundSubagentManager::with_persistence(path);
+        assert_eq!(manager.active_count(), 0);
+        assert!(manager.snapshot("missing").is_err());
+    }
 }
