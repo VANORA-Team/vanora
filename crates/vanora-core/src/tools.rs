@@ -676,6 +676,90 @@ pub(crate) async fn execute_parallel_tool(
     }
 }
 
+/// Run one CodeMode `subagent` call on a dedicated thread so its foreground
+/// agent future, which is intentionally not `Send`, can run alongside other
+/// nested calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_subagent_nested(
+    call: ToolCall,
+    root: PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    session_allowed_tools: HashSet<String>,
+    config: SubagentConfig,
+    background_subagents: Option<BackgroundSubagentManager>,
+    cancellation: CancellationToken,
+) -> (ToolResult, HashSet<String>) {
+    let call_cancellation = CancellationToken::new();
+    let call_cancellation_for_thread = call_cancellation.clone();
+    let guard = CancelOnDrop(call_cancellation.clone());
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = sender.send((
+                    Err(anyhow::anyhow!("create subagent runtime: {error}")),
+                    HashSet::new(),
+                ));
+                return;
+            }
+        };
+        let result = runtime.block_on(async move {
+            let mut allowed = session_allowed_tools;
+            let result = run_subagents(
+                &call.input,
+                &root,
+                &workspace,
+                &command_executor,
+                permission_mode,
+                interaction.as_ref(),
+                &mut allowed,
+                &config,
+                background_subagents.as_ref(),
+                &call_cancellation_for_thread,
+            )
+            .await;
+            (result, allowed)
+        });
+        let _ = sender.send(result);
+    });
+    let (result, allowed) = tokio::select! {
+        result = receiver => result.unwrap_or_else(|_| {
+            (
+                Err(anyhow::anyhow!("subagent worker stopped")),
+                HashSet::new(),
+            )
+        }),
+        _ = cancellation.cancelled() => {
+            call_cancellation.cancel();
+            (
+                Err(anyhow::anyhow!("subagent execution cancelled")),
+                HashSet::new(),
+            )
+        }
+    };
+    drop(guard);
+    let result = match result {
+        Ok((content, is_error)) => finalize_tool_result(ToolResult::text(content, is_error)),
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    };
+    (result, allowed)
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Execute the tools that do not borrow mutable agent-session state.
 ///
 /// Both the direct and parallel dispatch paths call this function, so

@@ -94,10 +94,12 @@ struct BackgroundSubagentTask {
 /// Session-local task registry. Spawned tasks own only their cancellation and
 /// state handles, so dropping the session can request cancellation for every
 /// outstanding job.
+#[derive(Clone)]
 pub(crate) struct BackgroundSubagentManager {
-    tasks: Mutex<BTreeMap<String, BackgroundSubagentTask>>,
-    namespace: String,
-    next_id: AtomicU64,
+    tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
+    namespace: std::sync::Arc<str>,
+    next_id: std::sync::Arc<AtomicU64>,
+    handle: Option<Handle>,
 }
 
 impl BackgroundSubagentManager {
@@ -108,9 +110,13 @@ impl BackgroundSubagentManager {
             .as_nanos();
         let manager_id = NEXT_BACKGROUND_SUBAGENT_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            tasks: Mutex::new(BTreeMap::new()),
-            namespace: format!("{:x}-{now:x}-{manager_id:x}", std::process::id()),
-            next_id: AtomicU64::new(1),
+            tasks: std::sync::Arc::new(Mutex::new(BTreeMap::new())),
+            namespace: std::sync::Arc::from(format!(
+                "{:x}-{now:x}-{manager_id:x}",
+                std::process::id()
+            )),
+            next_id: std::sync::Arc::new(AtomicU64::new(1)),
+            handle: Handle::try_current().ok(),
         }
     }
 
@@ -125,7 +131,10 @@ impl BackgroundSubagentManager {
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
     {
-        let runtime = Handle::try_current()
+        let runtime = self
+            .handle
+            .clone()
+            .or_else(|| Handle::try_current().ok())
             .context("background subagents require an active Tokio runtime")?;
         let number = self.next_id.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("subagent-{}-{number:08}", self.namespace);

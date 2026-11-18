@@ -408,6 +408,16 @@ struct ModelCall {
 
 type NestedCallFuture<'a> =
     BoxFuture<'a, (usize, oneshot::Sender<BridgeReply>, ToolResult, StdInstant)>;
+type SubagentCallFuture<'a> = BoxFuture<
+    'a,
+    (
+        usize,
+        oneshot::Sender<BridgeReply>,
+        ToolResult,
+        StdInstant,
+        HashSet<String>,
+    ),
+>;
 type ModelCallFuture<'a> = BoxFuture<
     'a,
     (
@@ -1493,6 +1503,7 @@ pub(crate) async fn execute(
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
+    let mut subagent_running: FuturesUnordered<SubagentCallFuture<'_>> = FuturesUnordered::new();
     let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation, subagent_config));
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
     let mut model_call_count = 0usize;
@@ -1544,6 +1555,27 @@ pub(crate) async fn execute(
                         nested_started_at,
                         cancellation.is_cancelled(),
                     );
+                    let _ = reply_sender.send(reply);
+                }
+            }
+            subagent_completed = subagent_running.next(), if !subagent_running.is_empty() => {
+                if let Some((
+                    record_index,
+                    reply_sender,
+                    result,
+                    nested_started_at,
+                    grants,
+                )) = subagent_completed
+                {
+                    let reply = finish_nested_result(
+                        &mut calls[record_index],
+                        result,
+                        nested_started_at,
+                        cancellation.is_cancelled(),
+                    );
+                    for grant in grants {
+                        session_allowed_tools.insert(grant);
+                    }
                     let _ = reply_sender.send(reply);
                 }
             }
@@ -1639,7 +1671,9 @@ pub(crate) async fn execute(
                     arguments_error: None,
                 };
 
-                if tools::is_stateless_tool(&nested_call.name) {
+                if tools::is_stateless_tool(&nested_call.name)
+                    || nested_call.name == "subagent"
+                {
                     let authorized = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => {
@@ -1689,6 +1723,36 @@ pub(crate) async fn execute(
                             continue;
                         }
                     };
+                    if nested_call.name == "subagent" {
+                        drop(authorized);
+                        let reply_sender = nested.reply;
+                        let call = nested_call;
+                        let root = root.to_path_buf();
+                        let workspace = workspace.clone();
+                        let command_executor = Arc::clone(command_executor);
+                        let interaction = interaction.cloned();
+                        let allowed_snapshot = session_allowed_tools.clone();
+                        let config = subagent_config.clone();
+                        let background = background_subagents.cloned();
+                        let cancellation = cancellation.clone();
+                        subagent_running.push(Box::pin(async move {
+                            let (result, grants) = tools::execute_subagent_nested(
+                                call,
+                                root,
+                                workspace,
+                                command_executor,
+                                permission_mode,
+                                interaction,
+                                allowed_snapshot,
+                                config,
+                                background,
+                                cancellation,
+                            )
+                            .await;
+                            (record_index, reply_sender, result, nested_started_at, grants)
+                        }));
+                        continue;
+                    }
                     let event_sender = nested_event_sender.clone();
                     let mcp_snapshot = Arc::clone(&mcp_snapshot);
                     let reply_sender = nested.reply;
