@@ -4234,6 +4234,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "linux-agent-sandbox",
  "portable-pty",
  "serde",
  "serde_json",
