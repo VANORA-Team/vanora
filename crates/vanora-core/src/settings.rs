@@ -42,6 +42,9 @@ pub struct VanoraSettings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingSelection>,
+    /// Model patterns for cycling, in the same format as `--models`.
+    /// `None` leaves every authenticated model in the cycle.
+    pub enabled_models: Option<Vec<String>>,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
 }
@@ -99,6 +102,15 @@ impl VanoraSettings {
             read_thinking_level,
         ) {
             self.default_thinking_level = Some(level);
+        }
+        if let Some(patterns) = read_setting(
+            path,
+            "enabledModels",
+            fields.get("enabledModels"),
+            "an array of strings",
+            read_string_array,
+        ) {
+            self.enabled_models = Some(patterns);
         }
         if let Some(mode) = read_queue_mode(path, &fields, "steeringMode") {
             self.session_defaults.steering_mode = mode;
@@ -200,6 +212,14 @@ fn read_setting<'a, T>(
     }
 }
 
+fn read_string_array(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
 fn read_nonempty_string(path: &Path, fields: &Map<String, Value>, key: &str) -> Option<String> {
     read_setting(path, key, fields.get(key), "a non-empty string", |value| {
         value
@@ -298,6 +318,7 @@ mod tests {
         assert_eq!(settings.default_provider, None);
         assert_eq!(settings.default_model, None);
         assert_eq!(settings.default_thinking_level, None);
+        assert_eq!(settings.enabled_models, None);
         assert_eq!(
             settings.session_defaults.steering_mode,
             QueueMode::OneAtATime
@@ -309,6 +330,70 @@ mod tests {
         assert!(settings.session_defaults.auto_compaction_enabled);
         assert!(settings.session_defaults.auto_retry_enabled);
         assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn enabled_models_load_and_project_layers_replace_the_whole_list() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "enabledModels": ["anthropic/*", "openai/gpt-6.1-sol:high"]
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.enabled_models.as_deref(),
+            Some(
+                &[
+                    "anthropic/*".to_owned(),
+                    "openai/gpt-6.1-sol:high".to_owned()
+                ][..]
+            )
+        );
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"enabledModels": ["openrouter/*"]}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.enabled_models.as_deref(),
+            Some(&["openrouter/*".to_owned()][..])
+        );
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"enabledModels": []}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.enabled_models.as_deref(), Some(&[][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_enabled_models_keep_the_previous_layer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"enabledModels": ["anthropic/*"]}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"enabledModels": ["openai/*", 7]}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.enabled_models.as_deref(),
+            Some(&["anthropic/*".to_owned()][..])
+        );
         Ok(())
     }
 

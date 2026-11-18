@@ -19,6 +19,7 @@ mod mcp;
 mod model;
 pub mod model_catalog;
 mod model_config;
+mod model_scope;
 mod prompt_templates;
 mod provider;
 mod session_history;
@@ -35,7 +36,7 @@ mod tool_image;
 mod tool_sampling;
 pub mod tools;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -75,6 +76,10 @@ pub use model_catalog::{
     static_models,
 };
 pub use model_config::ModelConfig;
+pub use model_scope::{
+    ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
+    resolve_model_scope,
+};
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
@@ -1242,6 +1247,9 @@ pub struct RunConfig {
     pub tool_execution_mode: ToolExecutionMode,
     /// User-configured MCP stdio servers connected for this session.
     pub mcp: McpConfig,
+    /// Models available to model cycling. Empty keeps every authenticated
+    /// model in the cycle.
+    pub scoped_models: Vec<ScopedModel>,
 }
 
 /// Run configuration and runtime defaults for starting a new conversation.
@@ -1401,6 +1409,18 @@ fn supported_thinking_levels(model: &ModelRecord) -> Vec<&'static str> {
             true
         })
         .collect()
+}
+
+fn scoped_model_cycle_index(
+    scoped_models: &[ScopedModel],
+    current_provider: &str,
+    current_model: &str,
+    direction: ModelCycleDirection,
+) -> Option<usize> {
+    let current_index = scoped_models
+        .iter()
+        .position(|scoped| scoped.provider == current_provider && scoped.model_id == current_model);
+    model_cycle_index(scoped_models.len(), current_index, direction)
 }
 
 fn model_cycle_index(
@@ -2457,6 +2477,7 @@ pub struct AgentSession {
     request_options: ProviderRequestOptions,
     configured_reasoning: Option<ThinkingLevel>,
     thinking_selection: ThinkingSelection,
+    scoped_models: Vec<ScopedModel>,
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
     retry_control: RetryControlHandle,
@@ -3499,6 +3520,7 @@ impl AgentSession {
             request_options: config.request_options,
             configured_reasoning,
             thinking_selection: config.thinking_selection,
+            scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
             retry_control: RetryControlHandle::default(),
@@ -3754,9 +3776,11 @@ impl AgentSession {
             .await
     }
 
-    /// Cycle the active model forward or backward through the ordered list of
-    /// authenticated models. The thinking level is inherited and clamped to the
-    /// selected model's supported levels, wrapping at either end of the list.
+    /// Cycle the active model forward or backward through the configured
+    /// scoped list, or through every authenticated model when no scope is set.
+    /// A scoped entry's pinned thinking level overrides the inherited level;
+    /// otherwise the level is inherited and clamped to the selected model's
+    /// supported levels. Both directions wrap.
     pub async fn cycle_model_with_direction(
         &mut self,
         direction: ModelCycleDirection,
@@ -3765,23 +3789,59 @@ impl AgentSession {
             anyhow::bail!("cannot cycle model while the session is running");
         }
         let providers = self.configured_model_snapshot().await?;
-        let models: Vec<_> = providers
-            .iter()
-            .flat_map(|provider| {
-                provider
-                    .models
-                    .iter()
-                    .map(move |model| (provider.provider.id(), model))
-            })
-            .collect();
         let (current_provider, _, current_model) = self.provider.history_identity();
-        let current_index = models.iter().position(|(provider, model)| {
-            *provider == current_provider && model.id == current_model
-        });
-        let Some(next_index) = model_cycle_index(models.len(), current_index, direction) else {
-            return Ok(None);
+        let is_scoped = !self.scoped_models.is_empty();
+        let (provider_id, model_id, pinned_thinking_level) = if is_scoped {
+            let available_ids: HashSet<(&str, &str)> = providers
+                .iter()
+                .flat_map(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .map(move |model| (provider.provider.id(), model.id.as_str()))
+                })
+                .collect();
+            let available_scoped: Vec<ScopedModel> = self
+                .scoped_models
+                .iter()
+                .filter(|scoped| {
+                    available_ids.contains(&(scoped.provider.as_str(), scoped.model_id.as_str()))
+                })
+                .cloned()
+                .collect();
+            let Some(next_index) = scoped_model_cycle_index(
+                &available_scoped,
+                current_provider,
+                current_model,
+                direction,
+            ) else {
+                return Ok(None);
+            };
+            let next = &available_scoped[next_index];
+            (
+                next.provider.clone(),
+                next.model_id.clone(),
+                next.thinking_level,
+            )
+        } else {
+            let models: Vec<_> = providers
+                .iter()
+                .flat_map(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .map(move |model| (provider.provider.id(), model))
+                })
+                .collect();
+            let current_index = models.iter().position(|(provider, model)| {
+                *provider == current_provider && model.id == current_model
+            });
+            let Some(next_index) = model_cycle_index(models.len(), current_index, direction) else {
+                return Ok(None);
+            };
+            let (provider_id, next_model) = models[next_index];
+            (provider_id.to_owned(), next_model.id.clone(), None)
         };
-        let (provider_id, next_model) = models[next_index];
         let inherited_level = match self.thinking_selection {
             ThinkingSelection::Off => "off",
             ThinkingSelection::Level(level) => thinking_level_name(level),
@@ -3791,11 +3851,16 @@ impl AgentSession {
                 .map(thinking_level_name)
                 .unwrap_or("medium"),
         };
-        let model = self.set_model(provider_id, &next_model.id).await?;
+        let requested_level = match pinned_thinking_level {
+            Some(ThinkingSelection::Off) => "off".to_owned(),
+            Some(ThinkingSelection::Level(level)) => thinking_level_name(level).to_owned(),
+            Some(ThinkingSelection::Unspecified) | None => inherited_level.to_owned(),
+        };
+        let model = self.set_model(&provider_id, &model_id).await?;
 
         let levels = self.available_thinking_levels()?;
         let available: Vec<_> = levels.iter().map(String::as_str).collect();
-        let thinking_level = clamp_thinking_level(inherited_level, &available);
+        let thinking_level = clamp_thinking_level(&requested_level, &available);
         self.set_thinking_selection(thinking_selection_from_name(thinking_level))?;
         let thinking_level = self
             .request_options
@@ -3805,7 +3870,7 @@ impl AgentSession {
         Ok(Some(serde_json::json!({
             "model": model,
             "thinkingLevel": thinking_level,
-            "isScoped": false,
+            "isScoped": is_scoped,
         })))
     }
 
@@ -3911,6 +3976,12 @@ impl AgentSession {
     pub fn model_info(&self) -> Result<Value> {
         let (provider, api, model) = self.provider.history_identity();
         model_info_value(provider, model, Some(api))
+    }
+
+    /// Models configured for Ctrl+P-style model cycling, in resolution order.
+    /// An empty list means cycling uses every authenticated model.
+    pub fn scoped_models(&self) -> &[ScopedModel] {
+        &self.scoped_models
     }
 
     /// Create a persistent conversation in the supplied Vanora session store.
@@ -5127,6 +5198,7 @@ mod session_initialization_tests {
             permission_mode: Default::default(),
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
+            scoped_models: Vec::new(),
         }
     }
 
@@ -5145,6 +5217,28 @@ mod session_initialization_tests {
             expected.auto_compaction_enabled
         );
         assert_eq!(snapshot.auto_retry_enabled, expected.auto_retry_enabled);
+    }
+
+    #[test]
+    fn scoped_models_are_retained_on_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.scoped_models = vec![
+            ScopedModel {
+                provider: "anthropic".to_owned(),
+                model_id: "claude-sonnet-4-5".to_owned(),
+                thinking_level: Some(ThinkingSelection::Level(ThinkingLevel::High)),
+            },
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-6.1-sol".to_owned(),
+                thinking_level: None,
+            },
+        ];
+
+        let expected = config.scoped_models.clone();
+        let session = AgentSession::new(config).unwrap();
+        assert_eq!(session.scoped_models(), expected.as_slice());
     }
 
     #[test]
@@ -5358,5 +5452,90 @@ mod model_cycle_tests {
         assert_eq!(clamp_thinking_level("xhigh", &previous_model_levels), "low");
         assert_eq!(clamp_thinking_level("off", &previous_model_levels), "off");
         assert_eq!(clamp_thinking_level("high", &["off"]), "off");
+    }
+
+    fn scoped(provider: &str, model_id: &str) -> ScopedModel {
+        ScopedModel {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            thinking_level: None,
+        }
+    }
+
+    #[test]
+    fn scoped_cycle_walks_only_scoped_models_and_wraps_both_directions() {
+        let models = [
+            scoped("anthropic", "claude-sonnet-4-5"),
+            scoped("openai", "gpt-6.1-sol"),
+            scoped("google", "gemini-4-argon"),
+        ];
+
+        let forward = scoped_model_cycle_index(
+            &models,
+            "openai",
+            "gpt-6.1-sol",
+            ModelCycleDirection::Forward,
+        )
+        .map(|index| models[index].model_id.as_str());
+        assert_eq!(forward, Some("gemini-4-argon"));
+
+        let forward_wrap = scoped_model_cycle_index(
+            &models,
+            "google",
+            "gemini-4-argon",
+            ModelCycleDirection::Forward,
+        )
+        .map(|index| models[index].model_id.as_str());
+        assert_eq!(forward_wrap, Some("claude-sonnet-4-5"));
+
+        let backward = scoped_model_cycle_index(
+            &models,
+            "openai",
+            "gpt-6.1-sol",
+            ModelCycleDirection::Backward,
+        )
+        .map(|index| models[index].model_id.as_str());
+        assert_eq!(backward, Some("claude-sonnet-4-5"));
+
+        let backward_wrap = scoped_model_cycle_index(
+            &models,
+            "anthropic",
+            "claude-sonnet-4-5",
+            ModelCycleDirection::Backward,
+        )
+        .map(|index| models[index].model_id.as_str());
+        assert_eq!(backward_wrap, Some("gemini-4-argon"));
+    }
+
+    #[test]
+    fn scoped_cycle_enters_at_either_end_when_the_current_model_is_outside_the_scope() {
+        let models = [scoped("anthropic", "a"), scoped("openai", "b")];
+
+        let forward =
+            scoped_model_cycle_index(&models, "other", "outside", ModelCycleDirection::Forward);
+        assert_eq!(forward, Some(0));
+
+        let backward =
+            scoped_model_cycle_index(&models, "other", "outside", ModelCycleDirection::Backward);
+        assert_eq!(backward, Some(1));
+
+        let single = [scoped("anthropic", "a")];
+        assert_eq!(
+            scoped_model_cycle_index(&single, "anthropic", "a", ModelCycleDirection::Forward),
+            None
+        );
+        assert_eq!(
+            scoped_model_cycle_index(&single, "other", "outside", ModelCycleDirection::Backward),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn scoped_thinking_override_is_clamped_to_the_target_model() {
+        let target_levels = ["off", "minimal", "low"];
+        assert_eq!(clamp_thinking_level("high", &target_levels), "low");
+        assert_eq!(clamp_thinking_level("xhigh", &target_levels), "low");
+        assert_eq!(clamp_thinking_level("max", &["off", "minimal"]), "minimal");
+        assert_eq!(clamp_thinking_level("off", &target_levels), "off");
     }
 }

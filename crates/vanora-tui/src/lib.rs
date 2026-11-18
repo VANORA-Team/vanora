@@ -255,6 +255,7 @@ impl SessionSettings {
             permission_mode: self.permission_mode.into(),
             tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
+            scoped_models: Vec::new(),
         }
     }
 

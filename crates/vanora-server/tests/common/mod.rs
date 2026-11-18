@@ -24,5 +24,6 @@ pub fn test_config(tool_dir: &Path, model: &str, thinking: ThinkingSelection) ->
         permission_mode: Default::default(),
         tool_execution_mode: Default::default(),
         mcp: Default::default(),
+        scoped_models: Vec::new(),
     }
 }

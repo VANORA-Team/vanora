@@ -23,11 +23,11 @@ use vanora_core::model_catalog::{
 };
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
-    InteractionReceiver, InteractionResponse, ModelConfig, PermissionDecision, PermissionMode,
-    PromptTemplates, ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore,
-    SkillCatalog, ThinkingLevel, ThinkingSelection, ToolExecutionMode, VanoraSettings,
-    fetch_radius_gateway_config, load_legacy_radius_gateway_config, radius_gateway_models,
-    radius_models_store_entry,
+    InteractionReceiver, InteractionResponse, ModelConfig, ModelRecord, PermissionDecision,
+    PermissionMode, PromptTemplates, ProviderApi, RawImageContent, RunConfig, ScopedModel,
+    SessionId, SessionStore, SkillCatalog, ThinkingLevel, ThinkingSelection, ToolExecutionMode,
+    VanoraSettings, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
+    radius_gateway_models, radius_models_store_entry, resolve_model_scope,
 };
 
 mod json_events;
@@ -94,6 +94,11 @@ struct RuntimeArgs {
     /// Provider reasoning effort. `off` clears provider-configured reasoning.
     #[arg(long, value_enum)]
     thinking: Option<ThinkingArg>,
+
+    /// Comma-separated model patterns for Ctrl+P cycling. Overrides
+    /// `enabledModels` for this session; the last occurrence wins.
+    #[arg(long, value_name = "PATTERNS", action = ArgAction::Append)]
+    models: Vec<String>,
 
     /// Side-effect permission policy (allow, ask, or read-only).
     #[arg(long, default_value = "ask")]
@@ -933,6 +938,12 @@ async fn build_run_config(
                 .ok()
                 .filter(|value| !value.is_empty())
         });
+    let scoped_models = match configured_model_patterns(args, settings) {
+        Some(patterns) if !patterns.is_empty() => {
+            resolve_cli_model_scope(&patterns, &model_config).await?
+        }
+        _ => Vec::new(),
+    };
     let project_root = args
         .tool_dir
         .canonicalize()
@@ -971,7 +982,44 @@ async fn build_run_config(
         permission_mode: args.permission_mode,
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
+        scoped_models,
     })
+}
+
+fn split_model_patterns(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `--models` replaces `enabledModels`; a repeated `--models` keeps the last
+/// occurrence, matching Pi's argv parser.
+fn configured_model_patterns(args: &RuntimeArgs, settings: &VanoraSettings) -> Option<Vec<String>> {
+    args.models
+        .last()
+        .map(|patterns| split_model_patterns(patterns))
+        .or_else(|| settings.enabled_models.clone())
+}
+
+async fn resolve_cli_model_scope(
+    patterns: &[String],
+    model_config: &ModelConfig,
+) -> Result<Vec<ScopedModel>> {
+    let providers =
+        vanora_core::configured_chat_models_with_config(None, None, None, None, Some(model_config))
+            .await?;
+    let models: Vec<ModelRecord> = providers
+        .into_iter()
+        .flat_map(|provider| provider.models)
+        .collect();
+    let resolved = resolve_model_scope(patterns, &models);
+    for diagnostic in &resolved.diagnostics {
+        eprintln!("vanora: warning: {}", diagnostic.message);
+    }
+    Ok(resolved.models)
 }
 
 fn resolve_prompt_input(input: &str, description: &str) -> String {
@@ -1527,6 +1575,47 @@ mod tests {
             &argv(&["vanora", "--resume", "00000000-0000-4000-8000-000000000000"]),
             false
         ));
+    }
+
+    #[test]
+    fn models_flag_splits_commas_and_keeps_the_last_occurrence() {
+        let args = Args::try_parse_from([
+            "vanora",
+            "--print",
+            "--models",
+            " anthropic/* , openai/gpt-6.1-sol:high ,, ",
+            "--models",
+            "openrouter/*,local/*",
+        ])
+        .unwrap();
+        let settings = VanoraSettings {
+            enabled_models: Some(vec!["setting/*".to_owned()]),
+            ..VanoraSettings::default()
+        };
+
+        assert_eq!(
+            configured_model_patterns(&args.runtime, &settings),
+            Some(vec!["openrouter/*".to_owned(), "local/*".to_owned()])
+        );
+    }
+
+    #[test]
+    fn models_flag_overrides_enabled_models_including_with_an_empty_scope() {
+        let settings = VanoraSettings {
+            enabled_models: Some(vec!["anthropic/*".to_owned()]),
+            ..VanoraSettings::default()
+        };
+        let without_flag = Args::try_parse_from(["vanora", "--print"]).unwrap();
+        assert_eq!(
+            configured_model_patterns(&without_flag.runtime, &settings),
+            Some(vec!["anthropic/*".to_owned()])
+        );
+
+        let empty_flag = Args::try_parse_from(["vanora", "--print", "--models", ""]).unwrap();
+        assert_eq!(
+            configured_model_patterns(&empty_flag.runtime, &settings),
+            Some(Vec::new())
+        );
     }
 
     #[test]
