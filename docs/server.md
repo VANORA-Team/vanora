@@ -24,9 +24,8 @@ agent process; it is not a second transport for the multi-session server.
 ## Start the server
 
 For a Linux CI download, unpack the `vanora-<target>.tar.gz` file inside
-the Actions artifact. The archive contains `vanora` and `vanora-tui` with
-their executable permissions. Run `./vanora serve` from the unpacked
-directory, or put `vanora` on your `PATH`.
+the Actions artifact. The archive contains the `vanora` executable. Run
+`./vanora serve` from the unpacked directory, or put `vanora` on your `PATH`.
 
 Choose a provider and model, then run:
 

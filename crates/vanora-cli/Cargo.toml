@@ -16,5 +16,6 @@ serde_json.workspace = true
 vanora-core = { path = "../vanora-core" }
 vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }
+vanora-tui = { path = "../vanora-tui" }
 tokio.workspace = true
 

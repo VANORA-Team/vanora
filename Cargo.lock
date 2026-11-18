@@ -3832,6 +3832,7 @@ dependencies = [
  "vanora-core",
  "vanora-protocol",
  "vanora-server",
+ "vanora-tui",
 ]
 
 [[package]]

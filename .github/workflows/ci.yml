@@ -34,15 +34,15 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Linux release binaries
+      - name: Build Linux release binary
         run: >-
           cargo build --release --locked
-          --package vanora-cli --package vanora-tui
+          --package vanora-cli
 
       - name: Package Linux release archive
         run: >-
           tar -czf target/vanora-x86_64-unknown-linux-gnu.tar.gz
-          -C target/release vanora vanora-tui
+          -C target/release vanora
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
@@ -152,17 +152,16 @@ jobs:
       - name: Check Windows targets
         run: cargo build --workspace --all-targets --locked
 
-      - name: Build Windows release binaries
+      - name: Build Windows release binary
         run: >-
           cargo build --release --locked
-          --package vanora-cli --package vanora-tui
+          --package vanora-cli
 
-      - name: Upload Windows binaries
+      - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
           name: vanora-x86_64-pc-windows-msvc
           path: |
             target/release/vanora.exe
-            target/release/vanora-tui.exe
           if-no-files-found: error
           retention-days: 14

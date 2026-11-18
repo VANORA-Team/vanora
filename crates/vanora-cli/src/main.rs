@@ -231,12 +231,57 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `vanora` with no arguments opens the TUI; TUI-only options route there too.
+fn should_launch_tui(argv: &[OsString]) -> bool {
+    tui_requested(argv, io::stdin().is_terminal())
+}
+
+fn tui_requested(argv: &[OsString], stdin_is_terminal: bool) -> bool {
+    if !stdin_is_terminal {
+        return false;
+    }
+    let tokens = argv
+        .iter()
+        .skip(1)
+        .filter_map(|argument| argument.to_str())
+        .collect::<Vec<_>>();
+    const HEADLESS: [&str; 6] = [
+        "--print",
+        "-p",
+        "--mode",
+        "--list-sessions",
+        "--export",
+        "--no-session",
+    ];
+    if tokens.iter().any(|token| {
+        HEADLESS.contains(token)
+            || token.starts_with("--mode=")
+            || token.starts_with("--export=")
+    }) {
+        return false;
+    }
+    let has_server = tokens.iter().any(|token| *token == "--server");
+    if !has_server
+        && tokens
+            .iter()
+            .any(|token| *token == "--session" || token.starts_with("--session="))
+    {
+        return false;
+    }
+    vanora_tui::is_interactive_invocation(argv.iter().cloned())
+}
+
 async fn run_cli() -> Result<ExitCode> {
     let argv = env::args_os().collect::<Vec<_>>();
     if argv.get(1).is_some_and(|argument| argument == "serve") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         run_server(args).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if should_launch_tui(&argv) {
+        vanora_tui::run().await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1434,6 +1479,51 @@ fn read_prompt(arguments: Vec<String>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn plain_invocation_opens_the_tui() {
+        assert!(tui_requested(&argv(&["vanora"]), true));
+        assert!(!tui_requested(&argv(&["vanora"]), false));
+    }
+
+    #[test]
+    fn headless_flags_keep_the_cli_path() {
+        for args in [
+            &["vanora", "--print", "hi"][..],
+            &["vanora", "-p", "hi"],
+            &["vanora", "--mode", "json"],
+            &["vanora", "--mode=rpc"],
+            &["vanora", "--list-sessions"],
+            &["vanora", "--export", "id"],
+            &["vanora", "--no-session"],
+            &["vanora", "--session", "id"],
+            &["vanora", "--session=id"],
+            &["vanora", "hello"],
+        ] {
+            assert!(!tui_requested(&argv(args), true), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn tui_options_route_to_the_tui() {
+        for args in [
+            &["vanora", "--resume", "00000000-0000-4000-8000-000000000000"][..],
+            &["vanora", "--server", "http://127.0.0.1:1"],
+            &["vanora", "--server", "http://127.0.0.1:1", "--session", "id"],
+            &["vanora", "--new-session", "--server", "http://127.0.0.1:1"],
+            &["vanora", "--use-theme", "dark"],
+        ] {
+            assert!(tui_requested(&argv(args), true), "{args:?}");
+        }
+        assert!(!tui_requested(
+            &argv(&["vanora", "--resume", "00000000-0000-4000-8000-000000000000"]),
+            false
+        ));
+    }
 
     #[test]
     fn print_suppresses_the_last_turn_if_the_run_settles_aborted() {
