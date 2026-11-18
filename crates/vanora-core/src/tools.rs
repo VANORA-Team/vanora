@@ -26,6 +26,7 @@ use crate::{
     SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
+    plugins::PluginManager,
     permissions::{
         Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionRules, PlanState,
         RuleAction, SessionPermissions, classify_tool, decide, is_protected_path,
@@ -578,31 +579,117 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute(
-    call: &ToolCall,
-    root: &Path,
-    workspace: &ToolWorkspace,
-    command_executor: &Arc<dyn ToolCommandExecutor>,
-    permissions: &mut SessionPermissions,
-    interaction: Option<&InteractionClient>,
-    session_allowed_tools: &mut HashSet<String>,
-    mcp: &mut McpClientManager,
-    goal: &mut GoalState,
-    todos: &mut TodoState,
-    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
-    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
-    persist_plan: &mut impl FnMut(&PlanState) -> Result<()>,
-    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
-    codemode_store: &mut crate::codemode::CodeModeStore,
-    persist_codemode_store: &mut impl FnMut(&crate::codemode::StoreWrites) -> Result<()>,
-    subagent_config: &SubagentConfig,
-    background_subagents: Option<&BackgroundSubagentManager>,
-    cancellation: &CancellationToken,
+/// Merge plugin tools into the built-in catalog.
+///
+/// Plugin tools are model-visible only in the top-level session; callers that
+/// run codemode or a subagent pass `None` (ADR-024).
+pub(crate) fn definitions_for_with_plugins(
     allowed_tools: Option<&HashSet<String>>,
-    model_image_resize: Option<&crate::ModelImageResizeOptions>,
-    execution_started_at: &mut Option<Instant>,
-) -> ToolResult {
+    plugins: Option<&PluginManager>,
+) -> Result<Vec<ToolSpec>> {
+    let Some(plugins) = plugins else {
+        return definitions_for(allowed_tools);
+    };
+
+    let mut definitions = definitions();
+    for tool in plugins.tools() {
+        if definitions
+            .iter()
+            .any(|existing| existing.name == tool.name)
+        {
+            bail!("plugin tool {:?} conflicts with a built-in tool", tool.name);
+        }
+        definitions.push(ToolSpec {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            input_schema: tool.parameters.clone(),
+            constrained_sampling: None,
+            execution_mode: Some(tool.execution_mode),
+        });
+    }
+
+    let Some(allowed_tools) = allowed_tools else {
+        return Ok(definitions);
+    };
+    for name in allowed_tools {
+        if name == "subagent" {
+            bail!("child agents cannot invoke the subagent tool recursively");
+        }
+        if !definitions.iter().any(|tool| tool.name == *name) {
+            bail!("subagent definition names an unsupported tool {name:?}");
+        }
+    }
+    Ok(definitions
+        .into_iter()
+        .filter(|tool| allowed_tools.contains(&tool.name))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
+    pub call: &'a ToolCall,
+    pub root: &'a Path,
+    pub workspace: &'a ToolWorkspace,
+    pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
+    pub permissions: &'a mut SessionPermissions,
+    pub interaction: Option<&'a InteractionClient>,
+    pub session_allowed_tools: &'a mut HashSet<String>,
+    pub mcp: &'a mut McpClientManager,
+    pub goal: &'a mut GoalState,
+    pub todos: &'a mut TodoState,
+    pub persist_goal: &'a mut PG,
+    pub persist_todos: &'a mut PT,
+    pub persist_plan: &'a mut PP,
+    pub emit_event: &'a mut EE,
+    pub codemode_store: &'a mut crate::codemode::CodeModeStore,
+    pub persist_codemode_store: &'a mut PC,
+    pub subagent_config: &'a SubagentConfig,
+    pub background_subagents: Option<&'a BackgroundSubagentManager>,
+    pub cancellation: &'a CancellationToken,
+    pub allowed_tools: Option<&'a HashSet<String>>,
+    pub model_image_resize: Option<&'a crate::ModelImageResizeOptions>,
+    pub execution_started_at: &'a mut Option<Instant>,
+    pub plugins: Option<&'a PluginManager>,
+    pub session_id: &'a str,
+}
+
+pub(crate) async fn execute<PG, PT, PP, EE, PC>(
+    context: ToolExecuteContext<'_, PG, PT, PP, EE, PC>,
+) -> ToolResult
+where
+    PG: FnMut(&GoalState) -> Result<()>,
+    PT: FnMut(&TodoState) -> Result<()>,
+    PP: FnMut(&PlanState) -> Result<()>,
+    EE: FnMut(AgentEvent) -> Result<()>,
+    PC: FnMut(&crate::codemode::StoreWrites) -> Result<()>,
+{
+    let ToolExecuteContext {
+        call,
+        root,
+        workspace,
+        command_executor,
+        permissions,
+        interaction,
+        session_allowed_tools,
+        mcp,
+        goal,
+        todos,
+        persist_goal,
+        persist_todos,
+        persist_plan,
+        emit_event,
+        codemode_store,
+        persist_codemode_store,
+        subagent_config,
+        background_subagents,
+        cancellation,
+        allowed_tools,
+        model_image_resize,
+        execution_started_at,
+        plugins,
+        session_id,
+    } = context;
+
     *execution_started_at = None;
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
@@ -623,7 +710,9 @@ pub(crate) async fn execute(
         || mcp
             .definitions()
             .iter()
-            .any(|tool| tool.name.as_str() == call.name);
+            .any(|tool| tool.name.as_str() == call.name)
+        || plugins
+            .is_some_and(|plugins| plugins.tools().any(|tool| tool.name.as_str() == call.name));
     if !is_known_tool {
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
@@ -641,6 +730,18 @@ pub(crate) async fn execute(
     };
     *execution_started_at = Some(Instant::now());
     let call = authorized.call();
+
+    if let Some(plugins) = plugins
+        && plugins.tools().any(|tool| tool.name.as_str() == call.name)
+    {
+        return match plugins
+            .execute_tool(&call.name, call.input.clone(), root, session_id)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        };
+    }
 
     if let Some(result) = dispatch_stateless(
         call,
@@ -2391,6 +2492,8 @@ async fn run_one_subagent(
         interaction,
         &mut session_allowed_tools,
         &mut child_mcp,
+        None,
+        "",
         &mut child_goal,
         &mut child_todos,
         config,

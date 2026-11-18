@@ -493,6 +493,7 @@ struct QueueController {
     state: Mutex<PendingQueue>,
     updates: watch::Sender<AgentQueueSnapshot>,
     prompt_resources: Mutex<PromptResources>,
+    plugins: Mutex<Option<Arc<plugins::PluginManager>>>,
 }
 
 #[derive(Clone, Default)]
@@ -604,6 +605,7 @@ impl AgentQueueHandle {
             state: Mutex::new(state),
             updates,
             prompt_resources: Mutex::default(),
+            plugins: Mutex::default(),
         }))
     }
 
@@ -620,7 +622,15 @@ impl AgentQueueHandle {
         resources.templates.expand(resources.skills.expand(prompt)?)
     }
 
-    /// Describe templates and skills available to a prompt or queued input.
+    fn set_plugins(&self, plugins: Arc<plugins::PluginManager>) {
+        *self
+            .0
+            .plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plugins);
+    }
+
+    /// Describe templates, skills, and plugin commands available to a prompt.
     /// Remote transports use the file name as the resource path.
     pub fn prompt_command_metadata(&self, include_host_paths: bool) -> Value {
         let resources = self.prompt_resources();
@@ -644,7 +654,7 @@ impl AgentQueueHandle {
                 skill.scope,
             )
         });
-        let commands = templates
+        let mut commands = templates
             .chain(skills)
             .map(|(name, kind, description, path, source, scope)| {
                 let path = if include_host_paths {
@@ -665,6 +675,27 @@ impl AgentQueueHandle {
                 })
             })
             .collect::<Vec<_>>();
+        let plugins = self
+            .0
+            .plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(plugins) = plugins {
+            for command in plugins.commands() {
+                commands.push(serde_json::json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "source": "plugin",
+                    "argumentHint": command.argument_hint,
+                    "sourceInfo": {
+                        "source": "plugin",
+                        "scope": "global",
+                        "origin": "top-level",
+                    },
+                }));
+            }
+        }
         serde_json::json!({ "commands": commands })
     }
 
@@ -3059,6 +3090,7 @@ pub struct AgentSession {
     queue: AgentQueueHandle,
     pending_switch: PendingSwitchHandle,
     mcp: mcp::McpClientManager,
+    plugins: Arc<plugins::PluginManager>,
 }
 
 /// Result returned after a frontend (not model) goal mutation.
@@ -4464,9 +4496,21 @@ impl AgentSession {
             queue: AgentQueueHandle::new(defaults),
             pending_switch: PendingSwitchHandle::default(),
             mcp,
+            plugins: Arc::new(plugins::PluginManager::empty()),
         };
         session.persist_current_thinking_selection()?;
         Ok(session)
+    }
+
+    /// Process-wide plugin host shared by every session in this runtime.
+    pub fn plugins(&self) -> &plugins::PluginManager {
+        &self.plugins
+    }
+
+    /// Replace the process-wide plugin host (CLI/server inject a loaded manager).
+    pub fn set_plugins(&mut self, plugins: Arc<plugins::PluginManager>) {
+        self.queue.set_plugins(Arc::clone(&plugins));
+        self.plugins = plugins;
     }
 
     /// Refresh the provider routing ID used for cache keys, session affinity,
@@ -4644,6 +4688,7 @@ impl AgentSession {
         let tools = agent::current_model_tool_specs(
             &context,
             &self.mcp,
+            Some(self.plugins.as_ref()),
             None,
             self.subagent_config.codemode_mode,
             self.subagent_config.codemode_inline_budget,
@@ -5946,6 +5991,37 @@ impl AgentSession {
             .await
     }
 
+    async fn try_plugin_command(&self, prompt: String) -> Result<Option<String>> {
+        let trimmed = prompt.trim_start();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Ok(Some(prompt));
+        };
+        let mut parts = rest.splitn(2, |character: char| character.is_whitespace());
+        let name = parts.next().unwrap_or_default().trim();
+        let args = parts.next().unwrap_or_default().trim();
+        if name.is_empty() || !self.plugins.commands().any(|command| command.name == name) {
+            return Ok(Some(prompt));
+        }
+
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        match self
+            .plugins
+            .execute_command(name, args, &self.tool_dir, &session_id)
+            .await
+        {
+            Ok(outcome) => Ok(outcome.prompt),
+            Err(error) => {
+                eprintln!("vanora: plugin command {name} failed: {error}");
+                Ok(None)
+            }
+        }
+    }
+
     /// Submit a text-and-image prompt that can be cancelled through a shared
     /// token. Cancellation records the interrupted turn before returning.
     pub async fn prompt_with_images_with_cancel<F>(
@@ -5958,6 +6034,9 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        let Some(prompt) = self.try_plugin_command(prompt).await? else {
+            return Ok(());
+        };
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
@@ -5977,6 +6056,12 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         self.refresh_request_session_id();
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
@@ -6205,6 +6290,8 @@ impl AgentSession {
                     interaction.as_ref(),
                     session_allowed_tools,
                     mcp,
+                    Some(self.plugins.as_ref()),
+                    &session_id,
                     goal,
                     todos,
                     subagent_config,
@@ -6396,6 +6483,9 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        let Some(prompt) = self.try_plugin_command(prompt).await? else {
+            return Ok(());
+        };
         let _run = self
             .queue
             .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
@@ -6716,6 +6806,59 @@ mod session_initialization_tests {
             .unwrap_or_else(|| panic!("missing {kind} entry"))
             .data
             .clone()
+    }
+
+    #[tokio::test]
+    async fn plugin_commands_are_listed_and_executed() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerCommand("hello", {
+    description: "Say hello",
+    argumentHint: "<name>",
+    handler(args) { return { prompt: "Handled " + args }; }
+  });
+};
+"#,
+        )
+        .unwrap();
+        let manifest: plugins::PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "cli-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .unwrap();
+        let mut manager = plugins::PluginManager::empty();
+        manager
+            .load_plugin(manifest, directory.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        session.set_plugins(Arc::new(manager));
+
+        let metadata = session.queue.prompt_command_metadata(false);
+        let commands = metadata["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|command| {
+            command["name"] == "hello"
+                && command["source"] == "plugin"
+                && command["argumentHint"] == "<name>"
+        }));
+
+        let prompt = session
+            .try_plugin_command("/hello Ada".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(prompt.as_deref(), Some("Handled Ada"));
+
+        let unknown = session
+            .try_plugin_command("/missing Ada".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(unknown.as_deref(), Some("/missing Ada"));
     }
 
     #[test]

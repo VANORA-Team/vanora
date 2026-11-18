@@ -581,6 +581,17 @@ module.exports = function (vanora) {
             .expect("event");
         assert_eq!(event.get("block"), Some(&serde_json::json!(true)));
 
+        let specs = crate::agent::current_model_tool_specs(
+            &[],
+            &crate::mcp::McpClientManager::empty(root.to_path_buf()),
+            Some(&manager),
+            None,
+            crate::CodeModeMode::On,
+            None,
+        )
+        .expect("model tool specs");
+        assert!(specs.iter().any(|tool| tool.name == "hello"));
+
         manager.shutdown().await;
         assert!(manager.is_empty());
     }

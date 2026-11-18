@@ -230,6 +230,7 @@ impl Runtime {
             &messages,
             &state.mcp,
             None,
+            None,
             crate::CodeModeMode::On,
             None,
         )?;
@@ -367,30 +368,32 @@ impl Runtime {
         let mut persist_codemode_store = |_writes: &codemode::StoreWrites| Ok(());
         let mut execution_started_at = None;
         let (result, aborted) = {
-            let execution = tools::execute(
-                &tool_call,
-                &self.tool_dir,
-                &self.tool_workspace,
-                &self.command_executor,
-                &mut state.permission,
-                None,
-                &mut state.session_allowed_tools,
-                &mut state.mcp,
-                &mut state.goal,
-                &mut state.todos,
-                &mut persist_goal,
-                &mut persist_todos,
-                &mut persist_plan,
-                &mut emit_event,
-                &mut state.codemode_store,
-                &mut persist_codemode_store,
-                &self.subagent_config,
-                None,
-                &cancellation,
-                None,
-                image_resize.as_ref(),
-                &mut execution_started_at,
-            );
+            let execution = tools::execute(tools::ToolExecuteContext {
+                call: &tool_call,
+                root: &self.tool_dir,
+                workspace: &self.tool_workspace,
+                command_executor: &self.command_executor,
+                permissions: &mut state.permission,
+                interaction: None,
+                session_allowed_tools: &mut state.session_allowed_tools,
+                mcp: &mut state.mcp,
+                goal: &mut state.goal,
+                todos: &mut state.todos,
+                persist_goal: &mut persist_goal,
+                persist_todos: &mut persist_todos,
+                persist_plan: &mut persist_plan,
+                emit_event: &mut emit_event,
+                codemode_store: &mut state.codemode_store,
+                persist_codemode_store: &mut persist_codemode_store,
+                subagent_config: &self.subagent_config,
+                background_subagents: None,
+                cancellation: &cancellation,
+                allowed_tools: None,
+                model_image_resize: image_resize.as_ref(),
+                execution_started_at: &mut execution_started_at,
+                plugins: None,
+                session_id: "",
+            });
             tokio::pin!(execution);
             let mut aborted = false;
             let outcome = tokio::select! {

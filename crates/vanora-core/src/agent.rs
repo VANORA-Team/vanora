@@ -31,6 +31,7 @@ use crate::{
         PiToolResultMessage, ToolCall, ToolSpec, UserInput, pending_pi_assistant_event_value,
     },
     permissions::SessionPermissions,
+    plugins::PluginManager,
     provider::{MidConvoUpdate, ProviderClient, pi_tool_definition},
     subagent_runtime::BackgroundSubagentManager,
     tools,
@@ -656,7 +657,7 @@ pub(super) async fn compact_manually(
     message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
-    let tool_specs = current_model_tool_specs(messages, mcp, None, CodeModeMode::On, None)?;
+    let tool_specs = current_model_tool_specs(messages, mcp, None, None, CodeModeMode::On, None)?;
     let details = compaction::compact_manually(
         provider,
         messages,
@@ -784,6 +785,8 @@ pub(crate) async fn run_prompt<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
+    plugins: Option<&PluginManager>,
+    session_id: &str,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -821,6 +824,8 @@ where
         interaction,
         session_allowed_tools,
         mcp,
+        plugins,
+        session_id,
         goal,
         todos,
         subagent_config,
@@ -880,6 +885,8 @@ pub(crate) async fn run_prompt_with_queue<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
+    plugins: Option<&PluginManager>,
+    session_id: &str,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -925,6 +932,8 @@ where
         interaction,
         session_allowed_tools,
         mcp,
+        plugins,
+        session_id,
         goal,
         todos,
         subagent_config,
@@ -971,6 +980,8 @@ async fn run_prompt_inner<F>(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
+    plugins: Option<&PluginManager>,
+    session_id: &str,
     goal: &mut GoalState,
     todos: &mut TodoState,
     subagent_config: &SubagentConfig,
@@ -1008,6 +1019,7 @@ where
     let mut tool_specs = current_model_tool_specs(
         messages,
         mcp,
+        plugins,
         allowed_tools,
         subagent_config.codemode_mode,
         subagent_config.codemode_inline_budget,
@@ -1881,10 +1893,10 @@ where
                 let mut tool_execution_started_at = None;
                 let settles_before_cancel = settles_before_cancel(call);
                 let result = {
-                    let tool_execution = tools::execute(
+                    let tool_execution = tools::execute(tools::ToolExecuteContext {
                         call,
-                        tool_dir,
-                        tool_workspace,
+                        root: tool_dir,
+                        workspace: tool_workspace,
                         command_executor,
                         permissions,
                         interaction,
@@ -1895,16 +1907,18 @@ where
                         persist_goal,
                         persist_todos,
                         persist_plan,
-                        sink,
+                        emit_event: sink,
                         codemode_store,
                         persist_codemode_store,
                         subagent_config,
                         background_subagents,
                         cancellation,
                         allowed_tools,
-                        provider.model_image_resize(),
-                        &mut tool_execution_started_at,
-                    );
+                        model_image_resize: provider.model_image_resize(),
+                        execution_started_at: &mut tool_execution_started_at,
+                        plugins,
+                        session_id,
+                    });
                     tokio::pin!(tool_execution);
                     if settles_before_cancel {
                         // Bash returns output collected before Abort. File mutations
@@ -2146,11 +2160,12 @@ pub(crate) fn compaction_entry_message(data: &Value) -> Result<Message> {
 pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,
+    plugins: Option<&PluginManager>,
     allowed_tools: Option<&HashSet<String>>,
     codemode_mode: CodeModeMode,
     codemode_inline_budget: Option<usize>,
 ) -> Result<Vec<crate::model::ToolSpec>> {
-    let mut tool_specs = tools::definitions_for(allowed_tools)?;
+    let mut tool_specs = tools::definitions_for_with_plugins(allowed_tools, plugins)?;
     let tool_search_spec = tool_specs
         .iter()
         .find(|tool| tool.name == "tool_search")
