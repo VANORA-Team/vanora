@@ -367,7 +367,8 @@ steps and tool results are reused, so they do not run again. A model request or
 external side effect interrupted before its memo committed can repeat, and no
 tool claims exactly-once: inspection tools declare `replay_safe`, while `bash`,
 `write`, `edit`, `process`, `subagent`, `codemode`, and MCP calls are
-at-least-once. A task that exceeds five restarts faults instead of resuming.
+at-least-once. A task can resume at most four times; the fifth recovery faults
+instead of resuming.
 
 A Durable task has no interactive frontend, so permission prompts and questions
 fail closed: under `--permission-mode ask` a side-effecting tool returns an
