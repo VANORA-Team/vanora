@@ -26,7 +26,9 @@ successful CodeMode calls in the same conversation. Keys must be strings;
 loaded object does not write it back. A serialized value is limited to 256 Ki
 characters and the complete serialized store to 1 Mi characters. Writes from a
 failed script are discarded. Persistent sessions save changes on the active
-session branch and restore them when resumed or forked.
+session branch and restore them when resumed or forked. Store writes are
+authorized separately: `read-only` rejects them, and `ask` prompts unless the
+session already allowed store updates.
 
 ## Sandbox and limits
 
