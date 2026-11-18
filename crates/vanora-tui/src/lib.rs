@@ -4,8 +4,10 @@
 //! prompts, streams agent events into a scrollable transcript, and keeps the
 //! conversation open until the user closes the screen.
 
+mod frame;
 mod keymap;
 mod login;
+mod paint;
 mod theme;
 
 use std::{
@@ -30,16 +32,18 @@ use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{
-    cursor::{Hide, MoveTo, Show},
+    cursor::{Hide, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
-    execute, queue,
+    execute,
     style::{Print, ResetColor},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
@@ -10295,6 +10299,9 @@ struct TerminalState {
     restored: bool,
     keyboard_enhancement_pushed: bool,
     modify_other_keys_active: bool,
+    // Bumped whenever the alternate screen is entered or left, so the frame
+    // loop knows the terminal no longer shows the previous frame.
+    generation: u64,
 }
 
 impl TerminalIo {
@@ -10302,6 +10309,10 @@ impl TerminalIo {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     fn restore(&self) {
@@ -10312,6 +10323,7 @@ impl TerminalIo {
                 state.keyboard_enhancement_pushed,
                 state.modify_other_keys_active,
             );
+            state.generation = state.generation.wrapping_add(1);
         }
     }
 }
@@ -10400,6 +10412,7 @@ impl TerminalSession {
         state.restored = false;
         state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
         state.modify_other_keys_active = modify_other_keys_active;
+        state.generation = state.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -11069,8 +11082,8 @@ pub async fn run() -> Result<()> {
         )
     };
     let termination_signal = TerminationSignal::new()?;
-    let terminal = TerminalSession::enter()?;
-    let terminal_io = terminal.terminal_io();
+    let session = TerminalSession::enter()?;
+    let terminal_io = session.terminal_io();
     let terminal_io_for_listener = terminal_io.clone();
     let termination_listener = tokio::spawn(async move {
         let exit_code = termination_signal.wait().await.unwrap_or(1);
@@ -11090,16 +11103,27 @@ pub async fn run() -> Result<()> {
     let mut active_tab = 0usize;
     let mut next_tab_id = 2usize;
     let mut next_agent_setting_sync_id = 1_u64;
-    let mut ticker = time::interval(Duration::from_millis(50));
     let mut deferred_events = VecDeque::new();
     let mut deferred_terminal_events = VecDeque::new();
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend).context("create terminal")?;
+    let mut clock = FrameClock::new();
+    let mut dirty = true;
+    let mut last_rows: DrawnRows = (Vec::new(), Vec::new());
+    let mut seen_generation = terminal_io.generation();
+    // Input polling and the spinner share the old 50 ms ticker cadence.
+    const TICK: Duration = Duration::from_millis(50);
+    let mut last_animation = Instant::now();
 
     loop {
+        let mut changed = false;
         while let Some((tab_id, event)) = deferred_events.pop_front() {
             dispatch_worker_event(&mut tabs, tab_id, event);
+            changed = true;
         }
         while let Ok((tab_id, event)) = event_rx.try_recv() {
             dispatch_worker_event(&mut tabs, tab_id, event);
+            changed = true;
         }
         for tab in &mut tabs {
             if tab.app.pending_paste_autocomplete {
@@ -11113,10 +11137,21 @@ pub async fn run() -> Result<()> {
                     &event_tx,
                     false,
                 );
+                // Scheduling can drop the menu and rewrite the prompt row, so a
+                // frame with that state has to be painted even though no key or
+                // worker event caused it.
+                changed = true;
             }
         }
         for tab in &mut tabs {
+            let login_open = tab.app.login.is_some();
             login::poll(&mut tab.app);
+            // `poll` closes the panel and writes `app.status` when a login finishes
+            // or disconnects; catching the transition here paints the last login
+            // frame and the status line on the iteration that made the change.
+            if login_open != tab.app.login.is_some() {
+                changed = true;
+            }
         }
         let mut unresolved_agent_settings = Vec::new();
         for tab in &mut tabs {
@@ -11142,6 +11177,10 @@ pub async fn run() -> Result<()> {
                     ));
                 }
                 let task = tab.worker.take().expect("worker checked above");
+                // Taking the worker means this block rewrites the tab state, the
+                // status line and possibly the transcript; without a repaint the
+                // spinner and "Working…" border would stay on screen forever.
+                changed = true;
                 match task.await {
                     Ok(Ok(())) => {
                         tab.app.model_switch_pending = false;
@@ -11183,23 +11222,25 @@ pub async fn run() -> Result<()> {
         }
         for (tab_id, event) in unresolved_agent_settings {
             dispatch_worker_event(&mut tabs, tab_id, event);
+            // These settings events are generated here rather than received from a
+            // worker channel, so nothing else marks the frame dirty.
+            changed = true;
         }
 
         if let Some(message) = theme::reload_if_changed() {
             tabs[active_tab].app.status = message;
+            changed = true;
+        }
+        if tabs.iter().any(|tab| tab.app.login.is_some()) {
+            changed = true;
         }
 
-        let (width, height) = terminal::size().context("read terminal size")?;
-        let (tool_detail_rows, tab_hits) = draw(
-            &tabs[active_tab].app,
-            &tabs,
-            active_tab,
-            width,
-            height,
-            &terminal_io,
-        )?;
+        let (width, _) = terminal::size().context("read terminal size")?;
 
         if let Some(terminal_event) = next_terminal_event(&mut deferred_terminal_events)? {
+            changed = true;
+            // Hit rows are the ones the terminal is currently showing.
+            let (tool_detail_rows, tab_hits) = (&last_rows.0, &last_rows.1);
             match terminal_event {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -11624,12 +11665,12 @@ pub async fn run() -> Result<()> {
                         Action::Suspend => {
                             #[cfg(unix)]
                             {
-                                terminal.terminal_io().restore();
+                                session.terminal_io().restore();
                                 let pid = std::process::id().to_string();
                                 let _ = std::process::Command::new("kill")
                                     .args(["-TSTP", &pid])
                                     .status();
-                                terminal.reenter()?;
+                                session.reenter()?;
                             }
                             #[cfg(not(unix))]
                             {
@@ -11978,7 +12019,7 @@ pub async fn run() -> Result<()> {
                             }
                         }
                         Action::ExternalEditor => {
-                            run_external_editor(&mut tabs[active_tab].app, &terminal);
+                            run_external_editor(&mut tabs[active_tab].app, &session);
                         }
                         Action::FocusToolDetails => {
                             tabs[active_tab].app.focus_tool_details();
@@ -12216,14 +12257,70 @@ pub async fn run() -> Result<()> {
             }
         }
 
+        if changed {
+            dirty = true;
+        }
+        if terminal_io.generation() != seen_generation {
+            // The terminal was left and re-entered (suspend, external editor), which
+            // always follows a terminal event, so the frame is already due.
+            dirty = true;
+        }
+        if dirty && clock.is_due(Instant::now()) {
+            // Hold the terminal lock for the whole frame. `restore()` runs on the
+            // signal thread and writes LeaveAlternateScreen, so letting it run between
+            // ratatui's cells and its trailing flush would leave garbage in the shell.
+            let terminal_state = terminal_io.lock();
+            if terminal_state.restored {
+                // The shell owns the terminal, so no frame may be written at all: an
+                // all-blank frame would erase the shell. Stop looking due so the loop
+                // sleeps, and let the generation check repaint once it is ours again.
+                dirty = false;
+            } else {
+                if terminal_state.generation != seen_generation {
+                    seen_generation = terminal_state.generation;
+                    // ratatui still holds the previous frame, and the alternate screen
+                    // it was drawn on is gone, so forget the buffers and repaint every
+                    // cell. `Terminal::clear` would do that too, but it first
+                    // round-trips a cursor position query that fails on terminals which
+                    // do not answer it.
+                    let area = Rect::from(terminal.size().context("read terminal size")?);
+                    terminal
+                        .resize(area)
+                        .context("reset terminal after re-enter")?;
+                }
+                terminal
+                    .draw(|frame| {
+                        last_rows = draw(&tabs[active_tab].app, &tabs, active_tab, frame);
+                    })
+                    .context("draw TUI")?;
+                clock.mark(Instant::now());
+                dirty = false;
+            }
+        }
+        let wake_at = if dirty {
+            clock.deadline(Instant::now())
+        } else {
+            Instant::now() + TICK
+        };
+
         tokio::select! {
-            _ = ticker.tick() => {
-                tabs[active_tab].app.spinner_frame =
-                    tabs[active_tab].app.spinner_frame.wrapping_add(1);
+            _ = time::sleep_until(wake_at.into()) => {
+                // The frame deadline can wake the loop every 16 ms during an input
+                // burst, so the spinner and marquee keep their own 50 ms cadence.
+                let now = Instant::now();
+                if now.saturating_duration_since(last_animation) >= TICK
+                    && frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
+                {
+                    last_animation = now;
+                    tabs[active_tab].app.spinner_frame =
+                        tabs[active_tab].app.spinner_frame.wrapping_add(1);
+                    dirty = true;
+                }
             }
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     dispatch_worker_event(&mut tabs, tab_id, event);
+                    dirty = true;
                 }
             }
         }
@@ -12232,7 +12329,11 @@ pub async fn run() -> Result<()> {
     // Restore the user's terminal before waiting for background workers to
     // settle; graceful shutdown may take longer than a single event-loop tick.
     termination_listener.abort();
+    // Hand the screen back before the session leaves the alternate screen so a
+    // ratatui frame can never land on the restored terminal.
+    terminal.show_cursor().context("show terminal cursor")?;
     drop(terminal);
+    drop(session);
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
@@ -12507,6 +12608,33 @@ fn tab_activity(tab: &Tab) -> TabActivity {
     } else {
         TabActivity::Idle
     }
+}
+
+/// Whether `app.spinner_frame` still changes what is on screen, so the frame
+/// loop has to repaint without a state change.
+fn frame_is_animated(tabs: &[Tab], active_tab: usize, width: usize) -> bool {
+    if tabs
+        .iter()
+        .any(|tab| tab_activity(tab) == TabActivity::Running)
+    {
+        return true;
+    }
+    let Some(active) = tabs.get(active_tab) else {
+        return false;
+    };
+    if matches!(
+        active.app.state,
+        RunState::Running
+            | RunState::Cancelling
+            | RunState::Connecting
+            | RunState::AwaitingInteraction
+            | RunState::Uncertain
+    ) {
+        return true;
+    }
+    // A capped title is marqueed by `tab_title_for_width`, so every tick moves it.
+    let title_width = tab_widths(tabs, width)[active_tab].saturating_sub(6);
+    display_width(&active.title) > title_width
 }
 
 fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str) {
@@ -19951,19 +20079,18 @@ fn scroll_border(direction: char, hidden: usize, width: usize) -> String {
     }
 }
 
-fn draw(
-    app: &App,
-    tabs: &[Tab],
-    active_tab: usize,
-    width: u16,
-    height: u16,
-    terminal_io: &TerminalIo,
-) -> Result<DrawnRows> {
-    let terminal_state = terminal_io.lock();
-    if terminal_state.restored {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let mut stdout = io::stdout();
+/// Paints one screen row of styled text into the frame buffer.
+fn paint_row(frame: &mut Frame, row: usize, text: &str) {
+    paint::paint_row(
+        frame.buffer_mut(),
+        row.min(usize::from(u16::MAX)) as u16,
+        text,
+    );
+}
+
+fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnRows {
+    let area = frame.area();
+    let (width, height) = (area.width, area.height);
     let safe_width = usize::from(width.max(1));
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
@@ -20070,47 +20197,34 @@ fn draw(
         theme::foreground("dim", &format!("v{version}")),
         theme::foreground("muted", &header_hint)
     );
-    queue!(
-        stdout,
-        Clear(ClearType::All),
-        MoveTo(0, 0),
-        Print(clip_width(&header, safe_width))
-    )?;
+    paint_row(frame, 0, &header);
     let (tab_strip, tab_hits) = render_tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
-    queue!(
-        stdout,
-        MoveTo(0, 1),
-        Print(clip_width(&tab_strip, safe_width)),
-        MoveTo(0, 2),
-        Print(clip_width(
-            &theme::foreground("muted", &render_progress_summary(app)),
-            safe_width
-        )),
-        MoveTo(0, 3),
-        Print(theme::foreground("border", &"─".repeat(safe_width)))
-    )?;
+    paint_row(frame, 1, &tab_strip);
+    paint_row(
+        frame,
+        2,
+        &theme::foreground("muted", &render_progress_summary(app)),
+    );
+    paint_row(
+        frame,
+        3,
+        &theme::foreground("border", &"─".repeat(safe_width)),
+    );
 
     if app.show_progress_details && !app.show_todos {
         let panel_lines = render_progress_panel(app);
         let available_rows = status_row.saturating_sub(transcript_start + 2);
         let visible_lines = panel_lines.len().min(available_rows);
         for (index, line) in panel_lines.iter().take(visible_lines).enumerate() {
-            queue!(
-                stdout,
-                MoveTo(
-                    0,
-                    (transcript_start + index).min(usize::from(u16::MAX)) as u16
-                ),
-                Print(clip_width(line, safe_width))
-            )?;
+            paint_row(frame, transcript_start + index, line);
         }
         transcript_start += visible_lines;
         if visible_lines > 0 && transcript_start < status_row {
-            queue!(
-                stdout,
-                MoveTo(0, transcript_start.min(usize::from(u16::MAX)) as u16),
-                Print(theme::foreground("border", &"─".repeat(safe_width)))
-            )?;
+            paint_row(
+                frame,
+                transcript_start,
+                &theme::foreground("border", &"─".repeat(safe_width)),
+            );
             transcript_start += 1;
         }
     }
@@ -20650,22 +20764,14 @@ fn draw(
         if row >= output_rows {
             break;
         }
-        queue!(
-            stdout,
-            MoveTo(
-                0,
-                (transcript_start + row).min(usize::from(u16::MAX)) as u16
-            ),
-            Print(clip_width(line, safe_width))
-        )?;
+        paint_row(frame, transcript_start + row, line);
     }
     if chat_bottom_row > transcript_start {
-        queue!(
-            stdout,
-            MoveTo(0, chat_bottom_row.min(usize::from(u16::MAX)) as u16),
-            Clear(ClearType::CurrentLine),
-            Print(theme::foreground("border", &"─".repeat(safe_width)))
-        )?;
+        paint_row(
+            frame,
+            chat_bottom_row,
+            &theme::foreground("border", &"─".repeat(safe_width)),
+        );
     }
 
     let pending_other_tabs = tabs
@@ -20813,15 +20919,7 @@ fn draw(
     let status_padding = safe_width.saturating_sub(display_width(&status));
     let status = format!("{status}{}", " ".repeat(status_padding));
     if status_row > transcript_start {
-        queue!(
-            stdout,
-            MoveTo(0, status_row.min(usize::from(u16::MAX)) as u16),
-            Clear(ClearType::CurrentLine),
-            Print(clip_width(
-                &theme::foreground(status_token, &status),
-                safe_width
-            ))
-        )?;
+        paint_row(frame, status_row, &theme::foreground(status_token, &status));
     }
 
     let border_token = thinking_theme_token(app.thinking_selection);
@@ -20856,97 +20954,60 @@ fn draw(
     } else {
         border(&"─".repeat(safe_width))
     };
-    queue!(
-        stdout,
-        MoveTo(0, editor_top_row.min(usize::from(u16::MAX)) as u16),
-        Clear(ClearType::CurrentLine),
-        Print(clip_width(&top_border, safe_width)),
-        MoveTo(0, editor_bottom_row.min(usize::from(u16::MAX)) as u16),
-        Clear(ClearType::CurrentLine),
-        Print(clip_width(&bottom_border, safe_width))
-    )?;
+    paint_row(frame, editor_top_row, &top_border);
+    paint_row(frame, editor_bottom_row, &bottom_border);
 
-    let input_row = editor_content_start.min(usize::from(u16::MAX)) as u16;
+    let input_row = editor_content_start;
     for row in 0..input_rows {
-        queue!(
-            stdout,
-            MoveTo(
-                0,
-                editor_content_start
-                    .saturating_add(row)
-                    .min(usize::from(u16::MAX)) as u16
-            ),
-            Clear(ClearType::CurrentLine)
-        )?;
+        paint_row(frame, editor_content_start.saturating_add(row), "");
     }
     if let Some(panel) = &app.access_panel {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(access_panel_controls(panel))
-        )?;
+        paint_row(frame, input_row, &access_panel_controls(panel));
     } else if let Some(controls) = login::controls(app) {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground("muted", controls))
-        )?;
+        paint_row(frame, input_row, &theme::foreground("muted", controls));
     } else if app.scoped_models_editor.is_some() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground(
+        paint_row(
+            frame,
+            input_row,
+            &theme::foreground(
                 "muted",
-                " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close "
-            ))
-        )?;
+                " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close ",
+            ),
+        );
     } else if let Some(panel) = &app.durable_panel {
         let hint = if panel.detail.is_some() {
             " ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only · no submit/abort/signal "
         } else {
             " ↑/↓ select · Enter details · r refresh · Esc close · read-only · no submit/abort/signal "
         };
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground("muted", hint))
-        )?;
+        paint_row(frame, input_row, &theme::foreground("muted", hint));
     } else if app.model_picker.is_some() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground(
+        paint_row(
+            frame,
+            input_row,
+            &theme::foreground(
                 "muted",
-                " type to filter · ↑/↓ select · Enter switch · Esc cancel "
-            ))
-        )?;
+                " type to filter · ↑/↓ select · Enter switch · Esc cancel ",
+            ),
+        );
     } else if app.theme_picker.is_some() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground(
-                "muted",
-                " ↑/↓ or j/k preview · Enter save · Esc cancel "
-            ))
-        )?;
+        paint_row(
+            frame,
+            input_row,
+            &theme::foreground("muted", " ↑/↓ or j/k preview · Enter save · Esc cancel "),
+        );
     } else if app.settings_picker.is_some() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground(
-                "muted",
-                " ↑/↓ select · Enter/Space change · Esc close "
-            ))
-        )?;
+        paint_row(
+            frame,
+            input_row,
+            &theme::foreground("muted", " ↑/↓ select · Enter/Space change · Esc close "),
+        );
     } else if app.session_picker.is_some() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground(
-                "muted",
-                " ↑/↓ select · Enter open · Esc cancel "
-            ))
-        )?;
+        paint_row(
+            frame,
+            input_row,
+            &theme::foreground("muted", " ↑/↓ select · Enter open · Esc cancel "),
+        );
     } else if app.branch_picker.is_some() {
         let hint = match app.branch_picker.as_ref().map(|picker| picker.kind) {
             Some(BranchPickerKind::Tree) => {
@@ -20954,19 +21015,13 @@ fn draw(
             }
             _ => " ↑/↓ select · Enter open · Esc cancel ",
         };
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(theme::foreground("muted", hint))
-        )?;
+        paint_row(frame, input_row, &theme::foreground("muted", hint));
     } else if app.is_view_only() {
-        queue!(
-            stdout,
-            MoveTo(0, input_row),
-            Print(&format!(
-                " View-only guest · prompts and cancellation disabled · {access_key} access "
-            ))
-        )?;
+        paint_row(
+            frame,
+            input_row,
+            &format!(" View-only guest · prompts and cancellation disabled · {access_key} access "),
+        );
     } else {
         match app.state {
             RunState::Editing => {
@@ -20991,32 +21046,12 @@ fn draw(
                             .saturating_sub(display_width(label) + line_width + cursor_width);
                         let content = format!("{label}{line}{}", " ".repeat(padding));
                         let content = theme::foreground("text", &content);
-                        queue!(
-                            stdout,
-                            MoveTo(
-                                0,
-                                editor_content_start
-                                    .saturating_add(visible_row)
-                                    .min(usize::from(u16::MAX))
-                                    as u16
-                            ),
-                            Print(clip_width(&content, safe_width))
-                        )?;
+                        paint_row(
+                            frame,
+                            editor_content_start.saturating_add(visible_row),
+                            &content,
+                        );
                     }
-                    let cursor_row = layout.cursor_row.saturating_sub(scroll);
-                    let cursor_label: usize = 0;
-                    queue!(
-                        stdout,
-                        MoveTo(
-                            cursor_label
-                                .saturating_add(layout.cursor_column)
-                                .min(safe_width.saturating_sub(1))
-                                as u16,
-                            editor_content_start
-                                .saturating_add(cursor_row)
-                                .min(usize::from(u16::MAX)) as u16
-                        )
-                    )?;
                 }
             }
             RunState::AwaitingInteraction => {
@@ -21048,57 +21083,36 @@ fn draw(
                                 let padding = safe_width.saturating_sub(
                                     display_width(label) + line_width + cursor_width,
                                 );
-                                queue!(
-                                    stdout,
-                                    MoveTo(
-                                        0,
-                                        editor_content_start
-                                            .saturating_add(visible_row)
-                                            .min(usize::from(u16::MAX))
-                                            as u16
-                                    ),
-                                    Print(label),
-                                    Print(line),
-                                    Print(" ".repeat(padding))
-                                )?;
+                                let content = format!("{label}{line}{}", " ".repeat(padding));
+                                paint_row(
+                                    frame,
+                                    editor_content_start.saturating_add(visible_row),
+                                    &content,
+                                );
                             }
-                            let cursor_row = layout.cursor_row.saturating_sub(scroll);
-                            queue!(
-                                stdout,
-                                MoveTo(
-                                    display_width("? ")
-                                        .saturating_add(layout.cursor_column)
-                                        .min(safe_width.saturating_sub(1))
-                                        as u16,
-                                    editor_content_start
-                                        .saturating_add(cursor_row)
-                                        .min(usize::from(u16::MAX))
-                                        as u16
-                                )
-                            )?;
                         }
                     }
                     Some(InteractionKind::Permission { .. }) => {
-                        queue!(
-                            stdout,
-                            MoveTo(0, input_row),
-                            Print(" a Allow once · s Allow session · d Deny · Esc cancel ")
-                        )?;
+                        paint_row(
+                            frame,
+                            input_row,
+                            " a Allow once · s Allow session · d Deny · Esc cancel ",
+                        );
                     }
                     None => {}
                 }
             }
             _ => {
-                queue!(
-                    stdout,
-                    MoveTo(0, input_row),
-                    Print(&format!(
+                paint_row(
+                    frame,
+                    input_row,
+                    &format!(
                         " {} new · {} switch · {} close · Ctrl+W delete word · Esc/q close ",
                         keymap.display_keys(keymap::TAB_NEW),
                         keymap.display_keys(keymap::TAB_NEXT),
                         keymap.display_keys(keymap::TAB_CLOSE),
-                    ))
-                )?;
+                    ),
+                );
             }
         }
     }
@@ -21128,33 +21142,23 @@ fn draw(
             } else {
                 theme::foreground("muted", &line)
             };
-            queue!(
-                stdout,
-                MoveTo(
-                    0,
-                    editor_content_start
-                        .saturating_add(input_rows)
-                        .saturating_add(row)
-                        .min(usize::from(u16::MAX)) as u16
-                ),
-                Clear(ClearType::CurrentLine),
-                Print(clip_width(&line, safe_width))
-            )?;
+            paint_row(
+                frame,
+                editor_content_start
+                    .saturating_add(input_rows)
+                    .saturating_add(row),
+                &line,
+            );
         }
         if autocomplete_rows > visible_items {
             let line = format!("  ({}/{})", menu.selected + 1, menu.items.len());
-            queue!(
-                stdout,
-                MoveTo(
-                    0,
-                    editor_content_start
-                        .saturating_add(input_rows)
-                        .saturating_add(visible_items)
-                        .min(usize::from(u16::MAX)) as u16
-                ),
-                Clear(ClearType::CurrentLine),
-                Print(clip_width(&theme::foreground("muted", &line), safe_width))
-            )?;
+            paint_row(
+                frame,
+                editor_content_start
+                    .saturating_add(input_rows)
+                    .saturating_add(visible_items),
+                &theme::foreground("muted", &line),
+            );
         }
     }
     if footer_rows > 0 {
@@ -21258,21 +21262,10 @@ fn draw(
             vec![stats_line]
         };
         for (offset, line) in footer_lines.iter().enumerate() {
-            queue!(
-                stdout,
-                MoveTo(
-                    0,
-                    footer_start_row
-                        .saturating_add(offset)
-                        .min(usize::from(u16::MAX)) as u16
-                ),
-                Clear(ClearType::CurrentLine),
-                Print(clip_width(line, safe_width))
-            )?;
+            paint_row(frame, footer_start_row.saturating_add(offset), line);
         }
     }
-    stdout.flush().context("draw TUI")?;
-    Ok((tool_detail_rows, tab_hits))
+    (tool_detail_rows, tab_hits)
 }
 
 #[derive(Clone, Copy)]
@@ -24275,7 +24268,7 @@ fn render_prompt_line_with_fake_cursor(line: &str, cursor_column: usize) -> (Str
     (rendered, cursor_width)
 }
 
-fn display_width(text: &str) -> usize {
+pub(crate) fn display_width(text: &str) -> usize {
     visible_width(text)
 }
 
@@ -24372,7 +24365,7 @@ fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool) ->
     )
 }
 
-fn clip_width(text: &str, width: usize) -> String {
+pub(crate) fn clip_width(text: &str, width: usize) -> String {
     truncate_to_width(text, width, "", false)
 }
 
