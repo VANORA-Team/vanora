@@ -476,11 +476,12 @@ pub(crate) fn color_tokens() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Read by the frozen ANSI markdown oracle.
+#[cfg(test)] // Read by the frozen ANSI markdown oracle.
 pub fn foreground_parameters(token: &str) -> Option<String> {
     active_color(token).foreground_parameters()
 }
 
+#[cfg(test)] // Only the frozen ANSI oracle copies colour text with it.
 pub fn style_start(
     foreground_token: Option<&str>,
     background_token: Option<&str>,
@@ -499,6 +500,7 @@ pub fn style_start(
     (!parameters.is_empty()).then(|| format!("\x1b[{}m", parameters.join(";")))
 }
 
+#[cfg(test)] // Only the frozen ANSI oracle copies colour text with it.
 pub fn styled(
     foreground_token: Option<&str>,
     background_token: Option<&str>,
@@ -510,6 +512,7 @@ pub fn styled(
     }
 }
 
+#[cfg(test)] // Only the frozen ANSI oracle copies colour text with it.
 pub fn foreground(token: &str, text: &str) -> String {
     styled(Some(token), None, text)
 }

@@ -1,8 +1,9 @@
 //! Markdown rendering to ratatui rows.
 //!
 //! Every run is styled with a theme token and emitted as a [`Span`], so the transcript no longer
-//! recovers its markdown styling from an ANSI string. Wrapping mirrors `wrap_text`: the same word
-//! and CJK breaking, the same trailing-space trimming, and the same one-row-per-source-line shape.
+//! recovers its markdown styling from an ANSI string. Wrapping mirrors the ANSI wrapper the frozen
+//! oracle still uses: the same word and CJK breaking, the same trailing-space trimming, and the
+//! same one-row-per-source-line shape.
 
 use std::collections::BTreeMap;
 

@@ -16,7 +16,7 @@ pub(crate) fn buffer_from_line(line: &Line<'static>, width: u16) -> Buffer {
     buffer
 }
 
-/// The cells `paint_row` paints for an ANSI row string in a `width` row.
+/// The cells the frozen ANSI painter paints for a row string in a `width` row.
 pub(crate) fn buffer_from_ansi(row: &str, width: u16) -> Buffer {
     let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
     paint::paint_row(&mut buffer, 0, row);

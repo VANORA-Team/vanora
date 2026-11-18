@@ -1,8 +1,8 @@
 //! Ratatui render units for the TUI chrome rows.
 //!
-//! Rows listed here build `Line`s directly instead of ANSI strings. Every other
-//! row still goes through `paint::paint_row`; the two paths must paint the same
-//! cells, which `equivalence` checks row by row.
+//! Every row is a `Line` and is painted by `paint::paint_text_line`; `equivalence`
+//! checks the rows against the ANSI strings their builders used to produce, row by
+//! row.
 
 pub(crate) mod ansi;
 pub(crate) mod composer;

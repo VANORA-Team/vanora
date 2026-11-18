@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{
     ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_summary,
-    widgets::text, wrap_text,
+    widgets::text,
 };
 
 /// The status label, its color and the background of one call state.
@@ -266,8 +266,11 @@ fn expanded(
         rows.newline();
     }
     for image_preview in &detail.image_previews {
-        rows.push_lines(text::from_ansi(image_preview));
-        if !image_preview.ends_with('\n') {
+        rows.push_lines(image_preview.clone());
+        if image_preview
+            .last()
+            .is_none_or(|row| text::line_width(row) > 0)
+        {
             rows.newline();
         }
     }
@@ -435,12 +438,23 @@ pub(crate) fn collapsed_bash_preview(
         .map(sanitize_terminal_text)
         .collect::<Vec<_>>()
         .join("\n");
-    let visual_lines = wrap_text(&sanitized, width);
+    let logical_rows = sanitized
+        .split('\n')
+        .map(|row| text::line(vec![text::span(Style::new(), row.to_owned())]))
+        .collect::<Vec<_>>();
+    let visual_lines = text::wrap_lines(&logical_rows, width);
     let omitted_lines = visual_lines.len().saturating_sub(MAX_VISUAL_LINES);
     let preview = visual_lines
         .into_iter()
         .skip(omitted_lines)
-        .map(|line| styled_row(style, line))
+        .map(|line| {
+            let text = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            styled_row(style, text)
+        })
         .collect::<Vec<_>>();
     let notice = (omitted_lines > 0)
         .then(|| format!("... ({omitted_lines} earlier lines, {tool_details_key} to expand)"));
@@ -683,6 +697,7 @@ mod tests {
     use crate::{
         AnsiStyleTracker, update_style_tracker_from_text,
         widgets::{equivalence::assert_same_rows, init_test_theme},
+        wrap_text,
     };
 
     fn text_of(line: &Line<'_>) -> String {
@@ -1050,8 +1065,10 @@ mod tests {
         unknown_details.preview_details = Some(json!({"unknown": {"nested": [1, 2, 3]}}));
         let mut images = tool_detail("read", json!({"path": "chart.png"}));
         images.image_previews = vec![
-            "\x1b[38;2;255;0;0;48;2;0;0;255m▀\x1b[38;2;10;20;30;48;2;40;50;60m▀\x1b[0m\n\x1b[38;2;1;2;3;49m▀\x1b[0m\n".to_owned(),
-            "[Additional image previews omitted (limit: 4 per tool result).]".to_owned(),
+            text::from_ansi(
+                "\x1b[38;2;255;0;0;48;2;0;0;255m▀\x1b[38;2;10;20;30;48;2;40;50;60m▀\x1b[0m\n\x1b[38;2;1;2;3;49m▀\x1b[0m\n",
+            ),
+            text::raw_rows("[Additional image previews omitted (limit: 4 per tool result).]"),
         ];
         let mut expandable = tool_detail(
             "bash",
@@ -1548,8 +1565,8 @@ mod tests {
             expanded.push('\n');
         }
         for image_preview in &detail.image_previews {
-            expanded.push_str(image_preview);
-            if !image_preview.ends_with('\n') {
+            expanded.push_str(&text::to_ansi(image_preview));
+            if !image_preview.last().is_some_and(text::is_blank_row) {
                 expanded.push('\n');
             }
         }

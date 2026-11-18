@@ -1,9 +1,9 @@
 //! The composer rows: the editor borders, the input rows, the per-state hint and
 //! the autocomplete menu.
 //!
-//! These rows were ANSI strings painted with `paint::paint_row`; they build spans
-//! here instead, so the styling travels as data. The `legacy_*` builders in the
-//! tests are frozen copies of the strings they replaced.
+//! These rows were ANSI strings painted straight into cells; they build spans here
+//! instead, so the styling travels as data. The `legacy_*` builders in the tests are
+//! frozen copies of the strings they replaced.
 
 use ratatui::{
     style::{Modifier, Style},

@@ -1,8 +1,8 @@
-//! Shared ANSI parsing for the two paint paths.
+//! ANSI parsing for the hyperlink cells and the frozen oracle copies.
 //!
-//! `paint::paint_row` paints an ANSI row straight into cells, and
-//! `text::from_ansi` ingests the same row into spans. Both read the SGR table
-//! below, so one escape parameter means the same style on either path.
+//! `text::wrap_lines` reads a hyperlink cell back out of a span, and the oracle copies of the ANSI
+//! painter ingest whole rows with the SGR table below, so one escape parameter means the same style
+//! on either path.
 
 use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -35,6 +35,7 @@ pub(crate) fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
 
 /// SGR prefix that reproduces `style` from the default state, or an empty string when `style`
 /// carries nothing. Used by the temporary `Line` → ANSI bridge.
+#[cfg(test)] // Only the frozen ANSI oracle copies serialize rows with it.
 pub(crate) fn style_prefix(style: Style) -> String {
     let mut params = Vec::new();
     match style.fg {

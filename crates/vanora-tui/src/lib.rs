@@ -21,7 +21,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, Cursor, IsTerminal, Read, Write},
-    ops::{Deref, Range},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
@@ -53,7 +53,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
     style::{Color, Style},
-    text::Line,
+    text::{Line, Span},
 };
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
@@ -1047,7 +1047,7 @@ struct ToolCallDetails {
     result_details: Option<Value>,
     finished: bool,
     output_truncated: bool,
-    image_previews: Vec<String>,
+    image_previews: Vec<Vec<Line<'static>>>,
     is_error: bool,
     duration_ms: Option<u64>,
 }
@@ -1286,6 +1286,8 @@ struct Transcript {
     call_detail_ids: HashMap<String, u64>,
     next_detail_id: u64,
     image_preview_count: usize,
+    /// The rendered inline image previews, indexed by the marker that places them in `text`.
+    inline_previews: Vec<Vec<Line<'static>>>,
     /// Tool detail ids in marker order; appended on `record_tool_start` and rebuilt when history is
     /// spliced into the transcript.
     tool_order: Vec<u64>,
@@ -1297,6 +1299,7 @@ struct Transcript {
 }
 
 const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
+const TRANSCRIPT_IMAGE_MARKER_PREFIX: &str = "\u{e000}vanora-image:";
 const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
 const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";
 const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
@@ -1323,14 +1326,6 @@ const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
 const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TUI_RPC_CORRELATION_ID_BYTES: usize = 128;
 
-/// The row a collapsed reasoning run occupies: the italic `Thinking…` label, newline-terminated so
-/// the block holding it closes on that single row.
-fn collapsed_thinking_row() -> String {
-    let mut row = crate::widgets::text::to_ansi(&[crate::widgets::text::thinking_label()]);
-    row.push('\n');
-    row
-}
-
 impl Transcript {
     fn push_str(&mut self, value: &str) {
         let escaped = Self::escape_reserved_markers(value);
@@ -1355,6 +1350,7 @@ impl Transcript {
     fn escape_reserved_markers(value: &str) -> String {
         value
             .replace(TOOL_DETAIL_MARKER_PREFIX, "\u{e000}vanora-text:")
+            .replace(TRANSCRIPT_IMAGE_MARKER_PREFIX, "\u{e000}vanora-text:")
             .replace(MARKDOWN_MARKER_PREFIX, "\u{e000}vanora-text:")
             .replace(TRANSCRIPT_THEME_STYLE_MARKER_PREFIX, "\u{e000}vanora-text:")
     }
@@ -1385,6 +1381,13 @@ impl Transcript {
     fn end_theme_style(&mut self) {
         self.text.push_str(TRANSCRIPT_THEME_STYLE_END_MARKER);
         self.note_text_change();
+    }
+
+    /// Pushes `text` in the theme colour of `foreground`.
+    fn push_theme_style(&mut self, foreground: &str, background: Option<&str>, text: &str) {
+        self.begin_theme_style(foreground, background);
+        self.push_str(text);
+        self.end_theme_style();
     }
 
     fn begin_thinking(&mut self) {
@@ -1536,19 +1539,17 @@ impl Transcript {
         detail.image_previews.clear();
         detail
             .image_previews
-            .push(text::to_ansi(&render_image_preview(first_image)));
+            .push(render_image_preview(first_image));
         let mut rendered_previews = 1usize;
         let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
         for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
-            detail
-                .image_previews
-                .push(text::to_ansi(&render_image_preview(image)));
+            detail.image_previews.push(render_image_preview(image));
             rendered_previews = rendered_previews.saturating_add(1);
         }
         if images.next().is_some() {
-            detail.image_previews.push(format!(
+            detail.image_previews.push(widgets::text::raw_rows(&format!(
                 "[Additional image previews omitted (limit: {MAX_TOOL_IMAGE_PREVIEWS} per tool result, {MAX_TRANSCRIPT_IMAGE_PREVIEWS} per transcript).]"
-            ));
+            )));
         }
         self.image_preview_count = self.image_preview_count.saturating_add(rendered_previews);
         self.note_detail_change(detail_id);
@@ -1613,7 +1614,9 @@ impl Transcript {
         }
         let mut preview_count = 0usize;
         for image in images.by_ref().take(allowed) {
-            self.push_escaped_str(&text::to_ansi(&render_image_preview(image)));
+            let index = self.inline_previews.len();
+            self.inline_previews.push(render_image_preview(image));
+            self.push_escaped_str(&transcript_image_marker(index));
             self.push_escaped_str("\n");
             preview_count = preview_count.saturating_add(1);
         }
@@ -1672,8 +1675,8 @@ impl Transcript {
         }
     }
 
-    /// Test-only mirror of `with_rendered` returning the concatenated render, the focused detail
-    /// offset and the tool detail offsets; it takes the `RenderKey` inputs one by one.
+    /// Test-only mirror of `with_rendered` returning the concatenated rows, the focused tool's line
+    /// and every tool's line; it takes the `RenderKey` inputs one by one.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn render(
@@ -1698,18 +1701,20 @@ impl Transcript {
         self.refresh_render_cache(&key);
         let cache = self.cache.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
+        let mut line = 0usize;
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
         let mut tool_detail_offsets = Vec::new();
         for block in &cache.blocks {
-            let block_offset = rendered.len();
             for tool in &block.tools {
-                tool_detail_offsets.push((tool.id, block_offset + tool.rendered_offset));
+                let tool_line = line + tool.line_offset;
+                tool_detail_offsets.push((tool.id, tool_line));
                 if focused_detail == Some(tool.id) {
-                    focused_detail_offset = Some(block_offset + tool.rendered_offset);
+                    focused_detail_offset = Some(tool_line);
                 }
             }
-            rendered.push_str(&block.rendered);
+            rendered.push_str(&block_text(&block.content.rows));
+            line += block.content.rows.len().saturating_sub(1);
         }
         (rendered, focused_detail_offset, tool_detail_offsets)
     }
@@ -1796,7 +1801,7 @@ impl Transcript {
             markdown: MarkdownLayout::default(),
             in_markdown: false,
             in_user_message_band: false,
-            tracker: AnsiStyleTracker::default(),
+            carried_style: CarriedStyle::default(),
             thinking: ThinkingParsePoint::default(),
             blocks,
             text_len: self.text.len(),
@@ -1821,12 +1826,15 @@ impl Transcript {
             markdown: cache.markdown.clone(),
             in_markdown: cache.in_markdown,
             in_user_message_band: cache.in_user_message_band,
-            tracker: cache.tracker.clone(),
+            carried_style: cache.carried_style,
             thinking: cache.thinking,
-            accumulated_ends_with_newline: cache
-                .blocks
-                .last()
-                .is_some_and(|block| block.rendered.ends_with('\n')),
+            accumulated_ends_with_newline: cache.blocks.last().is_some_and(|block| {
+                block
+                    .content
+                    .rows
+                    .last()
+                    .is_some_and(widgets::text::is_blank_row)
+            }),
         };
         let tail =
             self.parse_transcript_blocks(&self.text, consumed, self.text.len(), &mut state, key);
@@ -1834,14 +1842,7 @@ impl Transcript {
         cache.blocks.extend(tail);
         if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
             // Nothing follows the retained block now, so it owns the transcript's final line.
-            last.lines = wrap_transcript_block_lines(
-                &last.style_before,
-                &last.rendered,
-                key.width,
-                true,
-                &last.band_ranges,
-            )
-            .0;
+            last.lines = wrap_transcript_block_lines(&last.content, key.width, true);
             // The retained block is the rebuilt one, so the line summaries must resume there.
             first_rebuilt = first_rebuilt.saturating_sub(1);
         }
@@ -1869,23 +1870,20 @@ impl Transcript {
             let accumulated_ends_with_newline = index
                 .checked_sub(1)
                 .and_then(|previous| cache.blocks.get(previous))
-                .is_some_and(|block| block.rendered.ends_with('\n'));
-            let (rendered, tools, band_ranges) =
+                .is_some_and(|block| {
+                    block
+                        .content
+                        .rows
+                        .last()
+                        .is_some_and(widgets::text::is_blank_row)
+                });
+            let (content, tools) =
                 self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
             let is_last = index + 1 == cache.blocks.len();
             let block = &mut cache.blocks[index];
-            block.rendered = rendered;
+            block.content = content;
             block.tools = tools;
-            block.band_ranges = band_ranges;
-            block.lines = wrap_transcript_block_lines(
-                &block.style_before,
-                &block.rendered,
-                key.width,
-                is_last,
-                &block.band_ranges,
-            )
-            .0;
-            refresh_transcript_block_prefixes(&mut cache.blocks, key.width, index);
+            block.lines = wrap_transcript_block_lines(&block.content, key.width, is_last);
             first_rebuilt = Some(index);
         }
         first_rebuilt
@@ -1897,12 +1895,12 @@ impl Transcript {
         block: &CachedBlock,
         key: &RenderKey,
         accumulated_ends_with_newline: bool,
-    ) -> (String, Vec<CachedToolDetail>, Vec<Range<usize>>) {
+    ) -> (BlockRows, Vec<CachedToolDetail>) {
         let mut state = TranscriptParseState {
             markdown: block.markdown_before.clone(),
             in_markdown: block.in_markdown_before,
             in_user_message_band: block.in_user_message_band_before,
-            tracker: AnsiStyleTracker::from_codes(&block.style_before),
+            carried_style: block.carried_style_before,
             thinking: block.thinking_before,
             accumulated_ends_with_newline,
         };
@@ -1913,26 +1911,18 @@ impl Transcript {
             &mut state,
             key,
         );
-        let mut rendered = String::new();
+        let mut content = BlockRows::default();
         let mut tools = Vec::new();
-        let mut band_ranges = Vec::new();
         for block in &blocks {
             for tool in &block.tools {
                 tools.push(CachedToolDetail {
-                    rendered_offset: tool.rendered_offset + rendered.len(),
+                    line_offset: tool.line_offset + content.rows.len().saturating_sub(1),
                     ..tool.clone()
                 });
             }
-            for range in &block.band_ranges {
-                push_band_range(
-                    &mut band_ranges,
-                    range.start + rendered.len(),
-                    range.end + rendered.len(),
-                );
-            }
-            rendered.push_str(&block.rendered);
+            content.append(block.content.rows.clone(), block.content.band.clone());
         }
-        (rendered, tools, band_ranges)
+        (content, tools)
     }
 
     /// Replace the conversation after the session-id header, keeping the header row.
@@ -1973,6 +1963,14 @@ impl Transcript {
             if let Some(new_id) = detail_ids.get(&old_id) {
                 self.call_detail_ids.insert(call_id, *new_id);
             }
+        }
+        let preview_offset = self.inline_previews.len();
+        for (old_index, preview) in history.inline_previews.into_iter().enumerate() {
+            history_text = history_text.replace(
+                &transcript_image_marker(old_index),
+                &transcript_image_marker(preview_offset + old_index),
+            );
+            self.inline_previews.push(preview);
         }
         self.image_preview_count = self
             .image_preview_count
@@ -2073,22 +2071,22 @@ enum TranscriptBlockKind {
 struct CachedToolDetail {
     id: u64,
     revision: u64,
-    /// Byte offset of the tool rendering inside the owning block's rendered text.
-    rendered_offset: usize,
+    /// Row offset of the tool rendering inside the owning block's rows.
+    line_offset: usize,
 }
 
 struct CachedBlock {
     text_start: usize,
     text_end: usize,
     kind: TranscriptBlockKind,
-    rendered: String,
+    /// The block's logical rows, with the styles its producers gave them.
+    content: BlockRows,
+    /// `content` wrapped to the render width, with the user message band painted.
     lines: Vec<Line<'static>>,
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     in_user_message_band_before: bool,
-    style_before: String,
-    /// Byte ranges of `rendered` that the user message band paints, in ascending order.
-    band_ranges: Vec<Range<usize>>,
+    carried_style_before: CarriedStyle,
     tools: Vec<CachedToolDetail>,
     expanded: bool,
     focused: bool,
@@ -2098,43 +2096,35 @@ struct CachedBlock {
     thinking_run: Option<usize>,
 }
 
-/// The block currently being accumulated by the parser. Blocks close on rendered line boundaries,
-/// so every block except the last one ends with a newline.
+/// The block currently being accumulated by the parser. Blocks close on row boundaries, so every
+/// block except the last one ends with a newline.
 struct OpenBlock {
     text_start: usize,
     text_end: usize,
     kind: TranscriptBlockKind,
-    rendered: String,
+    content: BlockRows,
     tools: Vec<CachedToolDetail>,
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     in_user_message_band_before: bool,
-    style_before: String,
+    carried_style_before: CarriedStyle,
     thinking_before: ThinkingParsePoint,
     thinking_run: Option<usize>,
-    band_ranges: Vec<Range<usize>>,
 }
 
 impl OpenBlock {
     fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
-        let (lines, _) = wrap_transcript_block_lines(
-            &self.style_before,
-            &self.rendered,
-            key.width,
-            is_last,
-            &self.band_ranges,
-        );
+        let lines = wrap_transcript_block_lines(&self.content, key.width, is_last);
         CachedBlock {
             text_start: self.text_start,
             text_end: self.text_end,
             kind: self.kind,
-            rendered: self.rendered,
+            content: self.content,
             lines,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
             in_user_message_band_before: self.in_user_message_band_before,
-            style_before: self.style_before,
-            band_ranges: self.band_ranges,
+            carried_style_before: self.carried_style_before,
             expanded: self.tools.iter().any(|tool| key.is_expanded(tool.id)),
             focused: self.tools.iter().any(|tool| key.focused == Some(tool.id)),
             hide_thinking: key.hide_thinking,
@@ -2145,29 +2135,120 @@ impl OpenBlock {
     }
 }
 
+/// The logical rows one block has accumulated, with the user message band flag of every row.
+#[derive(Clone, Default)]
+struct BlockRows {
+    rows: Vec<Line<'static>>,
+    /// Whether the row is inside the user message band.
+    band: Vec<bool>,
+}
+
+impl BlockRows {
+    /// Appends the rows of one parsed atom, continuing the block's open last row.
+    ///
+    /// The band paints a whole row as soon as any of its text was inside the band, so a row two
+    /// atoms share keeps the flag either of them set.
+    fn append(&mut self, rows: Vec<Line<'static>>, band: Vec<bool>) {
+        let Some((first, rest)) = rows.split_first() else {
+            return;
+        };
+        if self.rows.is_empty() || self.rows.last().is_some_and(widgets::text::is_blank_row) {
+            self.rows.extend_from_slice(&rows);
+            self.band.extend_from_slice(&band);
+            return;
+        }
+        let spans = first
+            .spans
+            .iter()
+            .map(|span| Span::styled(span.content.clone(), first.style.patch(span.style)));
+        self.rows
+            .last_mut()
+            .expect("a row is open")
+            .spans
+            .extend(spans);
+        if let Some(flag) = band.first().copied()
+            && let Some(last) = self.band.last_mut()
+        {
+            *last |= flag;
+        }
+        self.rows.extend_from_slice(rest);
+        self.band.extend_from_slice(&band[1..]);
+    }
+}
+
+/// The colours an open theme-style marker carries onto the rows after it.
+///
+/// The marker emitted an ANSI sequence for the tokens the active theme resolves; a token it could
+/// not resolve emitted nothing, so it inherits whatever style is already in force.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct CarriedStyle {
+    foreground: Option<Color>,
+    background: Option<Color>,
+}
+
+impl CarriedStyle {
+    fn of(foreground: &str, background: Option<&str>) -> Self {
+        Self {
+            foreground: theme::color(foreground),
+            background: background.and_then(theme::color),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.foreground.is_none() && self.background.is_none()
+    }
+}
+
 /// Parse state captured at the start of a block, needed to render that block in isolation.
 struct TranscriptBlockStart {
     markdown: MarkdownLayout,
     in_markdown: bool,
     in_user_message_band: bool,
-    style_before: String,
+    carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
 }
 
+/// One parsed fragment of the transcript text: its rows and the tools it carries.
+///
+/// `rows` are the rows of the fragment's text, so the text is `rows.join("\n")` and a blank last
+/// row means the fragment ended with a newline.
 struct TranscriptAtom {
     text_start: usize,
     text_end: usize,
     kind: TranscriptBlockKind,
-    rendered: String,
+    rows: Vec<Line<'static>>,
     tools: Vec<CachedToolDetail>,
     thinking_run: Option<usize>,
+}
+
+impl TranscriptAtom {
+    fn new(text_start: usize, text_end: usize, kind: TranscriptBlockKind) -> Self {
+        Self {
+            text_start,
+            text_end,
+            kind,
+            rows: Vec::new(),
+            tools: Vec::new(),
+            thinking_run: None,
+        }
+    }
+
+    /// Appends `rows`, continuing the atom's open last row when it has no newline.
+    fn append(&mut self, rows: &[Line<'static>]) {
+        widgets::text::append_rows(&mut self.rows, rows);
+    }
+
+    /// Whether the atom's text ends with a newline.
+    fn ends_with_newline(&self) -> bool {
+        self.rows.last().is_some_and(widgets::text::is_blank_row)
+    }
 }
 
 #[derive(Clone, Default)]
 struct TranscriptParseState {
     markdown: MarkdownLayout,
     in_markdown: bool,
-    tracker: AnsiStyleTracker,
+    carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
     /// Whether the rendered output emitted so far ends with a newline. Closing an open code fence
     /// depends on the accumulated output, not on the fragment being built.
@@ -2185,7 +2266,7 @@ struct RenderCache {
     markdown: MarkdownLayout,
     in_markdown: bool,
     in_user_message_band: bool,
-    tracker: AnsiStyleTracker,
+    carried_style: CarriedStyle,
     thinking: ThinkingParsePoint,
     text_len: usize,
     text_revision: u64,
@@ -2206,7 +2287,7 @@ impl RenderCache {
                 self.markdown = block.markdown_before.clone();
                 self.in_markdown = block.in_markdown_before;
                 self.in_user_message_band = block.in_user_message_band_before;
-                self.tracker = AnsiStyleTracker::from_codes(&block.style_before);
+                self.carried_style = block.carried_style_before;
                 self.thinking = block.thinking_before;
             }
             None => {
@@ -2214,7 +2295,7 @@ impl RenderCache {
                 self.markdown = MarkdownLayout::default();
                 self.in_markdown = false;
                 self.in_user_message_band = false;
-                self.tracker = AnsiStyleTracker::default();
+                self.carried_style = CarriedStyle::default();
                 self.thinking = ThinkingParsePoint::default();
             }
         }
@@ -2340,34 +2421,21 @@ impl Transcript {
             if segment_end > offset {
                 let segment = &text[offset..segment_end];
                 let start = transcript_block_start(&open, state);
-                let mut rendered = String::new();
                 let kind = if state.in_markdown {
                     TranscriptBlockKind::Markdown
                 } else {
                     TranscriptBlockKind::RawText
                 };
+                let mut atom = TranscriptAtom::new(offset, segment_end, kind);
+                atom.thinking_run = state.thinking.current;
                 append_transcript_segment(
-                    &mut rendered,
+                    &mut atom,
                     segment,
                     state.in_markdown,
                     &mut state.markdown,
                     width,
                 );
-                push_transcript_atom(
-                    &mut blocks,
-                    &mut open,
-                    start,
-                    TranscriptAtom {
-                        text_start: offset,
-                        text_end: segment_end,
-                        kind,
-                        rendered,
-                        tools: Vec::new(),
-                        thinking_run: state.thinking.current,
-                    },
-                    state,
-                    key,
-                );
+                push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
                 offset = segment_end;
             }
 
@@ -2377,22 +2445,17 @@ impl Transcript {
             let marker_start = offset;
             let marker_rest = &text[marker_start..limit];
             let start = transcript_block_start(&open, state);
-            let mut atom = TranscriptAtom {
-                text_start: marker_start,
-                text_end: marker_start,
-                kind: if state.in_markdown {
-                    TranscriptBlockKind::Markdown
-                } else {
-                    TranscriptBlockKind::RawText
-                },
-                rendered: String::new(),
-                tools: Vec::new(),
-                thinking_run: state.thinking.current,
+            let kind = if state.in_markdown {
+                TranscriptBlockKind::Markdown
+            } else {
+                TranscriptBlockKind::RawText
             };
+            let mut atom = TranscriptAtom::new(marker_start, marker_start, kind);
+            atom.thinking_run = state.thinking.current;
             match marker_kind {
                 TranscriptMarkerKind::MarkdownStart => {
                     append_markdown_closer(
-                        &mut atom.rendered,
+                        &mut atom,
                         &state.markdown,
                         state.accumulated_ends_with_newline,
                     );
@@ -2403,7 +2466,7 @@ impl Transcript {
                 }
                 TranscriptMarkerKind::MarkdownEnd => {
                     append_markdown_closer(
-                        &mut atom.rendered,
+                        &mut atom,
                         &state.markdown,
                         state.accumulated_ends_with_newline,
                     );
@@ -2417,7 +2480,7 @@ impl Transcript {
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
                         // Unterminated marker: the rest of the text renders literally.
                         append_transcript_segment(
-                            &mut atom.rendered,
+                            &mut atom,
                             marker_rest,
                             state.in_markdown,
                             &mut state.markdown,
@@ -2443,23 +2506,52 @@ impl Transcript {
                                     .get(&detail_id)
                                     .copied()
                                     .unwrap_or(0),
-                                rendered_offset: 0,
+                                line_offset: 0,
                             });
-                            atom.rendered.push_str(&crate::widgets::text::to_ansi(
-                                &crate::widgets::tool_card::render(
-                                    detail,
-                                    key.is_expanded(detail_id),
-                                    key.focused == Some(detail_id),
-                                    width,
-                                    key.workspace_root.as_deref(),
-                                    &key.tool_details_key,
-                                ),
+                            atom.append(&crate::widgets::tool_card::render(
+                                detail,
+                                key.is_expanded(detail_id),
+                                key.focused == Some(detail_id),
+                                width,
+                                key.workspace_root.as_deref(),
+                                &key.tool_details_key,
                             ));
                         } else {
-                            atom.rendered.push_str("[tool details unavailable]");
+                            atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
                         }
                     } else {
-                        atom.rendered.push_str("[invalid tool details marker]");
+                        atom.append(&widgets::text::raw_rows("[invalid tool details marker]"));
+                    }
+                }
+                TranscriptMarkerKind::Image => {
+                    let marker_body = &marker_rest[TRANSCRIPT_IMAGE_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        // Unterminated marker: the rest of the text renders literally.
+                        append_transcript_segment(
+                            &mut atom,
+                            marker_rest,
+                            state.in_markdown,
+                            &mut state.markdown,
+                            width,
+                        );
+                        atom.text_end = limit;
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = limit;
+                        continue;
+                    };
+                    atom.text_end = marker_start
+                        + TRANSCRIPT_IMAGE_MARKER_PREFIX.len()
+                        + marker_end
+                        + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
+                    match marker_body[..marker_end]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| self.inline_previews.get(index))
+                    {
+                        Some(preview) => atom.append(preview),
+                        None => {
+                            atom.append(&widgets::text::raw_rows("[image preview unavailable]"))
+                        }
                     }
                 }
                 TranscriptMarkerKind::ThinkingStart => {
@@ -2472,7 +2564,10 @@ impl Transcript {
                         atom.text_end = marker_start + THINKING_START_MARKER.len();
                     } else {
                         // A collapsed run renders as one row, so the whole run is consumed here.
-                        atom.rendered = collapsed_thinking_row();
+                        atom.rows = vec![
+                            widgets::text::thinking_label(),
+                            widgets::text::line(Vec::new()),
+                        ];
                         let after_start = &marker_rest[THINKING_START_MARKER.len()..];
                         atom.text_end = match after_start.find(THINKING_END_MARKER) {
                             Some(end) => {
@@ -2495,14 +2590,14 @@ impl Transcript {
                 TranscriptMarkerKind::ThemeStyle => {
                     if marker_rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
                         state.in_user_message_band = false;
-                        atom.rendered.push_str("\x1b[0m");
+                        state.carried_style = CarriedStyle::default();
                         atom.text_end = marker_start + TRANSCRIPT_THEME_STYLE_END_MARKER.len();
                     } else {
                         let marker_body =
                             &marker_rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
                         let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
                             append_transcript_segment(
-                                &mut atom.rendered,
+                                &mut atom,
                                 marker_rest,
                                 state.in_markdown,
                                 &mut state.markdown,
@@ -2522,12 +2617,10 @@ impl Transcript {
                         {
                             state.in_user_message_band =
                                 background == USER_MESSAGE_BACKGROUND_TOKEN;
-                            if let Some(sequence) = theme::style_start(
-                                Some(foreground),
+                            state.carried_style = CarriedStyle::of(
+                                foreground,
                                 (!background.is_empty()).then_some(background),
-                            ) {
-                                atom.rendered.push_str(&sequence);
-                            }
+                            );
                         }
                     }
                 }
@@ -2539,28 +2632,15 @@ impl Transcript {
 
         if state.in_markdown && limit == text.len() {
             let start = transcript_block_start(&open, state);
-            let mut rendered = String::new();
+            let mut atom = TranscriptAtom::new(limit, limit, TranscriptBlockKind::Markdown);
+            atom.thinking_run = state.thinking.current;
             append_markdown_closer(
-                &mut rendered,
+                &mut atom,
                 &state.markdown,
                 state.accumulated_ends_with_newline,
             );
-            if !rendered.is_empty() {
-                push_transcript_atom(
-                    &mut blocks,
-                    &mut open,
-                    start,
-                    TranscriptAtom {
-                        text_start: limit,
-                        text_end: limit,
-                        kind: TranscriptBlockKind::Markdown,
-                        rendered,
-                        tools: Vec::new(),
-                        thinking_run: state.thinking.current,
-                    },
-                    state,
-                    key,
-                );
+            if !atom.rows.is_empty() {
+                push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
             }
         }
 
@@ -2568,14 +2648,7 @@ impl Transcript {
             Some(block) => blocks.push(block.finish(key, true)),
             None => {
                 if let Some(last) = blocks.last_mut() {
-                    last.lines = wrap_transcript_block_lines(
-                        &last.style_before,
-                        &last.rendered,
-                        key.width,
-                        true,
-                        &last.band_ranges,
-                    )
-                    .0;
+                    last.lines = wrap_transcript_block_lines(&last.content, key.width, true);
                 }
             }
         }
@@ -2591,7 +2664,7 @@ fn transcript_block_start(
         markdown: state.markdown.clone(),
         in_markdown: state.in_markdown,
         in_user_message_band: state.in_user_message_band,
-        style_before: state.tracker.active_codes(),
+        carried_style: state.carried_style,
         thinking: state.thinking,
     })
 }
@@ -2600,103 +2673,135 @@ fn push_transcript_atom(
     blocks: &mut Vec<CachedBlock>,
     open: &mut Option<OpenBlock>,
     start: Option<TranscriptBlockStart>,
-    atom: TranscriptAtom,
+    mut atom: TranscriptAtom,
     state: &mut TranscriptParseState,
     key: &RenderKey,
 ) {
-    update_style_tracker_from_text(&atom.rendered, &mut state.tracker);
-    if !atom.rendered.is_empty() {
-        state.accumulated_ends_with_newline = atom.rendered.ends_with('\n');
+    if !atom.rows.is_empty() {
+        state.accumulated_ends_with_newline = atom.ends_with_newline();
     }
-    let atom_len = atom.rendered.len();
-    let in_user_message_band = state.in_user_message_band;
+    let carried_style = state.carried_style;
+    fold_carried_style(&mut atom.rows, carried_style);
+    // The band paints each row the marker covered; the blank row a trailing newline opens sits
+    // past the band, the way the band's byte range ended on that newline.
+    let mut band = vec![state.in_user_message_band; atom.rows.len()];
+    if state.in_user_message_band
+        && atom.ends_with_newline()
+        && let Some(last) = band.last_mut()
+    {
+        *last = false;
+    }
+    let rows = atom.rows;
     match open {
         None => {
             let start = start.expect("block start state is captured for a new block");
+            let mut content = BlockRows::default();
+            content.append(rows, band);
             *open = Some(OpenBlock {
                 text_start: atom.text_start,
                 text_end: atom.text_end,
                 kind: atom.kind,
-                rendered: atom.rendered,
+                content,
                 tools: atom.tools,
                 markdown_before: start.markdown,
                 in_markdown_before: start.in_markdown,
                 in_user_message_band_before: start.in_user_message_band,
-                style_before: start.style_before,
+                carried_style_before: start.carried_style,
                 thinking_before: start.thinking,
                 thinking_run: atom.thinking_run,
-                band_ranges: Vec::new(),
             });
         }
         Some(block) => {
-            let rendered_offset = block.rendered.len();
+            let line_offset = block.content.rows.len().saturating_sub(1);
             block
                 .tools
                 .extend(atom.tools.into_iter().map(|tool| CachedToolDetail {
-                    rendered_offset: tool.rendered_offset.saturating_add(rendered_offset),
+                    line_offset: tool.line_offset.saturating_add(line_offset),
                     ..tool
                 }));
-            block.rendered.push_str(&atom.rendered);
+            block.content.append(rows, band);
             block.text_end = atom.text_end;
             block.thinking_run = block.thinking_run.or(atom.thinking_run);
         }
     }
-    if in_user_message_band
-        && atom_len > 0
-        && let Some(block) = open.as_mut()
-    {
-        let atom_start = block.rendered.len() - atom_len;
-        push_band_range(&mut block.band_ranges, atom_start, block.rendered.len());
-    }
-    if open
-        .as_ref()
-        .is_some_and(|block| block.rendered.ends_with('\n'))
-    {
+    if open.as_ref().is_some_and(|block| {
+        block
+            .content
+            .rows
+            .last()
+            .is_some_and(widgets::text::is_blank_row)
+    }) {
         let block = open.take().expect("open transcript block is present");
         blocks.push(block.finish(key, false));
     }
 }
 
-/// Wraps one block's rendered text the way `wrap_text` wraps the concatenated transcript.
+/// Applies the carried style under the styles `rows` already carry.
 ///
-/// Blocks after the first start on a line boundary, so the only cross-block state is the style
-/// prefix carried in `style_prefix`. A block whose rendered text ends with a newline produces an
-/// empty trailing line that only belongs to the transcript when the block is the last one.
+/// A span overrides the carried colour only with the colour its own sequence carried, which the
+/// line producers wrote as `Indexed`/`Rgb`: a `Reset` colour emitted no sequence at all and so kept
+/// the carried colour.
+fn fold_carried_style(rows: &mut [Line<'static>], carried: CarriedStyle) {
+    if carried.is_empty() {
+        return;
+    }
+    for row in rows {
+        let line_style = row.style;
+        for span in &mut row.spans {
+            let style = line_style.patch(span.style);
+            span.style = Style {
+                fg: match style.fg {
+                    Some(Color::Indexed(_) | Color::Rgb(..)) => style.fg,
+                    _ => carried.foreground.or(style.fg),
+                },
+                bg: match style.bg {
+                    Some(Color::Indexed(_) | Color::Rgb(..)) => style.bg,
+                    _ => carried.background.or(style.bg),
+                },
+                ..style
+            };
+        }
+        row.style = Style::new();
+    }
+}
+
+/// The characters of `rows`, one row per newline, without their styles.
+#[cfg(test)] // The frozen cache oracle compares the rendered text.
+fn block_text(rows: &[Line<'static>]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wraps one block's logical rows to `width`, painting the rows of the user message band.
 ///
-/// The rows are already spans, so the terminator reset `wrap_text` appends to the transcript's last
-/// line has nothing left to close: every cell carries its own style.
-///
-/// The block's ANSI rows are ingested once, when the block is built or rebuilt; a steady-state
-/// frame only reads the cached lines.
-///
-/// `band_ranges` are the block's byte ranges inside a user message, so the rows of those lines are
-/// painted as the full-width `userMessageBg` band.
+/// The rows are wrapped once, when the block is built or rebuilt; a steady-state frame only reads
+/// the cached lines. The blank row a trailing newline opens belongs to the block only when it is
+/// the last one, so every block ends where the next one starts.
 fn wrap_transcript_block_lines(
-    style_prefix: &str,
-    rendered: &str,
+    content: &BlockRows,
     width: usize,
     is_last: bool,
-    band_ranges: &[Range<usize>],
-) -> (Vec<Line<'static>>, AnsiStyleTracker) {
+) -> Vec<Line<'static>> {
     let width = width.max(1);
     let band_width = u16::try_from(width).unwrap_or(u16::MAX);
-    let normalized = rendered.replace("\r\n", "\n").replace('\r', "\n");
+    if content.rows.is_empty() {
+        // An empty block still occupies the row its empty text painted.
+        return vec![Line::default()];
+    }
     let mut lines = Vec::new();
-    let mut tracker = AnsiStyleTracker::from_codes(style_prefix);
-    let parts = normalized.split('\n').collect::<Vec<_>>();
-    let phantom_line = normalized.ends_with('\n').then(|| parts.len() - 1);
-    let mut part_start = 0;
-    for (index, part) in parts.iter().enumerate() {
-        if phantom_line == Some(index) && !is_last {
+    for (index, row) in content.rows.iter().enumerate() {
+        if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
-        let prefix = if index == 0 {
-            style_prefix.to_owned()
-        } else {
-            tracker.active_codes()
-        };
-        let rows = widgets::text::wrap_ansi(&format!("{prefix}{part}"), width);
-        if paints_band(band_ranges, part_start, part.len()) {
+        let rows = widgets::text::wrap_lines(std::slice::from_ref(row), width);
+        if content.band.get(index).copied().unwrap_or(false) {
             lines.extend(
                 rows.into_iter()
                     .map(|row| widgets::text::user_message_band_row(row, band_width)),
@@ -2704,56 +2809,8 @@ fn wrap_transcript_block_lines(
         } else {
             lines.extend(rows);
         }
-        update_style_tracker_from_text(part, &mut tracker);
-        part_start += part.len() + 1;
     }
-    (lines, tracker)
-}
-
-/// Appends the bytes `start..end` of a block's rendered text to `ranges`, merging ranges that touch.
-fn push_band_range(ranges: &mut Vec<Range<usize>>, start: usize, end: usize) {
-    match ranges.last_mut() {
-        Some(last) if last.end == start => last.end = end,
-        _ => ranges.push(start..end),
-    }
-}
-
-/// Whether the logical line at `start..start + len` of a block's rendered text is in the band.
-///
-/// The range is widened by one byte so a blank line still counts: it belongs to the band when the
-/// band painted the newline that opened it, which keeps the message's trailing separator row
-/// filled.
-fn paints_band(ranges: &[Range<usize>], start: usize, len: usize) -> bool {
-    let end = start + len.max(1);
-    ranges
-        .iter()
-        .any(|range| range.start < end && start < range.end)
-}
-
-/// Recomputes the carried style prefix (and thereby the wrapped lines) of the blocks that follow a
-/// re-rendered block, stopping as soon as the style state at a block boundary is unchanged.
-fn refresh_transcript_block_prefixes(blocks: &mut [CachedBlock], width: usize, from: usize) {
-    let mut index = from;
-    while index + 1 < blocks.len() {
-        let mut tracker = AnsiStyleTracker::from_codes(&blocks[index].style_before);
-        update_style_tracker_from_text(&blocks[index].rendered, &mut tracker);
-        let prefix = tracker.active_codes();
-        if blocks[index + 1].style_before == prefix {
-            return;
-        }
-        let is_last = index + 2 == blocks.len();
-        let next = &mut blocks[index + 1];
-        next.style_before = prefix;
-        next.lines = wrap_transcript_block_lines(
-            &next.style_before,
-            &next.rendered,
-            width,
-            is_last,
-            &next.band_ranges,
-        )
-        .0;
-        index += 1;
-    }
+    lines
 }
 
 /// Finds the next transcript marker in a single forward pass.
@@ -2764,6 +2821,8 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
         let rest = &text[position..];
         let kind = if rest.starts_with(TOOL_DETAIL_MARKER_PREFIX) {
             TranscriptMarkerKind::Tool
+        } else if rest.starts_with(TRANSCRIPT_IMAGE_MARKER_PREFIX) {
+            TranscriptMarkerKind::Image
         } else if rest.starts_with(MARKDOWN_START_MARKER) {
             TranscriptMarkerKind::MarkdownStart
         } else if rest.starts_with(MARKDOWN_END_MARKER) {
@@ -2785,6 +2844,10 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
 
 fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
+fn transcript_image_marker(index: usize) -> String {
+    format!("{TRANSCRIPT_IMAGE_MARKER_PREFIX}{index}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
 fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image_marker: &str) {
@@ -8833,10 +8896,10 @@ impl App {
                 self.bash_running = false;
                 if let Some(result) = result {
                     self.finish_assistant_markdown();
-                    self.transcript.push_str(&format!(
-                        "\n{}\n",
-                        theme::foreground("dim", &format!("$ {command}"))
-                    ));
+                    self.transcript.push_str("\n");
+                    self.transcript
+                        .push_theme_style("dim", None, &format!("$ {command}"));
+                    self.transcript.push_str("\n");
                     let output = if result.output.is_empty() {
                         "(no output)"
                     } else {
@@ -8847,22 +8910,25 @@ impl App {
                         self.transcript.push('\n');
                     }
                     if let Some(code) = result.exit_code.filter(|code| *code != 0) {
-                        self.transcript.push_str(&format!(
-                            "{}\n",
-                            theme::foreground("error", &format!("[exit code {code}]"))
-                        ));
+                        self.transcript.push_theme_style(
+                            "error",
+                            None,
+                            &format!("[exit code {code}]"),
+                        );
+                        self.transcript.push_str("\n");
                     }
                     if result.cancelled {
-                        self.transcript.push_str(&format!(
-                            "{}\n",
-                            theme::foreground("warning", "[command aborted]")
-                        ));
+                        self.transcript
+                            .push_theme_style("warning", None, "[command aborted]");
+                        self.transcript.push_str("\n");
                     }
                     if let Some(path) = result.full_output_path.as_deref() {
-                        self.transcript.push_str(&format!(
-                            "{}\n",
-                            theme::foreground("dim", &format!("[full output: {path}]"))
-                        ));
+                        self.transcript.push_theme_style(
+                            "dim",
+                            None,
+                            &format!("[full output: {path}]"),
+                        );
+                        self.transcript.push_str("\n");
                     }
                     self.status = if result.cancelled {
                         "Command aborted".to_owned()
@@ -20824,15 +20890,6 @@ fn selection_columns(
     Some((start.min(last_column), end.min(last_column)))
 }
 
-/// Paints one screen row of styled text into the frame buffer.
-fn paint_row(frame: &mut Frame, row: usize, text: &str) {
-    paint::paint_row(
-        frame.buffer_mut(),
-        row.min(usize::from(u16::MAX)) as u16,
-        text,
-    );
-}
-
 /// Paints one screen row built from ratatui render units into the frame buffer.
 fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
     let area = frame.area();
@@ -20841,6 +20898,14 @@ fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
         return;
     }
     paint::paint_text_line(frame.buffer_mut(), row, &line);
+}
+
+/// The border-coloured rule that separates the transcript from the chrome rows.
+fn rule_row(width: usize) -> Line<'static> {
+    widgets::text::line(vec![widgets::text::span(
+        theme::fg("border"),
+        "─".repeat(width),
+    )])
 }
 
 /// Wrapped transcript rows for the chat area: cached transcript lines plus the text appended after
@@ -20897,7 +20962,7 @@ fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         Some((first, rest)) if widgets::text::line_width(first) == 0 => rest,
         Some(_) => lines,
     };
-    widgets::text::wrap_ansi(&widgets::text::to_ansi(body), width)
+    widgets::text::wrap_lines(body, width)
 }
 
 /// Paints one transcript line into its screen row, with the output padding in front of it.
@@ -21302,11 +21367,7 @@ fn draw(
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
     paint_line(frame, 1, tab_strip);
     paint_line(frame, 2, widgets::progress::progress_summary(app));
-    paint_row(
-        frame,
-        3,
-        &theme::foreground("border", &"─".repeat(safe_width)),
-    );
+    paint_line(frame, 3, rule_row(safe_width));
 
     if app.show_progress_details && !app.show_todos && !app.show_goal {
         let panel_lines = widgets::progress::progress_panel(app);
@@ -21317,11 +21378,7 @@ fn draw(
         }
         transcript_start += visible_lines;
         if visible_lines > 0 && transcript_start < status_row {
-            paint_row(
-                frame,
-                transcript_start,
-                &theme::foreground("border", &"─".repeat(safe_width)),
-            );
+            paint_line(frame, transcript_start, rule_row(safe_width));
             transcript_start += 1;
         }
     }
@@ -21339,14 +21396,9 @@ fn draw(
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let hits = if let Some(base_lines) = base_lines {
-        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &format!(
-                "{}{}",
-                widgets::text::to_ansi(&base_lines),
-                widgets::text::to_ansi(&overlay)
-            ),
-            output_width,
-        ));
+        let mut content = base_lines;
+        widgets::text::append_rows(&mut content, &overlay);
+        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(&content, output_width));
         draw_transcript_lines(
             frame,
             app,
@@ -21361,8 +21413,8 @@ fn draw(
             },
         )
     } else if todos_body {
-        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &widgets::text::to_ansi(&render_todos_panel(app)),
+        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(
+            &render_todos_panel(app),
             output_width,
         ));
         draw_transcript_lines(
@@ -21379,8 +21431,8 @@ fn draw(
             },
         )
     } else if goal_body {
-        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &widgets::text::to_ansi(&render_goal_panel(app)),
+        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(
+            &render_goal_panel(app),
             output_width,
         ));
         draw_transcript_lines(
@@ -21433,11 +21485,7 @@ fn draw(
     let transcript_rows = hits.transcript;
     let selection_expired = hits.selection_expired;
     if chat_bottom_row > transcript_start {
-        paint_row(
-            frame,
-            chat_bottom_row,
-            &theme::foreground("border", &"─".repeat(safe_width)),
-        );
+        paint_line(frame, chat_bottom_row, rule_row(safe_width));
     }
 
     if status_row > transcript_start {
@@ -21465,7 +21513,11 @@ fn draw(
 
     let input_row = editor_content_start;
     for row in 0..input_rows {
-        paint_row(frame, editor_content_start.saturating_add(row), "");
+        paint_line(
+            frame,
+            editor_content_start.saturating_add(row),
+            widgets::text::EMPTY_LINE.clone(),
+        );
     }
     if let Some(hint) = widgets::composer::hint_row(app) {
         paint_line(frame, input_row, hint);
@@ -21533,6 +21585,7 @@ fn draw(
 #[derive(Clone, Copy)]
 enum TranscriptMarkerKind {
     Tool,
+    Image,
     MarkdownStart,
     MarkdownEnd,
     ThemeStyle,
@@ -21540,12 +21593,12 @@ enum TranscriptMarkerKind {
     ThinkingEnd,
 }
 
-/// Renders one transcript segment into the block assembly, which still concatenates strings.
+/// Appends one transcript segment to the atom being parsed.
 ///
-/// Markdown produces ratatui rows, so a markdown segment is serialized here; the surrounding
-/// theme-style markers keep wrapping it as ANSI until the block assembly carries lines too.
+/// A markdown segment renders its rows here; the surrounding theme-style markers carry the colours
+/// the block adds to them.
 fn append_transcript_segment(
-    output: &mut String,
+    atom: &mut TranscriptAtom,
     text: &str,
     markdown_enabled: bool,
     layout: &mut MarkdownLayout,
@@ -21553,24 +21606,28 @@ fn append_transcript_segment(
 ) {
     if markdown_enabled {
         let rows = widgets::markdown::markdown_lines(text, layout, width);
-        output.push_str(&widgets::text::to_ansi(&rows.lines));
+        let mut content = rows.lines;
         if rows.ends_with_newline {
-            output.push('\n');
+            if content.is_empty() {
+                content.push(Line::default());
+            }
+            content.push(Line::default());
         }
+        atom.append(&content);
     } else {
-        output.push_str(text);
+        atom.append(&widgets::text::raw_rows(text));
     }
 }
 
-/// Appends the closer of a fence the markdown segment left open to the block assembly.
+/// Appends the closer of a fence the markdown segment left open to the atom being parsed.
 fn append_markdown_closer(
-    output: &mut String,
+    atom: &mut TranscriptAtom,
     layout: &MarkdownLayout,
     accumulated_ends_with_newline: bool,
 ) {
     let mut lines = Vec::new();
     widgets::markdown::close_layout(&mut lines, layout, accumulated_ends_with_newline);
-    output.push_str(&widgets::text::to_ansi(&lines));
+    atom.append(&lines);
 }
 
 fn tmux_termfeatures_list_hyperlinks(output: &str) -> bool {
@@ -21772,6 +21829,7 @@ fn parse_osc8_sequence(sequence: &str) -> Option<Option<Osc8Link>> {
     }
 }
 
+#[cfg(test)]
 fn osc8_open(link: &Osc8Link) -> String {
     format!("\x1b]8;{};{}{}", link.params, link.url, link.terminator)
 }
@@ -21781,6 +21839,9 @@ fn osc8_close(link: &Osc8Link) -> String {
 }
 
 /// Tracks SGR attributes and OSC 8 hyperlinks so wrapping can close and reopen them across lines.
+///
+/// Only the frozen ANSI oracles still wrap: the production pipeline wraps lines.
+#[cfg(test)]
 #[derive(Default, Clone)]
 struct AnsiStyleTracker {
     bold: bool,
@@ -21796,6 +21857,7 @@ struct AnsiStyleTracker {
     hyperlink: Option<Osc8Link>,
 }
 
+#[cfg(test)]
 impl AnsiStyleTracker {
     fn process(&mut self, sequence: &str) {
         if let Some(link) = parse_osc8_sequence(sequence) {
@@ -21892,13 +21954,6 @@ impl AnsiStyleTracker {
         // SGR reset does not affect OSC 8 hyperlink state.
     }
 
-    /// Rebuilds tracker state from `active_codes` output so wrapping can resume mid-transcript.
-    fn from_codes(codes: &str) -> Self {
-        let mut tracker = Self::default();
-        update_style_tracker_from_text(codes, &mut tracker);
-        tracker
-    }
-
     fn active_codes(&self) -> String {
         let mut codes = Vec::new();
         if self.bold {
@@ -21971,6 +22026,7 @@ impl AnsiStyleTracker {
     }
 }
 
+#[cfg(test)]
 fn update_style_tracker_from_text(text: &str, tracker: &mut AnsiStyleTracker) {
     let mut cursor = 0;
     while cursor < text.len() {
@@ -21984,6 +22040,7 @@ fn update_style_tracker_from_text(text: &str, tracker: &mut AnsiStyleTracker) {
     }
 }
 
+#[cfg(test)]
 fn extract_ansi_codes(text: &str) -> String {
     let mut codes = String::new();
     let mut cursor = 0;
@@ -21999,6 +22056,7 @@ fn extract_ansi_codes(text: &str) -> String {
     codes
 }
 
+#[cfg(test)]
 fn trim_line_end_keeping_ansi(line: &str) -> String {
     let mut end = line.len();
     let mut suffix = String::new();
@@ -22081,11 +22139,13 @@ fn is_cjk_break_grapheme(grapheme: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 struct WrapToken {
     text: String,
     whitespace: bool,
 }
 
+#[cfg(test)]
 fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -22155,6 +22215,7 @@ fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken> {
     tokens
 }
 
+#[cfg(test)]
 fn break_long_word(word: &str, width: usize, tracker: &mut AnsiStyleTracker) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = tracker.active_codes();
@@ -22193,6 +22254,7 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiStyleTracker) -> 
     lines
 }
 
+#[cfg(test)]
 fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![String::new()];
@@ -22259,6 +22321,8 @@ fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
     }
 }
 
+/// The ANSI wrapper the frozen oracle copies still wrap with.
+#[cfg(test)]
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if text.is_empty() {
@@ -23199,13 +23263,69 @@ mod tests {
         )
     }
 
+    /// The ANSI predecessor of `append_transcript_segment`; only this oracle renders strings.
+    fn legacy_append_transcript_segment(
+        rendered: &mut String,
+        text: &str,
+        markdown_enabled: bool,
+        layout: &mut MarkdownLayout,
+        width: usize,
+    ) {
+        if markdown_enabled {
+            let rows = widgets::markdown::markdown_lines(text, layout, width);
+            rendered.push_str(&crate::widgets::text::to_ansi(&rows.lines));
+            if rows.ends_with_newline {
+                rendered.push('\n');
+            }
+        } else {
+            rendered.push_str(text);
+        }
+    }
+
+    /// The ANSI predecessor of `append_markdown_closer`; only this oracle renders strings.
+    fn legacy_append_markdown_closer(
+        rendered: &mut String,
+        layout: &MarkdownLayout,
+        accumulated_ends_with_newline: bool,
+    ) {
+        let mut lines = Vec::new();
+        widgets::markdown::close_layout(&mut lines, layout, accumulated_ends_with_newline);
+        rendered.push_str(&crate::widgets::text::to_ansi(&lines));
+    }
+
+    /// The ANSI predecessor of the collapsed reasoning row: the label plus its newline.
+    fn legacy_collapsed_thinking_row() -> String {
+        let mut row = crate::widgets::text::to_ansi(&[crate::widgets::text::thinking_label()]);
+        row.push('\n');
+        row
+    }
+
+    /// The ANSI predecessor of the block band flags: the byte ranges of `rendered` the band paints.
+    fn legacy_push_band_range(ranges: &mut Vec<std::ops::Range<usize>>, start: usize, end: usize) {
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+
+    /// Whether the logical line at `start..start + len` of `rendered` is in the band.
+    ///
+    /// The range is widened by one byte so a blank line still counts: it belongs to the band when
+    /// the band painted the newline that opened it.
+    fn legacy_paints_band(ranges: &[std::ops::Range<usize>], start: usize, len: usize) -> bool {
+        let end = start + len.max(1);
+        ranges
+            .iter()
+            .any(|range| range.start < end && start < range.end)
+    }
+
     /// What the pre-cache single-pass renderer produces.
     struct LegacyRender {
         rendered: String,
         focused_detail_offset: Option<usize>,
         tool_detail_offsets: Vec<(u64, usize)>,
         /// Byte ranges of `rendered` that the user message band paints.
-        band_ranges: Vec<Range<usize>>,
+        band_ranges: Vec<std::ops::Range<usize>>,
     }
 
     impl LegacyRender {
@@ -23226,7 +23346,7 @@ mod tests {
                 } else {
                     tracker.active_codes()
                 };
-                let in_band = paints_band(&self.band_ranges, line_start, line.len());
+                let in_band = legacy_paints_band(&self.band_ranges, line_start, line.len());
                 for row in wrap_text(&format!("{prefix}{line}"), width) {
                     rows.push(match (&band, in_band) {
                         (Some(sequence), true) => band_row_ansi(&row, sequence, width),
@@ -23267,6 +23387,7 @@ mod tests {
                 (TOOL_DETAIL_MARKER_PREFIX, TranscriptMarkerKind::Tool),
                 (MARKDOWN_START_MARKER, TranscriptMarkerKind::MarkdownStart),
                 (MARKDOWN_END_MARKER, TranscriptMarkerKind::MarkdownEnd),
+                (TRANSCRIPT_IMAGE_MARKER_PREFIX, TranscriptMarkerKind::Image),
                 (
                     TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
                     TranscriptMarkerKind::ThemeStyle,
@@ -23281,11 +23402,17 @@ mod tests {
                 }
             }
             let Some((marker_start, marker_kind)) = next_position else {
-                append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown, width);
+                legacy_append_transcript_segment(
+                    &mut rendered,
+                    rest,
+                    in_markdown,
+                    &mut markdown,
+                    width,
+                );
                 break;
             };
 
-            append_transcript_segment(
+            legacy_append_transcript_segment(
                 &mut rendered,
                 &rest[..marker_start],
                 in_markdown,
@@ -23297,14 +23424,22 @@ mod tests {
             match marker_kind {
                 TranscriptMarkerKind::MarkdownStart => {
                     let accumulated_ends_with_newline = rendered.ends_with('\n');
-                    append_markdown_closer(&mut rendered, &markdown, accumulated_ends_with_newline);
+                    legacy_append_markdown_closer(
+                        &mut rendered,
+                        &markdown,
+                        accumulated_ends_with_newline,
+                    );
                     markdown = MarkdownLayout::default();
                     in_markdown = true;
                     rest = &rest[MARKDOWN_START_MARKER.len()..];
                 }
                 TranscriptMarkerKind::MarkdownEnd => {
                     let accumulated_ends_with_newline = rendered.ends_with('\n');
-                    append_markdown_closer(&mut rendered, &markdown, accumulated_ends_with_newline);
+                    legacy_append_markdown_closer(
+                        &mut rendered,
+                        &markdown,
+                        accumulated_ends_with_newline,
+                    );
                     markdown = MarkdownLayout::default();
                     in_markdown = false;
                     rest = &rest[MARKDOWN_END_MARKER.len()..];
@@ -23312,7 +23447,7 @@ mod tests {
                 TranscriptMarkerKind::Tool => {
                     let marker_body = &rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                        append_transcript_segment(
+                        legacy_append_transcript_segment(
                             &mut rendered,
                             rest,
                             in_markdown,
@@ -23347,11 +23482,33 @@ mod tests {
                     }
                     rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
                 }
+                TranscriptMarkerKind::Image => {
+                    let marker_body = &rest[TRANSCRIPT_IMAGE_MARKER_PREFIX.len()..];
+                    let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
+                        legacy_append_transcript_segment(
+                            &mut rendered,
+                            rest,
+                            in_markdown,
+                            &mut markdown,
+                            width,
+                        );
+                        break;
+                    };
+                    let preview = marker_body[..marker_end]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| transcript.inline_previews.get(index));
+                    match preview {
+                        Some(preview) => rendered.push_str(&crate::widgets::text::to_ansi(preview)),
+                        None => rendered.push_str("[image preview unavailable]"),
+                    }
+                    rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+                }
                 TranscriptMarkerKind::ThinkingStart => {
                     let hidden = !hide_thinking == toggled_thinking.contains(&thinking_run);
                     thinking_run += 1;
                     if hidden {
-                        rendered.push_str(&collapsed_thinking_row());
+                        rendered.push_str(&legacy_collapsed_thinking_row());
                         let after_start = &rest[THINKING_START_MARKER.len()..];
                         let Some(end) = after_start.find(THINKING_END_MARKER) else {
                             break;
@@ -23367,7 +23524,7 @@ mod tests {
                 TranscriptMarkerKind::ThemeStyle => {
                     if rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
                         if let Some(start) = band_start.take() {
-                            push_band_range(&mut band_ranges, start, rendered.len());
+                            legacy_push_band_range(&mut band_ranges, start, rendered.len());
                         }
                         rendered.push_str("\x1b[0m");
                         rest = &rest[TRANSCRIPT_THEME_STYLE_END_MARKER.len()..];
@@ -23375,7 +23532,7 @@ mod tests {
                     }
                     let marker_body = &rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                        append_transcript_segment(
+                        legacy_append_transcript_segment(
                             &mut rendered,
                             rest,
                             in_markdown,
@@ -23403,10 +23560,10 @@ mod tests {
         }
         if in_markdown {
             let accumulated_ends_with_newline = rendered.ends_with('\n');
-            append_markdown_closer(&mut rendered, &markdown, accumulated_ends_with_newline);
+            legacy_append_markdown_closer(&mut rendered, &markdown, accumulated_ends_with_newline);
         }
         if let Some(start) = band_start.take() {
-            push_band_range(&mut band_ranges, start, rendered.len());
+            legacy_push_band_range(&mut band_ranges, start, rendered.len());
         }
         LegacyRender {
             rendered,
@@ -23518,20 +23675,44 @@ mod tests {
         }
     }
 
+    /// The row index of the byte `offset` of a rendered ANSI string.
+    ///
+    /// The cache carries rows, so a position is a line index; the escapes the frozen renderer emits
+    /// contain no newline, which makes the count of newlines before `offset` the row it lands on.
+    fn line_of_offset(text: &str, offset: usize) -> usize {
+        text[..offset.min(text.len())].matches('\n').count()
+    }
+
     /// Panics unless the block cache reproduces the frozen renderer's output exactly.
+    ///
+    /// The cache carries styled rows, so the text is compared with the styles stripped and a tool
+    /// position is compared as the row the frozen renderer's byte offset lands on. The painted
+    /// cells are compared row by row by the callers.
     #[track_caller]
     fn assert_matches_legacy_render(
         label: &str,
         cached: &(String, Option<usize>, Vec<(u64, usize)>),
         legacy: &LegacyRender,
     ) {
-        assert_eq!(cached.0, legacy.rendered, "{label}: rendered text");
         assert_eq!(
-            cached.1, legacy.focused_detail_offset,
+            strip_ansi(&cached.0),
+            strip_ansi(&legacy.rendered),
+            "{label}: rendered text"
+        );
+        assert_eq!(
+            cached.1,
+            legacy
+                .focused_detail_offset
+                .map(|offset| line_of_offset(&legacy.rendered, offset)),
             "{label}: focused detail offset"
         );
         assert_eq!(
-            cached.2, legacy.tool_detail_offsets,
+            cached.2,
+            legacy
+                .tool_detail_offsets
+                .iter()
+                .map(|(id, offset)| (*id, line_of_offset(&legacy.rendered, *offset)))
+                .collect::<Vec<_>>(),
             "{label}: tool detail offsets"
         );
     }
@@ -27199,7 +27380,7 @@ mod tests {
     /// padding on each side, rows wrapped to the width between them.
     fn draw_transcript_window(
         app: &App,
-        body: &str,
+        body: &[Line<'static>],
         width: u16,
         height: u16,
         output_rows: usize,
@@ -27223,7 +27404,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)] // Mirrors the paint inputs; test-only helper.
     fn draw_transcript_window_with(
         app: &App,
-        body: &str,
+        body: &[Line<'static>],
         width: u16,
         height: u16,
         output_rows: usize,
@@ -27231,7 +27412,7 @@ mod tests {
         selectable: bool,
         image_protocol: ImageProtocol,
     ) -> (ratatui::buffer::Buffer, TranscriptHitRows) {
-        let lines = TranscriptLines::from_text(text::wrap_ansi(
+        let lines = TranscriptLines::from_text(text::wrap_lines(
             body,
             usize::from(width).saturating_sub(output_pad * 2),
         ));
@@ -27352,7 +27533,7 @@ mod tests {
 
         let (first, hits) = draw_transcript_window_with(
             &app,
-            "one\ntwo\nthree\n",
+            &text::raw_rows("one\ntwo\nthree\n"),
             20,
             6,
             6,
@@ -27362,7 +27543,7 @@ mod tests {
         );
         let (second, _) = draw_transcript_window_with(
             &app,
-            "one\ntwo\nthree\n",
+            &text::raw_rows("one\ntwo\nthree\n"),
             20,
             6,
             6,
@@ -27396,7 +27577,7 @@ mod tests {
         app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
         let (_, panel) = draw_transcript_window_with(
             &app,
-            "one\ntwo\nthree\n",
+            &text::raw_rows("one\ntwo\nthree\n"),
             20,
             6,
             6,
@@ -27410,7 +27591,7 @@ mod tests {
         app.scroll_from_bottom = 2;
         let (_, scrolled) = draw_transcript_window_with(
             &app,
-            &"line\n".repeat(20),
+            &text::raw_rows(&"line\n".repeat(20)),
             20,
             6,
             6,
@@ -27432,14 +27613,15 @@ mod tests {
         init_test_theme();
         let mut app = test_app();
 
-        let bottom = draw_transcript_window(&app, &"line\n".repeat(20), 20, 6, 6, 1);
+        let bottom =
+            draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
         assert_eq!(column_symbols(&bottom, 19), "│││││█");
         assert_eq!(bottom[(0, 0)].symbol(), " ", "the left output padding");
         assert_eq!(bottom[(1, 0)].symbol(), "l");
         assert_eq!(bottom[(18, 0)].symbol(), " ", "the right output padding");
 
         app.scroll_from_bottom = 14;
-        let top = draw_transcript_window(&app, &"line\n".repeat(20), 20, 6, 6, 1);
+        let top = draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
         assert_eq!(column_symbols(&top, 19), "█│││││");
         assert_eq!(top[(1, 0)].symbol(), "l");
     }
@@ -27449,7 +27631,8 @@ mod tests {
         init_test_theme();
         let app = test_app();
 
-        let buffer = draw_transcript_window(&app, &"line\n".repeat(3), 20, 6, 6, 1);
+        let buffer =
+            draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(3)), 20, 6, 6, 1);
 
         assert_eq!(column_symbols(&buffer, 19), "      ");
         assert_eq!(buffer[(1, 0)].symbol(), "l");
@@ -27460,7 +27643,7 @@ mod tests {
         init_test_theme();
         let app = test_app();
 
-        let buffer = draw_transcript_window(&app, &"x".repeat(200), 20, 6, 6, 0);
+        let buffer = draw_transcript_window(&app, &text::raw_rows(&"x".repeat(200)), 20, 6, 6, 0);
 
         assert_eq!(
             column_symbols(&buffer, 19),
@@ -27581,11 +27764,11 @@ mod tests {
     const PREVIEW_PNG: &[u8] = include_bytes!("../tests/fixtures/preview.png");
 
     /// The ANSI an image tool result records for its thumbnail, around the fixture PNG.
-    fn preview_body() -> String {
-        text::to_ansi(&render_image_preview(&json!({
+    fn preview_body() -> Vec<Line<'static>> {
+        render_image_preview(&json!({
             "mimeType": "image/png",
             "data": STANDARD.encode(PREVIEW_PNG),
-        })))
+        }))
     }
 
     fn row_symbols(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
@@ -27690,19 +27873,27 @@ mod tests {
             })],
         );
         let detail_id = transcript.call_detail_ids["call"];
-        let (rendered, _, _) = transcript.render(
-            &HashSet::from([detail_id]),
-            None,
-            38,
-            None,
-            false,
-            &HashSet::new(),
-            "ctrl+o",
-        );
-
-        let rows = text::wrap_ansi(&rendered, 38)
-            .into_iter()
-            .filter_map(|line| preview_row_cells(&line))
+        // The card's own rows carry the thumbnail cells; the graphics protocol reads them from the
+        // frame the production pipeline paints.
+        let rows = transcript
+            .with_rendered(
+                &TranscriptRenderRequest {
+                    expanded: &HashSet::from([detail_id]),
+                    focused: None,
+                    width: 38,
+                    workspace_root: None,
+                    hide_thinking: false,
+                    toggled_thinking: &HashSet::new(),
+                    tool_details_key: "ctrl+o",
+                },
+                |rendered| {
+                    (0..rendered.line_count())
+                        .map(|index| rendered.line(index).clone())
+                        .collect::<Vec<_>>()
+                },
+            )
+            .iter()
+            .filter_map(preview_row_cells)
             .collect::<Vec<_>>();
 
         assert!(!rows.is_empty(), "the expanded card paints the preview");
@@ -27714,11 +27905,62 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_message_preview_paints_rows_the_placement_can_read() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.record_inline_image_blocks(std::iter::once(&json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": STANDARD.encode(PREVIEW_PNG),
+        })));
+        let body = transcript.with_rendered(
+            &TranscriptRenderRequest {
+                expanded: &HashSet::new(),
+                focused: None,
+                width: 40,
+                workspace_root: None,
+                hide_thinking: false,
+                toggled_thinking: &HashSet::new(),
+                tool_details_key: "ctrl+o",
+            },
+            |rendered| {
+                (0..rendered.line_count())
+                    .map(|index| rendered.line(index).clone())
+                    .collect::<Vec<_>>()
+            },
+        );
+
+        let rows = body
+            .iter()
+            .filter_map(preview_row_cells)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            rows.len(),
+            5,
+            "the inline marker paints the five thumbnail rows"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.column == 0 && row.cells.len() == 36),
+            "the inline preview paints 36 half-block cells from the first column"
+        );
+    }
+
+    #[test]
     fn half_block_text_is_not_mistaken_for_a_thumbnail() {
         init_test_theme();
         let app = test_app();
-        let (buffer, hits) =
-            draw_transcript_window_with(&app, "▀▀▀▀\n", 20, 6, 6, 1, false, ImageProtocol::Kitty);
+        let (buffer, hits) = draw_transcript_window_with(
+            &app,
+            &text::raw_rows("▀▀▀▀\n"),
+            20,
+            6,
+            6,
+            1,
+            false,
+            ImageProtocol::Kitty,
+        );
         let images = hits.images;
 
         assert!(images.is_empty(), "the cells carry no pixel colours");

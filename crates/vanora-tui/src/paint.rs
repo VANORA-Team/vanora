@@ -1,10 +1,7 @@
 //! Paints styled rows into ratatui buffer cells.
 //!
-//! The TUI still builds most rows as ANSI strings (`theme::foreground`,
-//! markdown rendering, ...) and some as ratatui lines (the chrome rows, the
-//! transcript). Both are turned into cells here so ratatui's buffer diff can do
-//! the terminal work, without changing layout: the same graphemes land in the
-//! same columns, whichever path produced the row.
+//! Every production row is a ratatui line; the ANSI painter here survives only for the frozen
+//! oracles that compare a row against the string its producer used to paint.
 
 use std::num::NonZeroU16;
 
@@ -15,13 +12,18 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+use crate::widgets::ansi::{SgrState, sgr_params};
 use crate::{
     display_width, grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len,
-    widgets::ansi::{SgrState, link_parts, sgr_params},
+    widgets::ansi::link_parts,
 };
 
 /// Paints `text` into `row`, clipped to the buffer width, blanking the rest of
 /// the row so cells from a wider previous row cannot survive.
+///
+/// Only the frozen ANSI oracles still paint rows from strings.
+#[cfg(test)]
 pub(crate) fn paint_row(buffer: &mut Buffer, row: u16, text: &str) {
     let area = buffer.area;
     if row >= area.height {
