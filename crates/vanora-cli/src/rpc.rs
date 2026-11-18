@@ -1469,6 +1469,13 @@ async fn handle_idle_command(
             ),
             Err(error) => write_failure(output, id, "set_goal", format!("{error:#}")),
         },
+        RpcCommand::SetPlan { id, input } => match agent.apply_plan_action(&input) {
+            Ok(plan) => write_response(
+                output,
+                RpcResponse::success(id, "set_plan", Some(json!(plan))),
+            ),
+            Err(error) => write_failure(output, id, "set_plan", format!("{error:#}")),
+        },
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
@@ -1897,6 +1904,13 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             id,
             "set_goal",
             "goal changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
+        RpcCommand::SetPlan { id, .. } => write_failure(
+            output,
+            id,
+            "set_plan",
+            "plan changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
         RpcCommand::ExportHtml { id, output_path } => {

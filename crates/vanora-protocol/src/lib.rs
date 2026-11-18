@@ -92,6 +92,8 @@ pub const COMMAND_EXPORT_HTML: &str = "export_html";
 pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 /// Apply a user-requested goal mutation (set, pause, resume, clear).
 pub const COMMAND_SET_GOAL: &str = "set_goal";
+/// Apply a user-requested plan-mode mutation (on, off, set, status).
+pub const COMMAND_SET_PLAN: &str = "set_plan";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -261,6 +263,12 @@ pub enum RpcCommand {
         /// Goal tool input, for example `{"action":"set","objective":"…"}`.
         input: Value,
     },
+    SetPlan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Plan action input, for example `{"action":"on"}`.
+        input: Value,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -368,6 +376,7 @@ impl RpcCommand {
             | Self::ExportHtml { id, .. }
             | Self::SetSessionName { id, .. }
             | Self::SetGoal { id, .. }
+            | Self::SetPlan { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -409,6 +418,7 @@ impl RpcCommand {
             Self::ExportHtml { .. } => COMMAND_EXPORT_HTML,
             Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
             Self::SetGoal { .. } => COMMAND_SET_GOAL,
+            Self::SetPlan { .. } => COMMAND_SET_PLAN,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -601,6 +611,8 @@ pub struct RpcSessionState {
     pub goal: Value,
     #[serde(default)]
     pub todos: Value,
+    #[serde(default)]
+    pub plan: Value,
 }
 
 /// Persisted session metadata for a server's session-list response.

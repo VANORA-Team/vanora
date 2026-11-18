@@ -97,6 +97,10 @@ struct RuntimeArgs {
     #[arg(long, default_value = "ask")]
     permission_mode: PermissionMode,
 
+    /// Claude-Code-style preset: plan, default, accept-edits, dont-ask, allow, or bypass.
+    #[arg(long, value_name = "PRESET")]
+    permission_preset: Option<String>,
+
     /// Provider credential. Falls back to the provider-specific environment variable.
     #[arg(long)]
     api_key: Option<String>,
@@ -1068,6 +1072,12 @@ async fn build_run_config(
         request_options,
         thinking_selection,
         permission_mode: args.permission_mode,
+        permission_preset: args
+            .permission_preset
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
         scoped_models,

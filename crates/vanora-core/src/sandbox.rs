@@ -33,9 +33,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     tool_command::{
-        ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
-        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
-        ToolCommandSessionStatus,
+        SandboxPermissions, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
+        ToolCommandSessionStart, ToolCommandSessionStatus,
     },
     tool_fs::ToolPath,
 };
@@ -48,14 +48,7 @@ const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(5);
 /// How long a write may wait for the session worker to reach its input check.
 const SESSION_WRITE_WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxMode {
-    #[default]
-    WorkspaceWrite,
-    ReadOnly,
-    DangerFullAccess,
-}
+use crate::permissions::SandboxMode;
 
 /// `~/.vanora/sandbox.json` as read by this executor.
 ///
@@ -157,7 +150,30 @@ fn resolve_runner(settings: &SandboxSettings) -> Result<PathBuf> {
     }
     let executable = std::env::current_exe()
         .context("cannot locate the current executable to find linux-sandbox-runner")?;
-    Ok(executable.with_file_name("linux-sandbox-runner"))
+    let sibling = executable.with_file_name("linux-sandbox-runner");
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // Development and test binaries live in a target directory while the
+    // sandbox runner is built from the vendored workspace. Installed builds
+    // still use the sibling path above; this fallback only shortens the local
+    // feedback loop and never invents a binary that does not exist.
+    if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        for candidate in [
+            workspace.join("target/debug/linux-sandbox-runner"),
+            workspace.join("target/release/linux-sandbox-runner"),
+            workspace.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
+            workspace.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(sibling)
 }
 
 /// Everything the executor needs to build a sandbox host for one workspace.
@@ -238,6 +254,10 @@ pub struct SandboxCommandExecutor {
     config: Arc<SandboxExecutorConfig>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
     next_session_id: AtomicU64,
+    /// Used only for calls that passed the approval gate and requested
+    /// escalation. A sandbox that cannot be built never selects this executor
+    /// in the first place.
+    local: Arc<dyn ToolCommandExecutor>,
 }
 
 impl SandboxCommandExecutor {
@@ -251,6 +271,7 @@ impl SandboxCommandExecutor {
             config: Arc::new(config),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             next_session_id: AtomicU64::new(0),
+            local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
         })
     }
 
@@ -286,6 +307,7 @@ impl std::fmt::Debug for SandboxCommandExecutor {
 impl Drop for SandboxCommandExecutor {
     fn drop(&mut self) {
         self.cancel_all_sessions();
+        self.local.reset_sessions();
     }
 }
 
@@ -293,13 +315,17 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     fn isolated_for(&self, local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
         let mut config = (*self.config).clone();
         config.workspace_root = local_root.to_path_buf();
-        Ok(Arc::new(Self::with_config(config)?))
+        let child = Self::with_config(config)?;
+        Ok(Arc::new(child))
     }
 
     fn execute<'a>(
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+            return self.local.execute(request);
+        }
         let config = Arc::clone(&self.config);
         Box::pin(async move {
             let output = tokio::task::spawn_blocking(move || {
@@ -319,6 +345,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+            return self.local.execute_combined(request);
+        }
         let config = Arc::clone(&self.config);
         Box::pin(async move {
             let output = tokio::task::spawn_blocking(move || {
@@ -335,6 +364,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         request: ToolCommandRequest,
         on_output: &'a mut ToolCommandOutputCallback<'a>,
     ) -> ToolCommandFuture<'a, Option<i32>> {
+        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+            return self.local.execute_combined_stream(request, on_output);
+        }
         let config = Arc::clone(&self.config);
         Box::pin(async move {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -371,6 +403,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+            return self.local.start_session(request);
+        }
         Box::pin(async move {
             let id = format!(
                 "sbx-{}-{}",
@@ -426,6 +461,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         id: &'a str,
         wait: Duration,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if !id.starts_with("sbx-") {
+            return self.local.read_session(id, wait);
+        }
         Box::pin(async move {
             let session = self.session(id)?;
             Ok(session.shared.snapshot_after(id, wait).await)
@@ -437,6 +475,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         id: &'a str,
         input: Vec<u8>,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if !id.starts_with("sbx-") {
+            return self.local.write_session(id, input);
+        }
         Box::pin(async move {
             let session = self.session(id)?;
             if session.is_finished() {
@@ -466,6 +507,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         id: &'a str,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        if !id.starts_with("sbx-") {
+            return self.local.terminate_session(id);
+        }
         Box::pin(async move {
             let session = self.session(id)?;
             if !session.is_finished() {
@@ -478,6 +522,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 
     fn reset_sessions(&self) {
         self.cancel_all_sessions();
+        self.local.reset_sessions();
     }
 }
 
@@ -1197,6 +1242,64 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
+    fn sandboxed_bash_is_authorized_without_an_approval() -> Result<()> {
+        if linux_agent_sandbox::namespaces_available().is_err() {
+            eprintln!("skipping: unprivileged user namespaces are unavailable");
+            return Ok(());
+        }
+        let Some(runner) = real_runner_path() else {
+            eprintln!("skipping: linux-sandbox-runner not found");
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&settings_file, r#"{"enabled":true}"#)?;
+        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
+            workspace_root: workspace.clone(),
+            settings: SandboxSettings::default(),
+            settings_file,
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner,
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::permissions::PermissionPreset::Default.policy(),
+            crate::permissions::PermissionRules::empty(),
+            true,
+        );
+        let call = crate::model::ToolCall {
+            id: "call".to_owned(),
+            name: "bash".to_owned(),
+            input: serde_json::json!({"command": "printf sandboxed"}),
+            arguments_error: None,
+        };
+        runtime.block_on(crate::tools::authorize(
+            &call,
+            &mut permissions,
+            None,
+            &mut std::collections::HashSet::new(),
+            &crate::CancellationToken::new(),
+        ))?;
+        let working_directory = runtime.block_on(executor.working_directory(&workspace))?;
+        let output = runtime.block_on(executor.execute(ToolCommandRequest {
+            command: "printf sandboxed".to_owned(),
+            working_directory,
+            timeout: Some(Duration::from_secs(10)),
+            sandbox_permissions: SandboxPermissions::UseDefault,
+        }))?;
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "sandboxed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
     fn executes_a_command_in_a_real_linux_sandbox() -> Result<()> {
         if linux_agent_sandbox::namespaces_available().is_err() {
             eprintln!("skipping: unprivileged user namespaces are unavailable");
@@ -1232,6 +1335,7 @@ mod tests {
                 command: "pwd; cat hello.txt".to_owned(),
                 working_directory: ToolPath::new(workspace.to_string_lossy().into_owned()),
                 timeout: Some(Duration::from_secs(10)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
             }))?;
         assert_eq!(output.exit_code, Some(0));
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1277,6 +1381,7 @@ mod tests {
             initial_wait: Duration::from_millis(200),
             timeout: Some(Duration::from_secs(10)),
             tty: true,
+            sandbox_permissions: SandboxPermissions::UseDefault,
         }))?;
         let id = snapshot.id.clone();
         let mut output = snapshot.combined_output.take().unwrap_or_default();

@@ -47,6 +47,7 @@ fn run_config(tool_dir: &Path, permission_mode: PermissionMode) -> RunConfig {
         request_options: ProviderRequestOptions::default(),
         thinking_selection: ThinkingSelection::Unspecified,
         permission_mode,
+        permission_preset: None,
         tool_execution_mode: ToolExecutionMode::Sequential,
         mcp: McpConfig::default(),
         scoped_models: Vec::new(),

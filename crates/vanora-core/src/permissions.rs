@@ -310,7 +310,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "read" | "grep" | "find" | "ls" | "ask" | "lsp" | "lsp_diagnostics" | "history" => {
             ToolCapability::ReadOnly
         }
-        "goal" | "todo" => ToolCapability::State,
+        "goal" | "todo" | "exit_plan_mode" => ToolCapability::State,
         "write" | "edit" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "process" => match input_action(input) {
@@ -832,7 +832,8 @@ impl SessionGrant {
 }
 
 /// Plan-mode bookkeeping for one session.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PlanState {
     active: bool,
     plan: Option<String>,
@@ -898,6 +899,29 @@ pub struct PermissionContext<'a> {
     pub rules: &'a PermissionRules,
     pub grants: &'a [SessionGrant],
     pub plan_active: bool,
+}
+
+/// Everything the tool gate needs to know about one session's permissions.
+///
+/// `sandbox_active` reports whether commands are actually confined; the policy
+/// alone is not evidence of a working sandbox.
+#[derive(Clone, Debug)]
+pub struct SessionPermissions {
+    pub policy: PermissionPolicy,
+    pub plan: PlanState,
+    pub rules: PermissionRules,
+    pub sandbox_active: bool,
+}
+
+impl SessionPermissions {
+    pub fn new(policy: PermissionPolicy, rules: PermissionRules, sandbox_active: bool) -> Self {
+        Self {
+            policy,
+            plan: PlanState::default(),
+            rules,
+            sandbox_active,
+        }
+    }
 }
 
 impl<'a> PermissionContext<'a> {

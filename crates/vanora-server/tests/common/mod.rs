@@ -22,6 +22,7 @@ pub fn test_config(tool_dir: &Path, model: &str, thinking: ThinkingSelection) ->
         request_options: Default::default(),
         thinking_selection: thinking,
         permission_mode: Default::default(),
+        permission_preset: None,
         tool_execution_mode: Default::default(),
         mcp: Default::default(),
         scoped_models: Vec::new(),

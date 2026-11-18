@@ -1152,6 +1152,11 @@ mod tests {
         } else {
             format!("{}{editor_hint}{tool_detail_hint}", app.status)
         };
+        let app_status = if app.plan_active {
+            format!("PLAN · {app_status}")
+        } else {
+            app_status
+        };
         let status = if pending_other_tabs.is_empty() {
             format!(" {}", app_status)
         } else {

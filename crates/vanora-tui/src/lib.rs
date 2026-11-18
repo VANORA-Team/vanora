@@ -151,6 +151,10 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PermissionModeArg::Ask)]
     permission_mode: PermissionModeArg,
 
+    /// Claude-Code-style preset: plan, default, accept-edits, dont-ask, allow, or bypass.
+    #[arg(long, value_name = "PRESET")]
+    permission_preset: Option<String>,
+
     /// Resume a session stored under `~/.vanora/sessions`.
     #[arg(long)]
     resume: Option<vanora_core::SessionId>,
@@ -270,6 +274,7 @@ struct SessionSettings {
     settings_prompt_paths: Vec<PathBuf>,
     store: vanora_core::SessionStore,
     permission_mode: PermissionModeArg,
+    permission_preset: Option<vanora_core::permissions::PermissionPreset>,
     mcp: vanora_core::McpConfig,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
@@ -298,6 +303,7 @@ impl SessionSettings {
             request_options: self.request_options.clone(),
             thinking_selection: self.thinking_selection,
             permission_mode: self.permission_mode.into(),
+            permission_preset: self.permission_preset,
             tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
             scoped_models: self.scoped_models.clone(),
@@ -478,6 +484,7 @@ enum UiEvent {
     AgentState {
         goal: GoalState,
         todos: TodoState,
+        plan_active: bool,
     },
     /// A `/goal` mutation applied by the session worker.
     GoalChanged {
@@ -486,6 +493,15 @@ enum UiEvent {
     },
     /// A `/goal` mutation the session worker rejected.
     GoalChangeFailed {
+        message: String,
+    },
+    /// A `/plan` mutation applied by the session worker.
+    PlanChanged {
+        active: bool,
+        message: String,
+    },
+    /// A `/plan` mutation the session worker rejected.
+    PlanChangeFailed {
         message: String,
     },
     SessionNameInfo(Option<String>),
@@ -1009,6 +1025,8 @@ enum SessionSettingRequest {
     ScopedModels(Vec<ScopedModel>),
     /// Apply a user-requested goal action through the owning session.
     Goal(serde_json::Value),
+    /// Apply a user-requested plan-mode action through the owning session.
+    Plan(serde_json::Value),
 }
 
 struct PendingRemotePrompt {
@@ -2975,6 +2993,81 @@ fn parse_bash_prompt(prompt: &str) -> Option<std::result::Result<(String, bool),
     Some(Ok((command.to_owned(), exclude_from_context)))
 }
 
+fn parse_tui_plan_command(prompt: &str) -> Option<std::result::Result<serde_json::Value, String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/plan")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    let input = if argument.is_empty()
+        || argument.eq_ignore_ascii_case("on")
+        || argument.eq_ignore_ascii_case("enter")
+        || argument.eq_ignore_ascii_case("start")
+    {
+        json!({"action": "on"})
+    } else if argument.eq_ignore_ascii_case("off")
+        || argument.eq_ignore_ascii_case("exit")
+        || argument.eq_ignore_ascii_case("stop")
+    {
+        json!({"action": "off"})
+    } else if argument.eq_ignore_ascii_case("status") {
+        json!({"action": "status"})
+    } else if let Some(plan) = argument.strip_prefix("set ") {
+        let plan = plan.trim();
+        if plan.is_empty() {
+            return Some(Err("Usage: /plan [on|off|status|set <plan>]".to_owned()));
+        }
+        json!({"action": "set", "plan": plan})
+    } else {
+        json!({"action": "on", "plan": argument})
+    };
+    Some(Ok(input))
+}
+
+fn handle_tui_plan_command(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_plan_command(prompt) else {
+        return false;
+    };
+    let input = match parsed {
+        Ok(input) => input,
+        Err(message) => {
+            app.status = message;
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    if app.is_view_only() {
+        app.status = "View-only guest · plan changes are disabled".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Plan changes are available after the current turn and interaction settle".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let Some(setting_tx) = setting_tx else {
+        app.status = "Plan changes are unavailable in this tab".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    match setting_tx.send(SessionSettingRequest::Plan(input)) {
+        Ok(()) => app.status = "Updating plan mode…".to_owned(),
+        Err(_) => {
+            app.status =
+                "Plan changes are unavailable; the session worker is not running".to_owned()
+        }
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 fn parse_tui_todos_command(prompt: &str) -> Option<std::result::Result<(), String>> {
     let trimmed = prompt.trim();
     let argument = trimmed.strip_prefix("/todos")?;
@@ -4440,7 +4533,7 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript
         .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
     app.transcript.push_str(
-        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/goal` · `/todos` · `/theme`\n",
+        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/plan` · `/goal` · `/todos` · `/theme`\n",
     );
     app.transcript.push_str(
         "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
@@ -5860,7 +5953,7 @@ fn thinking_save_status(app: &App) -> String {
 fn default_status_hint(keymap: &keymap::Keymap) -> String {
     let keys = |action| keymap.display_keys(action);
     format!(
-        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /goal · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
+        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /plan · /goal · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
         keys(keymap::THINKING_CYCLE),
         keys(keymap::MODEL_CYCLE_FORWARD),
         keys(keymap::MODEL_CYCLE_BACKWARD),
@@ -6677,6 +6770,7 @@ struct App {
     assistant_markdown_open: bool,
     state: RunState,
     goal_state: GoalState,
+    plan_active: bool,
     todo_state: TodoState,
     show_progress_details: bool,
     show_todos: bool,
@@ -7273,6 +7367,7 @@ impl App {
             assistant_markdown_open: false,
             state: RunState::Editing,
             goal_state: GoalState::default(),
+            plan_active: false,
             todo_state: TodoState::default(),
             show_progress_details: false,
             show_todos: false,
@@ -8247,9 +8342,14 @@ impl App {
                 self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
-            UiEvent::AgentState { goal, todos } => {
+            UiEvent::AgentState {
+                goal,
+                todos,
+                plan_active,
+            } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
+                self.plan_active = plan_active;
             }
             UiEvent::GoalChanged { goal, message } => {
                 let resume_hint = goal
@@ -8263,6 +8363,13 @@ impl App {
                 self.status = status;
             }
             UiEvent::GoalChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PlanChanged { active, message } => {
+                self.plan_active = active;
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PlanChangeFailed { message } => {
                 self.status = sanitize_single_line(&message);
             }
             UiEvent::SessionNameInfo(name) => {
@@ -11086,6 +11193,12 @@ pub async fn run() -> Result<()> {
             settings_prompt_paths,
             store: store.clone(),
             permission_mode: args.permission_mode,
+            permission_preset: args
+                .permission_preset
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
             mcp: vanora_core::McpConfig::load_for_project(&tool_dir)?,
             prompt_templates,
             skills,
@@ -11375,6 +11488,11 @@ pub async fn run() -> Result<()> {
                                 SessionMode::Local(_) => None,
                             };
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_plan_command(
+                                    &mut tabs[active_tab].app,
+                                    Some(&setting_tx),
+                                    &prompt,
+                                )
                                 || handle_tui_goal_command(
                                     &mut tabs[active_tab].app,
                                     Some(&setting_tx),
@@ -13336,6 +13454,12 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                     .to_owned(),
                             }));
                         }
+                        SessionSettingRequest::Plan(_) => {
+                            let _ = event_tx.send((tab_id, UiEvent::PlanChangeFailed {
+                                message: "connection was lost while changing plan mode; the session state will be refreshed after reconnect"
+                                    .to_owned(),
+                            }));
+                        }
                         SessionSettingRequest::CycleThinkingLevel => {
                             let _ = event_tx.send((tab_id, UiEvent::ThinkingCycleFinished {
                                 level: None,
@@ -13993,6 +14117,16 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 }))
                                 .await?;
                         }
+                        SessionSettingRequest::Plan(input) => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::Plan(input.clone()));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::SetPlan {
+                                    id: Some(id),
+                                    input,
+                                }))
+                                .await?;
+                        }
                         SessionSettingRequest::QueueMode { mode, value } => {
                             pending_settings.insert(
                                 id.clone(),
@@ -14501,8 +14635,17 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
                             )
                             .context("decode remote session TODO state")?;
+                            let plan_active = data
+                                .get("plan")
+                                .and_then(|plan| plan.get("active"))
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
                             event_tx
-                                .send((tab_id, UiEvent::AgentState { goal, todos }))
+                                .send((tab_id, UiEvent::AgentState {
+                                    goal,
+                                    todos,
+                                    plan_active,
+                                }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if reconciling_after_reconnect
                                 && reconnect_prompt_id
@@ -14658,6 +14801,40 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     message: response
                                         .error
                                         .unwrap_or_else(|| "unknown goal error".to_owned()),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_plan" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Plan(_)) =
+                                pending_settings.remove(id)
+                        {
+                            let event = if response.success {
+                                let active = response
+                                    .data
+                                    .as_ref()
+                                    .and_then(|data| data.get("active"))
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false);
+                                UiEvent::PlanChanged {
+                                    active,
+                                    message: if active {
+                                        "Plan mode on · read-only research".to_owned()
+                                    } else {
+                                        "Plan mode off".to_owned()
+                                    },
+                                }
+                            } else {
+                                UiEvent::PlanChangeFailed {
+                                    message: response
+                                        .error
+                                        .unwrap_or_else(|| "unknown plan error".to_owned()),
                                 }
                             };
                             event_tx
@@ -15953,6 +16130,24 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::Plan(input) => {
+                            let event = match session.apply_plan_action(&input) {
+                                Ok(plan) => UiEvent::PlanChanged {
+                                    active: plan.is_active(),
+                                    message: if plan.is_active() {
+                                        "Plan mode on · read-only research".to_owned()
+                                    } else {
+                                        "Plan mode off".to_owned()
+                                    },
+                                },
+                                Err(error) => UiEvent::PlanChangeFailed {
+                                    message: format!("{error:#}"),
+                                },
+                            };
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::EntryLabel { target, label } => {
                             let result = session.set_entry_label(target, label.clone());
                             let (stored_label, label_timestamp, error) = match result {
@@ -16668,6 +16863,7 @@ fn send_agent_state(
             UiEvent::AgentState {
                 goal: session.goal_state().clone(),
                 todos: session.todo_state().clone(),
+                plan_active: session.plan_state().is_active(),
             },
         ))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -24316,6 +24512,40 @@ mod tests {
         );
         assert!(!app.show_goal);
         assert_eq!(app.status, "Closed goal");
+    }
+
+    #[test]
+    fn plan_command_requests_plan_actions() {
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        assert!(handle_tui_plan_command(
+            &mut app,
+            Some(&setting_tx),
+            "/plan"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::Plan(input)) if input["action"] == "on"
+        ));
+        assert!(handle_tui_plan_command(
+            &mut app,
+            Some(&setting_tx),
+            "/plan off"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::Plan(input)) if input["action"] == "off"
+        ));
+        assert!(handle_tui_plan_command(
+            &mut app,
+            Some(&setting_tx),
+            "/plan set 1. Add the gate"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::Plan(input))
+                if input["action"] == "set" && input["plan"] == "1. Add the gate"
+        ));
     }
 
     #[test]

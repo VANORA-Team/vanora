@@ -44,6 +44,9 @@ use crate::{
     mcp::McpClientManager,
     model::{PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec},
     model_catalog::{classifier_models, image_models},
+    permissions::{
+        Boundary, PermissionCall, PermissionContext, RuleAction, SessionPermissions, decide,
+    },
     provider::{
         all_providers, configured_chat_models_with_config, provider_spec, resolve_provider_auth,
     },
@@ -233,6 +236,8 @@ struct CellOutcome {
     goal: GoalState,
     todos: TodoState,
     session_allowed_tools: HashSet<String>,
+    permissions: SessionPermissions,
+    cancellation: CancellationToken,
     events: Vec<AgentEvent>,
 }
 
@@ -380,30 +385,74 @@ fn validate_store(store: &CodeModeStore) -> Result<()> {
     Ok(())
 }
 
-async fn authorize_model_call(
-    operation: &str,
-    arguments: &Value,
-    permission_mode: PermissionMode,
+#[allow(clippy::too_many_arguments)]
+async fn authorize_action(
+    permission_key: &str,
+    tool_name: &str,
+    input: Value,
+    permissions: &SessionPermissions,
+    boundary: Boundary,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    if permission_mode == PermissionMode::Allow {
+    let permission_call = PermissionCall::new(tool_name, &input);
+    let decision = decide(
+        &permission_call,
+        &PermissionContext::new(permissions.policy, boundary, &permissions.rules)
+            .with_plan_active(permissions.plan.is_active()),
+    );
+    match decision.action {
+        RuleAction::Allow => return Ok(()),
+        RuleAction::Deny => bail!("{}", decision.reason),
+        RuleAction::Ask => {}
+    }
+    if permissions.rules.ask_match(&permission_call).is_none()
+        && session_allowed_tools.contains(permission_key)
+    {
         return Ok(());
     }
-    if permission_mode == PermissionMode::ReadOnly {
-        bail!("models.{operation} is disabled in read-only permission mode");
-    }
-    let permission_key = format!("models.{operation}");
-    if session_allowed_tools.contains(&permission_key) {
-        return Ok(());
-    }
-
     let interaction = interaction.ok_or_else(|| {
         anyhow::anyhow!(
-            "models.{operation} requires permission, but no interaction frontend is connected"
+            "{tool_name} requires permission ({}), but no interaction frontend is connected",
+            decision.reason
         )
     })?;
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        response = interaction.request(InteractionKind::Permission {
+            tool_name: tool_name.to_owned(),
+            input,
+        }) => response,
+    }
+    .context("permission request failed; refusing to run the action")?;
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.insert(permission_key.to_owned());
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied permission to run {tool_name}")
+        }
+        InteractionResponse::Answer(_) => {
+            bail!("{tool_name} permission request received an answer")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("{tool_name} permission request received a plan decision")
+        }
+    }
+}
+
+async fn authorize_model_call(
+    operation: &str,
+    arguments: &Value,
+    permissions: &SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
     let model = arguments
         .as_array()
         .and_then(|arguments| arguments.first())
@@ -417,84 +466,42 @@ async fn authorize_model_call(
         "operation": operation,
         "model": model,
     });
-    let response = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => bail!("Operation aborted"),
-        response = interaction.request(InteractionKind::Permission {
-            tool_name: format!("models.{operation}"),
-            input,
-        }) => response,
-    }
-    .context("model permission request failed; refusing to run the model call")?;
-
-    match response {
-        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
-        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
-            session_allowed_tools.insert(permission_key);
-            Ok(())
-        }
-        InteractionResponse::Permission(PermissionDecision::Deny) => {
-            bail!("user denied permission to run models.{operation}")
-        }
-        InteractionResponse::Answer(_) => {
-            bail!("models.{operation} permission request received an answer")
-        }
-        InteractionResponse::Plan(_) => {
-            bail!("models.{operation} permission request received a plan decision")
-        }
-    }
+    authorize_action(
+        &format!("models.{operation}"),
+        &format!("models.{operation}"),
+        input,
+        permissions,
+        Boundary::OutsideSandbox,
+        interaction,
+        session_allowed_tools,
+        cancellation,
+    )
+    .await
 }
 
 async fn authorize_store_writes(
     writes: &StoreWrites,
-    permission_mode: PermissionMode,
+    permissions: &SessionPermissions,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
-    if permission_mode == PermissionMode::Allow {
-        return Ok(());
-    }
-    if permission_mode == PermissionMode::ReadOnly {
-        bail!("CodeMode store writes are disabled in read-only permission mode");
-    }
-    if session_allowed_tools.contains(CODEMODE_STORE_PERMISSION_KEY) {
-        return Ok(());
-    }
-
-    let interaction = interaction.ok_or_else(|| {
-        anyhow::anyhow!(
-            "CodeMode store writes require permission, but no interaction frontend is connected"
-        )
-    })?;
     let input = serde_json::json!({
         "action": "update_session_store",
         "set_keys": writes.set.keys().collect::<Vec<_>>(),
         "delete_keys": writes.deleted,
     });
-    let response = interaction
-        .request(InteractionKind::Permission {
-            tool_name: "CodeMode store".to_owned(),
-            input,
-        })
-        .await
-        .context("CodeMode store permission request failed; refusing to persist writes")?;
-
-    match response {
-        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
-        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
-            session_allowed_tools.insert(CODEMODE_STORE_PERMISSION_KEY.to_owned());
-            Ok(())
-        }
-        InteractionResponse::Permission(PermissionDecision::Deny) => {
-            bail!("user denied permission to update the CodeMode store")
-        }
-        InteractionResponse::Answer(_) => {
-            bail!("CodeMode store permission request received an answer")
-        }
-        InteractionResponse::Plan(_) => {
-            bail!("CodeMode store permission request received a plan decision")
-        }
-    }
+    authorize_action(
+        CODEMODE_STORE_PERMISSION_KEY,
+        "CodeMode store",
+        input,
+        permissions,
+        Boundary::InsideSandbox,
+        interaction,
+        session_allowed_tools,
+        cancellation,
+    )
+    .await
 }
 
 #[derive(Clone, Serialize)]
@@ -1581,7 +1588,7 @@ pub(crate) async fn execute(
     root: &std::path::Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    permission_mode: PermissionMode,
+    permissions: &mut SessionPermissions,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     mcp: &mut McpClientManager,
@@ -1589,6 +1596,7 @@ pub(crate) async fn execute(
     todos: &mut TodoState,
     persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
     persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    _persist_plan: &mut impl FnMut(&crate::permissions::PlanState) -> Result<()>,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
     codemode_store: &mut CodeModeStore,
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
@@ -1662,7 +1670,7 @@ pub(crate) async fn execute(
         root: root.to_path_buf(),
         workspace: workspace.clone(),
         command_executor: Arc::clone(command_executor),
-        permission_mode,
+        permissions: permissions.clone(),
         interaction: interaction.cloned(),
         session_allowed_tools: session_allowed_tools.clone(),
         mcp: mcp.clone(),
@@ -1684,7 +1692,7 @@ pub(crate) async fn execute(
                 consume_cell_outcome(
                     outcome,
                     apply_effects,
-                    permission_mode,
+                    crate::tools::permission_mode_for_policy(permissions.policy),
                     interaction,
                     session_allowed_tools,
                     goal,
@@ -1705,7 +1713,7 @@ pub(crate) async fn execute(
         consume_cell_outcome(
             outcome,
             true,
-            permission_mode,
+            crate::tools::permission_mode_for_policy(permissions.policy),
             interaction,
             session_allowed_tools,
             goal,
@@ -1823,7 +1831,7 @@ struct CellJob {
     root: std::path::PathBuf,
     workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
-    permission_mode: PermissionMode,
+    permissions: SessionPermissions,
     interaction: Option<InteractionClient>,
     session_allowed_tools: HashSet<String>,
     mcp: McpClientManager,
@@ -1851,6 +1859,8 @@ impl CellJob {
             goal: self.goal,
             todos: self.todos,
             session_allowed_tools: self.session_allowed_tools,
+            permissions: self.permissions,
+            cancellation: self.cancellation,
             events,
         }
     }
@@ -2003,7 +2013,7 @@ fn terminated_cell_result(record: &CellRecord) -> ToolResult {
 async fn consume_cell_outcome(
     outcome: CellOutcome,
     apply_effects: bool,
-    permission_mode: PermissionMode,
+    _permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     goal: &mut GoalState,
@@ -2020,6 +2030,8 @@ async fn consume_cell_outcome(
         goal: next_goal,
         todos: next_todos,
         session_allowed_tools: grants,
+        permissions,
+        cancellation,
         events,
     } = outcome;
     if !apply_effects {
@@ -2069,9 +2081,10 @@ async fn consume_cell_outcome(
         }
         if let Err(error) = authorize_store_writes(
             &store_writes,
-            permission_mode,
+            &permissions,
             interaction,
             session_allowed_tools,
+            &cancellation,
         )
         .await
         {
@@ -2284,7 +2297,7 @@ async fn run_cell<S: CellEventSink>(
                     if let Err(error) = authorize_model_call(
                         &model.operation,
                         &model.arguments,
-                        job.permission_mode,
+                        &job.permissions,
                         job.interaction.as_ref(),
                         &mut job.session_allowed_tools,
                         &job.cancellation,
@@ -2404,7 +2417,7 @@ async fn run_cell<S: CellEventSink>(
                         }
                         result = tools::authorize(
                             &nested_call,
-                            job.permission_mode,
+                            &mut job.permissions,
                             job.interaction.as_ref(),
                             &mut job.session_allowed_tools,
                             &job.cancellation,
@@ -2439,13 +2452,15 @@ async fn run_cell<S: CellEventSink>(
                         let config = job.subagent_config.clone();
                         let background = job.background_subagents.clone();
                         let cancellation = job.cancellation.clone();
+                        let subagent_permission_mode =
+                            crate::tools::permission_mode_for_policy(job.permissions.policy);
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,
                                 root,
                                 workspace,
                                 command_executor,
-                                job.permission_mode,
+                                subagent_permission_mode,
                                 interaction,
                                 allowed_snapshot,
                                 config,

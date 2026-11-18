@@ -40,6 +40,18 @@ pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Sen
 /// Synchronous callback for output observed from a running command.
 pub type ToolCommandOutputCallback<'a> = dyn FnMut(&[u8]) -> Result<()> + Send + 'a;
 
+/// Codex-compatible request to leave the sandbox for one command.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SandboxPermissions {
+    /// Use the session sandbox.
+    #[default]
+    UseDefault,
+    /// Run outside the sandbox after an approval.
+    RequireEscalated,
+    /// Run outside the sandbox with additional permissions after an approval.
+    WithAdditionalPermissions,
+}
+
 /// One shell command and the executor-local working directory it should use.
 #[derive(Clone, Debug)]
 pub struct ToolCommandRequest {
@@ -49,6 +61,8 @@ pub struct ToolCommandRequest {
     pub working_directory: ToolPath,
     /// Optional maximum time allowed for the one-shot command.
     pub timeout: Option<Duration>,
+    /// Whether this command must leave the session sandbox.
+    pub sandbox_permissions: SandboxPermissions,
 }
 
 /// Captured process output and its exit code.
@@ -72,6 +86,8 @@ pub struct ToolCommandSessionStart {
     pub timeout: Option<Duration>,
     /// Allocate a pseudoterminal instead of separate stdout/stderr pipes.
     pub tty: bool,
+    /// Whether this command must leave the session sandbox.
+    pub sandbox_permissions: SandboxPermissions,
 }
 
 /// Status of a persistent command session.
@@ -1379,6 +1395,7 @@ mod tests {
                 initial_wait: Duration::ZERO,
                 timeout: None,
                 tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
             })
             .await?;
         let id = snapshot.id.clone();
@@ -1410,6 +1427,7 @@ mod tests {
                 command: "kill -TERM $$".to_owned(),
                 working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
                 timeout: None,
+                sandbox_permissions: SandboxPermissions::UseDefault,
             })
             .await?;
         assert_eq!(output.exit_code, Some(143));

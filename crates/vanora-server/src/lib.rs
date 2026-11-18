@@ -3435,6 +3435,7 @@ fn authorize_rpc_input(
             | RpcCommand::ExportHtml { .. }
             | RpcCommand::SetSessionName { .. }
             | RpcCommand::SetGoal { .. }
+            | RpcCommand::SetPlan { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -5709,6 +5710,10 @@ async fn handle_idle_command(
             }
             Err(error) => Ok(Some(failure(id, "set_goal", format!("{error:#}")))),
         },
+        RpcCommand::SetPlan { id, input } => match agent.apply_plan_action(&input) {
+            Ok(plan) => Ok(Some(success(id, "set_plan", Some(json!(plan))))),
+            Err(error) => Ok(Some(failure(id, "set_plan", format!("{error:#}")))),
+        },
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             match reader
@@ -5753,6 +5758,8 @@ async fn handle_idle_command(
                     .map_err(|error| format!("serialize session state: {error}"))?,
                 todos: serde_json::to_value(agent.todo_state())
                     .map_err(|error| format!("serialize TODO state: {error}"))?,
+                plan: serde_json::to_value(agent.plan_state())
+                    .map_err(|error| format!("serialize plan state: {error}"))?,
             };
             let data = serde_json::to_value(state)
                 .map_err(|error| format!("serialize session state: {error}"))?;
@@ -6174,6 +6181,13 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             "goal changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
+        RpcCommand::SetPlan { id, .. } => send_failure(
+            response,
+            id,
+            "set_plan",
+            "plan changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
         RpcCommand::ExportHtml { id, output_path } => {
             send_export_html_response(response, id, output_path.as_deref(), session_reader)
         }
@@ -6408,6 +6422,7 @@ fn session_state_from_snapshot(
         auto_retry_enabled: snapshot.auto_retry_enabled,
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
+        plan: snapshot.plan.clone(),
     }
 }
 

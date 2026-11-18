@@ -49,7 +49,9 @@ use vanora_durable::{
 use crate::{
     AgentEvent, CancellationToken, GoalState, LocalToolCommandExecutor, PermissionMode,
     ProviderRequestOptions, RunConfig, SubagentConfig, TodoState, ToolCommandExecutor,
-    ToolWorkspace, agent, codemode, context_files, mcp, model, provider, tools,
+    ToolWorkspace, agent, codemode, context_files, mcp, model,
+    permissions::{PermissionPreset, PermissionRules, PlanState, SessionPermissions},
+    provider, tools,
 };
 
 /// Entry kind holding one ordinary Vanora agent message.
@@ -90,6 +92,7 @@ struct Runtime {
     command_executor: Arc<dyn ToolCommandExecutor>,
     system_prompt: String,
     permission_mode: PermissionMode,
+    permission: SessionPermissions,
     request_options: ProviderRequestOptions,
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
@@ -105,6 +108,7 @@ struct ConversationState {
     todos: TodoState,
     codemode_store: codemode::CodeModeStore,
     session_allowed_tools: HashSet<String>,
+    permission: SessionPermissions,
 }
 
 impl DurableAgentBackend {
@@ -146,6 +150,20 @@ impl DurableAgentBackend {
             .provider_client(None)?
             .model_image_resize()
             .cloned();
+        let mut policy = match config.permission_preset {
+            Some(preset) => preset.policy(),
+            None => crate::legacy_permission_policy(config.permission_mode),
+        };
+        let mut plan = PlanState::new();
+        if config.permission_preset == Some(PermissionPreset::Plan) {
+            plan.activate(&mut policy);
+        }
+        let permission = SessionPermissions {
+            policy,
+            plan,
+            rules: PermissionRules::load_project(&tool_dir)?,
+            sandbox_active: false,
+        };
         Ok(Self {
             runtime: Arc::new(Runtime {
                 tool_dir,
@@ -153,6 +171,7 @@ impl DurableAgentBackend {
                 command_executor,
                 system_prompt,
                 permission_mode: config.permission_mode,
+                permission,
                 request_options: config.request_options,
                 subagent_config,
                 mcp_config: config.mcp,
@@ -192,6 +211,7 @@ impl Runtime {
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
             session_allowed_tools: HashSet::new(),
+            permission: self.permission.clone(),
         }));
         let mut conversations = self.conversations.lock().await;
         Ok(Arc::clone(conversations.entry(id).or_insert(state)))
@@ -343,6 +363,7 @@ impl Runtime {
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut persist_plan = |_plan: &PlanState| Ok(());
         let mut persist_codemode_store = |_writes: &codemode::StoreWrites| Ok(());
         let mut execution_started_at = None;
         let (result, aborted) = {
@@ -351,7 +372,7 @@ impl Runtime {
                 &self.tool_dir,
                 &self.tool_workspace,
                 &self.command_executor,
-                self.permission_mode,
+                &mut state.permission,
                 None,
                 &mut state.session_allowed_tools,
                 &mut state.mcp,
@@ -359,6 +380,7 @@ impl Runtime {
                 &mut state.todos,
                 &mut persist_goal,
                 &mut persist_todos,
+                &mut persist_plan,
                 &mut emit_event,
                 &mut state.codemode_store,
                 &mut persist_codemode_store,
