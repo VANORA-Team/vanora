@@ -229,17 +229,54 @@ impl RemoteServerClient {
         if response.conversation_id != conversation_id {
             bail!("Vanora server returned entries for a different Durable conversation");
         }
-        let mut entry_ids = HashSet::with_capacity(response.entries.len());
-        for entry in &response.entries {
-            validate_entry(entry, conversation_id)?;
-            if !entry_ids.insert(entry.id) {
-                bail!(
-                    "Vanora server returned duplicate Durable entry ID {}",
-                    entry.id
-                );
+        validate_entries(conversation_id, &response.entries)?;
+        Ok(response.entries)
+    }
+
+    /// Read one page of the append-ordered Durable transcript for a
+    /// conversation.
+    ///
+    /// `after` is an exclusive entry ID cursor and `limit` is the maximum page
+    /// size (the server accepts 1 through 200 and defaults to 50 when either
+    /// paging argument is supplied). Passing neither argument performs the
+    /// same full read as [`Self::get_durable_conversation_entries`]. A page's
+    /// `nextAfter` is present only when more entries follow. Invalid cursors
+    /// and limits remain HTTP 400 errors; an unknown conversation remains HTTP
+    /// 404. The owner bearer token is required.
+    pub async fn get_durable_conversation_entries_page(
+        &self,
+        conversation_id: i64,
+        after: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<RemoteDurableEntriesPage> {
+        if after.is_some_and(|after| after <= 0) {
+            bail!("Durable conversation entry cursor must be a positive entry ID");
+        }
+        if limit == Some(0) {
+            bail!("Durable conversation entry page limit must be positive");
+        }
+        let conversation_id_text = conversation_id.to_string();
+        let mut url = self.endpoint(&[
+            "v2",
+            "durable",
+            "conversations",
+            &conversation_id_text,
+            "entries",
+        ])?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(after) = after {
+                query.append_pair("after", &after.to_string());
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
             }
         }
-        Ok(response.entries)
+        let response: DurableEntriesResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("read Vanora Durable conversation entry page")?;
+        validated_entry_page(conversation_id, response, after, limit)
     }
 }
 
@@ -474,6 +511,27 @@ struct DurableEntriesResponse {
     protocol_version: u32,
     conversation_id: i64,
     entries: Vec<RemoteDurableEntry>,
+    #[serde(default)]
+    next_after: Option<i64>,
+}
+
+/// One page of a Durable conversation transcript.
+///
+/// `nextAfter` is present only when the server has more entries after this
+/// page. Pass it back as `after` to read the next page.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDurableEntriesPage {
+    pub entries: Vec<RemoteDurableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<i64>,
+}
+
+impl RemoteDurableEntriesPage {
+    /// Whether another page can be requested with [`Self::next_after`].
+    pub fn has_more(&self) -> bool {
+        self.next_after.is_some()
+    }
 }
 
 fn validate_task_kind(kind: &RemoteDurableTaskKind) -> Result<()> {
@@ -536,6 +594,55 @@ fn validate_submission_identity(submission: &RemoteDurableSubmission) -> Result<
     Ok(())
 }
 
+fn validate_entries(conversation_id: i64, entries: &[RemoteDurableEntry]) -> Result<()> {
+    let mut entry_ids = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        validate_entry(entry, conversation_id)?;
+        if !entry_ids.insert(entry.id) {
+            bail!(
+                "Vanora server returned duplicate Durable entry ID {}",
+                entry.id
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validated_entry_page(
+    conversation_id: i64,
+    response: DurableEntriesResponse,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<RemoteDurableEntriesPage> {
+    check_protocol_version(response.protocol_version)?;
+    if response.conversation_id != conversation_id {
+        bail!("Vanora server returned entries for a different Durable conversation");
+    }
+    validate_entries(conversation_id, &response.entries)?;
+    if let Some(limit) = limit
+        && response.entries.len() > limit
+    {
+        bail!("Vanora server returned more Durable entries than the requested limit");
+    }
+    if let Some(after) = after
+        && response.entries.iter().any(|entry| entry.id <= after)
+    {
+        bail!("Vanora server returned Durable entries at or before the requested cursor");
+    }
+    if let Some(next_after) = response.next_after {
+        if next_after <= 0 {
+            bail!("Vanora server returned an invalid Durable next-page cursor");
+        }
+        if response.entries.last().map(|entry| entry.id) != Some(next_after) {
+            bail!("Vanora server returned a Durable next-page cursor that is not the last entry");
+        }
+    }
+    Ok(RemoteDurableEntriesPage {
+        entries: response.entries,
+        next_after: response.next_after,
+    })
+}
+
 fn validate_entry(entry: &RemoteDurableEntry, conversation_id: i64) -> Result<()> {
     if entry.id <= 0
         || entry.conversation_id != conversation_id
@@ -572,6 +679,91 @@ mod tests {
             "blockedReason": "waiting for tool permission",
             "memos": {},
         })
+    }
+
+    fn entry_wire_value(id: i64, conversation_id: i64) -> Value {
+        json!({
+            "id": id,
+            "conversationId": conversation_id,
+            "kind": "message",
+            "edits": [],
+        })
+    }
+
+    fn entry_page_response(entries: Value, next_after: Option<i64>) -> Value {
+        json!({
+            "protocolVersion": vanora_protocol::PROTOCOL_VERSION,
+            "conversationId": 1,
+            "entries": entries,
+            "nextAfter": next_after,
+        })
+    }
+
+    #[test]
+    fn entry_pages_parse_a_next_cursor_and_empty_last_pages() {
+        let response: DurableEntriesResponse = serde_json::from_value(entry_page_response(
+            json!([entry_wire_value(3, 1), entry_wire_value(4, 1)]),
+            Some(4),
+        ))
+        .expect("parse page");
+        let page = validated_entry_page(1, response, Some(2), Some(2)).expect("valid page");
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(page.next_after, Some(4));
+        assert!(page.has_more());
+
+        let response: DurableEntriesResponse =
+            serde_json::from_value(entry_page_response(json!([]), None)).expect("parse empty page");
+        let page = validated_entry_page(1, response, Some(4), Some(2)).expect("empty last page");
+        assert!(page.entries.is_empty());
+        assert_eq!(page.next_after, None);
+        assert!(!page.has_more());
+    }
+
+    #[test]
+    fn entry_pages_reject_invalid_server_cursors_and_bounds() {
+        let duplicate = serde_json::from_value(entry_page_response(
+            json!([entry_wire_value(3, 1), entry_wire_value(3, 1)]),
+            None,
+        ))
+        .expect("parse duplicate page");
+        assert!(validated_entry_page(1, duplicate, None, Some(2)).is_err());
+
+        let wrong_conversation =
+            serde_json::from_value(entry_page_response(json!([entry_wire_value(3, 2)]), None))
+                .expect("parse wrong conversation");
+        assert!(validated_entry_page(1, wrong_conversation, None, Some(2)).is_err());
+
+        let beyond_limit = serde_json::from_value(entry_page_response(
+            json!([entry_wire_value(3, 1), entry_wire_value(4, 1)]),
+            None,
+        ))
+        .expect("parse oversized page");
+        assert!(validated_entry_page(1, beyond_limit, None, Some(1)).is_err());
+
+        let before_cursor =
+            serde_json::from_value(entry_page_response(json!([entry_wire_value(3, 1)]), None))
+                .expect("parse backwards page");
+        assert!(validated_entry_page(1, before_cursor, Some(3), Some(2)).is_err());
+
+        let bad_next = serde_json::from_value(entry_page_response(
+            json!([entry_wire_value(3, 1)]),
+            Some(4),
+        ))
+        .expect("parse bad next cursor");
+        assert!(validated_entry_page(1, bad_next, None, Some(2)).is_err());
+
+        let zero_next = serde_json::from_value(entry_page_response(
+            json!([entry_wire_value(3, 1)]),
+            Some(0),
+        ))
+        .expect("parse zero next cursor");
+        assert!(validated_entry_page(1, zero_next, None, Some(2)).is_err());
     }
 
     #[test]

@@ -76,7 +76,7 @@ use vanora_core::{
     configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{
-    ConversationId, DurableTaskId, SignalDelivery, SubmissionId, TaskRequestConflict,
+    ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
@@ -112,6 +112,8 @@ const RPC_REQUEST_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const RPC_ACTIVITY_ID_BYTES: usize = 1024;
 const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
+const DEFAULT_DURABLE_ENTRIES_PAGE_LIMIT: usize = 50;
+const MAX_DURABLE_ENTRIES_PAGE_LIMIT: usize = 200;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -2595,11 +2597,67 @@ async fn abort_durable_task(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct DurableEntriesQuery {
+    after: Option<String>,
+    limit: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DurableEntriesResponse {
+    protocol_version: u32,
+    conversation_id: ConversationId,
+    entries: Vec<EntryRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_after: Option<i64>,
+}
+
+enum DurableEntriesHttpError {
+    Status(StatusCode),
+    InvalidLimit,
+    InvalidAfter,
+    UnknownAfter(i64),
+}
+
+impl From<StatusCode> for DurableEntriesHttpError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for DurableEntriesHttpError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::InvalidLimit => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_invalid_limit",
+                &format!("limit must be an integer between 1 and {MAX_DURABLE_ENTRIES_PAGE_LIMIT}"),
+                false,
+            ),
+            Self::InvalidAfter => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_invalid_after",
+                "after must be a positive Durable entry ID",
+                false,
+            ),
+            Self::UnknownAfter(anchor) => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_unknown_after",
+                &format!("after anchor {anchor} is not an entry in this conversation"),
+                false,
+            ),
+        }
+    }
+}
+
 async fn get_durable_entries(
     State(state): State<ServerState>,
     Path(raw_conversation_id): Path<String>,
+    Query(query): Query<DurableEntriesQuery>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<DurableEntriesResponse>, DurableEntriesHttpError> {
     authorize(&headers, &state.owner_token)?;
     let conversation_id = parse_durable_conversation_id(&raw_conversation_id)?;
     if !state
@@ -2607,17 +2665,62 @@ async fn get_durable_entries(
         .has_conversation(conversation_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into());
     }
     let entries = state
         .durable
         .entries(conversation_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "conversationId": conversation_id,
-        "entries": entries,
-    })))
+
+    // Without a cursor or limit this route keeps its original full-read shape.
+    if query.after.is_none() && query.limit.is_none() {
+        return Ok(Json(DurableEntriesResponse {
+            protocol_version: PROTOCOL_VERSION,
+            conversation_id,
+            entries,
+            next_after: None,
+        }));
+    }
+
+    let limit = match query.limit.as_deref() {
+        Some(raw_limit) => raw_limit
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=MAX_DURABLE_ENTRIES_PAGE_LIMIT).contains(limit))
+            .ok_or(DurableEntriesHttpError::InvalidLimit)?,
+        None => DEFAULT_DURABLE_ENTRIES_PAGE_LIMIT,
+    };
+    let after = match query.after.as_deref() {
+        Some(raw_after) => Some(
+            raw_after
+                .parse::<i64>()
+                .ok()
+                .filter(|after| *after > 0)
+                .ok_or(DurableEntriesHttpError::InvalidAfter)?,
+        ),
+        None => None,
+    };
+    let start = match after {
+        Some(anchor) => entries
+            .iter()
+            .position(|entry| entry.id.get() == anchor)
+            .map(|position| position + 1)
+            .ok_or(DurableEntriesHttpError::UnknownAfter(anchor))?,
+        None => 0,
+    };
+    let mut page: Vec<EntryRecord> = entries.into_iter().skip(start).take(limit + 1).collect();
+    let next_after = if page.len() > limit {
+        page.truncate(limit);
+        page.last().map(|entry| entry.id.get())
+    } else {
+        None
+    };
+    Ok(Json(DurableEntriesResponse {
+        protocol_version: PROTOCOL_VERSION,
+        conversation_id,
+        entries: page,
+        next_after,
+    }))
 }
 
 fn parse_durable_task_id(raw_id: &str) -> Result<DurableTaskId, StatusCode> {

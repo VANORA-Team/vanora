@@ -246,7 +246,7 @@ by route.
 | `GET` | `/v2/durable/submissions/{submission_id}` | Owner | Read one submission with its placed entry, answer, or unanswered reason. |
 | `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |
 | `POST` | `/v2/durable/tasks/{task_id}/signals` | Owner | Persist a versioned signal and wake a waiting task. |
-| `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
+| `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. Supports optional forward paging with `after` and `limit`. |
 
 `RemoteServerClient::health()` checks this public endpoint, validates the
 protocol version, and returns the server's health status for App startup and
@@ -313,7 +313,10 @@ Failures after a successful upgrade use the versioned RPC response.
 Two workflows are registered: `server.wait_for_signal` (version 1) and
 `vanora.agent` (version 1), which runs an ordinary coding-agent prompt through
 Durable generation and tool tasks. `GET /v2/durable/task-kinds` lists the kinds
-this binary can admit and resume.
+this binary can admit and resume. Each item contains only `kind` and `version`;
+the server does not register a machine-readable input schema. Each workflow
+validates its input when it is submitted, such as the required `signal` and
+`key` strings or the `prompt` string.
 
 ### `server.wait_for_signal`
 
@@ -379,6 +382,60 @@ answer. `vanora serve` defaults to `ask`, so unattended tool work needs
 subagents are rejected. Goal, TODO, and CodeMode store state stay in process
 memory and are not restored after a restart; only their tool results are
 durable.
+
+### Paging Durable transcript entries
+
+`GET /v2/durable/conversations/{conversation_id}/entries` reads the
+append-ordered transcript. Without query parameters it returns every entry in
+the original response shape:
+
+```json
+{
+  "protocolVersion": 4,
+  "conversationId": 1,
+  "entries": []
+}
+```
+
+Supply `limit`, `after`, or both to read one forward page. `after` is an
+exclusive entry ID cursor and must name an entry in the same conversation.
+`limit` is an integer from 1 through 200; when a page is requested without a
+limit the server uses 50. `after` alone starts after that cursor; `limit`
+alone starts at the first entry. Entries remain in append order and a page
+never returns the anchor itself.
+
+A paged response has the same fields, plus `nextAfter` only when more entries
+remain:
+
+```json
+{
+  "protocolVersion": 4,
+  "conversationId": 1,
+  "entries": [{ "id": 7, "kind": "message" }],
+  "nextAfter": 7
+}
+```
+
+Pass `nextAfter` back as `after` for the next page. When `nextAfter` is absent,
+the page is the end of the transcript; an empty `entries` array with no
+`nextAfter` is an empty last page. If the page ends exactly at the final
+entry, `nextAfter` is also absent.
+
+Invalid pagination returns HTTP `400` with the same structured `error`
+envelope and `x-vanora-error-code` header used by session routes:
+`durable_entries_invalid_limit` for a non-integer, non-positive, or
+greater-than-200 limit; `durable_entries_invalid_after` for a non-integer or
+non-positive cursor; and `durable_entries_unknown_after` when the cursor does
+not identify an entry in that conversation. The `message` names the invalid
+argument. An unknown conversation still returns HTTP `404` without a body.
+
+`RemoteServerClient::get_durable_conversation_entries_page` sends the two
+arguments and returns `RemoteDurableEntriesPage { entries, next_after }`; its
+`has_more()` reports whether `next_after` is set. Calling
+`get_durable_conversation_entries` continues to perform the full read. The
+client validates the protocol version, conversation, entry identities,
+duplicate IDs, the requested page size, exclusivity of `after`, and the next
+cursor.
 
 Responses include `protocolVersion: 4`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
