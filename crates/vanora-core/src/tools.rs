@@ -212,8 +212,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."}},"required":["command"],"additionalProperties":false}),
+            description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -221,7 +221,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "process".to_owned(),
-            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. `start` accepts an optional `timeout` in seconds that terminates the process group when it expires. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Sessions use stdin/stdout pipes, not a TTY; terminal UI programs are unsupported. Use bash for short commands.".to_owned(),
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. `start` accepts an optional `timeout` in seconds that terminates the process group when it expires, and `tty: true` to allocate a PTY for terminal-oriented programs; the default uses separate pipes. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Use bash for short commands.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -230,14 +230,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
-                    "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."}
+                    "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
+                    "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."}
                 },
                 "required": ["action"],
                 "oneOf": [
                     {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}]}},
-                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}]}},
-                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}]}}
+                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}}
                 ],
                 "additionalProperties": false
             }),
@@ -4609,11 +4610,13 @@ async fn run_shell(
         result = executor.working_directory(root) => result?,
     };
     let yield_wait = bash_yield(input)?;
+    let tty = tty_arg(input)?;
     run_shell_with_session(
         command_text,
         working_directory,
         timeout,
         yield_wait,
+        tty,
         started_at,
         executor,
         cancellation,
@@ -4633,6 +4636,7 @@ async fn run_shell_with_session(
     working_directory: crate::tool_fs::ToolPath,
     timeout: Option<Duration>,
     yield_wait: Duration,
+    tty: bool,
     started_at: Instant,
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
@@ -4656,6 +4660,7 @@ async fn run_shell_with_session(
             working_directory,
             initial_wait: Duration::ZERO,
             timeout,
+            tty,
         }) => result?,
     };
     let session_id = snapshot.id.clone();
@@ -5412,9 +5417,10 @@ async fn run_process(
     let wait = process_wait(input)?;
     match action {
         "start" => {
-            validate_process_fields(input, &["action", "command", "waitMs", "timeout"])?;
+            validate_process_fields(input, &["action", "command", "waitMs", "timeout", "tty"])?;
             let command = string_arg(input, "command")?;
             let timeout = bash_timeout(input)?;
+            let tty = tty_arg(input)?;
             let working_directory = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -5428,6 +5434,7 @@ async fn run_process(
                     working_directory,
                     initial_wait: wait,
                     timeout,
+                    tty,
                 }) => result?,
             };
             if cancellation.is_cancelled() {
@@ -5593,6 +5600,15 @@ fn format_process_snapshot(
         None
     };
     (output, output_for_event, details)
+}
+
+fn tty_arg(input: &Value) -> Result<bool> {
+    match input.get("tty") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .context("tool input field `tty` must be a boolean"),
+    }
 }
 
 fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {

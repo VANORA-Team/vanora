@@ -30,6 +30,7 @@ ignore.workspace = true
 regex.workspace = true
 zstd.workspace = true
 unicode-normalization = "0.1.25"
+portable-pty.workspace = true
 unicode-segmentation.workspace = true
 yaml-rust2 = { version = "=0.13.0", default-features = false }
 

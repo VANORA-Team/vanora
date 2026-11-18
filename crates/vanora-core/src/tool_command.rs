@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
+    io::{Read as StdRead, Write as StdWrite},
     path::{Path, PathBuf},
     pin::Pin,
     process::{ExitStatus, Stdio},
@@ -14,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
@@ -68,6 +70,8 @@ pub struct ToolCommandSessionStart {
     /// Optional maximum runtime for the session. The process group is
     /// terminated when it expires, and later snapshots report `timed_out`.
     pub timeout: Option<Duration>,
+    /// Allocate a pseudoterminal instead of separate stdout/stderr pipes.
+    pub tty: bool,
 }
 
 /// Status of a persistent command session.
@@ -254,6 +258,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
+            if request.tty {
+                return self.start_pty_session(request).await;
+            }
             let (id, session, stdout, stderr, child, terminate_rx) = {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
                 prune_sessions(&mut sessions, None);
@@ -339,15 +346,37 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 bail!("command session {id:?} has already exited");
             }
             timeout(PROCESS_WRITE_TIMEOUT, async {
-                let mut stdin = session.stdin.lock().await;
-                let stdin = stdin
-                    .as_mut()
-                    .context("command session standard input is closed")?;
-                stdin
-                    .write_all(&input)
+                let _write_guard = session.write_lock.lock().await;
+                let writer = session
+                    .pty_writer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(writer) = writer {
+                    let bytes = input.clone();
+                    let (writer, result) = tokio::task::spawn_blocking(move || {
+                        let mut writer = writer;
+                        let result = writer.write_all(&bytes).and_then(|()| writer.flush());
+                        (writer, result)
+                    })
                     .await
-                    .context("write to command session standard input")?;
-                stdin.flush().await.context("flush command session input")?;
+                    .context("command session write task failed")?;
+                    *session
+                        .pty_writer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(writer);
+                    result.context("write to command session standard input")?;
+                } else {
+                    let mut stdin = session.stdin.lock().await;
+                    let stdin = stdin
+                        .as_mut()
+                        .context("command session standard input is closed")?;
+                    stdin
+                        .write_all(&input)
+                        .await
+                        .context("write to command session standard input")?;
+                    stdin.flush().await.context("flush command session input")?;
+                }
                 Ok::<(), anyhow::Error>(())
             })
             .await
@@ -378,6 +407,65 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 }
 
 impl LocalToolCommandExecutor {
+    async fn start_pty_session(
+        &self,
+        request: ToolCommandSessionStart,
+    ) -> Result<ToolCommandSessionSnapshot> {
+        let (id, session, reader, child) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            prune_sessions(&mut sessions, None);
+            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                evict_exited_sessions(&mut sessions);
+            }
+            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                bail!(
+                    "at most {MAX_ACTIVE_SESSIONS} running command sessions can be retained at once; read or terminate existing sessions before starting another"
+                );
+            }
+
+            let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let id = format!("cmd-{}-{sequence}", std::process::id());
+            let pair = native_pty_system()
+                .openpty(PtySize::default())
+                .context("open a pseudoterminal")?;
+            let mut command = pty_command(&request.command);
+            command.cwd(local_path(&request.working_directory));
+            let child = pair
+                .slave
+                .spawn_command(command)
+                .context("start pty command")?;
+            let process_id = child.process_id();
+            let reader = pair
+                .master
+                .try_clone_reader()
+                .context("read from the pty")?;
+            let writer = pair.master.take_writer().context("write to the pty")?;
+            let (terminate, _terminate_rx) = mpsc::unbounded_channel();
+            let session = Arc::new(LocalCommandSession::new_pty(
+                writer,
+                pair.master,
+                terminate,
+                process_id,
+                sequence,
+            ));
+            sessions.insert(id.clone(), Arc::clone(&session));
+            (id, session, reader, child)
+        };
+
+        spawn_pty_reader(reader, Arc::clone(&session));
+        spawn_pty_child_waiter(child, Arc::clone(&session));
+        let mut start_guard =
+            StartedSessionGuard::new(id.clone(), Arc::clone(&session), Arc::clone(&self.sessions));
+
+        if let Some(timeout) = request.timeout {
+            spawn_session_deadline(Arc::clone(&session), timeout);
+        }
+        wait_for_session_output(&session, request.initial_wait).await;
+        let snapshot = snapshot(&id, &session).await;
+        start_guard.disarm();
+        Ok(snapshot)
+    }
+
     async fn get_session(&self, id: &str) -> Result<Arc<LocalCommandSession>> {
         let session = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -498,6 +586,11 @@ fn remove_started_session(
 
 struct LocalCommandSession {
     stdin: Mutex<Option<ChildStdin>>,
+    pty_writer: StdMutex<Option<Box<dyn StdWrite + Send>>>,
+    // Keeping the master alive keeps the pty pair open for the reader and
+    // writer handles cloned from it.
+    _pty_master: StdMutex<Option<Box<dyn MasterPty + Send>>>,
+    write_lock: Mutex<()>,
     state: Mutex<LocalCommandSessionState>,
     notify: Notify,
     terminate: mpsc::UnboundedSender<()>,
@@ -536,6 +629,9 @@ impl LocalCommandSession {
     ) -> Self {
         Self {
             stdin: Mutex::new(Some(stdin)),
+            pty_writer: StdMutex::new(None),
+            _pty_master: StdMutex::new(None),
+            write_lock: Mutex::new(()),
             state: Mutex::new(LocalCommandSessionState {
                 output_chunks: VecDeque::new(),
                 stdout_bytes: 0,
@@ -543,6 +639,36 @@ impl LocalCommandSession {
                 stdout_truncated_bytes: 0,
                 stderr_truncated_bytes: 0,
                 readers_remaining: 2,
+                exit_code: None,
+                timed_out: false,
+            }),
+            notify: Notify::new(),
+            terminate,
+            process_id,
+            sequence,
+        }
+    }
+
+    fn new_pty(
+        writer: Box<dyn StdWrite + Send>,
+        master: Box<dyn MasterPty + Send>,
+        terminate: mpsc::UnboundedSender<()>,
+        process_id: Option<u32>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            stdin: Mutex::new(None),
+            pty_writer: StdMutex::new(Some(writer)),
+            _pty_master: StdMutex::new(Some(master)),
+            write_lock: Mutex::new(()),
+            state: Mutex::new(LocalCommandSessionState {
+                output_chunks: VecDeque::new(),
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                stdout_truncated_bytes: 0,
+                stderr_truncated_bytes: 0,
+                // A pty merges both output streams into one reader.
+                readers_remaining: 1,
                 exit_code: None,
                 timed_out: false,
             }),
@@ -586,6 +712,78 @@ where
         }
         let mut state = session.state.lock().await;
         state.readers_remaining = state.readers_remaining.saturating_sub(1);
+        drop(state);
+        session.notify.notify_waiters();
+    });
+}
+
+#[cfg(not(windows))]
+fn pty_command(command: &str) -> CommandBuilder {
+    let mut builder = CommandBuilder::new("bash");
+    builder.arg("-lc");
+    builder.arg(command);
+    builder
+}
+
+#[cfg(windows)]
+fn pty_command(command: &str) -> CommandBuilder {
+    let mut builder = CommandBuilder::new("powershell");
+    builder.arg("-NoProfile");
+    builder.arg("-Command");
+    builder.arg(command);
+    builder
+}
+
+fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalCommandSession>) {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if sender.send(buffer[..read].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(bytes) = receiver.recv().await {
+            let mut state = session.state.lock().await;
+            append_session_output(&mut state, OutputStream::Stdout, &bytes);
+            drop(state);
+            session.notify.notify_waiters();
+        }
+        let mut state = session.state.lock().await;
+        state.readers_remaining = state.readers_remaining.saturating_sub(1);
+        drop(state);
+        session.notify.notify_waiters();
+    });
+}
+
+fn spawn_pty_child_waiter(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    session: Arc<LocalCommandSession>,
+) {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = sender.send(child.wait());
+    });
+    tokio::spawn(async move {
+        let Ok(status) = receiver.await else {
+            return;
+        };
+        let exit_code = status.ok().and_then(|status| {
+            status
+                .signal()
+                .is_none()
+                .then(|| i32::try_from(status.exit_code()).ok())
+                .flatten()
+        });
+        let mut state = session.state.lock().await;
+        state.exit_code = Some(exit_code);
         drop(state);
         session.notify.notify_waiters();
     });
