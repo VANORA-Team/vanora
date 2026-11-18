@@ -310,8 +310,15 @@ with `session_restore_failed` includes a `Retry-After` header. Read the error co
 from the header when the WebSocket library only exposes part of the HTTP body.
 Failures after a successful upgrade use the versioned RPC response.
 
-The first registered workflow is `server.wait_for_signal` (version 1). Submit
-one with `{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.
+Two workflows are registered: `server.wait_for_signal` (version 1) and
+`vanora.agent` (version 1), which runs an ordinary coding-agent prompt through
+Durable generation and tool tasks. `GET /v2/durable/task-kinds` lists the kinds
+this binary can admit and resume.
+
+### `server.wait_for_signal`
+
+Submit one with
+`{"kind":"server.wait_for_signal","input":{"signal":"approval","key":"change-42"},"requestId":"approval-change-42"}`.
 The response returns its numeric `task.id`. Repeating the request with the
 same `requestId` and identical task parameters returns that task instead of
 creating another one. Reusing the key with a different kind, input, or task
@@ -328,15 +335,47 @@ signal name and key against the task's typed input, even before the task has
 started sleeping, so an early delivery is retained only for the key that task
 declared. A mismatched signal or key returns HTTP `400` (`invalid`).
 
-This initial vertical slice proves server ownership, typed task dispatch,
-SQLite persistence, signal wakeup, and restart recovery without pretending the
-workflow is an ordinary Pi-compatible session. GenerationTask and ToolTask
-are not registered yet: they need a core runtime seam that can run a provider
-turn against Durable transcript entries and return structured assistant/tool
-calls. Existing interactive session generation still goes through
-`AgentSession`. Durable task recovery does not make arbitrary external side
-effects exactly-once; future tool tasks must define their replay policy and
-use idempotency keys where an external service supports them.
+### `vanora.agent`
+
+Submit `{"kind":"vanora.agent","input":{"prompt":"Fix the failing test"},"requestId":"agent-run-1"}`.
+The server admits a submission, writes the prompt to the root Durable
+conversation, and schedules a generation task. The response carries `task`,
+`submission`, and `entry`; `submission.taskId` is the scheduled task and
+`submission.entry` is the placed user entry. Repeating the same `requestId`
+with the same input returns those original records; a different input returns
+HTTP `409`. A missing or blank `prompt`, an unknown or disabled kind, and
+`background: true` return HTTP `400`. `abandonOnRestart: true` aborts the task
+with reason `restart` after a server restart instead of resuming it.
+
+Read the task at `/v2/durable/tasks/{task_id}` and the transcript at
+`/v2/durable/conversations/1/entries`. Assistant turns, user input, and tool
+results are `message` and `tool_result` entries. A completed task's outcome
+contains `submissionId`, `answerEntryId`, and the assistant `result`; an
+aborted or failed task leaves its submission `unanswered` with a `reason`.
+Abort with `DELETE /v2/durable/tasks/{task_id}`.
+
+The workflow reuses the server's configured provider, model, tool workspace,
+permission mode, MCP servers, subagent configuration, and CodeMode store, and
+stores its transcript in the Durable SQLite journal rather than session JSONL.
+Ordinary `AgentSession` history is neither read nor written.
+
+When the server stops with a task running, the next start resumes that task from
+its last committed checkpoint and increments `restarts`. Committed generation
+steps and tool results are reused, so they do not run again. A model request or
+external side effect interrupted before its memo committed can repeat, and no
+tool claims exactly-once: inspection tools declare `replay_safe`, while `bash`,
+`write`, `edit`, `process`, `subagent`, `codemode`, and MCP calls are
+at-least-once. A task that exceeds five restarts faults instead of resuming.
+
+A Durable task has no interactive frontend, so permission prompts and questions
+fail closed: under `--permission-mode ask` a side-effecting tool returns an
+error result instead of being approved, and `ask` fails rather than assuming an
+answer. `vanora serve` defaults to `ask`, so unattended tool work needs
+`--permission-mode allow` (or `read-only` to restrict the server). Foreground
+`subagent` runs execute inside one at-least-once tool task; background
+subagents are rejected. Goal, TODO, and CodeMode store state stay in process
+memory and are not restored after a restart; only their tool results are
+durable.
 
 Responses include `protocolVersion: 4`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
