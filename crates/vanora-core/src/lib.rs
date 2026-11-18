@@ -2866,6 +2866,7 @@ pub struct RpcBashExecutionHandle {
     command_executor: Arc<dyn ToolCommandExecutor>,
     control: BashControlHandle,
     denied: Option<String>,
+    permissions: SessionPermissions,
 }
 
 impl RpcBashExecutionHandle {
@@ -2884,6 +2885,7 @@ impl RpcBashExecutionHandle {
             command_executor: Arc::clone(&self.command_executor),
             control: self.control.clone(),
             denied: self.denied.clone(),
+            permissions: self.permissions.clone(),
             cancellation,
             _guard: BashControlGuard(self.control.clone(), id),
         }
@@ -2898,6 +2900,7 @@ pub struct RpcBashExecutionTask {
     command_executor: Arc<dyn ToolCommandExecutor>,
     control: BashControlHandle,
     denied: Option<String>,
+    permissions: SessionPermissions,
     cancellation: CancellationToken,
     _guard: BashControlGuard,
 }
@@ -2909,6 +2912,25 @@ impl RpcBashExecutionTask {
     {
         if let Some(reason) = &self.denied {
             bail!("direct bash is not permitted: {reason}");
+        }
+        let call = crate::model::ToolCall {
+            id: "rpc-bash".to_owned(),
+            name: "bash".to_owned(),
+            input: serde_json::json!({"command": self.command}),
+            arguments_error: None,
+        };
+        let boundary = if self.permissions.sandbox_active {
+            Boundary::InsideSandbox
+        } else {
+            Boundary::SandboxUnavailable
+        };
+        let decision = decide(
+            &PermissionCall::new(&call.name, &call.input),
+            &PermissionContext::new(self.permissions.policy, boundary, &self.permissions.rules)
+                .with_plan_active(self.permissions.plan.is_active()),
+        );
+        if decision.action != RuleAction::Allow {
+            bail!("direct bash is not permitted: {}", decision.reason);
         }
         tools::run_rpc_bash(
             &self.command,
@@ -5470,6 +5492,7 @@ impl AgentSession {
             command_executor: Arc::clone(&self.command_executor),
             control: self.bash_control.clone(),
             denied,
+            permissions: self.permission.clone(),
         }
     }
 
