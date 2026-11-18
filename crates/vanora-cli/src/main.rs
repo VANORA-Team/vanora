@@ -16,11 +16,11 @@ use anyhow::{Context, Result, bail};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
-    InteractionReceiver, InteractionResponse, ModelConfig, ModelRecord, PermissionDecision,
-    PermissionMode, PlanDecision, PromptTemplates, ProviderApi, RawImageContent, RunConfig,
-    ScopedModel, SessionId, SessionStore, SkillCatalog, TaskCompletionNotificationMode,
-    TaskCompletionOutcome, ThinkingLevel, ThinkingSelection, ToolExecutionMode, VanoraSettings,
-    notify_task_completion,
+    InteractionReceiver, InteractionResponse, McpConfig, ModelConfig, ModelRecord,
+    PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
+    RawImageContent, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
+    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
+    ToolExecutionMode, VanoraSettings, notify_task_completion,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     resolve_model_scope,
 };
@@ -417,18 +417,10 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     }
     let user_config_dir = user_config_dir()?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
-    let config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
     refresh_model_catalog_for_run_config(&config).await;
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
-    let templates =
-        runtime_prompt_templates(&args.runtime, &settings, Some(&config.agent_user_dir));
-    let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&config.agent_user_dir));
-    let switch_context = rpc::SessionSwitchContext {
-        config: config.clone(),
-        prompt_templates: Arc::clone(&templates),
-        skill_catalog: Arc::clone(&skills),
-        task_completion_notification_mode: settings.task_completion_notification_mode,
-    };
+
     let mut plugin_manager = PluginManager::empty();
     if !args.runtime.no_plugins {
         let plugin_config = PluginLoadConfig {
@@ -441,7 +433,41 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         for error in load_plugins(&mut plugin_manager, &plugin_config).await {
             eprintln!("vanora: plugin: {error}");
         }
+        for (plugin, path) in plugin_manager.mcp_paths() {
+            match McpConfig::load_from_path(&path) {
+                Ok(plugin_mcp) => {
+                    for (name, server) in plugin_mcp.servers {
+                        config
+                            .mcp
+                            .servers
+                            .insert(format!("{plugin}__{name}"), server);
+                    }
+                }
+                Err(error) => eprintln!(
+                    "vanora: plugin {plugin} MCP config {}: {error:#}",
+                    path.display()
+                ),
+            }
+        }
     }
+    let templates = runtime_prompt_templates(
+        &args.runtime,
+        &settings,
+        Some(&config.agent_user_dir),
+        Some(&plugin_manager),
+    );
+    let skills = runtime_skill_catalog(
+        &args.runtime,
+        &settings,
+        Some(&config.agent_user_dir),
+        Some(&plugin_manager),
+    );
+    let switch_context = rpc::SessionSwitchContext {
+        config: config.clone(),
+        prompt_templates: Arc::clone(&templates),
+        skill_catalog: Arc::clone(&skills),
+        task_completion_notification_mode: settings.task_completion_notification_mode,
+    };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
     } else if let Some(id) = session_id {
@@ -895,8 +921,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
-    let templates = runtime_prompt_templates(&args.runtime, &settings, None);
-    let skills = runtime_skill_catalog(&args.runtime, &settings, None);
+    let templates = runtime_prompt_templates(&args.runtime, &settings, None, None);
+    let skills = runtime_skill_catalog(&args.runtime, &settings, None, None);
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let sessions = vanora_server::SessionManager::with_prompt_resources_at(
         store,
@@ -1286,6 +1312,7 @@ fn runtime_prompt_templates(
     args: &RuntimeArgs,
     settings: &VanoraSettings,
     agent_user_dir: Option<&Path>,
+    plugins: Option<&PluginManager>,
 ) -> Arc<PromptTemplates> {
     let defaults = !args.no_prompt_templates;
     let tool_dir = args.tool_dir();
@@ -1295,6 +1322,9 @@ fn runtime_prompt_templates(
         .map(|root| root.join("prompts"));
     let mut explicit_paths = args.prompt_templates.clone();
     explicit_paths.extend(settings.prompt_paths());
+    if let Some(plugins) = plugins {
+        explicit_paths.extend(plugins.prompt_paths().into_iter().map(|(_, path)| path));
+    }
     Arc::new(PromptTemplates::discover(
         defaults.then_some(tool_dir.as_path()),
         user_dir.as_deref(),
@@ -1306,6 +1336,7 @@ fn runtime_skill_catalog(
     args: &RuntimeArgs,
     settings: &VanoraSettings,
     agent_user_dir: Option<&Path>,
+    plugins: Option<&PluginManager>,
 ) -> Arc<SkillCatalog> {
     let defaults = !args.no_skills;
     let tool_dir = args.tool_dir();
@@ -1318,6 +1349,9 @@ fn runtime_skill_catalog(
     }
     let mut explicit_paths = args.skills.clone();
     explicit_paths.extend(settings.skill_paths());
+    if let Some(plugins) = plugins {
+        explicit_paths.extend(plugins.skill_roots().into_iter().map(|(_, path)| path));
+    }
     Arc::new(SkillCatalog::discover(
         defaults.then_some(tool_dir.as_path()),
         &user_dirs,
@@ -1995,8 +2029,9 @@ mod tests {
         ])
         .unwrap();
         let agent_user_dir = directory.join("user/agents");
-        let templates = runtime_prompt_templates(&args.runtime, &settings, Some(&agent_user_dir));
-        let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&agent_user_dir));
+        let templates =
+            runtime_prompt_templates(&args.runtime, &settings, Some(&agent_user_dir), None);
+        let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&agent_user_dir), None);
         assert!(templates.commands().any(|command| command.name == "ship"));
         assert!(skills.iter().any(|skill| skill.name == "review"));
         std::fs::remove_dir_all(directory).unwrap();
