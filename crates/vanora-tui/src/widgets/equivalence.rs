@@ -1,0 +1,1074 @@
+//! Equivalence oracle for the ANSI → ratatui row migration.
+//!
+//! A migrated row has to paint the same cells the ANSI string used to paint.
+//! [`assert_same_row`] is the gate every migration slice runs its rows through;
+//! the `legacy_*` builders in the tests are frozen copies of the ANSI
+//! implementations those rows replaced.
+
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    text::Line,
+    widgets::{Paragraph, Widget},
+};
+
+use crate::paint;
+
+/// The cells `Paragraph` paints for `line` in a one-row area of `width`.
+pub(crate) fn buffer_from_line(line: &Line<'static>, width: u16) -> Buffer {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+    Paragraph::new(line.clone()).render(Rect::new(0, 0, width, 1), &mut buffer);
+    buffer
+}
+
+/// The cells `paint_row` paints for an ANSI row string in a `width` row.
+pub(crate) fn buffer_from_ansi(row: &str, width: u16) -> Buffer {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+    paint::paint_row(&mut buffer, 0, row);
+    buffer
+}
+
+/// Panics on the first cell where `line` and `ansi` disagree.
+#[track_caller]
+pub(crate) fn assert_same_row(label: &str, line: &Line<'static>, ansi: &str, width: u16) {
+    let rendered = buffer_from_line(line, width);
+    let legacy = buffer_from_ansi(ansi, width);
+    assert_same_cells(
+        label,
+        &row_cells(&rendered, 0, width),
+        &row_cells(&legacy, 0, width),
+    );
+}
+
+/// Panics on the first cell where the frame row `row` and `ansi` disagree.
+#[track_caller]
+pub(crate) fn assert_same_frame_row(
+    label: &str,
+    buffer: &Buffer,
+    row: u16,
+    ansi: &str,
+    width: u16,
+) {
+    let legacy = buffer_from_ansi(ansi, width);
+    assert_same_cells(
+        label,
+        &row_cells(buffer, row, width),
+        &row_cells(&legacy, 0, width),
+    );
+}
+
+#[track_caller]
+fn assert_same_cells(
+    label: &str,
+    rendered: &[ratatui::buffer::Cell],
+    legacy: &[ratatui::buffer::Cell],
+) {
+    for (column, (cell, legacy_cell)) in rendered.iter().zip(legacy).enumerate() {
+        if cell.symbol() == legacy_cell.symbol()
+            && cell.fg == legacy_cell.fg
+            && cell.bg == legacy_cell.bg
+            && cell.modifier == legacy_cell.modifier
+        {
+            continue;
+        }
+        panic!(
+            "{label}: column {column} differs\n  line: {:?} fg {:?} bg {:?} modifiers {:?}\n  ansi: {:?} fg {:?} bg {:?} modifiers {:?}\n  line row: {:?}\n  ansi row: {:?}",
+            cell.symbol(),
+            cell.fg,
+            cell.bg,
+            cell.modifier,
+            legacy_cell.symbol(),
+            legacy_cell.fg,
+            legacy_cell.bg,
+            legacy_cell.modifier,
+            cells_text(rendered),
+            cells_text(legacy),
+        );
+    }
+}
+
+fn row_cells(buffer: &Buffer, row: u16, width: u16) -> Vec<ratatui::buffer::Cell> {
+    (0..width)
+        .map(|column| buffer[(column, row)].clone())
+        .collect()
+}
+
+fn cells_text(cells: &[ratatui::buffer::Cell]) -> String {
+    cells.iter().map(|cell| cell.symbol()).collect()
+}
+
+/// An app that carries only what the chrome rows read.
+pub(crate) fn test_app() -> crate::App {
+    crate::App::new("test-provider", None, "test-model", String::new(), None)
+}
+
+/// A tab that carries only what the chrome rows read.
+pub(crate) fn test_tab(id: usize, title: &str, state: crate::RunState) -> crate::Tab {
+    let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (queue_tx, _queue_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dequeue_tx, _dequeue_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (setting_tx, _setting_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(crate::CancelCommand::Idle);
+    let mut app = test_app();
+    app.state = state;
+    crate::Tab {
+        id,
+        title: title.to_owned(),
+        app,
+        autocomplete_root: None,
+        git_branch: None,
+        session_reader: None,
+        session_id: None,
+        bash_control: crate::BashControlHandle::default(),
+        queue_control: None,
+        remote_session_id: None,
+        prompt_tx,
+        queue_tx,
+        dequeue_tx,
+        setting_tx,
+        remote_interaction_tx: None,
+        cancel_tx,
+        worker: None,
+        interaction_worker: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::{
+        App, InteractionKind, RunState, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
+        ThinkingSelection, TodoStatus, UiInteractionRequest, display_width, format_token_count,
+        goal_panel_lines, keymap, plan_step_line, sanitize_single_line, theme,
+        thinking_selection_label, truncate_to_width,
+        widgets::{footer, header, init_test_theme, progress, status, tab_strip},
+    };
+
+    #[test]
+    fn header_paints_the_same_cells_as_the_ansi_row() {
+        init_test_theme();
+        let app = test_app();
+
+        let mut cases = 0;
+        for width in [20u16, 40, 120] {
+            assert_same_row(
+                &format!("header width {width}"),
+                &header::header(&app),
+                &legacy_header(&app),
+                width,
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 3);
+    }
+
+    #[test]
+    fn tab_strip_paints_the_same_cells_and_hit_columns_as_the_ansi_row() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, tabs, active) in tab_fixtures() {
+            for width in [40u16, 80, 120] {
+                for tick in [0usize, 6, 12, 24] {
+                    let (line, hits) =
+                        tab_strip::tab_strip(&tabs, active, usize::from(width), tick);
+                    let (ansi, legacy_hits) =
+                        legacy_tab_strip(&tabs, active, usize::from(width), tick);
+                    assert_same_row(
+                        &format!("{label} width {width} tick {tick}"),
+                        &line,
+                        &ansi,
+                        width,
+                    );
+                    assert_eq!(
+                        hits, legacy_hits,
+                        "{label} width {width} tick {tick}: mouse hit columns changed"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 60);
+    }
+
+    #[test]
+    fn progress_summary_paints_the_same_cells_as_the_ansi_row() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app) in progress_summary_fixtures() {
+            for width in [40u16, 80, 120] {
+                assert_same_row(
+                    &format!("progress summary {label} width {width}"),
+                    &progress::progress_summary(&app),
+                    &legacy_progress_summary(&app),
+                    width,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 18);
+    }
+
+    #[test]
+    fn progress_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app) in progress_panel_fixtures() {
+            let lines = progress::progress_panel(&app);
+            let legacy = legacy_progress_panel(&app);
+            assert_eq!(lines.len(), legacy.len(), "{label}: row count changed");
+            for width in [40u16, 80, 120] {
+                for (index, (line, ansi)) in lines.iter().zip(&legacy).enumerate() {
+                    assert_same_row(
+                        &format!("progress panel {label} row {index} width {width}"),
+                        line,
+                        ansi,
+                        width,
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 87);
+    }
+
+    #[test]
+    fn footer_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app, tabs) in footer_fixtures() {
+            for width in [40u16, 80, 120] {
+                let lines = footer::footer_lines(&app, &tabs, 0, usize::from(width));
+                let legacy = legacy_footer_lines(&app, &tabs, 0, usize::from(width));
+                assert_eq!(lines.len(), legacy.len(), "{label}: row count changed");
+                for (index, (line, ansi)) in lines.iter().zip(&legacy).enumerate() {
+                    assert_same_row(
+                        &format!("footer {label} row {index} width {width}"),
+                        line,
+                        ansi,
+                        width,
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 48);
+    }
+
+    #[test]
+    fn status_paints_the_same_cells_as_the_ansi_row() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app, tabs, active) in status_fixtures() {
+            for width in [40u16, 80, 120] {
+                assert_same_row(
+                    &format!("status {label} width {width}"),
+                    &status::status_line(&app, &tabs, active, usize::from(width)),
+                    &legacy_status_line(&app, &tabs, active, usize::from(width)),
+                    width,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 18);
+    }
+
+    #[test]
+    fn the_chrome_rows_reach_the_frame_through_paint_line() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        init_test_theme();
+        let app = test_app();
+        let tabs = vec![idle_tab(1)];
+        let width = 80u16;
+        let height = 24u16;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                crate::draw(&app, &tabs, 0, frame);
+            })
+            .expect("draw the frame");
+        let buffer = terminal.backend().buffer().clone();
+        let (ansi_tabs, _) = legacy_tab_strip(&tabs, 0, usize::from(width), 0);
+        let footer = legacy_footer_lines(&app, &tabs, 0, usize::from(width));
+        for (row, label, ansi) in [
+            (0u16, "header", legacy_header(&app)),
+            (1, "tab strip", ansi_tabs),
+            (2, "progress summary", legacy_progress_summary(&app)),
+            (height - 2, "footer pwd", footer[0].clone()),
+            (height - 1, "footer stats", footer[1].clone()),
+        ] {
+            assert_same_frame_row(label, &buffer, row, &ansi, width);
+        }
+    }
+
+    fn idle_tab(id: usize) -> Tab {
+        test_tab(id, &format!("Session {id}"), RunState::Editing)
+    }
+
+    fn waiting_tab(id: usize, kind: InteractionKind) -> Tab {
+        let mut tab = test_tab(id, &format!("Session {id}"), RunState::AwaitingInteraction);
+        tab.app
+            .pending_interactions
+            .push_back(UiInteractionRequest::Remote {
+                id: id as u64,
+                kind,
+            });
+        tab
+    }
+
+    fn question() -> InteractionKind {
+        InteractionKind::Question {
+            question: "Ship it?".to_owned(),
+            choices: vec!["yes".to_owned(), "no".to_owned()],
+        }
+    }
+
+    fn tab_fixtures() -> Vec<(String, Vec<Tab>, usize)> {
+        vec![
+            ("single tab".to_owned(), vec![idle_tab(1)], 0),
+            (
+                "three tabs".to_owned(),
+                vec![
+                    idle_tab(1),
+                    test_tab(2, "Session 2", RunState::Running),
+                    test_tab(3, "Session 3", RunState::Uncertain),
+                ],
+                1,
+            ),
+            (
+                "long active title".to_owned(),
+                vec![
+                    test_tab(1, "a very long session title", RunState::Unavailable),
+                    test_tab(2, "another long session title", RunState::Running),
+                ],
+                0,
+            ),
+            (
+                "question wait".to_owned(),
+                vec![idle_tab(1), waiting_tab(2, question())],
+                0,
+            ),
+            (
+                "permission wait on the active tab".to_owned(),
+                vec![
+                    waiting_tab(
+                        3,
+                        InteractionKind::Permission {
+                            tool_name: "bash".to_owned(),
+                            input: serde_json::json!({ "command": "ls" }),
+                        },
+                    ),
+                    idle_tab(1),
+                ],
+                0,
+            ),
+        ]
+    }
+
+    fn plan_app() -> App {
+        let mut app = test_app();
+        app.todo_state
+            .execute(&serde_json::json!({
+                "action": "add",
+                "title": "Wire the footer",
+                "details": "Two rows"
+            }))
+            .expect("first TODO");
+        app.todo_state
+            .execute(&serde_json::json!({ "action": "add", "title": "Render the status row" }))
+            .expect("second TODO");
+        app.todo_state
+            .execute(&serde_json::json!({ "action": "update", "id": 1, "status": "completed" }))
+            .expect("completed TODO");
+        app
+    }
+
+    fn goal_app() -> App {
+        let mut app = test_app();
+        app.goal_state
+            .execute(&serde_json::json!({
+                "action": "set",
+                "title": "Ship /goal",
+                "description": "Add a TUI slash command for the session goal",
+                "success_criteria": "cargo test --package vanora-tui passes",
+                "verification": "Open /goal and read the panel",
+                "constraints": "No new dependencies"
+            }))
+            .expect("goal set");
+        app.goal_state
+            .execute(&serde_json::json!({ "action": "update", "progress": "Panel wired" }))
+            .expect("goal update");
+        app
+    }
+
+    fn progress_summary_fixtures() -> Vec<(String, App)> {
+        let mut idle = test_app();
+        idle.state = RunState::Running;
+
+        let mut goal = goal_app();
+        goal.todo_state = plan_app().todo_state;
+
+        let mut details = plan_app();
+        details.show_progress_details = true;
+
+        let mut running = plan_app();
+        running.streaming_tool_calls.insert(
+            1,
+            crate::StreamingToolCall {
+                id: "call-1".to_owned(),
+                name: "bash".to_owned(),
+                arguments: "{\"command\":\"cargo test\"}".to_owned(),
+            },
+        );
+
+        let mut queued = plan_app();
+        queued.pending_queue_input = Some(crate::QueuedInputRequest {
+            mode: crate::QueueInputMode::Steer,
+            command: "proceed".to_owned(),
+            message: "proceed".to_owned(),
+            images: Vec::new(),
+            image_source_bytes: 0,
+        });
+
+        vec![
+            ("idle".to_owned(), idle),
+            ("goal set".to_owned(), goal),
+            ("plan count".to_owned(), plan_app()),
+            ("details hint".to_owned(), details),
+            ("running".to_owned(), running),
+            ("queued input".to_owned(), queued),
+        ]
+    }
+
+    fn progress_panel_fixtures() -> Vec<(String, App)> {
+        let mut plan = goal_app();
+        for index in 1..=8u64 {
+            let details = if index == 1 { "first detail" } else { "" };
+            plan.todo_state
+                .execute(&serde_json::json!({
+                    "action": "add",
+                    "title": format!("Step {index}"),
+                    "details": details
+                }))
+                .expect("TODO");
+            let status = match index % 3 {
+                0 => "completed",
+                1 => "in_progress",
+                2 => "blocked",
+                _ => "pending",
+            };
+            plan.todo_state
+                .execute(&serde_json::json!({
+                    "action": "update",
+                    "id": index,
+                    "status": status,
+                }))
+                .expect("TODO status");
+        }
+        vec![
+            ("no goal".to_owned(), test_app()),
+            ("goal".to_owned(), goal_app()),
+            ("plan overflow".to_owned(), plan),
+        ]
+    }
+
+    fn footer_fixtures() -> Vec<(String, App, Vec<Tab>)> {
+        let plain_tab = || vec![idle_tab(1)];
+        let used_app = || {
+            let mut app = test_app();
+            app.session_usage = Some(SessionUsageTotals {
+                input: 1_234,
+                output: 567,
+                cache_read: 8_000,
+                cache_write: 900,
+                cost: 0.1234,
+            });
+            app.last_cache_hit_rate = Some(87.5);
+            app.context_window = Some(200_000);
+            app.context_percent = Some(12.5);
+            app
+        };
+        let mut warning = used_app();
+        warning.context_percent = Some(75.0);
+        let mut error = used_app();
+        error.context_percent = Some(95.0);
+        let mut thinking = used_app();
+        thinking.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        let mut qualified = used_app();
+        qualified.model_autocomplete_items = vec![
+            crate::prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            crate::prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        qualified.current_model_value = Some("anthropic/claude".to_owned());
+        qualified.model_label = "claude".to_owned();
+
+        let mut long_pwd = idle_tab(1);
+        long_pwd.autocomplete_root = Some(PathBuf::from("/workspace/a-very-long-project-name/x"));
+
+        let mut branch_tab = idle_tab(1);
+        branch_tab.git_branch = Some("feature/chrome-rows".to_owned());
+        let mut named = test_app();
+        named.session_name = Some("Chrome rows".to_owned());
+
+        vec![
+            ("no usage".to_owned(), test_app(), plain_tab()),
+            (
+                "usage with cache and cost".to_owned(),
+                used_app(),
+                plain_tab(),
+            ),
+            ("context warning".to_owned(), warning, plain_tab()),
+            ("context error".to_owned(), error, plain_tab()),
+            ("thinking level".to_owned(), thinking, plain_tab()),
+            ("qualified model".to_owned(), qualified, plain_tab()),
+            ("long pwd".to_owned(), test_app(), vec![long_pwd]),
+            (
+                "branch and session name".to_owned(),
+                named,
+                vec![branch_tab],
+            ),
+        ]
+    }
+
+    fn status_fixtures() -> Vec<(String, App, Vec<Tab>, usize)> {
+        let mut success = test_app();
+        success.status = "Session saved".to_owned();
+        let mut warning = test_app();
+        warning.status = "Waiting for the provider".to_owned();
+        let mut error = test_app();
+        error.status = "Could not connect".to_owned();
+        let mut plain = test_app();
+        plain.status = "Press Enter".to_owned();
+        let mut remote = test_app();
+        remote.provider_label = "Remote server".to_owned();
+        remote.status = "Attached".to_owned();
+
+        vec![
+            ("success".to_owned(), success, vec![idle_tab(1)], 0),
+            ("warning".to_owned(), warning, vec![idle_tab(1)], 0),
+            ("error".to_owned(), error, vec![idle_tab(1)], 0),
+            ("text".to_owned(), plain, vec![idle_tab(1)], 0),
+            ("remote".to_owned(), remote, vec![idle_tab(1)], 0),
+            (
+                "reply needed".to_owned(),
+                test_app(),
+                vec![idle_tab(1), waiting_tab(2, question())],
+                0,
+            ),
+        ]
+    }
+
+    fn legacy_header(app: &App) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        let keymap = app.keymap.current();
+        let header_hint = format!(
+            "Ctrl+C clear · Ctrl+D exit · {} new · {} switch · {} model · {} details · {} thinking · {} goal/TODO",
+            keymap.display_keys(keymap::TAB_NEW),
+            keymap.display_keys(keymap::TAB_NEXT),
+            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+            keymap.display_keys(keymap::TOOLS_EXPAND),
+            keymap.display_keys(keymap::THINKING_TOGGLE),
+            keymap.display_keys(keymap::PROGRESS_TOGGLE),
+        );
+        format!(
+            " {} {}  {} ",
+            theme::foreground("accent", "Vanora"),
+            theme::foreground("dim", &format!("v{version}")),
+            theme::foreground("muted", &header_hint)
+        )
+    }
+
+    fn legacy_render_tab_label(
+        title: &str,
+        glyph: &str,
+        glyph_token: &str,
+        active: bool,
+        tab_width: usize,
+        tick: usize,
+    ) -> String {
+        let tab_width = tab_width.max(1);
+        let title_width = tab_width.saturating_sub(6);
+        let title = tab_strip::tab_title_for_width(title, title_width, tick, active);
+        let padded_title = format!(
+            "{title}{}",
+            " ".repeat(title_width.saturating_sub(display_width(&title)))
+        );
+        let border_token = if active { "accent" } else { "borderMuted" };
+        let title_token = if active { "text" } else { "muted" };
+        format!(
+            "{}{}{}{} {}╮",
+            theme::foreground(border_token, "╭"),
+            theme::foreground(glyph_token, glyph),
+            theme::foreground(border_token, " "),
+            theme::foreground(title_token, &padded_title),
+            theme::foreground(border_token, "×")
+        )
+    }
+
+    fn legacy_compose_tab_window(
+        labels: &[String],
+        first: usize,
+        last: usize,
+        left_overflow: usize,
+        right_overflow: usize,
+    ) -> String {
+        let mut parts = Vec::with_capacity(last - first + 3);
+        if left_overflow > 0 {
+            parts.push(theme::foreground("muted", &format!("‹{left_overflow}")));
+        }
+        for label in &labels[first..=last] {
+            parts.push(label.clone());
+        }
+        if right_overflow > 0 {
+            parts.push(theme::foreground("muted", &format!("{right_overflow}›")));
+        }
+        parts.join(" ")
+    }
+
+    fn legacy_tab_strip(
+        tabs: &[Tab],
+        active_tab: usize,
+        width: usize,
+        tick: usize,
+    ) -> (String, Vec<TabHit>) {
+        if tabs.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let width = width.max(1);
+        let selected = active_tab.min(tabs.len() - 1);
+        let mut widths = tab_strip::tab_widths(tabs, width);
+        if widths[selected] > width {
+            widths[selected] = width.max(1);
+        }
+        let labels = tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let (glyph, glyph_token) = tab_strip::tab_status_glyph(tab, tick);
+                legacy_render_tab_label(
+                    &tab.title,
+                    &glyph,
+                    glyph_token,
+                    index == selected,
+                    widths[index],
+                    tick,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut first = selected;
+        let mut last = selected;
+        loop {
+            let left_count = selected - first;
+            let right_count = last - selected;
+            let prefer_left = left_count <= right_count;
+            let candidates = if prefer_left {
+                [
+                    first.checked_sub(1).map(|index| (index, last)),
+                    (last + 1 < tabs.len()).then_some((first, last + 1)),
+                ]
+            } else {
+                [
+                    (last + 1 < tabs.len()).then_some((first, last + 1)),
+                    first.checked_sub(1).map(|index| (index, last)),
+                ]
+            };
+            let mut added = false;
+            for candidate in candidates.into_iter().flatten() {
+                if tab_strip::tab_window_width(&widths, candidate.0, candidate.1) <= width {
+                    first = candidate.0;
+                    last = candidate.1;
+                    added = true;
+                    break;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let rendered =
+            legacy_compose_tab_window(&labels, first, last, first, tabs.len() - last - 1);
+        let mut hits = Vec::new();
+        let mut column = 0usize;
+        if first > 0 {
+            column = column.saturating_add(1 + first.to_string().len() + 1);
+        }
+        for (offset, label_width) in widths[first..=last].iter().enumerate() {
+            let index = first + offset;
+            let label_width = *label_width;
+            let close_column = column.saturating_add(label_width.saturating_sub(2));
+            hits.push(TabHit {
+                index,
+                start: column.min(usize::from(u16::MAX)) as u16,
+                end: column
+                    .saturating_add(label_width)
+                    .saturating_sub(1)
+                    .min(usize::from(u16::MAX)) as u16,
+                close_start: close_column.min(usize::from(u16::MAX)) as u16,
+                close_end: close_column.min(usize::from(u16::MAX)) as u16,
+            });
+            column = column.saturating_add(label_width + 1);
+        }
+        (truncate_to_width(&rendered, width, "", false), hits)
+    }
+
+    fn legacy_progress_summary(app: &App) -> String {
+        let completed = app
+            .todo_state
+            .items()
+            .iter()
+            .filter(|item| item.status == TodoStatus::Completed)
+            .count();
+        let goal = app.goal_state.current().map_or_else(
+            || "Goal: none".to_owned(),
+            |goal| {
+                let status = match goal.status {
+                    crate::GoalStatus::Active => "active",
+                    crate::GoalStatus::Paused => "paused",
+                    crate::GoalStatus::Completed => "completed",
+                };
+                format!(
+                    "Goal #{} [{status}]: {}",
+                    goal.id,
+                    sanitize_single_line(&goal.title)
+                )
+            },
+        );
+        let details_key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
+        let details = if app.show_progress_details {
+            format!("{details_key} hide")
+        } else {
+            format!("{details_key} details")
+        };
+        theme::foreground(
+            "muted",
+            &format!(
+                " {goal} · Plan {completed}/{} · {details} ",
+                app.todo_state.items().len()
+            ),
+        )
+    }
+
+    fn legacy_progress_panel(app: &App) -> Vec<String> {
+        let mut lines = goal_panel_lines(app);
+        let items = app.todo_state.items();
+        let completed = items
+            .iter()
+            .filter(|item| item.status == TodoStatus::Completed)
+            .count();
+        lines.push(format!(
+            "{} {}  {completed}/{} completed",
+            theme::foreground("dim", "•"),
+            theme::foreground("text", "Plan"),
+            items.len()
+        ));
+        const MAX_VISIBLE_TODO_ITEMS: usize = 6;
+        for (index, item) in items.iter().take(MAX_VISIBLE_TODO_ITEMS).enumerate() {
+            lines.push(plan_step_line(index == 0, item));
+        }
+        if items.len() > MAX_VISIBLE_TODO_ITEMS {
+            lines.push(format!(
+                "    {}",
+                theme::foreground(
+                    "dim",
+                    &format!(
+                        "… {} more plan step(s)",
+                        items.len() - MAX_VISIBLE_TODO_ITEMS
+                    )
+                )
+            ));
+        }
+        lines
+    }
+
+    fn legacy_footer_lines(
+        app: &App,
+        tabs: &[Tab],
+        active_tab: usize,
+        width: usize,
+    ) -> Vec<String> {
+        let safe_width = width;
+        let mut pwd = tabs[active_tab]
+            .autocomplete_root
+            .as_deref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "remote session".to_owned());
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Some(root) = tabs[active_tab].autocomplete_root.as_deref()
+            && let Ok(relative) = root.strip_prefix(&home)
+        {
+            pwd = if relative.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", relative.display())
+            };
+        }
+        if let Some(branch) = &tabs[active_tab].git_branch {
+            pwd = format!("{pwd} ({branch})");
+        }
+        if let Some(name) = &app.session_name {
+            pwd = format!("{pwd} • {}", sanitize_single_line(name));
+        }
+        let usage = app.session_usage.unwrap_or_default();
+        let mut stats_parts = Vec::new();
+        if usage.input > 0 {
+            stats_parts.push(format!("↑{}", format_token_count(usage.input)));
+        }
+        if usage.output > 0 {
+            stats_parts.push(format!("↓{}", format_token_count(usage.output)));
+        }
+        if usage.cache_read > 0 {
+            stats_parts.push(format!("R{}", format_token_count(usage.cache_read)));
+        }
+        if usage.cache_write > 0 {
+            stats_parts.push(format!("W{}", format_token_count(usage.cache_write)));
+        }
+        if (usage.cache_read > 0 || usage.cache_write > 0)
+            && let Some(rate) = app.last_cache_hit_rate
+        {
+            stats_parts.push(format!("CH{rate:.1}%"));
+        }
+        if usage.cost > 0.0 {
+            stats_parts.push(format!("${:.3}", usage.cost));
+        }
+        let window = app.context_window.unwrap_or(0);
+        let auto = if app.auto_compaction_enabled {
+            " (auto)"
+        } else {
+            ""
+        };
+        let context_display = match (app.context_percent, window) {
+            (Some(percent), window) if window > 0 => {
+                format!("{percent:.1}%/{}{auto}", format_token_count(window))
+            }
+            (None, window) if window > 0 => format!("?/{}{auto}", format_token_count(window)),
+            _ => format!("?/?{auto}"),
+        };
+        let context_color = match app.context_percent {
+            Some(percent) if percent > 90.0 => "error",
+            Some(percent) if percent > 70.0 => "warning",
+            _ => "muted",
+        };
+        stats_parts.push(theme::foreground(context_color, &context_display));
+        let mut stats_left = stats_parts.join(" ");
+        let mut stats_left_width = display_width(&stats_left);
+        if stats_left_width > safe_width {
+            stats_left = truncate_to_width(&stats_left, safe_width, "...", false);
+            stats_left_width = display_width(&stats_left);
+        }
+        let model_right = legacy_footer_model_right(app, stats_left_width, safe_width);
+        let model_width = display_width(&model_right);
+        let min_padding = 2;
+        let remainder = if stats_left_width + min_padding + model_width <= safe_width {
+            let padding = " ".repeat(safe_width - stats_left_width - model_width);
+            format!("{padding}{model_right}")
+        } else {
+            let available = safe_width.saturating_sub(stats_left_width + min_padding);
+            if available > 0 {
+                let truncated = truncate_to_width(&model_right, available, "", false);
+                let truncated_width = display_width(&truncated);
+                let padding =
+                    " ".repeat(safe_width.saturating_sub(stats_left_width + truncated_width));
+                format!("{padding}{truncated}")
+            } else {
+                String::new()
+            }
+        };
+        let stats_line = format!(
+            "{}{}",
+            theme::foreground("dim", &stats_left),
+            theme::foreground("dim", &remainder)
+        );
+        vec![
+            theme::foreground("dim", &truncate_to_width(&pwd, safe_width, "...", false)),
+            stats_line,
+        ]
+    }
+
+    fn legacy_footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
+        let thinking = match app.thinking_selection {
+            ThinkingSelection::Unspecified => String::new(),
+            ThinkingSelection::Off => " • thinking off".to_owned(),
+            selection => format!(" • {}", thinking_selection_label(selection)),
+        };
+        let right_side_without_provider =
+            format!("{}{thinking}", sanitize_single_line(&app.model_label));
+        let providers = app
+            .model_autocomplete_items
+            .iter()
+            .filter_map(|item| item.value.split_once('/').map(|(provider, _)| provider))
+            .collect::<std::collections::HashSet<_>>();
+        let provider = app
+            .current_model_value
+            .as_deref()
+            .and_then(|value| value.split_once('/'))
+            .map(|(provider, _)| provider)
+            .or_else(|| {
+                (!app.provider_label.is_empty() && app.provider_label != "Remote server")
+                    .then_some(app.provider_label.as_str())
+            });
+        if providers.len() > 1
+            && let Some(provider) = provider
+        {
+            let qualified = format!("({provider}) {right_side_without_provider}");
+            if stats_left_width + 2 + display_width(&qualified) <= width {
+                return qualified;
+            }
+        }
+        right_side_without_provider
+    }
+
+    fn legacy_status_line(app: &App, tabs: &[Tab], active_tab: usize, width: usize) -> String {
+        let safe_width = width;
+        let keymap = app.keymap.current();
+        let pending_other_tabs = tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| *index != active_tab && tab.app.current_interaction().is_some())
+            .map(|(_, tab)| {
+                let kind = match tab
+                    .app
+                    .current_interaction()
+                    .map(UiInteractionRequest::kind)
+                {
+                    Some(InteractionKind::Question { .. }) => "ask",
+                    Some(InteractionKind::Permission { .. }) => "permission",
+                    None => "reply",
+                };
+                format!("Tab {} ({kind})", tab.id)
+            })
+            .collect::<Vec<_>>();
+        let editor_hint = if app.login.is_some() {
+            crate::login::editor_hint(app)
+                .unwrap_or(" · Esc cancel")
+                .to_owned()
+        } else if app.scoped_models_editor.is_some() {
+            " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close".to_owned()
+        } else if app
+            .durable_panel
+            .as_ref()
+            .is_some_and(|panel| panel.detail.is_some())
+        {
+            " · ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only".to_owned()
+        } else if app.durable_panel.is_some() {
+            " · ↑/↓ select · Enter details · r refresh · Esc close · read-only".to_owned()
+        } else if app.model_picker.is_some() {
+            " · type to filter · ↑/↓ select · Enter switch · Esc cancel".to_owned()
+        } else if app.theme_picker.is_some() {
+            " · ↑/↓ preview · Enter save · Esc cancel".to_owned()
+        } else if app.thinking_picker.is_some() {
+            " · ↑/↓ select · Enter apply · Esc cancel".to_owned()
+        } else if app.settings_picker.is_some() {
+            " · ↑/↓ select · Enter/Space change · Esc close".to_owned()
+        } else if app.branch_picker.is_some() {
+            " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
+                .to_owned()
+        } else if app.session_picker.is_some() {
+            " · ↑/↓ select · Enter open · Esc cancel".to_owned()
+        } else if app.prompt_autocomplete_menu.is_some() {
+            " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
+        } else if app.tool_detail_focus.is_some() {
+            " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
+                .to_owned()
+        } else if app.manual_compaction_pending {
+            " · Esc/Ctrl+C interrupt compaction".to_owned()
+        } else if app.state == RunState::Editing {
+            format!(
+                " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline",
+                keymap.display_keys(keymap::THINKING_CYCLE),
+                keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+                keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
+                keymap.display_keys(keymap::MODEL_SELECT),
+                keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
+            )
+        } else if app.state == RunState::Running {
+            format!(
+                " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · while running: /steer or /follow-up · Esc interrupt",
+                keymap.display_keys(keymap::THINKING_CYCLE),
+                keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+                keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
+                keymap.display_keys(keymap::MODEL_SELECT),
+                keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
+            )
+        } else {
+            String::new()
+        };
+        let tool_detail_hint = if app.login.is_some()
+            || app.model_picker.is_some()
+            || app.theme_picker.is_some()
+            || app.thinking_picker.is_some()
+            || app.settings_picker.is_some()
+            || app.session_picker.is_some()
+            || app.branch_picker.is_some()
+            || app.scoped_models_editor.is_some()
+            || app.durable_panel.is_some()
+            || app.tool_detail_focus.is_some()
+        {
+            String::new()
+        } else {
+            format!(
+                " · click tool details · {} latest tool · F4 browse tools",
+                keymap.display_keys(keymap::TOOLS_EXPAND)
+            )
+        };
+        let access_key = keymap.display_keys(keymap::ACCESS_TOGGLE);
+        let app_status = if let Some(panel) = &app.access_panel {
+            panel.status.clone()
+        } else if app.is_view_only() {
+            format!(
+                "{} · view-only · {access_key} access{tool_detail_hint}",
+                app.status
+            )
+        } else if app.provider_label == "Remote server" {
+            format!(
+                "{}{editor_hint}{tool_detail_hint} · {access_key} access",
+                app.status
+            )
+        } else {
+            format!("{}{editor_hint}{tool_detail_hint}", app.status)
+        };
+        let status = if pending_other_tabs.is_empty() {
+            format!(" {}", app_status)
+        } else {
+            format!(
+                " Reply needed: {} · {} to switch · {}",
+                pending_other_tabs.join(", "),
+                keymap.display_keys(keymap::TAB_NEXT),
+                app_status
+            )
+        };
+        let status_lower = app_status.to_ascii_lowercase();
+        let status_token = if status_lower.contains("error")
+            || status_lower.contains("failed")
+            || status_lower.contains("denied")
+            || status_lower.contains("unavailable")
+            || status_lower.contains("could not")
+            || status_lower.contains("cannot")
+        {
+            "error"
+        } else if status_lower.contains("uncertain")
+            || status_lower.contains("waiting")
+            || status_lower.contains("interrupt")
+        {
+            "warning"
+        } else if status_lower.contains("complete")
+            || status_lower.contains("reloaded")
+            || status_lower.contains("set to")
+            || status_lower.contains("attached")
+            || status_lower.contains("cleared")
+            || status_lower.contains("saved")
+            || status_lower.contains("created")
+            || status_lower.contains("revoked")
+        {
+            "success"
+        } else {
+            "text"
+        };
+        let status_padding = safe_width.saturating_sub(display_width(&status));
+        let status = format!("{status}{}", " ".repeat(status_padding));
+        theme::foreground(status_token, &status)
+    }
+}

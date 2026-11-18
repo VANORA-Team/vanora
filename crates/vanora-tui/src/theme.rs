@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use palette::{Okhsl, OklabHue, Oklch, Srgb, convert::FromColorUnclamped};
+use ratatui::style::{Color, Style};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -92,6 +93,16 @@ enum TerminalColor {
 impl TerminalColor {
     fn foreground_parameters(self) -> Option<String> {
         self.parameters(true)
+    }
+
+    /// The ratatui cell color this theme color paints, or `None` when the theme
+    /// leaves the token unset.
+    fn cell_color(self) -> Option<Color> {
+        match self {
+            Self::Default => None,
+            Self::Indexed(index) => Some(Color::Indexed(index)),
+            Self::Rgb(red, green, blue) => Some(Color::Rgb(red, green, blue)),
+        }
     }
 
     fn parameters(self, foreground: bool) -> Option<String> {
@@ -442,6 +453,34 @@ pub fn foreground(token: &str, text: &str) -> String {
 
 pub fn background(token: &str, text: &str) -> String {
     styled(None, Some(token), text)
+}
+
+/// The cell color for a theme token, or `None` when the active theme leaves the
+/// token unset.
+///
+/// The style accessors below resolve `None` to [`Color::Reset`] so a styled cell
+/// compares exactly against the ANSI path, which emits no escape sequence for an
+/// unset token.
+pub(crate) fn color(token: &str) -> Option<Color> {
+    active_color(token).cell_color()
+}
+
+/// The style for an optional foreground and background token pair.
+pub(crate) fn style(foreground: Option<&str>, background: Option<&str>) -> Style {
+    Style::new()
+        .fg(foreground.and_then(color).unwrap_or(Color::Reset))
+        .bg(background.and_then(color).unwrap_or(Color::Reset))
+}
+
+/// The style for one foreground token.
+pub(crate) fn fg(token: &str) -> Style {
+    Style::new().fg(color(token).unwrap_or(Color::Reset))
+}
+
+/// The style for one background token.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bg(token: &str) -> Style {
+    Style::new().bg(color(token).unwrap_or(Color::Reset))
 }
 
 fn active_color(token: &str) -> TerminalColor {
@@ -1026,8 +1065,15 @@ mod tests {
     fn loading_a_non_ascii_theme_color_returns_an_error() {
         let mut document: Value =
             serde_json::from_str(include_str!("../themes/dark.json")).unwrap();
-        document["name"] = json!("invalid-hex-test");
-        document["colors"]["accent"] = json!("#ééé");
+        let object = document
+            .as_object_mut()
+            .expect("the dark theme is an object");
+        object.insert("name".to_owned(), json!("invalid-hex-test"));
+        let colors = object
+            .get_mut("colors")
+            .and_then(Value::as_object_mut)
+            .expect("the dark theme lists its colors");
+        colors.insert("accent".to_owned(), json!("#ééé"));
         let error = parse_theme(&document.to_string(), "test theme", None)
             .expect_err("non-ASCII six-byte color must fail to load");
         let message = format!("{error:#}");

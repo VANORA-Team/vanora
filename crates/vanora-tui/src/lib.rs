@@ -9,6 +9,7 @@ mod keymap;
 mod login;
 mod paint;
 mod theme;
+mod widgets;
 
 use std::{
     cell::RefCell,
@@ -43,7 +44,9 @@ use crossterm::{
 };
 use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
-use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
+use ratatui::{
+    Frame, Terminal, backend::CrosstermBackend, layout::Rect, text::Line, widgets::Paragraph,
+};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
@@ -12519,7 +12522,7 @@ pub async fn run() -> Result<()> {
                 // burst, so the spinner and marquee keep their own 50 ms cadence.
                 let now = Instant::now();
                 if now.saturating_duration_since(last_animation) >= TICK
-                    && frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
+                    && widgets::tab_strip::frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
                 {
                     last_animation = now;
                     tabs[active_tab].app.spinner_frame =
@@ -12803,270 +12806,6 @@ struct TabHit {
     end: u16,
     close_start: u16,
     close_end: u16,
-}
-
-fn tab_activity(tab: &Tab) -> TabActivity {
-    if tab.app.current_interaction().is_some() {
-        TabActivity::Waiting
-    } else if matches!(
-        tab.app.state,
-        RunState::Connecting | RunState::Running | RunState::Cancelling
-    ) {
-        TabActivity::Running
-    } else if matches!(tab.app.state, RunState::Uncertain | RunState::Unavailable) {
-        TabActivity::Error
-    } else {
-        TabActivity::Idle
-    }
-}
-
-/// Whether `app.spinner_frame` still changes what is on screen, so the frame
-/// loop has to repaint without a state change.
-fn frame_is_animated(tabs: &[Tab], active_tab: usize, width: usize) -> bool {
-    if tabs
-        .iter()
-        .any(|tab| tab_activity(tab) == TabActivity::Running)
-    {
-        return true;
-    }
-    let Some(active) = tabs.get(active_tab) else {
-        return false;
-    };
-    if matches!(
-        active.app.state,
-        RunState::Running
-            | RunState::Cancelling
-            | RunState::Connecting
-            | RunState::AwaitingInteraction
-            | RunState::Uncertain
-    ) {
-        return true;
-    }
-    // A capped title is marqueed by `tab_title_for_width`, so every tick moves it.
-    let title_width = tab_widths(tabs, width)[active_tab].saturating_sub(6);
-    display_width(&active.title) > title_width
-}
-
-fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str) {
-    match tab_activity(tab) {
-        TabActivity::Running => {
-            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            (SPINNER[tick % SPINNER.len()].to_owned(), "accent")
-        }
-        TabActivity::Waiting => match tab
-            .app
-            .current_interaction()
-            .map(UiInteractionRequest::kind)
-        {
-            Some(InteractionKind::Permission { .. }) => ("!".to_owned(), "warning"),
-            _ => ("?".to_owned(), "warning"),
-        },
-        TabActivity::Error => ("✗".to_owned(), "error"),
-        TabActivity::Idle => ("·".to_owned(), "muted"),
-    }
-}
-
-fn marquee_tab_title(title: &str, width: usize, offset: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let graphemes = title.graphemes(true).collect::<Vec<_>>();
-    if graphemes.is_empty() {
-        return String::new();
-    }
-    let gap = 3usize;
-    let period = graphemes.len() + gap;
-    let start = offset % period;
-    let mut rendered = String::new();
-    let mut columns = 0usize;
-    for step in 0..period.saturating_mul(2) {
-        let index = (start + step) % period;
-        let grapheme = graphemes.get(index).copied().unwrap_or(" ");
-        let grapheme_width = display_width(grapheme);
-        if columns + grapheme_width > width {
-            break;
-        }
-        rendered.push_str(grapheme);
-        columns += grapheme_width;
-    }
-    rendered
-}
-
-fn tab_title_for_width(title: &str, width: usize, tick: usize, active: bool) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if display_width(title) <= width {
-        return title.to_owned();
-    }
-    if active {
-        marquee_tab_title(title, width, tick / 12)
-    } else {
-        truncate_to_width(title, width, "…", false)
-    }
-}
-
-fn render_tab_label(
-    title: &str,
-    glyph: &str,
-    glyph_token: &str,
-    active: bool,
-    tab_width: usize,
-    tick: usize,
-) -> String {
-    let tab_width = tab_width.max(1);
-    let title_width = tab_width.saturating_sub(6);
-    let title = tab_title_for_width(title, title_width, tick, active);
-    let padded_title = format!(
-        "{title}{}",
-        " ".repeat(title_width.saturating_sub(display_width(&title)))
-    );
-    let border_token = if active { "accent" } else { "borderMuted" };
-    let title_token = if active { "text" } else { "muted" };
-    format!(
-        "{}{}{}{} {}╮",
-        theme::foreground(border_token, "╭"),
-        theme::foreground(glyph_token, glyph),
-        theme::foreground(border_token, " "),
-        theme::foreground(title_token, &padded_title),
-        theme::foreground(border_token, "×")
-    )
-}
-
-fn tab_widths(tabs: &[Tab], width: usize) -> Vec<usize> {
-    let cap = if tabs.len() > 1 {
-        (width / tabs.len()).saturating_sub(1)
-    } else {
-        width
-    };
-    let title_cap = cap.saturating_sub(6).clamp(1, 18);
-    tabs.iter()
-        .map(|tab| {
-            let title_width = display_width(&tab.title).max(1).min(title_cap);
-            6 + title_width
-        })
-        .collect()
-}
-
-fn compose_tab_window(
-    labels: &[String],
-    widths: &[usize],
-    first: usize,
-    last: usize,
-    left_overflow: usize,
-    right_overflow: usize,
-) -> String {
-    let mut parts = Vec::with_capacity(last - first + 3);
-    if left_overflow > 0 {
-        parts.push(theme::foreground("muted", &format!("‹{left_overflow}")));
-    }
-    for label in &labels[first..=last] {
-        parts.push(label.clone());
-    }
-    if right_overflow > 0 {
-        parts.push(theme::foreground("muted", &format!("{right_overflow}›")));
-    }
-    let _ = widths;
-    parts.join(" ")
-}
-
-fn tab_window_width(widths: &[usize], first: usize, last: usize) -> usize {
-    let mut total = widths[first..=last].iter().sum::<usize>();
-    total = total.saturating_add(last.saturating_sub(first));
-    if first > 0 {
-        total = total.saturating_add(1 + first.to_string().len());
-    }
-    if last + 1 < widths.len() {
-        total = total.saturating_add(1 + (widths.len() - last - 1).to_string().len());
-    }
-    total
-}
-
-fn render_tab_strip(
-    tabs: &[Tab],
-    active_tab: usize,
-    width: usize,
-    tick: usize,
-) -> (String, Vec<TabHit>) {
-    if tabs.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let width = width.max(1);
-    let selected = active_tab.min(tabs.len() - 1);
-    let mut widths = tab_widths(tabs, width);
-    if widths[selected] > width {
-        widths[selected] = width.max(1);
-    }
-    let labels = tabs
-        .iter()
-        .enumerate()
-        .map(|(index, tab)| {
-            let (glyph, glyph_token) = tab_status_glyph(tab, tick);
-            render_tab_label(
-                &tab.title,
-                &glyph,
-                glyph_token,
-                index == selected,
-                widths[index],
-                tick,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let mut first = selected;
-    let mut last = selected;
-    loop {
-        let left_count = selected - first;
-        let right_count = last - selected;
-        let prefer_left = left_count <= right_count;
-        let candidates = if prefer_left {
-            [
-                first.checked_sub(1).map(|index| (index, last)),
-                (last + 1 < tabs.len()).then_some((first, last + 1)),
-            ]
-        } else {
-            [
-                (last + 1 < tabs.len()).then_some((first, last + 1)),
-                first.checked_sub(1).map(|index| (index, last)),
-            ]
-        };
-        let mut added = false;
-        for candidate in candidates.into_iter().flatten() {
-            if tab_window_width(&widths, candidate.0, candidate.1) <= width {
-                first = candidate.0;
-                last = candidate.1;
-                added = true;
-                break;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
-    let rendered = compose_tab_window(&labels, &widths, first, last, first, tabs.len() - last - 1);
-    let mut hits = Vec::new();
-    let mut column = 0usize;
-    if first > 0 {
-        column = column.saturating_add(1 + first.to_string().len() + 1);
-    }
-    for (offset, label_width) in widths[first..=last].iter().enumerate() {
-        let index = first + offset;
-        let label_width = *label_width;
-        let close_column = column.saturating_add(label_width.saturating_sub(2));
-        hits.push(TabHit {
-            index,
-            start: column.min(usize::from(u16::MAX)) as u16,
-            end: column
-                .saturating_add(label_width)
-                .saturating_sub(1)
-                .min(usize::from(u16::MAX)) as u16,
-            close_start: close_column.min(usize::from(u16::MAX)) as u16,
-            close_end: close_column.min(usize::from(u16::MAX)) as u16,
-        });
-        column = column.saturating_add(label_width + 1);
-    }
-    (clip_width(&rendered, width), hits)
 }
 
 fn transcript_from_session(
@@ -19810,40 +19549,6 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 }
 
-fn render_progress_summary(app: &App) -> String {
-    let completed = app
-        .todo_state
-        .items()
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
-    let goal = app.goal_state.current().map_or_else(
-        || "Goal: none".to_owned(),
-        |goal| {
-            let status = match goal.status {
-                GoalStatus::Active => "active",
-                GoalStatus::Paused => "paused",
-                GoalStatus::Completed => "completed",
-            };
-            format!(
-                "Goal #{} [{status}]: {}",
-                goal.id,
-                sanitize_single_line(&goal.title)
-            )
-        },
-    );
-    let details_key = app.keymap.current().display_keys(keymap::PROGRESS_TOGGLE);
-    let details = if app.show_progress_details {
-        format!("{details_key} hide")
-    } else {
-        format!("{details_key} details")
-    };
-    format!(
-        " {goal} · Plan {completed}/{} · {details} ",
-        app.todo_state.items().len()
-    )
-}
-
 #[derive(Clone, Copy, Default)]
 struct SessionUsageTotals {
     input: u64,
@@ -20001,46 +19706,6 @@ fn format_session_integer(value: u64) -> String {
     groups.join(",")
 }
 
-fn available_provider_count(app: &App) -> usize {
-    app.model_autocomplete_items
-        .iter()
-        .filter_map(|item| item.value.split_once('/').map(|(provider, _)| provider))
-        .collect::<HashSet<_>>()
-        .len()
-}
-
-fn current_model_provider(app: &App) -> Option<&str> {
-    app.current_model_value
-        .as_deref()
-        .and_then(|value| value.split_once('/'))
-        .map(|(provider, _)| provider)
-        .or_else(|| {
-            (!app.provider_label.is_empty() && app.provider_label != "Remote server")
-                .then_some(app.provider_label.as_str())
-        })
-}
-
-/// Match Pi's footer: qualify the model with its provider only when more than
-/// one provider is available and the qualified label still fits.
-fn footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
-    let thinking = match app.thinking_selection {
-        ThinkingSelection::Unspecified => String::new(),
-        ThinkingSelection::Off => " • thinking off".to_owned(),
-        selection => format!(" • {}", thinking_selection_label(selection)),
-    };
-    let right_side_without_provider =
-        format!("{}{thinking}", sanitize_single_line(&app.model_label));
-    if available_provider_count(app) > 1
-        && let Some(provider) = current_model_provider(app)
-    {
-        let qualified = format!("({provider}) {right_side_without_provider}");
-        if stats_left_width + 2 + display_width(&qualified) <= width {
-            return qualified;
-        }
-    }
-    right_side_without_provider
-}
-
 fn format_token_count(count: u64) -> String {
     if count < 1_000 {
         count.to_string()
@@ -20166,38 +19831,6 @@ fn goal_panel_lines(app: &App) -> Vec<String> {
 
 fn render_goal_panel(app: &App) -> String {
     goal_panel_lines(app).join("\n")
-}
-
-fn render_progress_panel(app: &App) -> Vec<String> {
-    let mut lines = goal_panel_lines(app);
-    let items = app.todo_state.items();
-    let completed = items
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
-    lines.push(format!(
-        "{} {}  {completed}/{} completed",
-        theme::foreground("dim", "•"),
-        theme::foreground("text", "Plan"),
-        items.len()
-    ));
-    const MAX_VISIBLE_TODO_ITEMS: usize = 6;
-    for (index, item) in items.iter().take(MAX_VISIBLE_TODO_ITEMS).enumerate() {
-        lines.push(plan_step_line(index == 0, item));
-    }
-    if items.len() > MAX_VISIBLE_TODO_ITEMS {
-        lines.push(format!(
-            "    {}",
-            theme::foreground(
-                "dim",
-                &format!(
-                    "… {} more plan step(s)",
-                    items.len() - MAX_VISIBLE_TODO_ITEMS
-                )
-            )
-        ));
-    }
-    lines
 }
 
 fn render_todos_panel(app: &App) -> String {
@@ -20430,6 +20063,16 @@ fn paint_row(frame: &mut Frame, row: usize, text: &str) {
     );
 }
 
+/// Paints one screen row built from ratatui render units into the frame buffer.
+fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
+    let area = frame.area();
+    let row = row.min(usize::from(u16::MAX)) as u16;
+    if row >= area.height {
+        return;
+    }
+    frame.render_widget(Paragraph::new(line), Rect::new(0, row, area.width, 1));
+}
+
 /// Wrapped transcript rows for the chat area: cached transcript lines plus the text appended after
 /// them (streamed tool calls, interaction prompts, pickers, the login panel).
 struct TranscriptLines<'a> {
@@ -20630,31 +20273,13 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     let status_row = editor_top_row.saturating_sub(1);
     let chat_bottom_row = status_row.saturating_sub(1);
     let mut transcript_start = 4usize;
-    let version = env!("CARGO_PKG_VERSION");
     let keymap = app.keymap.current();
-    let header_hint = format!(
-        "Ctrl+C clear · Ctrl+D exit · {} new · {} switch · {} model · {} details · {} thinking · {} goal/TODO",
-        keymap.display_keys(keymap::TAB_NEW),
-        keymap.display_keys(keymap::TAB_NEXT),
-        keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-        keymap.display_keys(keymap::TOOLS_EXPAND),
-        keymap.display_keys(keymap::THINKING_TOGGLE),
-        keymap.display_keys(keymap::PROGRESS_TOGGLE),
-    );
-    let header = format!(
-        " {} {}  {} ",
-        theme::foreground("accent", "Vanora"),
-        theme::foreground("dim", &format!("v{version}")),
-        theme::foreground("muted", &header_hint)
-    );
-    paint_row(frame, 0, &header);
-    let (tab_strip, tab_hits) = render_tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
-    paint_row(frame, 1, &tab_strip);
-    paint_row(
-        frame,
-        2,
-        &theme::foreground("muted", &render_progress_summary(app)),
-    );
+    let access_key = keymap.display_keys(keymap::ACCESS_TOGGLE);
+    paint_line(frame, 0, widgets::header::header(app));
+    let (tab_strip, tab_hits) =
+        widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
+    paint_line(frame, 1, tab_strip);
+    paint_line(frame, 2, widgets::progress::progress_summary(app));
     paint_row(
         frame,
         3,
@@ -20662,11 +20287,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     );
 
     if app.show_progress_details && !app.show_todos && !app.show_goal {
-        let panel_lines = render_progress_panel(app);
+        let panel_lines = widgets::progress::progress_panel(app);
         let available_rows = status_row.saturating_sub(transcript_start + 2);
         let visible_lines = panel_lines.len().min(available_rows);
-        for (index, line) in panel_lines.iter().take(visible_lines).enumerate() {
-            paint_row(frame, transcript_start + index, line);
+        for (index, line) in panel_lines.into_iter().take(visible_lines).enumerate() {
+            paint_line(frame, transcript_start + index, line);
         }
         transcript_start += visible_lines;
         if visible_lines > 0 && transcript_start < status_row {
@@ -21204,152 +20829,12 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         );
     }
 
-    let pending_other_tabs = tabs
-        .iter()
-        .enumerate()
-        .filter(|(index, tab)| *index != active_tab && tab.app.current_interaction().is_some())
-        .map(|(_, tab)| {
-            let kind = match tab
-                .app
-                .current_interaction()
-                .map(UiInteractionRequest::kind)
-            {
-                Some(InteractionKind::Question { .. }) => "ask",
-                Some(InteractionKind::Permission { .. }) => "permission",
-                None => "reply",
-            };
-            format!("Tab {} ({kind})", tab.id)
-        })
-        .collect::<Vec<_>>();
-    let editor_hint = if app.login.is_some() {
-        login::editor_hint(app)
-            .unwrap_or(" · Esc cancel")
-            .to_owned()
-    } else if app.scoped_models_editor.is_some() {
-        " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close".to_owned()
-    } else if app
-        .durable_panel
-        .as_ref()
-        .is_some_and(|panel| panel.detail.is_some())
-    {
-        " · ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only".to_owned()
-    } else if app.durable_panel.is_some() {
-        " · ↑/↓ select · Enter details · r refresh · Esc close · read-only".to_owned()
-    } else if app.model_picker.is_some() {
-        " · type to filter · ↑/↓ select · Enter switch · Esc cancel".to_owned()
-    } else if app.theme_picker.is_some() {
-        " · ↑/↓ preview · Enter save · Esc cancel".to_owned()
-    } else if app.thinking_picker.is_some() {
-        " · ↑/↓ select · Enter apply · Esc cancel".to_owned()
-    } else if app.settings_picker.is_some() {
-        " · ↑/↓ select · Enter/Space change · Esc close".to_owned()
-    } else if app.branch_picker.is_some() {
-        " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel".to_owned()
-    } else if app.session_picker.is_some() {
-        " · ↑/↓ select · Enter open · Esc cancel".to_owned()
-    } else if app.prompt_autocomplete_menu.is_some() {
-        " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
-    } else if app.tool_detail_focus.is_some() {
-        " · ↑/↓ or j/k move · Enter show/hide · ←/→ hide/show · PgUp/PgDn scroll · Esc return"
-            .to_owned()
-    } else if app.manual_compaction_pending {
-        " · Esc/Ctrl+C interrupt compaction".to_owned()
-    } else if app.state == RunState::Editing {
-        format!(
-            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline",
-            keymap.display_keys(keymap::THINKING_CYCLE),
-            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-            keymap.display_keys(keymap::MODEL_SELECT),
-            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        )
-    } else if app.state == RunState::Running {
-        format!(
-            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · while running: /steer or /follow-up · Esc interrupt",
-            keymap.display_keys(keymap::THINKING_CYCLE),
-            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-            keymap.display_keys(keymap::MODEL_SELECT),
-            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        )
-    } else {
-        String::new()
-    };
-    let tool_detail_hint = if app.login.is_some()
-        || app.model_picker.is_some()
-        || app.theme_picker.is_some()
-        || app.thinking_picker.is_some()
-        || app.settings_picker.is_some()
-        || app.session_picker.is_some()
-        || app.branch_picker.is_some()
-        || app.scoped_models_editor.is_some()
-        || app.durable_panel.is_some()
-        || app.tool_detail_focus.is_some()
-    {
-        String::new()
-    } else {
-        format!(
-            " · click tool details · {} latest tool · F4 browse tools",
-            keymap.display_keys(keymap::TOOLS_EXPAND)
-        )
-    };
-    let access_key = keymap.display_keys(keymap::ACCESS_TOGGLE);
-    let app_status = if let Some(panel) = &app.access_panel {
-        panel.status.clone()
-    } else if app.is_view_only() {
-        format!(
-            "{} · view-only · {access_key} access{tool_detail_hint}",
-            app.status
-        )
-    } else if app.provider_label == "Remote server" {
-        format!(
-            "{}{editor_hint}{tool_detail_hint} · {access_key} access",
-            app.status
-        )
-    } else {
-        format!("{}{editor_hint}{tool_detail_hint}", app.status)
-    };
-    let status = if pending_other_tabs.is_empty() {
-        format!(" {}", app_status)
-    } else {
-        format!(
-            " Reply needed: {} · {} to switch · {}",
-            pending_other_tabs.join(", "),
-            keymap.display_keys(keymap::TAB_NEXT),
-            app_status
-        )
-    };
-    let status_lower = app_status.to_ascii_lowercase();
-    let status_token = if status_lower.contains("error")
-        || status_lower.contains("failed")
-        || status_lower.contains("denied")
-        || status_lower.contains("unavailable")
-        || status_lower.contains("could not")
-        || status_lower.contains("cannot")
-    {
-        "error"
-    } else if status_lower.contains("uncertain")
-        || status_lower.contains("waiting")
-        || status_lower.contains("interrupt")
-    {
-        "warning"
-    } else if status_lower.contains("complete")
-        || status_lower.contains("reloaded")
-        || status_lower.contains("set to")
-        || status_lower.contains("attached")
-        || status_lower.contains("cleared")
-        || status_lower.contains("saved")
-        || status_lower.contains("created")
-        || status_lower.contains("revoked")
-    {
-        "success"
-    } else {
-        "text"
-    };
-    let status_padding = safe_width.saturating_sub(display_width(&status));
-    let status = format!("{status}{}", " ".repeat(status_padding));
     if status_row > transcript_start {
-        paint_row(frame, status_row, &theme::foreground(status_token, &status));
+        paint_line(
+            frame,
+            status_row,
+            widgets::status::status_line(app, tabs, active_tab, safe_width),
+        );
     }
 
     let border_token = thinking_theme_token(app.thinking_selection);
@@ -21592,107 +21077,10 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         }
     }
     if footer_rows > 0 {
-        let mut pwd = tabs[active_tab]
-            .autocomplete_root
-            .as_deref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "remote session".to_owned());
-        if let Some(home) = env::var_os("HOME").map(PathBuf::from)
-            && let Some(root) = tabs[active_tab].autocomplete_root.as_deref()
-            && let Ok(relative) = root.strip_prefix(&home)
-        {
-            pwd = if relative.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", relative.display())
-            };
-        }
-        if let Some(branch) = &tabs[active_tab].git_branch {
-            pwd = format!("{pwd} ({branch})");
-        }
-        if let Some(name) = &app.session_name {
-            pwd = format!("{pwd} • {}", sanitize_single_line(name));
-        }
-        let usage = app.session_usage.unwrap_or_default();
-        let mut stats_parts = Vec::new();
-        if usage.input > 0 {
-            stats_parts.push(format!("↑{}", format_token_count(usage.input)));
-        }
-        if usage.output > 0 {
-            stats_parts.push(format!("↓{}", format_token_count(usage.output)));
-        }
-        if usage.cache_read > 0 {
-            stats_parts.push(format!("R{}", format_token_count(usage.cache_read)));
-        }
-        if usage.cache_write > 0 {
-            stats_parts.push(format!("W{}", format_token_count(usage.cache_write)));
-        }
-        if (usage.cache_read > 0 || usage.cache_write > 0)
-            && let Some(rate) = app.last_cache_hit_rate
-        {
-            stats_parts.push(format!("CH{rate:.1}%"));
-        }
-        if usage.cost > 0.0 {
-            stats_parts.push(format!("${:.3}", usage.cost));
-        }
-        let window = app.context_window.unwrap_or(0);
-        let auto = if app.auto_compaction_enabled {
-            " (auto)"
-        } else {
-            ""
-        };
-        let context_display = match (app.context_percent, window) {
-            (Some(percent), window) if window > 0 => {
-                format!("{percent:.1}%/{}{auto}", format_token_count(window))
-            }
-            (None, window) if window > 0 => format!("?/{}{auto}", format_token_count(window)),
-            _ => format!("?/?{auto}"),
-        };
-        let context_color = match app.context_percent {
-            Some(percent) if percent > 90.0 => "error",
-            Some(percent) if percent > 70.0 => "warning",
-            _ => "muted",
-        };
-        stats_parts.push(theme::foreground(context_color, &context_display));
-        let mut stats_left = stats_parts.join(" ");
-        let mut stats_left_width = display_width(&stats_left);
-        if stats_left_width > safe_width {
-            stats_left = truncate_to_width(&stats_left, safe_width, "...", false);
-            stats_left_width = display_width(&stats_left);
-        }
-        let model_right = footer_model_right(app, stats_left_width, safe_width);
-        let model_width = display_width(&model_right);
-        let min_padding = 2;
-        let remainder = if stats_left_width + min_padding + model_width <= safe_width {
-            let padding = " ".repeat(safe_width - stats_left_width - model_width);
-            format!("{padding}{model_right}")
-        } else {
-            let available = safe_width.saturating_sub(stats_left_width + min_padding);
-            if available > 0 {
-                let truncated = truncate_to_width(&model_right, available, "", false);
-                let truncated_width = display_width(&truncated);
-                let padding =
-                    " ".repeat(safe_width.saturating_sub(stats_left_width + truncated_width));
-                format!("{padding}{truncated}")
-            } else {
-                String::new()
-            }
-        };
-        let stats_line = format!(
-            "{}{}",
-            theme::foreground("dim", &stats_left),
-            theme::foreground("dim", &remainder)
-        );
-        let footer_lines = if footer_rows >= 2 {
-            vec![
-                theme::foreground("dim", &truncate_to_width(&pwd, safe_width, "...", false)),
-                stats_line,
-            ]
-        } else {
-            vec![stats_line]
-        };
-        for (offset, line) in footer_lines.iter().enumerate() {
-            paint_row(frame, footer_start_row.saturating_add(offset), line);
+        let lines = widgets::footer::footer_lines(app, tabs, active_tab, safe_width);
+        let first_visible = lines.len().saturating_sub(footer_rows);
+        for (offset, line) in lines.into_iter().skip(first_visible).enumerate() {
+            paint_line(frame, footer_start_row.saturating_add(offset), line);
         }
     }
     (tool_detail_rows, tab_hits)
@@ -24795,10 +24183,6 @@ fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool) ->
     )
 }
 
-pub(crate) fn clip_width(text: &str, width: usize) -> String {
-    truncate_to_width(text, width, "", false)
-}
-
 fn normalize_prompt_newlines(prompt: String) -> String {
     prompt.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -25394,41 +24778,6 @@ mod tests {
 
         let rendered = render_markdown_text("$$\na_b\n$$\n", 80);
         assert_eq!(plain_lines(&rendered), ["$$", "a_b", "$$"]);
-    }
-
-    #[test]
-    fn tab_titles_shorten_and_marquee_overflow() {
-        let inactive = tab_title_for_width("a very long session title", 8, 0, false);
-        assert!(display_width(&inactive) <= 8);
-        assert!(strip_terminal_sequences(&inactive).ends_with('…'));
-
-        let first = tab_title_for_width("a very long session title", 8, 0, true);
-        let later = tab_title_for_width("a very long session title", 8, 120, true);
-        assert!(display_width(&first) <= 8);
-        assert!(display_width(&later) <= 8);
-        assert_ne!(first, later);
-    }
-
-    #[test]
-    fn tab_labels_keep_rounded_border_close_and_exact_width() {
-        init_test_theme();
-        let active = render_tab_label("session title", "·", "muted", true, 14, 0);
-        assert_eq!(display_width(&active), 14);
-        let plain = strip_terminal_sequences(&active);
-        assert!(plain.starts_with('╭'), "{plain:?}");
-        assert!(plain.ends_with("×╮"), "{plain:?}");
-        assert!(plain.contains('·'));
-
-        let inactive = render_tab_label("session title", "·", "muted", false, 14, 0);
-        assert_eq!(display_width(&inactive), 14);
-        assert!(strip_terminal_sequences(&inactive).contains('…'));
-    }
-
-    #[test]
-    fn tab_window_width_counts_overflow_markers() {
-        assert_eq!(tab_window_width(&[10, 12, 8], 0, 2), 32);
-        assert_eq!(tab_window_width(&[10, 12, 8], 1, 1), 16);
-        assert_eq!(tab_window_width(&[10, 12, 8], 2, 2), 10);
     }
 
     #[test]
@@ -28247,30 +27596,6 @@ mod tests {
         handle_key(&mut app, key(KeyCode::F(5)), 80);
         assert!(app.model_picker.is_none());
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn footer_qualifies_the_model_only_for_multiple_providers_that_fit() {
-        let mut app = test_app();
-        app.model_label = "gpt-5".to_owned();
-        app.current_model_value = Some("openai/gpt-5".to_owned());
-        app.thinking_selection = ThinkingSelection::Off;
-        app.model_autocomplete_items = vec![
-            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
-            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
-        ];
-        assert_eq!(
-            footer_model_right(&app, 10, 80),
-            "(openai) gpt-5 • thinking off"
-        );
-        assert_eq!(
-            footer_model_right(&app, 75, 80),
-            "gpt-5 • thinking off",
-            "the qualifier must drop before truncating the model"
-        );
-
-        app.model_autocomplete_items.truncate(1);
-        assert_eq!(footer_model_right(&app, 10, 80), "gpt-5 • thinking off");
     }
 
     #[test]
