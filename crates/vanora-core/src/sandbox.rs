@@ -1,0 +1,1349 @@
+//! Linux OS sandbox backend for the command execution boundary.
+//!
+//! The backend runs every command inside unprivileged Linux namespaces built
+//! by the vendored `linux-agent-sandbox` runner. It is deliberately separate
+//! from [`crate::tool_command::LocalToolCommandExecutor`]: when the sandbox is
+//! disabled or configured for `danger-full-access` this executor refuses to
+//! run instead of silently falling back to an unsandboxed process.
+//!
+//! The tools/agent/TUI wiring lands in a follow-up slice, so this module is
+//! not reachable from the crate root yet. Keep the backend compiled and tested
+//! without warning until that wiring uses it.
+#![allow(dead_code)]
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use agent_sandbox::{
+    HostError, HostErrorStage, NetworkMode, RunOptions, SandboxError, SandboxEvent, SandboxHost,
+    SandboxHostConfig, TransportMode, WorkloadHandle,
+};
+use anyhow::{Context as _, Result, anyhow, bail};
+use linux_agent_sandbox::{LinuxHostTransport, LinuxSandbox, LinuxSandboxConfig, policy::PROFILE};
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    tool_command::{
+        ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
+        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+        ToolCommandSessionStatus,
+    },
+    tool_fs::ToolPath,
+};
+
+const SETTINGS_FILE_NAME: &str = "sandbox.json";
+/// Retained output per stream for a persistent session.
+const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
+/// How long `terminate_session` waits for the worker to report the end.
+const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(5);
+/// How long a write may wait for the session worker to reach its input check.
+const SESSION_WRITE_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    #[default]
+    WorkspaceWrite,
+    ReadOnly,
+    DangerFullAccess,
+}
+
+/// `~/.vanora/sandbox.json` as read by this executor.
+///
+/// The sandbox runner reads the same file for `toolRoots`; the other fields
+/// choose the mode and network policy of the sessions this executor starts.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SandboxSettings {
+    pub enabled: bool,
+    pub mode: SandboxMode,
+    pub network_access: bool,
+    pub runner_path: Option<PathBuf>,
+    pub tool_roots: Vec<String>,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: SandboxMode::WorkspaceWrite,
+            network_access: false,
+            runner_path: None,
+            tool_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SandboxPaths {
+    config_file: PathBuf,
+    legacy_config_file: PathBuf,
+    state_dir: PathBuf,
+    policy_file: PathBuf,
+}
+
+impl SandboxPaths {
+    fn from_environment() -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .context("HOME must be an absolute path to locate Vanora sandbox settings")?;
+        let vanora_dir = home.join(".vanora");
+        let agent_dir = std::env::var_os("VANORA_AGENT_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| vanora_dir.join("agent"));
+        Ok(Self {
+            config_file: vanora_dir.join(SETTINGS_FILE_NAME),
+            legacy_config_file: agent_dir.join(SETTINGS_FILE_NAME),
+            state_dir: xdg_dir("XDG_STATE_HOME", &home, ".local/state").join("vanora/sandbox"),
+            policy_file: xdg_dir("XDG_CONFIG_HOME", &home, ".config")
+                .join("vanora/sandbox/linux-policy.json"),
+        })
+    }
+}
+
+fn xdg_dir(variable: &str, home: &Path, fallback: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
+}
+
+impl SandboxSettings {
+    /// Loads the primary settings file, then the legacy agent-directory one.
+    /// A missing file yields defaults; the returned path is the file the
+    /// sandbox backend should read for `toolRoots`.
+    pub fn load() -> Result<(Self, PathBuf)> {
+        Self::load_from_paths(&SandboxPaths::from_environment()?)
+    }
+
+    fn load_from_paths(paths: &SandboxPaths) -> Result<(Self, PathBuf)> {
+        for candidate in [&paths.config_file, &paths.legacy_config_file] {
+            match std::fs::read_to_string(candidate) {
+                Ok(text) => {
+                    let settings = serde_json::from_str(&text).with_context(|| {
+                        format!("invalid sandbox settings in {}", candidate.display())
+                    })?;
+                    return Ok((settings, candidate.clone()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("cannot read sandbox settings {}", candidate.display())
+                    });
+                }
+            }
+        }
+        Ok((Self::default(), paths.config_file.clone()))
+    }
+}
+
+fn resolve_runner(settings: &SandboxSettings) -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = &settings.runner_path {
+        return Ok(path.clone());
+    }
+    let executable = std::env::current_exe()
+        .context("cannot locate the current executable to find linux-sandbox-runner")?;
+    Ok(executable.with_file_name("linux-sandbox-runner"))
+}
+
+/// Everything the executor needs to build a sandbox host for one workspace.
+///
+/// The executor keeps this value immutable; `isolated_for` clones it with a
+/// child workspace root and shares the same settings and runner.
+#[derive(Clone, Debug)]
+pub struct SandboxExecutorConfig {
+    pub workspace_root: PathBuf,
+    pub settings: SandboxSettings,
+    /// Settings file whose `toolRoots` the backend adds as read roots.
+    pub settings_file: PathBuf,
+    pub state_dir: PathBuf,
+    pub policy_file: PathBuf,
+    pub runner: PathBuf,
+}
+
+impl SandboxExecutorConfig {
+    pub fn from_environment(workspace_root: impl Into<PathBuf>) -> Result<Self> {
+        let paths = SandboxPaths::from_environment()?;
+        let (settings, settings_file) = SandboxSettings::load_from_paths(&paths)?;
+        let runner = resolve_runner(&settings)?;
+        Ok(Self {
+            workspace_root: workspace_root.into(),
+            settings,
+            settings_file,
+            state_dir: paths.state_dir,
+            policy_file: paths.policy_file,
+            runner,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.workspace_root.is_absolute() {
+            bail!(
+                "sandbox workspace must be an absolute path: {}",
+                self.workspace_root.display()
+            );
+        }
+        self.ensure_enabled()?;
+        if self.settings.mode == SandboxMode::DangerFullAccess {
+            bail!(
+                "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
+            );
+        }
+        if !self.runner.is_absolute() {
+            bail!(
+                "sandbox runner path must be absolute: {}",
+                self.runner.display()
+            );
+        }
+        let metadata = std::fs::metadata(&self.runner).with_context(|| {
+            format!(
+                "sandbox runner {} is not usable; set runnerPath in {} or VANORA_SANDBOX_RUNNER",
+                self.runner.display(),
+                self.settings_file.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            bail!("sandbox runner {} is not a file", self.runner.display());
+        }
+        Ok(())
+    }
+
+    fn ensure_enabled(&self) -> Result<()> {
+        match self.settings.enabled {
+            true => Ok(()),
+            false => bail!(
+                "the sandbox is disabled in {}; use the local command executor instead",
+                self.settings_file.display()
+            ),
+        }
+    }
+}
+
+/// Command executor backed by the Linux OS sandbox.
+pub struct SandboxCommandExecutor {
+    config: Arc<SandboxExecutorConfig>,
+    sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
+    next_session_id: AtomicU64,
+}
+
+impl SandboxCommandExecutor {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_config(SandboxExecutorConfig::from_environment(workspace_root)?)
+    }
+
+    pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config: Arc::new(config),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            next_session_id: AtomicU64::new(0),
+        })
+    }
+
+    fn session(&self, id: &str) -> Result<Arc<SandboxSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .with_context(|| format!("unknown or expired command session {id:?}"))
+    }
+
+    fn cancel_all_sessions(&self) {
+        let sessions = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *sessions)
+        };
+        for session in sessions.values() {
+            session.cancel();
+        }
+    }
+}
+
+impl std::fmt::Debug for SandboxCommandExecutor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SandboxCommandExecutor")
+            .field("workspace_root", &self.config.workspace_root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SandboxCommandExecutor {
+    fn drop(&mut self) {
+        self.cancel_all_sessions();
+    }
+}
+
+impl ToolCommandExecutor for SandboxCommandExecutor {
+    fn isolated_for(&self, local_root: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+        let mut config = (*self.config).clone();
+        config.workspace_root = local_root.to_path_buf();
+        Ok(Arc::new(Self::with_config(config)?))
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+        let config = Arc::clone(&self.config);
+        Box::pin(async move {
+            let output = tokio::task::spawn_blocking(move || {
+                run_one_shot(&config, &request, OneShotCapture::Separate)
+            })
+            .await
+            .context("sandbox command task failed")??;
+            Ok(ToolCommandOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: output.exit_code,
+            })
+        })
+    }
+
+    fn execute_combined<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+    ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        let config = Arc::clone(&self.config);
+        Box::pin(async move {
+            let output = tokio::task::spawn_blocking(move || {
+                run_one_shot(&config, &request, OneShotCapture::Combined)
+            })
+            .await
+            .context("sandbox command task failed")??;
+            Ok((output.combined.unwrap_or_default(), output.exit_code))
+        })
+    }
+
+    fn execute_combined_stream<'a>(
+        &'a self,
+        request: ToolCommandRequest,
+        on_output: &'a mut ToolCommandOutputCallback<'a>,
+    ) -> ToolCommandFuture<'a, Option<i32>> {
+        let config = Arc::clone(&self.config);
+        Box::pin(async move {
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+            let worker = tokio::task::spawn_blocking(move || {
+                run_one_shot(
+                    &config,
+                    &request,
+                    OneShotCapture::Stream {
+                        sender,
+                        stop: worker_stop,
+                    },
+                )
+            });
+            let mut callback_error = None;
+            while let Some(bytes) = receiver.recv().await {
+                if let Err(error) = on_output(&bytes) {
+                    stop.store(true, Ordering::Relaxed);
+                    callback_error = Some(error);
+                    break;
+                }
+            }
+            drop(receiver);
+            let result = worker.await.context("sandbox command task failed")?;
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            result.map(|output| output.exit_code)
+        })
+    }
+
+    fn start_session<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(async move {
+            let id = format!(
+                "sbx-{}-{}",
+                std::process::id(),
+                self.next_session_id.fetch_add(1, Ordering::Relaxed)
+            );
+            let config = Arc::clone(&self.config);
+            let shared = Arc::new(SandboxSessionShared::new());
+            let worker_shared = Arc::clone(&shared);
+            let (input, input_rx) = mpsc::unbounded_channel();
+            let command = request.command.clone();
+            let working_directory = request.working_directory.clone();
+            let tty = request.tty;
+            let timeout = request.timeout;
+            let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
+                let host = build_host(&config)?;
+                let options = run_options(&config, &working_directory, tty, timeout);
+                let handle = host
+                    .run(&shell_command(&command), options)
+                    .map_err(|error| host_error("cannot start the sandboxed command", error))?;
+                let worker = spawn_session_worker(handle, worker_shared, input_rx)?;
+                Ok(SandboxSession {
+                    _host: host,
+                    shared,
+                    input,
+                    worker: StdMutex::new(Some(worker)),
+                })
+            })
+            .await
+            .context("sandbox session task failed")??;
+            let session = Arc::new(session);
+            self.sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), Arc::clone(&session));
+            let mut guard = StartedSandboxSessionGuard {
+                id: id.clone(),
+                session: Arc::clone(&session),
+                sessions: Arc::clone(&self.sessions),
+                armed: true,
+            };
+            let snapshot = session
+                .shared
+                .snapshot_after(&id, request.initial_wait)
+                .await;
+            guard.armed = false;
+            Ok(snapshot)
+        })
+    }
+
+    fn read_session<'a>(
+        &'a self,
+        id: &'a str,
+        wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(async move {
+            let session = self.session(id)?;
+            Ok(session.shared.snapshot_after(id, wait).await)
+        })
+    }
+
+    fn write_session<'a>(
+        &'a self,
+        id: &'a str,
+        input: Vec<u8>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(async move {
+            let session = self.session(id)?;
+            if session.is_finished() {
+                bail!("command session {id:?} has already exited");
+            }
+            let (reply, response) = oneshot::channel();
+            session
+                .input
+                .send(SessionInput::Write {
+                    bytes: input,
+                    reply,
+                })
+                .map_err(|_| anyhow!("command session {id:?} is no longer running"))?;
+            let result = match tokio::time::timeout(SESSION_WRITE_WAIT, response).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => bail!("command session {id:?} ended before reading its input"),
+                Err(_) => bail!("timed out writing to command session {id:?}"),
+            };
+            result.map_err(|message| {
+                anyhow!("cannot write to the sandboxed command's standard input: {message}")
+            })?;
+            Ok(session.shared.snapshot(id))
+        })
+    }
+
+    fn terminate_session<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(async move {
+            let session = self.session(id)?;
+            if !session.is_finished() {
+                session.cancel();
+            }
+            session.wait_for_worker().await;
+            Ok(session.shared.snapshot(id))
+        })
+    }
+
+    fn reset_sessions(&self) {
+        self.cancel_all_sessions();
+    }
+}
+
+fn build_host(config: &SandboxExecutorConfig) -> Result<SandboxHost> {
+    let engine = LinuxSandbox::open(LinuxSandboxConfig {
+        runner: config.runner.clone(),
+        state_dir: config.state_dir.clone(),
+        policy_file: config.policy_file.clone(),
+        vanora_settings: Some(config.settings_file.clone()),
+    })
+    .map_err(|error| sandbox_error("cannot open the Linux sandbox", error))?;
+    let transport = LinuxHostTransport::new(engine, config.workspace_root.clone())
+        .map_err(|error| host_error("cannot create the Linux sandbox transport", error))?
+        .read_only(config.settings.mode == SandboxMode::ReadOnly);
+    let host_config = SandboxHostConfig {
+        profile: PROFILE.to_owned(),
+        transport: TransportMode::Sidecar {
+            broker_path: config.runner.clone(),
+            trusted_config: config.policy_file.clone(),
+        },
+        broker: Default::default(),
+    };
+    SandboxHost::connect_with_transport(host_config, Box::new(transport))
+        .map_err(|error| host_error("cannot connect to the sandbox host", error))
+}
+
+fn run_options(
+    config: &SandboxExecutorConfig,
+    working_directory: &ToolPath,
+    tty: bool,
+    timeout: Option<Duration>,
+) -> RunOptions {
+    let mut environment = BTreeMap::new();
+    if tty {
+        environment.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    }
+    RunOptions {
+        cwd: PathBuf::from(working_directory.as_str()),
+        tty,
+        network: Some(if config.settings.network_access {
+            NetworkMode::Unrestricted
+        } else {
+            NetworkMode::Offline
+        }),
+        environment,
+        timeout,
+        stdin: None,
+    }
+}
+
+fn shell_command(command: &str) -> Vec<String> {
+    vec!["bash".to_owned(), "-c".to_owned(), command.to_owned()]
+}
+
+fn host_error(context: &str, error: HostError) -> anyhow::Error {
+    anyhow!("{context}: {error}")
+}
+
+fn sandbox_error(context: &str, error: SandboxError) -> anyhow::Error {
+    anyhow!("{context}: {error}")
+}
+
+fn exit_code_from_u32(code: Option<u32>) -> Option<i32> {
+    code.and_then(|code| i32::try_from(code).ok())
+}
+
+enum OneShotCapture {
+    Separate,
+    Combined,
+    Stream {
+        sender: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        stop: Arc<AtomicBool>,
+    },
+}
+
+struct OneShotOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined: Option<Vec<u8>>,
+    exit_code: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SandboxStream {
+    Stdout,
+    Stderr,
+}
+
+struct OneShotSink {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined: Option<Vec<u8>>,
+}
+
+impl OneShotSink {
+    fn new(capture: &OneShotCapture) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            combined: matches!(capture, OneShotCapture::Combined).then(Vec::new),
+        }
+    }
+
+    fn push(
+        &mut self,
+        capture: &OneShotCapture,
+        stream: SandboxStream,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        match capture {
+            OneShotCapture::Separate => match stream {
+                SandboxStream::Stdout => self.stdout.extend_from_slice(&bytes),
+                SandboxStream::Stderr => self.stderr.extend_from_slice(&bytes),
+            },
+            OneShotCapture::Combined => {
+                if let Some(combined) = &mut self.combined {
+                    combined.extend_from_slice(&bytes);
+                }
+            }
+            OneShotCapture::Stream { sender, stop } => {
+                if stop.load(Ordering::Relaxed) || sender.send(bytes).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn run_one_shot(
+    config: &SandboxExecutorConfig,
+    request: &ToolCommandRequest,
+    capture: OneShotCapture,
+) -> Result<OneShotOutput> {
+    let host = build_host(config)?;
+    let options = run_options(config, &request.working_directory, false, request.timeout);
+    let mut workload = host
+        .run(&shell_command(&request.command), options)
+        .map_err(|error| host_error("cannot start the sandboxed command", error))?;
+    let mut sink = OneShotSink::new(&capture);
+    let mut exit_code = None;
+    let mut stopped = false;
+    loop {
+        if let OneShotCapture::Stream { stop, .. } = &capture
+            && stop.load(Ordering::Relaxed)
+        {
+            stopped = true;
+            break;
+        }
+        match workload.next_event() {
+            Ok(SandboxEvent::Stdout { bytes, .. }) => {
+                if !sink.push(&capture, SandboxStream::Stdout, bytes)? {
+                    stopped = true;
+                    break;
+                }
+            }
+            Ok(SandboxEvent::Stderr { bytes, .. }) => {
+                if !sink.push(&capture, SandboxStream::Stderr, bytes)? {
+                    stopped = true;
+                    break;
+                }
+            }
+            Ok(SandboxEvent::Started { .. }) | Ok(SandboxEvent::NoEvent) => {}
+            Ok(SandboxEvent::Exited { code, .. }) => {
+                exit_code = exit_code_from_u32(code);
+                break;
+            }
+            Ok(SandboxEvent::Failed { error, .. }) => {
+                let message = format!("{error}");
+                let _ = sink.push(
+                    &capture,
+                    SandboxStream::Stderr,
+                    format!("vanora-sandbox: {message}\n").into_bytes(),
+                );
+                let _ = workload.cancel("workload failed");
+                let _ = host.close();
+                return Err(anyhow!("sandboxed command failed: {message}"));
+            }
+            Err(error) => {
+                let error = host_error("sandboxed command failed", error);
+                let _ = sink.push(
+                    &capture,
+                    SandboxStream::Stderr,
+                    format!("{error}\n").into_bytes(),
+                );
+                let _ = workload.cancel("workload failed");
+                let _ = host.close();
+                return Err(error);
+            }
+        }
+    }
+    if stopped {
+        let _ = workload.cancel("output consumer stopped");
+    }
+    let _ = workload.release();
+    let _ = host.close();
+    Ok(OneShotOutput {
+        stdout: sink.stdout,
+        stderr: sink.stderr,
+        combined: sink.combined,
+        exit_code,
+    })
+}
+
+struct SessionOutputChunk {
+    stream: SandboxStream,
+    bytes: Vec<u8>,
+}
+
+struct SessionState {
+    chunks: VecDeque<SessionOutputChunk>,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+    stdout_truncated: usize,
+    stderr_truncated: usize,
+    status: ToolCommandSessionStatus,
+    timed_out: bool,
+    finished: bool,
+    decoder: Utf8StreamDecoder,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_truncated: 0,
+            stderr_truncated: 0,
+            status: ToolCommandSessionStatus::Running,
+            timed_out: false,
+            finished: false,
+            decoder: Utf8StreamDecoder::default(),
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
+    fn append(&mut self, stream: SandboxStream, bytes: Vec<u8>) {
+        let (retained, truncated) = match stream {
+            SandboxStream::Stdout => (&mut self.stdout_bytes, &mut self.stdout_truncated),
+            SandboxStream::Stderr => (&mut self.stderr_bytes, &mut self.stderr_truncated),
+        };
+        let skipped = bytes.len().saturating_sub(MAX_SESSION_OUTPUT_BYTES);
+        *truncated = truncated.saturating_add(skipped);
+        let bytes = if skipped == 0 {
+            bytes
+        } else {
+            bytes[skipped..].to_vec()
+        };
+        let overflow = retained
+            .saturating_add(bytes.len())
+            .saturating_sub(MAX_SESSION_OUTPUT_BYTES);
+        if overflow > 0 {
+            let mut remaining = overflow;
+            let mut index = 0;
+            while remaining > 0 && index < self.chunks.len() {
+                if self.chunks[index].stream != stream {
+                    index += 1;
+                    continue;
+                }
+                let chunk_len = self.chunks[index].bytes.len();
+                let removed = remaining.min(chunk_len);
+                if removed == chunk_len {
+                    self.chunks.remove(index);
+                } else {
+                    self.chunks[index].bytes.drain(..removed);
+                    index += 1;
+                }
+                remaining -= removed;
+            }
+            *retained = retained.saturating_sub(overflow);
+            *truncated = truncated.saturating_add(overflow);
+        }
+        *retained = retained.saturating_add(bytes.len());
+        if let Some(last) = self.chunks.back_mut().filter(|last| last.stream == stream) {
+            last.bytes.extend_from_slice(&bytes);
+        } else {
+            self.chunks.push_back(SessionOutputChunk { stream, bytes });
+        }
+    }
+
+    fn finish(&mut self, exit_code: Option<i32>, timed_out: bool) {
+        self.status = ToolCommandSessionStatus::Exited { exit_code };
+        self.timed_out |= timed_out;
+        self.finished = true;
+    }
+
+    fn snapshot(&mut self, id: &str) -> ToolCommandSessionSnapshot {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut combined = Vec::new();
+        for chunk in self.chunks.drain(..) {
+            combined.extend_from_slice(&chunk.bytes);
+            match chunk.stream {
+                SandboxStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
+                SandboxStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+            }
+        }
+        self.stdout_bytes = 0;
+        self.stderr_bytes = 0;
+        let combined_output_text = self.decoder.push(&combined);
+        ToolCommandSessionSnapshot {
+            id: id.to_owned(),
+            stdout,
+            stderr,
+            combined_output: Some(combined),
+            combined_output_text: Some(combined_output_text),
+            stdout_truncated_bytes: std::mem::take(&mut self.stdout_truncated),
+            stderr_truncated_bytes: std::mem::take(&mut self.stderr_truncated),
+            status: self.status,
+            timed_out: self.timed_out,
+        }
+    }
+}
+
+struct SandboxSessionShared {
+    state: StdMutex<SessionState>,
+    notify: tokio::sync::Notify,
+}
+
+impl SandboxSessionShared {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(SessionState::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push(&self, stream: SandboxStream, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.append(stream, bytes);
+        }
+        self.notify.notify_one();
+    }
+
+    fn mark_timed_out(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .timed_out = true;
+        self.notify.notify_one();
+    }
+
+    fn finish(&self, exit_code: Option<i32>, timed_out: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.finish(exit_code, timed_out);
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    fn fail(&self, message: &str, timed_out: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.append(
+            SandboxStream::Stderr,
+            format!("vanora-sandbox: {message}\n").into_bytes(),
+        );
+        state.finish(None, timed_out);
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finished
+    }
+
+    fn snapshot(&self, id: &str) -> ToolCommandSessionSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot(id)
+    }
+
+    async fn snapshot_after(&self, id: &str, wait: Duration) -> ToolCommandSessionSnapshot {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.has_output() || state.finished || wait.is_zero() {
+                    drop(state);
+                    return self.snapshot(id);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return self.snapshot(id);
+            }
+            if tokio::time::timeout(remaining, self.notify.notified())
+                .await
+                .is_err()
+            {
+                return self.snapshot(id);
+            }
+        }
+    }
+}
+
+enum SessionInput {
+    Write {
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Cancel,
+}
+
+struct SandboxSession {
+    /// Keeps the sandbox host (and therefore the engine and PTY master) alive
+    /// for as long as the session table holds this session.
+    _host: SandboxHost,
+    shared: Arc<SandboxSessionShared>,
+    input: mpsc::UnboundedSender<SessionInput>,
+    worker: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl SandboxSession {
+    fn is_finished(&self) -> bool {
+        self.shared.is_finished()
+    }
+
+    fn cancel(&self) {
+        if self.is_finished() {
+            return;
+        }
+        let _ = self.input.send(SessionInput::Cancel);
+    }
+
+    async fn wait_for_worker(&self) {
+        let worker = {
+            let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+            worker.take()
+        };
+        let Some(worker) = worker else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + SESSION_TERMINATE_WAIT;
+        while !worker.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !worker.is_finished() {
+            // The worker owns its handle and releases the workload when it
+            // stops; do not block the caller on a stuck runner.
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = worker.join();
+        })
+        .await;
+    }
+}
+
+struct StartedSandboxSessionGuard {
+    id: String,
+    session: Arc<SandboxSession>,
+    sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
+    armed: bool,
+}
+
+impl Drop for StartedSandboxSessionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.cancel();
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if sessions
+                .get(&self.id)
+                .is_some_and(|session| Arc::ptr_eq(session, &self.session))
+            {
+                sessions.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn spawn_session_worker(
+    mut handle: WorkloadHandle,
+    shared: Arc<SandboxSessionShared>,
+    mut input: mpsc::UnboundedReceiver<SessionInput>,
+) -> Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vanora-sandbox-session".to_owned())
+        .spawn(move || {
+            loop {
+                while let Ok(request) = input.try_recv() {
+                    match request {
+                        SessionInput::Write { bytes, reply } => {
+                            let result = handle
+                                .write_stdin(&bytes)
+                                .map_err(|error| error.to_string());
+                            let _ = reply.send(result);
+                        }
+                        SessionInput::Cancel => {
+                            let _ = handle.cancel("sandbox session cancelled");
+                        }
+                    }
+                }
+                match handle.next_event() {
+                    Ok(SandboxEvent::Stdout { bytes, .. }) => {
+                        shared.push(SandboxStream::Stdout, bytes);
+                    }
+                    Ok(SandboxEvent::Stderr { bytes, .. }) => {
+                        shared.push(SandboxStream::Stderr, bytes);
+                    }
+                    Ok(SandboxEvent::Started { .. }) | Ok(SandboxEvent::NoEvent) => {}
+                    Ok(SandboxEvent::Exited { code, .. }) => {
+                        shared.finish(exit_code_from_u32(code), false);
+                        break;
+                    }
+                    Ok(SandboxEvent::Failed { error, .. }) => {
+                        let timed_out = error.message.contains("timed out");
+                        shared.fail(&format!("{error}"), timed_out);
+                        break;
+                    }
+                    Err(error) if error.stage == HostErrorStage::Timeout => {
+                        shared.mark_timed_out();
+                    }
+                    Err(error) => {
+                        shared.fail(&format!("{error}"), false);
+                        break;
+                    }
+                }
+            }
+            while let Ok(request) = input.try_recv() {
+                if let SessionInput::Write { reply, .. } = request {
+                    let _ = reply.send(Err("command session ended".to_owned()));
+                }
+            }
+            let _ = handle.release();
+        })
+        .context("spawn the sandbox session worker")
+}
+
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut output = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    output.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        output.push_str(
+                            std::str::from_utf8(&self.pending[..valid])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    if let Some(invalid_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        self.pending.drain(..valid + invalid_len);
+                    } else {
+                        self.pending.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn paths_in(dir: &Path) -> SandboxPaths {
+        SandboxPaths {
+            config_file: dir.join(SETTINGS_FILE_NAME),
+            legacy_config_file: dir.join("agent").join(SETTINGS_FILE_NAME),
+            state_dir: dir.join("state"),
+            policy_file: dir.join("policy.json"),
+        }
+    }
+
+    fn parse_settings(text: &str) -> SandboxSettings {
+        serde_json::from_str(text).expect("settings parse")
+    }
+
+    #[test]
+    fn settings_default_to_enabled_workspace_write_without_network() {
+        let settings = parse_settings("{}");
+        assert!(settings.enabled);
+        assert_eq!(settings.mode, SandboxMode::WorkspaceWrite);
+        assert!(!settings.network_access);
+        assert_eq!(settings.runner_path, None);
+        assert!(settings.tool_roots.is_empty());
+    }
+
+    #[test]
+    fn settings_parse_read_only_mode_and_network_access() {
+        let settings = parse_settings(r#"{"mode":"read-only","networkAccess":true}"#);
+        assert_eq!(settings.mode, SandboxMode::ReadOnly);
+        assert!(settings.network_access);
+    }
+
+    #[test]
+    fn settings_parse_danger_full_access_mode() {
+        let settings = parse_settings(r#"{"mode":"danger-full-access"}"#);
+        assert_eq!(settings.mode, SandboxMode::DangerFullAccess);
+    }
+
+    #[test]
+    fn settings_prefer_the_primary_file_and_fall_back_to_legacy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.legacy_config_file.parent().expect("legacy parent"))?;
+        std::fs::write(&paths.legacy_config_file, r#"{"enabled":false}"#)?;
+
+        let (settings, path) = SandboxSettings::load_from_paths(&paths)?;
+        assert!(!settings.enabled);
+        assert_eq!(path, paths.legacy_config_file);
+
+        std::fs::write(&paths.config_file, r#"{"enabled":true,"mode":"read-only"}"#)?;
+        let (settings, path) = SandboxSettings::load_from_paths(&paths)?;
+        assert!(settings.enabled);
+        assert_eq!(settings.mode, SandboxMode::ReadOnly);
+        assert_eq!(path, paths.config_file);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_report_malformed_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        std::fs::write(&paths.config_file, "{not json").expect("write settings");
+        let error = SandboxSettings::load_from_paths(&paths)
+            .expect_err("malformed settings are rejected")
+            .to_string();
+        assert!(error.contains("invalid sandbox settings"), "{error}");
+    }
+
+    #[test]
+    fn missing_runner_is_reported_by_the_constructor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SandboxExecutorConfig {
+            workspace_root: dir.path().to_path_buf(),
+            settings: SandboxSettings::default(),
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner: dir.path().join("missing-linux-sandbox-runner"),
+        };
+        let error = SandboxCommandExecutor::with_config(config)
+            .expect_err("missing runner must fail")
+            .to_string();
+        assert!(error.contains("sandbox runner"), "{error}");
+        assert!(error.contains("not usable"), "{error}");
+    }
+
+    #[test]
+    fn disabled_sandbox_is_rejected_instead_of_running_unsandboxed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = dir.path().join("linux-sandbox-runner");
+        std::fs::write(&runner, b"runner").expect("write runner");
+        let config = SandboxExecutorConfig {
+            workspace_root: dir.path().to_path_buf(),
+            settings: SandboxSettings {
+                enabled: false,
+                ..SandboxSettings::default()
+            },
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner,
+        };
+        let error = SandboxCommandExecutor::with_config(config)
+            .expect_err("disabled sandbox must fail")
+            .to_string();
+        assert!(error.contains("disabled"), "{error}");
+        assert!(error.contains("local command executor"), "{error}");
+    }
+
+    #[test]
+    fn danger_full_access_is_rejected_instead_of_running_unsandboxed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = dir.path().join("linux-sandbox-runner");
+        std::fs::write(&runner, b"runner").expect("write runner");
+        let config = SandboxExecutorConfig {
+            workspace_root: dir.path().to_path_buf(),
+            settings: SandboxSettings {
+                mode: SandboxMode::DangerFullAccess,
+                ..SandboxSettings::default()
+            },
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner,
+        };
+        let error = SandboxCommandExecutor::with_config(config)
+            .expect_err("danger-full-access must fail")
+            .to_string();
+        assert!(error.contains("danger-full-access"), "{error}");
+        assert!(error.contains("local command executor"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
+    fn executes_a_command_in_a_real_linux_sandbox() -> Result<()> {
+        if linux_agent_sandbox::namespaces_available().is_err() {
+            eprintln!("skipping: unprivileged user namespaces are unavailable");
+            return Ok(());
+        }
+        let Some(runner) = real_runner_path() else {
+            eprintln!(
+                "skipping: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER or build it"
+            );
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::write(workspace.join("hello.txt"), "hello from sandbox")?;
+        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(
+            &settings_file,
+            r#"{"enabled":true,"mode":"workspace-write","networkAccess":false}"#,
+        )?;
+        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
+            workspace_root: workspace.clone(),
+            settings: SandboxSettings::default(),
+            settings_file,
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner,
+        })?;
+        let output = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(executor.execute(ToolCommandRequest {
+                command: "pwd; cat hello.txt".to_owned(),
+                working_directory: ToolPath::new(workspace.to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(10)),
+            }))?;
+        assert_eq!(output.exit_code, Some(0));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("hello from sandbox"), "{stdout}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
+    fn runs_a_pty_session_in_a_real_linux_sandbox() -> Result<()> {
+        if linux_agent_sandbox::namespaces_available().is_err() {
+            eprintln!("skipping: unprivileged user namespaces are unavailable");
+            return Ok(());
+        }
+        let Some(runner) = real_runner_path() else {
+            eprintln!(
+                "skipping: linux-sandbox-runner not found; set VANORA_SANDBOX_RUNNER or build it"
+            );
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&settings_file, r#"{"enabled":true}"#)?;
+        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
+            workspace_root: workspace.clone(),
+            settings: SandboxSettings::default(),
+            settings_file,
+            state_dir: dir.path().join("state"),
+            policy_file: dir.path().join("policy.json"),
+            runner,
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let working_directory = ToolPath::new(workspace.to_string_lossy().into_owned());
+        let started = Instant::now();
+        let mut snapshot = runtime.block_on(executor.start_session(ToolCommandSessionStart {
+            command: "printf 'ready\\n'; read line; printf 'got:%s\\n' \"$line\"".to_owned(),
+            working_directory,
+            initial_wait: Duration::from_millis(200),
+            timeout: Some(Duration::from_secs(10)),
+            tty: true,
+        }))?;
+        let id = snapshot.id.clone();
+        let mut output = snapshot.combined_output.take().unwrap_or_default();
+        eprintln!(
+            "initial sandbox session status={:?} output={:?} after {:?}",
+            snapshot.status,
+            String::from_utf8_lossy(&output),
+            started.elapsed()
+        );
+        if matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+            let write = runtime.block_on(executor.write_session(&id, b"world\n".to_vec()));
+            let mut snapshot = match write {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!("sandbox session write failed: {error}");
+                    let snapshot =
+                        runtime.block_on(executor.read_session(&id, Duration::from_millis(100)))?;
+                    eprintln!(
+                        "after failed write status={:?} output={:?}",
+                        snapshot.status,
+                        String::from_utf8_lossy(&snapshot.combined_output.unwrap_or_default())
+                    );
+                    return Err(error);
+                }
+            };
+            output.extend(snapshot.combined_output.take().unwrap_or_default());
+            eprintln!("write returned after {:?}", started.elapsed());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut snapshot =
+                    runtime.block_on(executor.read_session(&id, Duration::from_millis(100)))?;
+                output.extend(snapshot.combined_output.take().unwrap_or_default());
+                if !matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+                    eprintln!(
+                        "session ended after {:?} status={:?}",
+                        started.elapsed(),
+                        snapshot.status
+                    );
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    bail!("sandboxed session did not exit within 10 seconds");
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("ready"), "{text}");
+        assert!(text.contains("got:world"), "{text}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn real_runner_path() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+        [
+            workspace_root.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
+            workspace_root.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
+            workspace_root.join("target/debug/linux-sandbox-runner"),
+            workspace_root.join("target/release/linux-sandbox-runner"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+    }
+}

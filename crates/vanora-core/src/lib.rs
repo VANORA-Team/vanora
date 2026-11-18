@@ -25,6 +25,7 @@ pub mod permissions;
 pub mod pi_events;
 mod prompt_templates;
 mod provider;
+mod sandbox;
 mod session_history;
 mod settings;
 mod skills;

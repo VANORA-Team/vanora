@@ -5,6 +5,8 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+agent-sandbox = { package = "agent-sandbox", path = "../../vendor/vanora-sandbox" }
+linux-agent-sandbox = { package = "linux-agent-sandbox", path = "../../vendor/vanora-sandbox/backends/linux" }
 base64.workspace = true
 image.workspace = true
 anyhow.workspace = true

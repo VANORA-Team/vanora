@@ -1,0 +1,3 @@
+[submodule "vendor/vanora-sandbox"]
+	path = vendor/vanora-sandbox
+	url = git@github.com:VANORA-Team/Sandbox.git
