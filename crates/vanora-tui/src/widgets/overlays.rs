@@ -75,18 +75,48 @@ fn muted_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(theme::fg("muted"), content)])
 }
 
-/// The row of the selected picker item.
+/// The label column pi's select list uses before the description column.
+const SELECT_LABEL_WIDTH: usize = 32;
+/// Rows wider than this show the description column two spaces after the label column.
+const SELECT_DESCRIPTION_MIN_WIDTH: usize = 40;
+
+/// The visible text of one select-list row: `→ label` when selected, `  label` otherwise, with
+/// the label in a fixed column and the description in a second column for wide rows.
+///
+/// The label and the finished row are clipped to `width`, so an item always paints one row.
+fn select_row_content(label: &str, description: &str, selected: bool, width: u16) -> String {
+    let width = usize::from(width.max(1));
+    let prefix = if selected { "→ " } else { "  " };
+    let label_width = SELECT_LABEL_WIDTH.min(width.saturating_sub(display_width(prefix)));
+    let label = text::clip_text(label, label_width);
+    let mut content = format!(
+        "{prefix}{label}{}",
+        " ".repeat(label_width.saturating_sub(display_width(&label)))
+    );
+    if width > SELECT_DESCRIPTION_MIN_WIDTH && !description.is_empty() {
+        content.push_str("  ");
+        content.push_str(description);
+    }
+    text::clip_text(&content, width)
+}
+
+/// One picker item row in pi's select-list format.
 ///
 /// The selected background covers the padding up to `width`, because the ANSI builder padded
 /// inside the styled segment.
-fn selected_row(content: impl Into<Cow<'static, str>>, width: u16) -> Line<'static> {
-    text::pad(
-        text::line(vec![text::span(
-            theme::style(Some("text"), Some("selectedBg")),
-            content,
-        )]),
-        width.max(1),
-    )
+fn select_row(label: &str, description: &str, selected: bool, width: u16) -> Line<'static> {
+    let content = select_row_content(label, description, selected, width);
+    let style = if selected {
+        theme::style(Some("text"), Some("selectedBg"))
+    } else {
+        theme::fg("muted")
+    };
+    let line = text::line(vec![text::span(style, content)]);
+    if selected {
+        text::pad(line, width.max(1))
+    } else {
+        line
+    }
 }
 
 /// `content` as one row per newline, each row carrying `style`; a span never carries a line break.
@@ -156,7 +186,7 @@ fn interaction(app: &App) -> Vec<Line<'static>> {
             )]));
         }
         InteractionKind::Permission { tool_name, input } => {
-            let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
+            let input = serde_json::to_string_pretty(&input).unwrap_or_else(|_| "{}".to_owned());
             rows.extend(plain_rows(&format!(
                 "Allow tool {} with input:",
                 sanitize_terminal_text(tool_name)
@@ -188,18 +218,17 @@ fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         selection => Some(thinking_selection_label(selection)),
     };
     for (index, item) in picker.items.iter().enumerate() {
-        let marker = if index == picker.selected { "›" } else { " " };
-        let current_marker = if current == Some(item.value.as_str()) {
-            " · current"
+        let description = if current == Some(item.value.as_str()) {
+            "current"
         } else {
             ""
         };
-        let content = format!("{marker} {}{current_marker}", item.value);
-        rows.push(if index == picker.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+        rows.push(select_row(
+            &item.value,
+            description,
+            index == picker.selected,
+            width,
+        ));
     }
     block(rows)
 }
@@ -210,21 +239,18 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     };
     let mut rows = vec![header_row("── Theme ──")];
     for (index, setting) in picker.items.iter().enumerate() {
-        let marker = if index == picker.selected { "›" } else { " " };
-        let current = if setting == &theme::active_setting() {
-            " · saved"
+        let described = theme::describe_setting(setting);
+        let description = if setting == &theme::active_setting() {
+            format!("saved · {described}")
         } else {
-            ""
+            described
         };
-        let content = format!(
-            "{marker} {setting}{current} · {}",
-            theme::describe_setting(setting)
-        );
-        rows.push(if index == picker.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+        rows.push(select_row(
+            setting,
+            &description,
+            index == picker.selected,
+            width,
+        ));
     }
     block(rows)
 }
@@ -265,18 +291,14 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let marker = if index == picker.selected { "›" } else { " " };
-        let content = format!(
-            "{marker} {} · {} entries · {}",
-            sanitize_single_line(&item.name),
-            item.entries,
-            item.id
-        );
-        rows.push(if index == picker.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+        let label = sanitize_single_line(&item.name);
+        let description = format!("{} entries · {}", item.entries, item.id);
+        rows.push(select_row(
+            &label,
+            &description,
+            index == picker.selected,
+            width,
+        ));
     }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
@@ -354,22 +376,17 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let marker = if index == picker.selected { "›" } else { " " };
-        let branch_hint = if item.has_children {
-            if item.folded {
-                " · folded"
-            } else {
-                " · expanded"
-            }
+        let description = if item.has_children {
+            if item.folded { "folded" } else { "expanded" }
         } else {
             ""
         };
-        let content = format!("{marker} {}{branch_hint}", item.label);
-        rows.push(if index == picker.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+        rows.push(select_row(
+            &item.label,
+            description,
+            index == picker.selected,
+            width,
+        ));
     }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
@@ -395,13 +412,6 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
         .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    let label_width = picker
-        .items
-        .iter()
-        .map(|row| display_width(row.label()))
-        .max()
-        .unwrap_or(0)
-        .min(24);
     for (index, row) in picker
         .items
         .iter()
@@ -409,18 +419,13 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let marker = if index == picker.selected { "›" } else { " " };
-        let content = format!(
-            "{marker} {:<label_width$}  {}",
+        let description = settings_row_value(app, *row);
+        rows.push(select_row(
             row.label(),
-            settings_row_value(app, *row),
-            label_width = label_width
-        );
-        rows.push(if index == picker.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+            &description,
+            index == picker.selected,
+            width,
+        ));
     }
     if let Some(row) = picker.items.get(picker.selected) {
         rows.push(muted_row(format!("  {}", row.description())));
@@ -458,23 +463,19 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             .skip(start)
             .take(VISIBLE_PICKER_ITEMS)
         {
-            let marker = if index == picker.selected { "›" } else { " " };
             let current = if app.current_model_value.as_deref() == Some(&item.value) {
                 "✓"
             } else {
                 " "
             };
-            let description = if item.description.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", sanitize_single_line(&item.description))
-            };
-            let content = format!("{marker}{current} {}{description}", item.value);
-            rows.push(if index == picker.selected {
-                selected_row(content, width)
-            } else {
-                muted_row(content)
-            });
+            let label = format!("{current} {}", item.value);
+            let description = sanitize_single_line(&item.description);
+            rows.push(select_row(
+                &label,
+                &description,
+                index == picker.selected,
+                width,
+            ));
         }
         if filtered.len() > VISIBLE_PICKER_ITEMS {
             rows.push(muted_row(format!(
@@ -509,27 +510,27 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_MODELS)
     {
-        let marker = if index == editor.selected { "›" } else { " " };
         let checked = if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
             "✓"
         } else {
             " "
         };
-        let current = if item.current { " · current" } else { "" };
-        let name = if item.name.is_empty() || item.name == item.model_id {
-            String::new()
-        } else {
-            format!(" ({})", sanitize_single_line(&item.name))
-        };
-        let content = format!(
-            "{marker}{checked} {}{name} [{}]{current}",
-            item.model_id, item.provider
-        );
-        rows.push(if index == editor.selected {
-            selected_row(content, width)
-        } else {
-            muted_row(content)
-        });
+        let label = format!("{checked} {}", item.model_id);
+        let mut parts = Vec::new();
+        if !item.name.is_empty() && item.name != item.model_id {
+            parts.push(sanitize_single_line(&item.name));
+        }
+        parts.push(format!("[{}]", item.provider));
+        if item.current {
+            parts.push("current".to_owned());
+        }
+        let description = parts.join(" · ");
+        rows.push(select_row(
+            &label,
+            &description,
+            index == editor.selected,
+            width,
+        ));
     }
     if editor.items.len() > VISIBLE_MODELS {
         rows.push(muted_row(format!(
@@ -1203,6 +1204,45 @@ mod tests {
         assert!(overlay_lines(&[], 80).is_empty());
     }
 
+    #[test]
+    fn select_rows_use_pis_two_column_item_format() {
+        init_test_theme();
+        assert_eq!(
+            row_text(&select_row("dark", "Dark theme", true, 80)),
+            format!("→ dark{}Dark theme{}", " ".repeat(30), " ".repeat(34)),
+            "the selected row is marked, starts the description column and is padded"
+        );
+        assert_eq!(
+            row_text(&select_row("dark", "Dark theme", false, 80)),
+            format!("  dark{}Dark theme", " ".repeat(30)),
+            "an unselected row keeps the same label column"
+        );
+        assert_eq!(
+            row_text(&select_row("dark", "Dark theme", false, 40)),
+            format!("  dark{}", " ".repeat(28)),
+            "a 40-column terminal leaves out the description column"
+        );
+        let selected = select_row("dark", "Dark theme", true, 40);
+        assert_eq!(
+            text::line_width(&selected),
+            40,
+            "the selected row is padded to the full width"
+        );
+        assert_eq!(
+            row_text(&select_row(
+                "a-long-label-that-overflows-the-column",
+                "detail",
+                false,
+                20,
+            )),
+            "  a-long-label-that-",
+            "a narrow terminal clips the label column and drops the description"
+        );
+        let narrow = select_row("dark", "Dark theme", true, 10);
+        assert_eq!(text::line_width(&narrow), 10);
+        assert_eq!(row_text(&narrow), "→ dark    ");
+    }
+
     fn row_text(line: &Line<'_>) -> String {
         line.spans
             .iter()
@@ -1210,12 +1250,26 @@ mod tests {
             .collect()
     }
 
+    /// The ANSI form of one select-list row, built from the content the line builder paints.
+    fn legacy_select_row(label: &str, description: &str, selected: bool, width: u16) -> String {
+        let content = select_row_content(label, description, selected, width);
+        if selected {
+            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
+            theme::styled(
+                Some("text"),
+                Some("selectedBg"),
+                &format!("{content}{}", " ".repeat(padding)),
+            )
+        } else {
+            theme::foreground("muted", &content)
+        }
+    }
+
     /// The ANSI overlay string the row builders replaced, frozen as the oracle's expectation.
     ///
     /// Copied verbatim from `draw` before the conversion: it concatenates the same blocks, in the
     /// same order, into one string.
     fn legacy_transcript_overlay(app: &App, width: u16) -> String {
-        let safe_width = usize::from(width.max(1));
         let mut overlay = String::new();
         if app.access_panel.is_none() && app.durable_panel.is_none() {
             for call in app.streaming_tool_calls.values() {
@@ -1281,7 +1335,7 @@ mod tests {
                 }
                 InteractionKind::Permission { tool_name, input } => {
                     let input =
-                        serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
+                        serde_json::to_string_pretty(&input).unwrap_or_else(|_| "{}".to_owned());
                     overlay.push_str(&format!(
                         "Allow tool {} with input:\n{}\n",
                         sanitize_terminal_text(tool_name),
@@ -1308,52 +1362,35 @@ mod tests {
                 selection => Some(thinking_selection_label(selection)),
             };
             for (index, item) in picker.items.iter().enumerate() {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let current_marker = if current == Some(item.value.as_str()) {
-                    " · current"
+                let description = if current == Some(item.value.as_str()) {
+                    "current"
                 } else {
                     ""
                 };
-                let line = format!("{marker} {}{current_marker}", item.value);
-                if index == picker.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
-                }
+                overlay.push_str(&legacy_select_row(
+                    &item.value,
+                    description,
+                    index == picker.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
         }
         if let Some(picker) = &app.theme_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
             for (index, setting) in picker.items.iter().enumerate() {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let current = if setting == &theme::active_setting() {
-                    " · saved"
+                let described = theme::describe_setting(setting);
+                let description = if setting == &theme::active_setting() {
+                    format!("saved · {described}")
                 } else {
-                    ""
+                    described
                 };
-                let item = format!(
-                    "{marker} {setting}{current} · {}",
-                    theme::describe_setting(setting)
-                );
-                if index == picker.selected {
-                    let item_width = display_width(&item);
-                    let item = format!(
-                        "{item}{}",
-                        " ".repeat(safe_width.saturating_sub(item_width))
-                    );
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &item),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &item));
-                }
+                overlay.push_str(&legacy_select_row(
+                    setting,
+                    &description,
+                    index == picker.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
         }
@@ -1391,23 +1428,14 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let line = format!(
-                    "{marker} {} · {} entries · {}",
-                    sanitize_single_line(&item.name),
-                    item.entries,
-                    item.id
-                );
-                if index == picker.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
-                }
+                let label = sanitize_single_line(&item.name);
+                let description = format!("{} entries · {}", item.entries, item.id);
+                overlay.push_str(&legacy_select_row(
+                    &label,
+                    &description,
+                    index == picker.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
             if picker.items.len() > VISIBLE_PICKER_ITEMS {
@@ -1484,27 +1512,17 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let branch_hint = if item.has_children {
-                    if item.folded {
-                        " · folded"
-                    } else {
-                        " · expanded"
-                    }
+                let description = if item.has_children {
+                    if item.folded { "folded" } else { "expanded" }
                 } else {
                     ""
                 };
-                let line = format!("{marker} {}{branch_hint}", item.label);
-                if index == picker.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
-                }
+                overlay.push_str(&legacy_select_row(
+                    &item.label,
+                    description,
+                    index == picker.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
             if picker.items.len() > VISIBLE_PICKER_ITEMS {
@@ -1526,13 +1544,6 @@ mod tests {
                 .selected
                 .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
                 .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            let label_width = picker
-                .items
-                .iter()
-                .map(|row| display_width(row.label()))
-                .max()
-                .unwrap_or(0)
-                .min(24);
             for (index, row) in picker
                 .items
                 .iter()
@@ -1540,24 +1551,13 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let value = settings_row_value(app, *row);
-                let line = format!(
-                    "{marker} {:<label_width$}  {}",
+                let description = settings_row_value(app, *row);
+                overlay.push_str(&legacy_select_row(
                     row.label(),
-                    value,
-                    label_width = label_width
-                );
-                if index == picker.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
-                }
+                    &description,
+                    index == picker.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
             if let Some(row) = picker.items.get(picker.selected) {
@@ -1595,28 +1595,19 @@ mod tests {
                     .skip(start)
                     .take(VISIBLE_PICKER_ITEMS)
                 {
-                    let marker = if index == picker.selected { "›" } else { " " };
                     let current = if app.current_model_value.as_deref() == Some(&item.value) {
                         "✓"
                     } else {
                         " "
                     };
-                    let description = if item.description.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  {}", sanitize_single_line(&item.description))
-                    };
-                    let line = format!("{marker}{current} {}{description}", item.value);
-                    if index == picker.selected {
-                        let padding = safe_width.saturating_sub(display_width(&line));
-                        let line = format!("{line}{}", " ".repeat(padding));
-                        overlay.push_str(&theme::foreground(
-                            "text",
-                            &theme::background("selectedBg", &line),
-                        ));
-                    } else {
-                        overlay.push_str(&theme::foreground("muted", &line));
-                    }
+                    let label = format!("{current} {}", item.value);
+                    let description = sanitize_single_line(&item.description);
+                    overlay.push_str(&legacy_select_row(
+                        &label,
+                        &description,
+                        index == picker.selected,
+                        width,
+                    ));
                     overlay.push('\n');
                 }
                 if filtered.len() > VISIBLE_PICKER_ITEMS {
@@ -1646,33 +1637,28 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_MODELS)
             {
-                let marker = if index == editor.selected { "›" } else { " " };
                 let checked =
                     if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
                         "✓"
                     } else {
                         " "
                     };
-                let current = if item.current { " · current" } else { "" };
-                let name = if item.name.is_empty() || item.name == item.model_id {
-                    String::new()
-                } else {
-                    format!(" ({})", sanitize_single_line(&item.name))
-                };
-                let line = format!(
-                    "{marker}{checked} {}{name} [{}]{current}",
-                    item.model_id, item.provider
-                );
-                if index == editor.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
+                let label = format!("{checked} {}", item.model_id);
+                let mut parts = Vec::new();
+                if !item.name.is_empty() && item.name != item.model_id {
+                    parts.push(sanitize_single_line(&item.name));
                 }
+                parts.push(format!("[{}]", item.provider));
+                if item.current {
+                    parts.push("current".to_owned());
+                }
+                let description = parts.join(" · ");
+                overlay.push_str(&legacy_select_row(
+                    &label,
+                    &description,
+                    index == editor.selected,
+                    width,
+                ));
                 overlay.push('\n');
             }
             if editor.items.len() > VISIBLE_MODELS {
