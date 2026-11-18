@@ -26,8 +26,8 @@ use vanora_client::{
 };
 use vanora_core::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
 use vanora_protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionEventEnvelope, SessionRunOutcome,
-    SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, SessionEventEnvelope,
+    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
 };
 use vanora_server::{DurableManager, SessionManager, serve};
 
@@ -190,6 +190,419 @@ async fn run_outcomes_are_visible_to_other_clients_and_survive_restart() {
 
     model_task.abort();
     let _ = model_task.await;
+}
+
+#[tokio::test]
+async fn shared_controls_replay_settings_and_restore_saved_switches() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let config = test_config(
+        directory.path(),
+        "chat-latest",
+        ThinkingSelection::Unspecified,
+    );
+    let server = TestServer::start(directory.path(), config.clone()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let session_id = owner.create_session().await.expect("create session");
+    let full = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::Full)
+        .await
+        .expect("issue full grant");
+    let view = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("issue view grant");
+    let viewer = server.client(&view.bearer_token);
+    let initial = snapshot(&viewer, &session_id).await;
+    let (mut view_writer, mut view_reader) = viewer
+        .connect_session_after(&session_id, Some(initial.cursor))
+        .await
+        .expect("connect viewer from snapshot")
+        .into_parts();
+    let ready = next_event(&mut view_reader, "server_event_stream_ready").await;
+    assert_eq!(ready.cursor, initial.cursor);
+    let denied = request(
+        &mut view_writer,
+        &mut view_reader,
+        RpcCommand::SetSteeringMode {
+            id: Some("denied-mode".into()),
+            mode: RpcQueueMode::All,
+        },
+    )
+    .await;
+    assert!(!denied.success);
+    assert_eq!(snapshot(&viewer, &session_id).await, initial);
+
+    let (mut writer, mut reader) = server
+        .client(&full.bearer_token)
+        .connect_session(&session_id)
+        .await
+        .expect("connect full participant")
+        .into_parts();
+    let mut cursor = initial.cursor;
+    let mut projected = serde_json::to_value(&initial.state).expect("project snapshot state");
+    let mut observed = Vec::new();
+    for (command, setting, value) in [
+        (
+            RpcCommand::SetAutoRetry {
+                id: Some("disable-retry".into()),
+                enabled: false,
+            },
+            "autoRetryEnabled",
+            json!(false),
+        ),
+        (
+            RpcCommand::SetAutoCompaction {
+                id: Some("disable-compaction".into()),
+                enabled: false,
+            },
+            "autoCompactionEnabled",
+            json!(false),
+        ),
+        (
+            RpcCommand::SetSteeringMode {
+                id: Some("steer-all".into()),
+                mode: RpcQueueMode::All,
+            },
+            "steeringMode",
+            json!("all"),
+        ),
+        (
+            RpcCommand::SetFollowUpMode {
+                id: Some("follow-up-all".into()),
+                mode: RpcQueueMode::All,
+            },
+            "followUpMode",
+            json!("all"),
+        ),
+    ] {
+        request_success(&mut writer, &mut reader, command).await;
+        let changed = snapshot(&viewer, &session_id).await;
+        assert_eq!(
+            changed.cursor,
+            cursor + 1,
+            "{setting} should publish exactly one event"
+        );
+        let live = next_event(&mut view_reader, "session_settings_changed").await;
+        assert_eq!(live.session_id, session_id);
+        assert!(!live.replayed);
+        assert_eq!(live.cursor, changed.cursor);
+        assert_eq!(
+            live.event,
+            json!({ "type": "session_settings_changed", "setting": setting, "value": value })
+        );
+        projected[setting] = live.event["value"].clone();
+        assert_eq!(serde_json::to_value(&changed.state).unwrap(), projected);
+        cursor = live.cursor;
+        observed.push(live);
+    }
+
+    for unchanged in [
+        RpcCommand::SetAutoRetry {
+            id: Some("same-retry".into()),
+            enabled: false,
+        },
+        RpcCommand::SetSteeringMode {
+            id: Some("same-steering".into()),
+            mode: RpcQueueMode::All,
+        },
+    ] {
+        request_success(&mut writer, &mut reader, unchanged).await;
+        assert_eq!(snapshot(&viewer, &session_id).await.cursor, cursor);
+    }
+    view_writer.close().await.expect("disconnect viewer");
+    let (mut view_writer, mut view_reader) = viewer
+        .connect_session_after(&session_id, Some(initial.cursor))
+        .await
+        .expect("replay changes from initial snapshot")
+        .into_parts();
+    for live in observed {
+        let replay = next_event(&mut view_reader, "session_settings_changed").await;
+        assert!(replay.replayed);
+        assert_eq!((replay.cursor, replay.event), (live.cursor, live.event));
+    }
+    let ready = next_event(&mut view_reader, "server_event_stream_ready").await;
+    assert_eq!(ready.cursor, cursor);
+    view_writer.close().await.expect("close viewer");
+    writer.close().await.expect("close participant");
+    server.stop().await;
+
+    let restarted = TestServer::start(directory.path(), config).await;
+    let restored = snapshot(&restarted.client(&view.bearer_token), &session_id).await;
+    assert!(!restored.state.auto_compaction_enabled);
+    assert!(!restored.state.auto_retry_enabled);
+    assert_eq!(restored.state.steering_mode, initial.state.steering_mode);
+    assert_eq!(restored.state.follow_up_mode, initial.state.follow_up_mode);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let (release, pause) = oneshot::channel();
+    let (release_aborted, pause_aborted) = oneshot::channel();
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        completion(PARTIAL_TEXT, Some(pause)),
+        completion("Steered answer.", None),
+        completion(FINAL_TEXT, None),
+        completion(PARTIAL_TEXT, Some(pause_aborted)),
+    ])));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(model_reply))
+        .with_state(Arc::clone(&replies));
+    let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+
+    let server = TestServer::start(directory.path(), config).await;
+    let owner = server.client(OWNER_TOKEN);
+    let session_id = owner.create_session().await.expect("create session");
+    let view = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("issue view grant");
+    let viewer = server.client(&view.bearer_token);
+    let (mut writer, mut reader) = owner
+        .connect_session(&session_id)
+        .await
+        .expect("connect owner")
+        .into_parts();
+    let (mut view_writer, mut view_reader) = viewer
+        .connect_session(&session_id)
+        .await
+        .expect("connect viewer")
+        .into_parts();
+    let run_id = prompt(&mut writer, &mut reader, "drain-queue").await;
+    next_event(&mut view_reader, "text_delta").await;
+    let before_queue = snapshot(&viewer, &session_id).await;
+    view_writer.close().await.expect("disconnect viewer");
+
+    let steering = "Apply this steering input.";
+    let follow_up = "Then apply this follow-up.";
+    request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::Steer {
+            id: Some("steer".into()),
+            message: steering.into(),
+            images: Vec::new(),
+        },
+    )
+    .await;
+    request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::Prompt {
+            id: Some("queue-follow-up".into()),
+            message: follow_up.into(),
+            images: Vec::new(),
+            streaming_behavior: Some(StreamingBehavior::FollowUp),
+        },
+    )
+    .await;
+    let queued = snapshot(&viewer, &session_id).await;
+    assert_queue_snapshot(&queued, 1, 1, true);
+    let (mut view_writer, mut view_reader) = viewer
+        .connect_session_after(&session_id, Some(before_queue.cursor))
+        .await
+        .expect("resume queue updates")
+        .into_parts();
+    let steer = assert_queue_event(&mut view_reader, 1, 0, true).await;
+    let follow = assert_queue_event(&mut view_reader, 1, 1, true).await;
+    assert!(steer.replayed && follow.replayed);
+    assert!(before_queue.cursor < steer.cursor && steer.cursor < follow.cursor);
+    assert_eq!(follow.cursor, queued.cursor);
+    next_event(&mut view_reader, "server_event_stream_ready").await;
+    let queried = request_success(
+        &mut view_writer,
+        &mut view_reader,
+        RpcCommand::GetState {
+            id: Some("queued-state".into()),
+        },
+    )
+    .await;
+    assert_eq!(queried["pendingSteeringCount"], 1);
+    assert_eq!(queried["pendingFollowUpCount"], 1);
+    assert_eq!(queried["pendingMessageCount"], 2);
+
+    request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::SetFollowUpMode {
+            id: Some("mode-while-running".into()),
+            mode: RpcQueueMode::All,
+        },
+    )
+    .await;
+    let mode = next_event(&mut view_reader, "session_settings_changed").await;
+    assert!(!mode.replayed);
+    assert_eq!(mode.event["setting"], "followUpMode");
+    assert_eq!(mode.event["value"], "all");
+
+    release.send(()).expect("finish first model response");
+    assert!(
+        !assert_queue_event(&mut view_reader, 0, 1, true)
+            .await
+            .replayed
+    );
+    assert!(
+        !assert_queue_event(&mut view_reader, 0, 0, true)
+            .await
+            .replayed
+    );
+    settlement(
+        &mut view_reader,
+        "drain-queue",
+        &run_id,
+        SessionRunOutcome::Completed,
+    )
+    .await;
+    let delivered = snapshot(&viewer, &session_id).await;
+    assert_queue_snapshot(&delivered, 0, 0, false);
+    let user_messages = delivered
+        .entries
+        .entries
+        .iter()
+        .filter(|entry| entry["data"]["type"] == "user_at")
+        .map(|entry| {
+            entry["data"]["payload"]["text"]
+                .as_str()
+                .expect("user message")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        user_messages,
+        ["Exercise the drain-queue scenario.", steering, follow_up]
+    );
+
+    let abort_run = prompt(&mut writer, &mut reader, "abort-queue").await;
+    next_event(&mut view_reader, "text_delta").await;
+    let retained = "Retain this until clear.";
+    request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::FollowUp {
+            id: Some("retain-follow-up".into()),
+            message: retained.into(),
+            images: Vec::new(),
+        },
+    )
+    .await;
+    assert_queue_event(&mut view_reader, 0, 1, true).await;
+    request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::Abort {
+            id: Some("abort-queued-run".into()),
+        },
+    )
+    .await;
+    settlement(
+        &mut view_reader,
+        "abort-queue",
+        &abort_run,
+        SessionRunOutcome::Aborted,
+    )
+    .await;
+    drop(release_aborted);
+    let pending = snapshot(&viewer, &session_id).await;
+    assert!(pending.active_run.is_none());
+    assert_queue_snapshot(&pending, 0, 1, true);
+    let cleared = request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::ClearQueue {
+            id: Some("clear-retained".into()),
+        },
+    )
+    .await;
+    assert_eq!(cleared, json!({ "steering": [], "followUp": [retained] }));
+    assert_queue_event(&mut view_reader, 0, 0, false).await;
+    assert_queue_snapshot(&snapshot(&viewer, &session_id).await, 0, 0, false);
+    assert!(replies.lock().expect("model replies").is_empty());
+    writer.close().await.expect("close owner");
+    view_writer.close().await.expect("close viewer");
+    server.stop().await;
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+fn assert_queue_snapshot(
+    snapshot: &SessionSnapshotResponse,
+    steering: usize,
+    follow_up: usize,
+    busy: bool,
+) {
+    let state = serde_json::to_value(&snapshot.state).expect("encode session state");
+    assert_eq!(
+        state["pendingSteeringCount"], steering,
+        "snapshot steering count"
+    );
+    assert_eq!(
+        state["pendingFollowUpCount"], follow_up,
+        "snapshot follow-up count"
+    );
+    assert_eq!(
+        snapshot.state.pending_message_count,
+        Some(steering + follow_up)
+    );
+    assert_eq!(snapshot.state.is_busy, Some(busy));
+}
+
+async fn assert_queue_event(
+    reader: &mut RemoteSessionReader,
+    steering: usize,
+    follow_up: usize,
+    busy: bool,
+) -> SessionEventEnvelope {
+    let event = next_event(reader, "session_queue_changed").await;
+    assert_eq!(
+        event.event,
+        json!({
+            "type": "session_queue_changed",
+            "steeringCount": steering,
+            "followUpCount": follow_up,
+            "isBusy": busy
+        })
+    );
+    event
+}
+
+async fn request_success(
+    writer: &mut RemoteSessionWriter,
+    reader: &mut RemoteSessionReader,
+    command: RpcCommand,
+) -> Value {
+    let response = request(writer, reader, command).await;
+    assert!(response.success, "{:?}", response.error);
+    response.data.unwrap_or(Value::Null)
+}
+
+async fn request(
+    writer: &mut RemoteSessionWriter,
+    reader: &mut RemoteSessionReader,
+    command: RpcCommand,
+) -> RpcResponse {
+    let id = command.id().expect("command ID").to_owned();
+    let name = command.command_name();
+    writer
+        .send_record(RpcInputRecord::Command(command))
+        .await
+        .expect("send RPC");
+    receive(reader, &id, |record| match record {
+        RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id.as_str()) => {
+            assert_eq!(response.command, name);
+            Some(response)
+        }
+        _ => None,
+    })
+    .await
 }
 
 #[test]
