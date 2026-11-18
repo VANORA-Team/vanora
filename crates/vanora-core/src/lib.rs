@@ -21,6 +21,7 @@ mod model;
 pub mod model_catalog;
 mod model_config;
 mod model_scope;
+pub mod permissions;
 pub mod pi_events;
 mod prompt_templates;
 mod provider;
