@@ -53,6 +53,26 @@ pub(crate) fn assert_same_rows(label: &str, lines: &[Line<'static>], rows: &[Str
     }
 }
 
+/// Panics on the first cell where two line lists disagree, row by row.
+#[track_caller]
+pub(crate) fn assert_same_lines(
+    label: &str,
+    left: &[Line<'static>],
+    right: &[Line<'static>],
+    width: u16,
+) {
+    assert_eq!(left.len(), right.len(), "{label}: row count");
+    for (index, (left, right)) in left.iter().zip(right).enumerate() {
+        let left = buffer_from_line(left, width);
+        let right = buffer_from_line(right, width);
+        assert_same_cells(
+            &format!("{label}[{index}]"),
+            &row_cells(&left, 0, width),
+            &row_cells(&right, 0, width),
+        );
+    }
+}
+
 /// Panics on the first cell where the frame row `row` and `ansi` disagree.
 #[track_caller]
 pub(crate) fn assert_same_frame_row(

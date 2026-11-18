@@ -33,6 +33,43 @@ pub(crate) fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+/// SGR prefix that reproduces `style` from the default state, or an empty string when `style`
+/// carries nothing. Used by the temporary `Line` → ANSI bridge.
+#[allow(dead_code)] // Consumed by the producer conversion slices; removed with the bridge.
+pub(crate) fn style_prefix(style: Style) -> String {
+    let mut params = Vec::new();
+    match style.fg {
+        Some(Color::Indexed(index)) => params.push(format!("38;5;{index}")),
+        Some(Color::Rgb(red, green, blue)) => params.push(format!("38;2;{red};{green};{blue}")),
+        _ => {}
+    }
+    match style.bg {
+        Some(Color::Indexed(index)) => params.push(format!("48;5;{index}")),
+        Some(Color::Rgb(red, green, blue)) => params.push(format!("48;2;{red};{green};{blue}")),
+        _ => {}
+    }
+    for (flag, code) in [
+        (Modifier::BOLD, 1),
+        (Modifier::DIM, 2),
+        (Modifier::ITALIC, 3),
+        (Modifier::UNDERLINED, 4),
+        (Modifier::SLOW_BLINK, 5),
+        (Modifier::RAPID_BLINK, 6),
+        (Modifier::REVERSED, 7),
+        (Modifier::HIDDEN, 8),
+        (Modifier::CROSSED_OUT, 9),
+    ] {
+        if style.add_modifier.contains(flag) {
+            params.push(code.to_string());
+        }
+    }
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[{}m", params.join(";"))
+    }
+}
+
 /// The style carried by the SGR sequences read so far.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SgrState {

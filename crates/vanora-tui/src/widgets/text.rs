@@ -50,6 +50,31 @@ pub(crate) fn wrap_ansi(text: &str, width: usize) -> Vec<Line<'static>> {
     from_ansi(&wrap_text(text, width).join("\n"))
 }
 
+/// Serializes lines back to an ANSI string, one line per newline.
+///
+/// Temporary bridge for the producer conversion slices: their renderers return lines, while the
+/// transcript block assembly still concatenates strings. Spans must not contain newlines.
+#[allow(dead_code)] // Consumed by the producer conversion slices; removed with the bridge.
+pub(crate) fn to_ansi(lines: &[Line<'static>]) -> String {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        for span in &line.spans {
+            let prefix = super::ansi::style_prefix(line.style.patch(span.style));
+            if prefix.is_empty() {
+                out.push_str(&span.content);
+            } else {
+                out.push_str(&prefix);
+                out.push_str(&span.content);
+                out.push_str("\x1b[0m");
+            }
+        }
+    }
+    out
+}
+
 fn line_from_ansi(text: &str) -> Line<'static> {
     let mut sgr = SgrState::default();
     let mut spans = Vec::new();
@@ -351,5 +376,35 @@ mod tests {
 
         assert!(clipped.spans.is_empty());
         assert_eq!(line_width(&clipped), 0);
+    }
+
+    #[test]
+    fn to_ansi_round_trips_through_from_ansi() {
+        init_test_theme();
+        let lines = vec![
+            line(vec![
+                plain("plain "),
+                span(crate::theme::fg("accent"), "accent"),
+            ]),
+            line(vec![span(
+                crate::theme::style(Some("text"), Some("toolPendingBg")),
+                "styled background run",
+            )]),
+            line(vec![span(
+                Style::new()
+                    .fg(ratatui::style::Color::Rgb(1, 2, 3))
+                    .add_modifier(
+                        ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC,
+                    ),
+                "rgb bold italic",
+            )]),
+            line(vec![span(
+                crate::theme::style(None, None),
+                "日本語 テキスト",
+            )]),
+            line(Vec::new()),
+        ];
+        let parsed = from_ansi(&to_ansi(&lines));
+        crate::widgets::equivalence::assert_same_lines("round trip", &lines, &parsed, 40);
     }
 }
