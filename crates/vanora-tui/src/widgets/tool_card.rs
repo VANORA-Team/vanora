@@ -112,7 +112,8 @@ fn collapsed(
                 (
                     None,
                     generic_preview(),
-                    (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines")),
+                    (remaining_lines > 0)
+                        .then(|| more_lines_hint(remaining_lines, tool_details_key)),
                 )
             },
             |(preview, omitted_items)| {
@@ -154,7 +155,7 @@ fn collapsed(
         (
             None,
             generic_preview(),
-            (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines")),
+            (remaining_lines > 0).then(|| more_lines_hint(remaining_lines, tool_details_key)),
         )
     };
 
@@ -163,13 +164,7 @@ fn collapsed(
         if focused { "› " } else { "  " },
         tool_call_summary(detail, workspace_root)
     );
-    let mut lines = vec![text::line(vec![
-        text::span(card.row("toolTitle"), title),
-        text::span(
-            card.row(card.status_color),
-            format!(" · {}{duration} · + Show details", card.status),
-        ),
-    ])];
+    let mut lines = vec![styled_row(card.row("toolTitle"), title)];
     if let Some(preview_start_notice) = preview_start_notice {
         lines.push(muted_row(preview_start_notice));
     }
@@ -196,8 +191,12 @@ fn collapsed(
         lines.push(muted_row("… earlier live output omitted"));
     }
     if let Some(preview_details) = detail.preview_details.as_ref() {
-        lines.extend(render_tool_result_details(preview_details));
+        lines.extend(render_tool_result_details(
+            preview_details,
+            output_shown_lines(detail),
+        ));
     }
+    lines.push(muted_row(format!("{}{duration}", card.status)));
     lines
 }
 
@@ -246,14 +245,15 @@ fn expanded(
         rows.push_styled(card.row(output_color), &sanitize_terminal_text(output));
         rows.newline();
     }
+    let shown_lines = output_shown_lines(detail);
     if let Some(result_details) = detail.result_details.as_ref() {
-        for line in render_tool_result_details(result_details) {
+        for line in render_tool_result_details(result_details, shown_lines) {
             rows.push_spans(line.spans);
             rows.newline();
         }
     }
     if let Some(preview_details) = detail.preview_details.as_ref() {
-        for line in render_tool_result_details(preview_details) {
+        for line in render_tool_result_details(preview_details, shown_lines) {
             rows.push_spans(line.spans);
             rows.newline();
         }
@@ -336,6 +336,53 @@ fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
     styled_row(theme::fg("muted"), text)
 }
 
+/// A notice row in pi's warning colour: the full-output and truncation notices.
+fn warning_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
+    styled_row(theme::fg("warning"), text)
+}
+
+/// The output rows the card paints. A bash or read result records only how much output it dropped,
+/// so the truncation notice counts the shown rows from the output itself.
+fn output_shown_lines(detail: &ToolCallDetails) -> usize {
+    detail
+        .output
+        .as_deref()
+        .map_or(0, |output| output.lines().count())
+}
+
+/// pi's truncation line: `[Truncated: showing X of Y lines]`, or, when the byte limit produced the
+/// cut, `[Truncated: X lines shown (<limit> limit)]`.
+fn truncation_notice(truncation: &Value, shown_lines: usize) -> String {
+    let field = |key: &str| truncation.get(key).and_then(Value::as_u64);
+    let shown = field("outputLines").unwrap_or(shown_lines as u64);
+    if truncation.get("truncatedBy").and_then(Value::as_str) == Some("bytes")
+        && let Some(max_bytes) = field("maxBytes")
+    {
+        return format!(
+            "[Truncated: {shown} lines shown ({} limit)]",
+            format_size(max_bytes)
+        );
+    }
+    field("totalLines")
+        .or_else(|| field("originalLines"))
+        .or_else(|| field("omittedLines").map(|omitted| shown + omitted))
+        .map_or_else(
+            || format!("[Truncated: {shown} lines shown]"),
+            |total| format!("[Truncated: showing {shown} of {total} lines]"),
+        )
+}
+
+/// pi's size format: `512B`, `50.0KB`, `1.5MB`.
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub(crate) fn collapsed_todo_list_preview(
     output: &str,
     style: Style,
@@ -396,8 +443,13 @@ pub(crate) fn collapsed_bash_preview(
         .map(|line| styled_row(style, line))
         .collect::<Vec<_>>();
     let notice = (omitted_lines > 0)
-        .then(|| format!("… {omitted_lines} earlier lines · {tool_details_key} to expand"));
+        .then(|| format!("... ({omitted_lines} earlier lines, {tool_details_key} to expand)"));
     (preview, notice)
+}
+
+/// pi's preview hint: only the rows the collapsed card hides produce one.
+fn more_lines_hint(hidden_lines: usize, tool_details_key: &str) -> String {
+    format!("... ({hidden_lines} more lines, {tool_details_key} to expand)")
 }
 
 pub(crate) fn collapsed_search_preview(
@@ -416,8 +468,7 @@ pub(crate) fn collapsed_search_preview(
         .map(|line| styled_row(style, sanitize_terminal_text(line)))
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(max_lines);
-    let notice = (omitted_lines > 0)
-        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+    let notice = (omitted_lines > 0).then(|| more_lines_hint(omitted_lines, tool_details_key));
     (preview, notice)
 }
 
@@ -444,7 +495,7 @@ pub(crate) fn collapsed_write_preview(
         .collect::<Vec<_>>();
     let remaining = total_lines.saturating_sub(preview.len());
     let notice = (remaining > 0).then(|| {
-        format!("… {remaining} more lines, {total_lines} total · {tool_details_key} to expand")
+        format!("... ({remaining} more lines, {total_lines} total, {tool_details_key} to expand)")
     });
     (preview, notice)
 }
@@ -467,12 +518,14 @@ pub(crate) fn collapsed_read_preview(
         .map(|line| styled_row(style, sanitize_terminal_text(line)))
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
-    let notice = (omitted_lines > 0)
-        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+    let notice = (omitted_lines > 0).then(|| more_lines_hint(omitted_lines, tool_details_key));
     (preview, notice)
 }
 
-pub(crate) fn render_tool_result_details(details: &Value) -> Vec<Line<'static>> {
+pub(crate) fn render_tool_result_details(
+    details: &Value,
+    shown_lines: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(calls) = details.get("calls").and_then(Value::as_array) {
         let start = calls.len().saturating_sub(8);
@@ -534,7 +587,7 @@ pub(crate) fn render_tool_result_details(details: &Value) -> Vec<Line<'static>> 
         }
     }
     if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
-        lines.push(muted_row(format!(
+        lines.push(warning_row(format!(
             "[Full output: {}]",
             sanitize_single_line(path)
         )));
@@ -545,20 +598,7 @@ pub(crate) fn render_tool_result_details(details: &Value) -> Vec<Line<'static>> 
             .and_then(Value::as_bool)
             .unwrap_or(false)
     {
-        let omitted_bytes = truncation
-            .get("omittedBytes")
-            .and_then(Value::as_u64)
-            .map(|bytes| format!(" · {bytes} bytes omitted"))
-            .unwrap_or_default();
-        let omitted_lines = truncation
-            .get("omittedLines")
-            .and_then(Value::as_u64)
-            .filter(|count| *count > 0)
-            .map(|count| format!(" · {count} lines omitted"))
-            .unwrap_or_default();
-        lines.push(text::line(vec![text::plain(format!(
-            "[Output truncated{omitted_bytes}{omitted_lines}]"
-        ))]));
+        lines.push(warning_row(truncation_notice(truncation, shown_lines)));
         if let Some(full_output) = truncation.get("fullOutput") {
             if full_output
                 .get("available")
@@ -566,16 +606,16 @@ pub(crate) fn render_tool_result_details(details: &Value) -> Vec<Line<'static>> 
                 .unwrap_or(false)
             {
                 if let Some(path) = full_output.get("path").and_then(Value::as_str) {
-                    lines.push(text::line(vec![text::plain(format!(
+                    lines.push(warning_row(format!(
                         "[Full output: {}]",
                         sanitize_single_line(path)
-                    ))]));
+                    )));
                 }
             } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
-                lines.push(text::line(vec![text::plain(format!(
+                lines.push(warning_row(format!(
                     "[Full output unavailable: {}]",
                     sanitize_single_line(reason)
-                ))]));
+                )));
             }
         }
     }
@@ -705,7 +745,7 @@ mod tests {
         assert_eq!(texts(&preview), ["3", "4", "5", "6", "7"]);
         assert_eq!(
             notice.as_deref(),
-            Some("… 2 earlier lines · Ctrl+O to expand")
+            Some("... (2 earlier lines, Ctrl+O to expand)")
         );
     }
 
@@ -722,7 +762,7 @@ mod tests {
         assert_eq!(texts(&preview), ["2", "3", "4", "5", "6"]);
         assert_eq!(
             notice.as_deref(),
-            Some("… 3 earlier lines · Ctrl+O to expand")
+            Some("... (3 earlier lines, Ctrl+O to expand)")
         );
     }
 
@@ -749,7 +789,10 @@ mod tests {
             texts(&preview),
             ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
         );
-        assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+O to expand"));
+        assert_eq!(
+            notice.as_deref(),
+            Some("... (2 more lines, Ctrl+O to expand)")
+        );
     }
 
     #[test]
@@ -764,14 +807,17 @@ mod tests {
         assert_eq!(preview.len(), 20);
         assert_eq!(text_of(&preview[0]), "1");
         assert_eq!(text_of(&preview[19]), "20");
-        assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+O to expand"));
+        assert_eq!(
+            notice.as_deref(),
+            Some("... (5 more lines, Ctrl+O to expand)")
+        );
 
         let (preview, notice) =
             collapsed_search_preview(&output, 15, "Ctrl+O", theme::fg("toolOutput"));
         assert_eq!(preview.len(), 15);
         assert_eq!(
             notice.as_deref(),
-            Some("… 10 more lines · Ctrl+O to expand")
+            Some("... (10 more lines, Ctrl+O to expand)")
         );
     }
 
@@ -791,8 +837,117 @@ mod tests {
         assert_eq!(text_of(&preview[9]), "10");
         assert_eq!(
             notice.as_deref(),
-            Some("… 3 more lines, 13 total · Ctrl+O to expand")
+            Some("... (3 more lines, 13 total, Ctrl+O to expand)")
         );
+    }
+
+    #[test]
+    fn collapsed_bash_card_hints_only_the_lines_it_hides() {
+        init_test_theme();
+        let bash = |output: &str| {
+            with_output(
+                tool_detail("bash", json!({"command": "cargo test"})),
+                output,
+            )
+        };
+
+        let hidden = render(
+            &bash("1\n2\n3\n4\n5\n6\n7\n8"),
+            false,
+            false,
+            80,
+            None,
+            "Ctrl+O",
+        );
+        assert_eq!(
+            texts(&hidden),
+            [
+                "  $ cargo test",
+                "... (3 earlier lines, Ctrl+O to expand)",
+                "4",
+                "5",
+                "6",
+                "7",
+                "8",
+                "completed",
+            ]
+        );
+
+        let complete = render(&bash("1\n2\n3"), false, false, 80, None, "Ctrl+O");
+        assert_eq!(
+            texts(&complete),
+            ["  $ cargo test", "1", "2", "3", "completed"]
+        );
+    }
+
+    #[test]
+    fn collapsed_card_moves_status_and_duration_to_the_trailing_row() {
+        init_test_theme();
+        let bash = |output: &str| {
+            with_output(
+                tool_detail("bash", json!({"command": "cargo test"})),
+                output,
+            )
+        };
+
+        let mut finished = bash("ok");
+        finished.duration_ms = Some(1234);
+        let finished = render(&finished, false, false, 80, None, "Ctrl+O");
+        assert_eq!(
+            texts(&finished),
+            ["  $ cargo test", "ok", "completed · 1234 ms"]
+        );
+
+        let running_card = render(
+            &running(bash("compiling")),
+            false,
+            false,
+            80,
+            None,
+            "Ctrl+O",
+        );
+        assert_eq!(
+            texts(&running_card).last().map(String::as_str),
+            Some("running")
+        );
+
+        let failed_card = render(&failed(bash("boom")), false, false, 80, None, "Ctrl+O");
+        assert_eq!(
+            texts(&failed_card).last().map(String::as_str),
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn tool_result_details_render_pis_truncation_and_full_output_notices() {
+        init_test_theme();
+        let line_limited = render_tool_result_details(
+            &json!({"truncation": {"truncated": true, "omittedLines": 12}}),
+            7,
+        );
+        assert_eq!(texts(&line_limited), ["[Truncated: showing 7 of 19 lines]"]);
+
+        let byte_limited = render_tool_result_details(
+            &json!({"truncation": {
+                "truncated": true,
+                "truncatedBy": "bytes",
+                "outputLines": 100,
+                "totalLines": 900,
+                "maxBytes": 51200,
+            }}),
+            100,
+        );
+        assert_eq!(
+            texts(&byte_limited),
+            ["[Truncated: 100 lines shown (50.0KB limit)]"]
+        );
+
+        let full_output = render_tool_result_details(&json!({"fullOutputPath": "/tmp/out.log"}), 0);
+        assert_eq!(texts(&full_output), ["[Full output: /tmp/out.log]"]);
+
+        assert_eq!(line_limited[0].spans[0].style, theme::fg("warning"));
+        assert_eq!(byte_limited[0].spans[0].style, theme::fg("warning"));
+        assert_eq!(full_output[0].spans[0].style, theme::fg("warning"));
     }
 
     fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
@@ -1066,8 +1221,12 @@ mod tests {
             .skip(omitted_lines)
             .collect::<Vec<_>>();
         let notice = (omitted_lines > 0)
-            .then(|| format!("… {omitted_lines} earlier lines · {tool_details_key} to expand"));
+            .then(|| format!("... ({omitted_lines} earlier lines, {tool_details_key} to expand)"));
         (preview, notice)
+    }
+
+    fn legacy_more_lines_hint(hidden_lines: usize, tool_details_key: &str) -> String {
+        format!("... ({hidden_lines} more lines, {tool_details_key} to expand)")
     }
 
     fn legacy_collapsed_search_preview(
@@ -1085,8 +1244,8 @@ mod tests {
             .map(|line| sanitize_terminal_text(line))
             .collect::<Vec<_>>();
         let omitted_lines = output_lines.len().saturating_sub(max_lines);
-        let notice = (omitted_lines > 0)
-            .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+        let notice =
+            (omitted_lines > 0).then(|| legacy_more_lines_hint(omitted_lines, tool_details_key));
         (preview, notice)
     }
 
@@ -1112,7 +1271,9 @@ mod tests {
             .collect::<Vec<_>>();
         let remaining = total_lines.saturating_sub(preview.len());
         let notice = (remaining > 0).then(|| {
-            format!("… {remaining} more lines, {total_lines} total · {tool_details_key} to expand")
+            format!(
+                "... ({remaining} more lines, {total_lines} total, {tool_details_key} to expand)"
+            )
         });
         (preview, notice)
     }
@@ -1134,8 +1295,8 @@ mod tests {
             .map(|line| sanitize_terminal_text(line))
             .collect::<Vec<_>>();
         let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
-        let notice = (omitted_lines > 0)
-            .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+        let notice =
+            (omitted_lines > 0).then(|| legacy_more_lines_hint(omitted_lines, tool_details_key));
         (preview, notice)
     }
 
@@ -1206,8 +1367,8 @@ mod tests {
                         more_notice,
                     )
                 } else {
-                    let more_notice =
-                        (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+                    let more_notice = (remaining_lines > 0)
+                        .then(|| legacy_more_lines_hint(remaining_lines, tool_details_key));
                     (None, generic_preview_lines, more_notice)
                 }
             } else if detail.name == "bash" {
@@ -1238,8 +1399,8 @@ mod tests {
                     legacy_collapsed_write_preview(detail, tool_details_key);
                 (None, preview, omitted_notice)
             } else {
-                let more_notice =
-                    (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+                let more_notice = (remaining_lines > 0)
+                    .then(|| legacy_more_lines_hint(remaining_lines, tool_details_key));
                 (None, generic_preview_lines, more_notice)
             };
             let title = format!(
@@ -1247,15 +1408,7 @@ mod tests {
                 if focused { "› " } else { "  " },
                 tool_call_summary(detail, workspace_root)
             );
-            let mut collapsed = format!(
-                "{}{}",
-                theme::styled(Some("toolTitle"), Some(background), &title),
-                theme::styled(
-                    Some(status_color),
-                    Some(background),
-                    &format!(" · {status}{duration} · + Show details")
-                )
-            );
+            let mut collapsed = theme::styled(Some("toolTitle"), Some(background), &title);
             if let Some(preview_start_notice) = preview_start_notice {
                 collapsed.push('\n');
                 collapsed.push_str(&theme::foreground("muted", &preview_start_notice));
@@ -1310,11 +1463,15 @@ mod tests {
                 ));
             }
             if let Some(preview_details) = detail.preview_details.as_ref() {
-                for line in legacy_render_tool_result_details(preview_details) {
+                for line in
+                    legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
+                {
                     collapsed.push('\n');
                     collapsed.push_str(&line);
                 }
             }
+            collapsed.push('\n');
+            collapsed.push_str(&theme::foreground("muted", &format!("{status}{duration}")));
             return collapsed;
         }
 
@@ -1368,13 +1525,17 @@ mod tests {
             ));
         }
         if let Some(result_details) = detail.result_details.as_ref() {
-            for line in legacy_render_tool_result_details(result_details) {
+            for line in
+                legacy_render_tool_result_details(result_details, legacy_shown_lines(detail))
+            {
                 expanded.push_str(&line);
                 expanded.push('\n');
             }
         }
         if let Some(preview_details) = detail.preview_details.as_ref() {
-            for line in legacy_render_tool_result_details(preview_details) {
+            for line in
+                legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
+            {
                 expanded.push_str(&line);
                 expanded.push('\n');
             }
@@ -1395,7 +1556,34 @@ mod tests {
         expanded
     }
 
-    fn legacy_render_tool_result_details(details: &Value) -> Vec<String> {
+    fn legacy_shown_lines(detail: &ToolCallDetails) -> usize {
+        detail
+            .output
+            .as_deref()
+            .map_or(0, |output| output.lines().count())
+    }
+
+    fn legacy_truncation_notice(truncation: &Value, shown_lines: usize) -> String {
+        let field = |key: &str| truncation.get(key).and_then(Value::as_u64);
+        let shown = field("outputLines").unwrap_or(shown_lines as u64);
+        if truncation.get("truncatedBy").and_then(Value::as_str) == Some("bytes")
+            && let Some(max_bytes) = field("maxBytes")
+        {
+            return format!(
+                "[Truncated: {shown} lines shown ({} limit)]",
+                format_size(max_bytes)
+            );
+        }
+        field("totalLines")
+            .or_else(|| field("originalLines"))
+            .or_else(|| field("omittedLines").map(|omitted| shown + omitted))
+            .map_or_else(
+                || format!("[Truncated: {shown} lines shown]"),
+                |total| format!("[Truncated: showing {shown} of {total} lines]"),
+            )
+    }
+
+    fn legacy_render_tool_result_details(details: &Value, shown_lines: usize) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(calls) = details.get("calls").and_then(Value::as_array) {
             let start = calls.len().saturating_sub(8);
@@ -1466,7 +1654,7 @@ mod tests {
         }
         if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
             lines.push(theme::foreground(
-                "muted",
+                "warning",
                 &format!("[Full output: {}]", sanitize_single_line(path)),
             ));
         }
@@ -1476,18 +1664,10 @@ mod tests {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         {
-            let omitted_bytes = truncation
-                .get("omittedBytes")
-                .and_then(Value::as_u64)
-                .map(|bytes| format!(" · {bytes} bytes omitted"))
-                .unwrap_or_default();
-            let omitted_lines = truncation
-                .get("omittedLines")
-                .and_then(Value::as_u64)
-                .filter(|count| *count > 0)
-                .map(|count| format!(" · {count} lines omitted"))
-                .unwrap_or_default();
-            lines.push(format!("[Output truncated{omitted_bytes}{omitted_lines}]"));
+            lines.push(theme::foreground(
+                "warning",
+                &legacy_truncation_notice(truncation, shown_lines),
+            ));
             if let Some(full_output) = truncation.get("fullOutput") {
                 if full_output
                     .get("available")
@@ -1495,12 +1675,18 @@ mod tests {
                     .unwrap_or(false)
                 {
                     if let Some(path) = full_output.get("path").and_then(Value::as_str) {
-                        lines.push(format!("[Full output: {}]", sanitize_single_line(path)));
+                        lines.push(theme::foreground(
+                            "warning",
+                            &format!("[Full output: {}]", sanitize_single_line(path)),
+                        ));
                     }
                 } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
-                    lines.push(format!(
-                        "[Full output unavailable: {}]",
-                        sanitize_single_line(reason)
+                    lines.push(theme::foreground(
+                        "warning",
+                        &format!(
+                            "[Full output unavailable: {}]",
+                            sanitize_single_line(reason)
+                        ),
                     ));
                 }
             }

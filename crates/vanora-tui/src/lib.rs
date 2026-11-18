@@ -23789,7 +23789,10 @@ mod tests {
             "F12",
             theme::fg("muted"),
         );
-        assert_eq!(notice.as_deref(), Some("… 1 earlier lines · F12 to expand"));
+        assert_eq!(
+            notice.as_deref(),
+            Some("... (1 earlier lines, F12 to expand)")
+        );
         let _ = std::fs::remove_file(path);
     }
 
