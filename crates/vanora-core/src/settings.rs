@@ -80,6 +80,9 @@ pub struct VanoraSettings {
     pub prompts: Option<Vec<String>>,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
+    /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
+    /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
+    pub codemode_workers: Option<usize>,
 }
 
 impl VanoraSettings {
@@ -381,8 +384,23 @@ impl VanoraSettings {
             ) {
                 self.session_defaults.codemode_inline_budget = Some(budget);
             }
+            if let Some(workers) = read_codemode_workers(path, codemode) {
+                self.codemode_workers = Some(workers);
+                crate::codemode::set_codemode_worker_limit(workers);
+            }
         }
     }
+}
+
+fn read_codemode_workers(path: &Path, codemode: &Map<String, Value>) -> Option<usize> {
+    read_setting(
+        path,
+        "codemode.workers",
+        codemode.get("workers"),
+        "an integer",
+        |value| value.as_u64(),
+    )
+    .map(crate::codemode::normalize_codemode_workers)
 }
 
 fn model_key(provider_id: &str, model_id: &str) -> String {
@@ -1094,6 +1112,32 @@ mod tests {
     fn write_settings(path: PathBuf, text: &str) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, text)?;
+        Ok(())
+    }
+
+    #[test]
+    fn codemode_worker_setting_is_bounded() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        for (raw, expected) in [("0", 1), ("7", 7), ("99", 16)] {
+            write_settings(
+                path.clone(),
+                &format!(r#"{{"codemode":{{"workers":{raw}}}}}"#),
+            )?;
+            let fields = read_settings(&path, None)?.expect("settings file");
+            let codemode = fields
+                .get("codemode")
+                .and_then(Value::as_object)
+                .expect("codemode object");
+            assert_eq!(read_codemode_workers(&path, codemode), Some(expected));
+        }
+        write_settings(path.clone(), r#"{"codemode":{"workers":"many"}}"#)?;
+        let fields = read_settings(&path, None)?.expect("settings file");
+        let codemode = fields
+            .get("codemode")
+            .and_then(Value::as_object)
+            .expect("codemode object");
+        assert_eq!(read_codemode_workers(&path, codemode), None);
         Ok(())
     }
 

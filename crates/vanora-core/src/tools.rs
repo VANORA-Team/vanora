@@ -59,6 +59,7 @@ const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
 /// Result returned to the model after a built-in tool call.
+#[derive(Clone)]
 pub(crate) struct ToolResult {
     pub content: String,
     pub is_error: bool,
@@ -479,7 +480,44 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "codemode".to_owned(),
             description: crate::codemode::create_description(&[], None, None),
-            input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "code":{"type":"string","minLength":1},
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."}
+                },
+                "required":["code"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "codemode_wait".to_owned(),
+            description: "Wait for a background CodeMode cell started by codemode with `yield_time_ms`. Returns the final script result, or a running result with the output produced so far when the yield window expires. Use the `cell_id` from the running result.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "cell_id":{"type":"string","minLength":1},
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Maximum time to wait before returning the running output. Defaults to 10000 ms."}
+                },
+                "required":["cell_id"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "codemode_terminate".to_owned(),
+            description: "Cancel a background CodeMode cell and return its partial output. Cancels the script and aborts its worker. Unknown or expired cell ids report an error.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "cell_id":{"type":"string","minLength":1}
+                },
+                "required":["cell_id"],
+                "additionalProperties":false
+            }),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
@@ -604,6 +642,38 @@ pub(crate) async fn execute(
     let result = match call.name.as_str() {
         "goal" => goal.execute(&call.input),
         "todo" => todos.execute(&call.input),
+        "codemode_wait" => {
+            return Box::pin(crate::codemode::execute_wait(
+                &call.input,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+            ))
+            .await;
+        }
+        "codemode_terminate" => {
+            return Box::pin(crate::codemode::execute_terminate(
+                &call.input,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+            ))
+            .await;
+        }
         "codemode" => {
             let result = Box::pin(crate::codemode::execute(
                 &call.id,
@@ -1047,6 +1117,8 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         | "goal"
         | "todo"
         | "codemode"
+        | "codemode_wait"
+        | "codemode_terminate"
         | "lsp"
         | "lsp_diagnostics"
         | "list_mcp_resources"

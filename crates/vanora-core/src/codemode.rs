@@ -64,10 +64,15 @@ const STALLED_IDLE_GRACE: Duration = Duration::from_millis(500);
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 const CHARS_PER_TOKEN: usize = 4;
 const DEFAULT_MAX_CODEMODE_WORKERS: usize = 2;
+const MAX_CODEMODE_WORKERS: usize = 16;
 const CODEMODE_WORKER_WAIT: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 const DEFAULT_INLINE_BUDGET: usize = 3_000;
+const MAX_YIELD_MS: u64 = 120_000;
+const DEFAULT_CODEMODE_WAIT_MS: u64 = 10_000;
+const MAX_CELLS: usize = 64;
 const PRELUDE_SOURCE: &str = include_str!("codemode_prelude.js");
+static CODEMODE_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct WorkerPool {
@@ -107,14 +112,32 @@ fn remove_waiter(id: u64) {
     pool.waiters.retain(|(waiter_id, _)| *waiter_id != id);
 }
 
-fn max_codemode_workers() -> usize {
-    std::env::var("PI_CODEMODE_MAX_WORKERS")
+pub(crate) fn normalize_codemode_workers(workers: u64) -> usize {
+    workers.clamp(1, MAX_CODEMODE_WORKERS as u64) as usize
+}
+
+fn parse_codemode_workers(value: &str) -> Option<usize> {
+    value
+        .trim()
+        .parse::<u64>()
         .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|value| {
-            value.is_finite() && *value > 0.0 && value.fract() == 0.0 && *value <= usize::MAX as f64
-        })
-        .map(|value| value as usize)
+        .map(normalize_codemode_workers)
+}
+
+/// Apply the process-wide CodeMode worker limit from settings.
+pub(crate) fn set_codemode_worker_limit(workers: usize) {
+    CODEMODE_WORKER_LIMIT.store(workers.clamp(1, MAX_CODEMODE_WORKERS), Ordering::Release);
+}
+
+fn max_codemode_workers() -> usize {
+    let configured = CODEMODE_WORKER_LIMIT.load(Ordering::Acquire);
+    if configured != 0 {
+        return configured;
+    }
+    std::env::var("VANORA_CODEMODE_WORKERS")
+        .ok()
+        .as_deref()
+        .and_then(parse_codemode_workers)
         .unwrap_or(DEFAULT_MAX_CODEMODE_WORKERS)
 }
 
@@ -201,6 +224,138 @@ pub(crate) fn apply_store_writes(store: &mut CodeModeStore, writes: &StoreWrites
         store.remove(key);
     }
     store.extend(writes.set.clone());
+}
+
+#[derive(Clone)]
+struct CellOutcome {
+    result: ToolResult,
+    store_writes: StoreWrites,
+    goal: GoalState,
+    todos: TodoState,
+    session_allowed_tools: HashSet<String>,
+    events: Vec<AgentEvent>,
+}
+
+#[derive(Default)]
+struct CellShared {
+    partial_output: String,
+    outcome: Option<Arc<CellOutcome>>,
+    effects_applied: bool,
+}
+
+struct CellRecord {
+    id: String,
+    cancellation: CancellationToken,
+    abort: tokio::task::AbortHandle,
+    shared: Arc<Mutex<CellShared>>,
+    notify: Arc<tokio::sync::Notify>,
+    started_at: StdInstant,
+}
+
+#[derive(Default)]
+struct CellRegistry {
+    next_id: u64,
+    cells: HashMap<String, Arc<CellRecord>>,
+}
+
+static CELL_REGISTRY: OnceLock<Mutex<CellRegistry>> = OnceLock::new();
+
+fn cell_registry() -> &'static Mutex<CellRegistry> {
+    CELL_REGISTRY.get_or_init(|| Mutex::new(CellRegistry::default()))
+}
+
+fn register_cell(
+    cancellation: CancellationToken,
+    abort: tokio::task::AbortHandle,
+    shared: Arc<Mutex<CellShared>>,
+    notify: Arc<tokio::sync::Notify>,
+    started_at: StdInstant,
+) -> Arc<CellRecord> {
+    let mut registry = cell_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_finished_cells(&mut registry);
+    registry.next_id = registry.next_id.saturating_add(1);
+    let id = format!("cell-{}", registry.next_id);
+    let record = Arc::new(CellRecord {
+        id: id.clone(),
+        cancellation,
+        abort,
+        shared,
+        notify,
+        started_at,
+    });
+    registry.cells.insert(id, Arc::clone(&record));
+    record
+}
+
+fn prune_finished_cells(registry: &mut CellRegistry) {
+    while registry.cells.len() >= MAX_CELLS {
+        let finished = registry
+            .cells
+            .iter()
+            .find(|(_, record)| {
+                record
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .outcome
+                    .is_some()
+            })
+            .map(|(id, _)| id.clone());
+        let Some(id) = finished else {
+            break;
+        };
+        registry.cells.remove(&id);
+    }
+}
+
+fn lookup_cell(id: &str) -> Option<Arc<CellRecord>> {
+    cell_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cells
+        .get(id)
+        .cloned()
+}
+
+fn remove_cell(id: &str) -> Option<Arc<CellRecord>> {
+    cell_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cells
+        .remove(id)
+}
+
+fn claim_cell_outcome(record: &CellRecord) -> Option<(CellOutcome, bool)> {
+    let mut shared = record
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let outcome = shared.outcome.as_ref()?.as_ref().clone();
+    let apply_effects = !shared.effects_applied;
+    shared.effects_applied = true;
+    Some((outcome, apply_effects))
+}
+
+async fn wait_for_cell(record: &CellRecord, timeout: Duration) -> Option<(CellOutcome, bool)> {
+    let deadline = TokioInstant::now() + timeout;
+    loop {
+        if let Some(outcome) = claim_cell_outcome(record) {
+            return Some(outcome);
+        }
+        if timeout.is_zero() {
+            return None;
+        }
+        let notified = record.notify.notified();
+        if let Some(outcome) = claim_cell_outcome(record) {
+            return Some(outcome);
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = sleep_until(deadline) => return claim_cell_outcome(record),
+        }
+    }
 }
 
 fn validate_store(store: &CodeModeStore) -> Result<()> {
@@ -1410,8 +1565,9 @@ impl CodeModeModelRuntime {
 }
 
 /// Run a script while servicing each nested call through the built-in tool
-/// executor. This keeps permission checks, session grants, interaction
-/// requests, and existing tool-specific cancellation behavior in one path.
+/// executor. Without `yield_time_ms` the call waits for the script to finish;
+/// with a yield value it runs in a background cell and returns either the
+/// final result or a running result with a stable cell id.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     call_id: &str,
@@ -1439,6 +1595,10 @@ pub(crate) async fn execute(
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
     };
+    let yield_time = match parse_yield_time(input, "yield_time_ms", None) {
+        Ok(yield_time) => yield_time,
+        Err(error) => return error_result(format!("{error:#}")),
+    };
     let parsed = match parse_source(source) {
         Ok(source) => source,
         Err(error) => return error_result(format!("{error:#}")),
@@ -1457,11 +1617,15 @@ pub(crate) async fn execute(
     let manifest = definitions
         .into_iter()
         // Avoid recursive runtimes. Goal and TODO state is persisted by the
-        // outer agent loop after any tool call that changes it, including a
-        // nested call made by this script.
+        // cell consumer after execution, not from a background task.
         // `tool_search` changes the model's declared tool loadout; it is not a
         // script-callable operation, matching Pi's model-only tool.
-        .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"))
+        .filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "codemode" | "codemode_wait" | "codemode_terminate" | "tool_search"
+            )
+        })
         .map(|tool| {
             let namespace = mcp_namespace(&tool.name);
             let description = namespace
@@ -1477,19 +1641,465 @@ pub(crate) async fn execute(
         .iter()
         .map(|tool| tool.name.to_owned())
         .collect::<HashSet<_>>();
+    let codemode_store_json = match serde_json::to_string(codemode_store) {
+        Ok(json) => json,
+        Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
+    };
 
     let started_at = StdInstant::now();
     let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
-    let worker = match acquire_worker_slot(deadline, cancellation).await {
+    let job = CellJob {
+        call_id: call_id.to_owned(),
+        parsed,
+        manifest,
+        available,
+        root: root.to_path_buf(),
+        workspace: workspace.clone(),
+        command_executor: Arc::clone(command_executor),
+        permission_mode,
+        interaction: interaction.cloned(),
+        session_allowed_tools: session_allowed_tools.clone(),
+        mcp: mcp.clone(),
+        goal: goal.clone(),
+        todos: todos.clone(),
+        codemode_store_json,
+        subagent_config: subagent_config.clone(),
+        background_subagents: background_subagents.cloned(),
+        cancellation: cancellation.clone(),
+        model_image_resize: model_image_resize.cloned(),
+        started_at,
+        deadline,
+    };
+
+    if let Some(yield_time) = yield_time {
+        let record = start_cell(job);
+        match wait_for_cell(&record, yield_time).await {
+            Some((outcome, apply_effects)) => {
+                consume_cell_outcome(
+                    outcome,
+                    apply_effects,
+                    permission_mode,
+                    interaction,
+                    session_allowed_tools,
+                    goal,
+                    todos,
+                    persist_goal,
+                    persist_todos,
+                    emit_event,
+                    codemode_store,
+                    persist_codemode_store,
+                )
+                .await
+            }
+            None => running_cell_result(&record),
+        }
+    } else {
+        let shared = Arc::new(Mutex::new(CellShared::default()));
+        let outcome = run_cell(job, shared, LiveCellEvents { sink: emit_event }).await;
+        consume_cell_outcome(
+            outcome,
+            true,
+            permission_mode,
+            interaction,
+            session_allowed_tools,
+            goal,
+            todos,
+            persist_goal,
+            persist_todos,
+            emit_event,
+            codemode_store,
+            persist_codemode_store,
+        )
+        .await
+    }
+}
+
+/// Wait for a background CodeMode cell to finish, up to `yield_time_ms`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_wait(
+    input: &Value,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
+) -> ToolResult {
+    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
+        return error_result("codemode_wait requires a string field `cell_id`");
+    };
+    let yield_time = match parse_yield_time(
+        input,
+        "yield_time_ms",
+        Some(Duration::from_millis(DEFAULT_CODEMODE_WAIT_MS)),
+    ) {
+        Ok(yield_time) => yield_time.unwrap_or_default(),
+        Err(error) => return error_result(format!("{error:#}")),
+    };
+    let Some(record) = lookup_cell(cell_id) else {
+        return unknown_cell_result(cell_id);
+    };
+    match wait_for_cell(&record, yield_time).await {
+        Some((outcome, apply_effects)) => {
+            consume_cell_outcome(
+                outcome,
+                apply_effects,
+                permission_mode,
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+            )
+            .await
+        }
+        None => running_cell_result(&record),
+    }
+}
+
+/// Cancel a background CodeMode cell and return its partial output.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_terminate(
+    input: &Value,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
+) -> ToolResult {
+    let Some(cell_id) = input.get("cell_id").and_then(Value::as_str) else {
+        return error_result("codemode_terminate requires a string field `cell_id`");
+    };
+    let Some(record) = lookup_cell(cell_id) else {
+        return unknown_cell_result(cell_id);
+    };
+    if let Some((outcome, apply_effects)) = claim_cell_outcome(&record) {
+        return consume_cell_outcome(
+            outcome,
+            apply_effects,
+            permission_mode,
+            interaction,
+            session_allowed_tools,
+            goal,
+            todos,
+            persist_goal,
+            persist_todos,
+            emit_event,
+            codemode_store,
+            persist_codemode_store,
+        )
+        .await;
+    }
+    record.cancellation.cancel();
+    record.abort.abort();
+    remove_cell(&record.id);
+    terminated_cell_result(&record)
+}
+
+struct CellJob {
+    call_id: String,
+    parsed: ParsedSource,
+    manifest: Vec<ToolManifestEntry>,
+    available: HashSet<String>,
+    root: std::path::PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    session_allowed_tools: HashSet<String>,
+    mcp: McpClientManager,
+    goal: GoalState,
+    todos: TodoState,
+    codemode_store_json: String,
+    subagent_config: SubagentConfig,
+    background_subagents: Option<BackgroundSubagentManager>,
+    cancellation: CancellationToken,
+    model_image_resize: Option<crate::ModelImageResizeOptions>,
+    started_at: StdInstant,
+    deadline: Option<TokioInstant>,
+}
+
+impl CellJob {
+    fn into_outcome(
+        self,
+        result: ToolResult,
+        store_writes: StoreWrites,
+        events: Vec<AgentEvent>,
+    ) -> CellOutcome {
+        CellOutcome {
+            result,
+            store_writes,
+            goal: self.goal,
+            todos: self.todos,
+            session_allowed_tools: self.session_allowed_tools,
+            events,
+        }
+    }
+}
+
+trait CellEventSink {
+    fn emit(&mut self, event: AgentEvent) -> Result<()>;
+    fn into_events(self) -> Vec<AgentEvent>;
+}
+
+#[derive(Default)]
+struct BufferedCellEvents {
+    events: Vec<AgentEvent>,
+}
+
+impl CellEventSink for BufferedCellEvents {
+    fn emit(&mut self, event: AgentEvent) -> Result<()> {
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn into_events(self) -> Vec<AgentEvent> {
+        self.events
+    }
+}
+
+struct LiveCellEvents<'a, F: FnMut(AgentEvent) -> Result<()>> {
+    sink: &'a mut F,
+}
+
+impl<F: FnMut(AgentEvent) -> Result<()>> CellEventSink for LiveCellEvents<'_, F> {
+    fn emit(&mut self, event: AgentEvent) -> Result<()> {
+        (self.sink)(event)
+    }
+
+    fn into_events(self) -> Vec<AgentEvent> {
+        Vec::new()
+    }
+}
+
+fn start_cell(job: CellJob) -> Arc<CellRecord> {
+    let started_at = job.started_at;
+    let cancellation = job.cancellation.clone();
+    let shared = Arc::new(Mutex::new(CellShared::default()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let task_shared = Arc::clone(&shared);
+    let task_notify = Arc::clone(&notify);
+    let handle = tokio::spawn(async move {
+        let outcome = run_cell(job, Arc::clone(&task_shared), BufferedCellEvents::default()).await;
+        let mut state = task_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.outcome = Some(Arc::new(outcome));
+        drop(state);
+        task_notify.notify_one();
+    });
+    register_cell(
+        cancellation,
+        handle.abort_handle(),
+        shared,
+        notify,
+        started_at,
+    )
+}
+
+fn parse_yield_time(
+    input: &Value,
+    field: &str,
+    default: Option<Duration>,
+) -> Result<Option<Duration>> {
+    let Some(value) = input.get(field) else {
+        return Ok(default);
+    };
+    let milliseconds = value.as_u64().with_context(|| {
+        format!("codemode field `{field}` must be an integer from 0 to {MAX_YIELD_MS}")
+    })?;
+    if milliseconds > MAX_YIELD_MS {
+        bail!("codemode field `{field}` must be an integer from 0 to {MAX_YIELD_MS}");
+    }
+    Ok(Some(Duration::from_millis(milliseconds)))
+}
+
+fn unknown_cell_result(cell_id: &str) -> ToolResult {
+    error_result(format!(
+        "tool error: unknown or expired CodeMode cell {cell_id:?}; it may have finished and been pruned, or it was terminated"
+    ))
+}
+
+fn running_cell_result(record: &CellRecord) -> ToolResult {
+    let output = record
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .partial_output
+        .clone();
+    let wall_time = record.started_at.elapsed().as_secs_f64();
+    let id = &record.id;
+    let mut output = output;
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    ToolResult {
+        content: format!(
+            "Script running\nCell ID: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}The script is still running. Use codemode_wait with cell_id \"{id}\" to wait, or codemode_terminate to stop it.\n"
+        ),
+        is_error: false,
+        content_blocks: Vec::new(),
+        details: Some(serde_json::json!({
+            "status": "running",
+            "cell_id": id,
+            "calls": [],
+        })),
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    }
+}
+
+fn terminated_cell_result(record: &CellRecord) -> ToolResult {
+    let output = record
+        .shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .partial_output
+        .clone();
+    let wall_time = record.started_at.elapsed().as_secs_f64();
+    let id = &record.id;
+    let mut output = output;
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    ToolResult {
+        content: format!(
+            "Script terminated\nCell ID: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}"
+        ),
+        is_error: true,
+        content_blocks: Vec::new(),
+        details: Some(serde_json::json!({
+            "status": "terminated",
+            "cell_id": id,
+            "calls": [],
+        })),
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn consume_cell_outcome(
+    outcome: CellOutcome,
+    apply_effects: bool,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    goal: &mut GoalState,
+    todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
+) -> ToolResult {
+    let CellOutcome {
+        result,
+        store_writes,
+        goal: next_goal,
+        todos: next_todos,
+        session_allowed_tools: grants,
+        events,
+    } = outcome;
+    if !apply_effects {
+        return result;
+    }
+
+    for event in events {
+        if let Err(error) = emit_event(event) {
+            return error_result(format!("could not emit CodeMode output: {error:#}"));
+        }
+    }
+    session_allowed_tools.extend(grants);
+
+    let mut persisted_state_changed = false;
+    if next_goal != *goal {
+        if let Err(error) = persist_goal(&next_goal) {
+            return error_result(format!(
+                "tool error: could not persist goal state: {error:#}"
+            ));
+        }
+        *goal = next_goal;
+        persisted_state_changed = true;
+    }
+    if next_todos != *todos {
+        if let Err(error) = persist_todos(&next_todos) {
+            return error_result(format!(
+                "tool error: could not persist TODO state: {error:#}"
+            ));
+        }
+        *todos = next_todos;
+        persisted_state_changed = true;
+    }
+    if persisted_state_changed
+        && let Err(error) = emit_event(AgentEvent::GoalTodoStateChanged {
+            goal: goal.clone(),
+            todos: todos.clone(),
+        })
+    {
+        return error_result(format!("could not emit goal/TODO state change: {error:#}"));
+    }
+
+    if !store_writes.is_empty() {
+        let mut updated_store = codemode_store.clone();
+        apply_store_writes(&mut updated_store, &store_writes);
+        if let Err(error) = validate_store(&updated_store) {
+            return error_result(format!("codemode store update was rejected: {error:#}"));
+        }
+        if let Err(error) = authorize_store_writes(
+            &store_writes,
+            permission_mode,
+            interaction,
+            session_allowed_tools,
+        )
+        .await
+        {
+            return error_result(format!(
+                "codemode store update was not authorized: {error:#}"
+            ));
+        }
+        if let Err(error) = persist_codemode_store(&store_writes) {
+            return error_result(format!("could not persist CodeMode store: {error:#}"));
+        }
+        *codemode_store = updated_store;
+    }
+
+    result
+}
+
+async fn run_cell<S: CellEventSink>(
+    mut job: CellJob,
+    shared: Arc<Mutex<CellShared>>,
+    mut sink: S,
+) -> CellOutcome {
+    let started_at = job.started_at;
+    let deadline = job.deadline;
+    let worker = match acquire_worker_slot(deadline, &job.cancellation).await {
         Ok(worker) => worker,
         Err(WorkerAdmissionError::Aborted) => {
-            return worker_admission_result(
-                started_at,
-                "Script aborted: Execution aborted".to_owned(),
+            return job.into_outcome(
+                worker_admission_result(started_at, "Script aborted: Execution aborted".to_owned()),
+                StoreWrites::default(),
+                sink.into_events(),
             );
         }
         Err(WorkerAdmissionError::TimedOut) => {
-            let message = match parsed.timeout {
+            let message = match job.parsed.timeout {
                 Some(timeout) if timeout <= CODEMODE_WORKER_WAIT => format!(
                     "Script timed out: Execution timed out after {} ms while waiting for a free codemode worker",
                     timeout.as_millis()
@@ -1500,7 +2110,11 @@ pub(crate) async fn execute(
                     max_codemode_workers()
                 ),
             };
-            return worker_admission_result(started_at, message);
+            return job.into_outcome(
+                worker_admission_result(started_at, message),
+                StoreWrites::default(),
+                sink.into_events(),
+            );
         }
     };
 
@@ -1514,31 +2128,19 @@ pub(crate) async fn execute(
     let activity_epoch = StdInstant::now();
     let runtime_stopped = Arc::new(AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
-    let codemode_store_json = match serde_json::to_string(codemode_store) {
-        Ok(json) => json,
-        Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
-    };
     let started_for_worker = Arc::clone(&started);
     let last_activity_for_worker = Arc::clone(&last_activity);
     let pending_calls_for_worker = Arc::clone(&pending_calls);
     let call_ids_for_worker = Arc::clone(&call_ids);
     let runtime_stopped_for_worker = Arc::clone(&runtime_stopped);
-    let worker_cancellation = cancellation.clone();
-    let script = tokio::task::spawn_blocking(move || {
+    let worker_cancellation = job.cancellation.clone();
+    let code = job.parsed.code.clone();
+    let manifest = std::mem::take(&mut job.manifest);
+    let codemode_store_json = job.codemode_store_json.clone();
+    let script = tokio::spawn(async move {
         let _worker = worker;
-        let worker_runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                return Err(ScriptFailure::Sandbox(format!(
-                    "create isolated script executor: {error}"
-                )));
-            }
-        };
-        worker_runtime.block_on(run_script(
-            parsed.code,
+        run_script(
+            code,
             manifest,
             codemode_store_json,
             sender,
@@ -1553,20 +2155,24 @@ pub(crate) async fn execute(
             deadline,
             runtime_stopped_for_worker,
             stop_receiver,
-        ))
+        )
+        .await
     });
     tokio::pin!(script);
     let mut stop_sender = Some(stop_sender);
-    let mut output_events = ToolOutputEventEmitter::new(call_id);
+    let mut output_events = ToolOutputEventEmitter::new(&job.call_id);
     let mut output_receiver_open = true;
     let mut streamed_output = String::new();
     let mut calls: Vec<CodeModeNestedCall> = Vec::new();
-    let mcp_snapshot = Arc::new(mcp.clone());
+    let mcp_snapshot = Arc::new(job.mcp.clone());
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
     let mut subagent_running: FuturesUnordered<SubagentCallFuture<'_>> = FuturesUnordered::new();
-    let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation, subagent_config));
+    let model_runtime = Arc::new(CodeModeModelRuntime::new(
+        &job.cancellation,
+        &job.subagent_config,
+    ));
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
     let mut model_call_count = 0usize;
     let mut model_usage: Option<ProviderUsage> = None;
@@ -1578,7 +2184,14 @@ pub(crate) async fn execute(
                 match output {
                     Some(output) => {
                         streamed_output.push_str(&output);
-                        if let Err(error) = output_events.push(&output, emit_event) {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .partial_output
+                            .push_str(&output);
+                        if let Err(error) =
+                            output_events.push(&output, &mut |event| sink.emit(event))
+                        {
                             stop_runtime(&runtime_stopped, &mut stop_sender);
                             break Err(ScriptFailure::Sandbox(format!(
                                 "could not emit CodeMode output: {error:#}"
@@ -1599,7 +2212,7 @@ pub(crate) async fn execute(
             event = nested_event_receiver.recv(), if nested_event_receiver_open => {
                 match event {
                     Some(event) => {
-                        if let Err(error) = emit_event(event) {
+                        if let Err(error) = sink.emit(event) {
                             stop_runtime(&runtime_stopped, &mut stop_sender);
                             break Err(ScriptFailure::Sandbox(format!(
                                 "could not emit CodeMode output: {error:#}"
@@ -1615,7 +2228,7 @@ pub(crate) async fn execute(
                         &mut calls[record_index],
                         result,
                         nested_started_at,
-                        cancellation.is_cancelled(),
+                        job.cancellation.is_cancelled(),
                     );
                     let _ = reply_sender.send(reply);
                 }
@@ -1633,10 +2246,10 @@ pub(crate) async fn execute(
                         &mut calls[record_index],
                         result,
                         nested_started_at,
-                        cancellation.is_cancelled(),
+                        job.cancellation.is_cancelled(),
                     );
                     for grant in grants {
-                        session_allowed_tools.insert(grant);
+                        job.session_allowed_tools.insert(grant);
                     }
                     let _ = reply_sender.send(reply);
                 }
@@ -1652,7 +2265,7 @@ pub(crate) async fn execute(
                     let started_at = StdInstant::now();
                     let index = calls.len();
                     calls.push(CodeModeNestedCall {
-                        id: format!("{call_id}/{name}/{model_call_count}"),
+                        id: format!("{}/{name}/{model_call_count}", job.call_id),
                         name,
                         args: model_args_preview(&model.arguments),
                         status: "running".to_owned(),
@@ -1665,10 +2278,10 @@ pub(crate) async fn execute(
                     if let Err(error) = authorize_model_call(
                         &model.operation,
                         &model.arguments,
-                        permission_mode,
-                        interaction,
-                        session_allowed_tools,
-                        cancellation,
+                        job.permission_mode,
+                        job.interaction.as_ref(),
+                        &mut job.session_allowed_tools,
+                        &job.cancellation,
                     )
                     .await
                     {
@@ -1680,7 +2293,7 @@ pub(crate) async fn execute(
                             &mut calls[index],
                             result,
                             started_at,
-                            cancellation.is_cancelled(),
+                            job.cancellation.is_cancelled(),
                         );
                         let _ = model.reply.send(reply);
                         continue;
@@ -1725,7 +2338,7 @@ pub(crate) async fn execute(
                         "JavaScript runtime stopped before the script completed".to_owned(),
                     ));
                 };
-                if !available.contains(&nested.name) {
+                if !job.available.contains(&nested.name) {
                     let _ = nested.reply.send(BridgeReply {
                         ok: false,
                         value: None,
@@ -1761,7 +2374,7 @@ pub(crate) async fn execute(
                 {
                     let authorized = tokio::select! {
                         biased;
-                        _ = cancellation.cancelled() => {
+                        _ = job.cancellation.cancelled() => {
                             calls[record_index].status = "cancelled".to_owned();
                             calls[record_index].duration_ms = Some(
                                 nested_started_at
@@ -1785,10 +2398,10 @@ pub(crate) async fn execute(
                         }
                         result = tools::authorize(
                             &nested_call,
-                            permission_mode,
-                            interaction,
-                            session_allowed_tools,
-                            cancellation,
+                            job.permission_mode,
+                            job.interaction.as_ref(),
+                            &mut job.session_allowed_tools,
+                            &job.cancellation,
                         ) => result,
                     };
                     let authorized = match authorized {
@@ -1802,7 +2415,7 @@ pub(crate) async fn execute(
                                 &mut calls[record_index],
                                 result,
                                 nested_started_at,
-                                cancellation.is_cancelled(),
+                                job.cancellation.is_cancelled(),
                             );
                             let _ = nested.reply.send(reply);
                             continue;
@@ -1812,21 +2425,21 @@ pub(crate) async fn execute(
                         drop(authorized);
                         let reply_sender = nested.reply;
                         let call = nested_call;
-                        let root = root.to_path_buf();
-                        let workspace = workspace.clone();
-                        let command_executor = Arc::clone(command_executor);
-                        let interaction = interaction.cloned();
-                        let allowed_snapshot = session_allowed_tools.clone();
-                        let config = subagent_config.clone();
-                        let background = background_subagents.cloned();
-                        let cancellation = cancellation.clone();
+                        let root = job.root.clone();
+                        let workspace = job.workspace.clone();
+                        let command_executor = Arc::clone(&job.command_executor);
+                        let interaction = job.interaction.clone();
+                        let allowed_snapshot = job.session_allowed_tools.clone();
+                        let config = job.subagent_config.clone();
+                        let background = job.background_subagents.clone();
+                        let cancellation = job.cancellation.clone();
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,
                                 root,
                                 workspace,
                                 command_executor,
-                                permission_mode,
+                                job.permission_mode,
                                 interaction,
                                 allowed_snapshot,
                                 config,
@@ -1841,6 +2454,12 @@ pub(crate) async fn execute(
                     let event_sender = nested_event_sender.clone();
                     let mcp_snapshot = Arc::clone(&mcp_snapshot);
                     let reply_sender = nested.reply;
+                    let root = job.root.clone();
+                    let workspace = job.workspace.clone();
+                    let command_executor = Arc::clone(&job.command_executor);
+                    let interaction = job.interaction.clone();
+                    let cancellation = job.cancellation.clone();
+                    let model_image_resize = job.model_image_resize.clone();
                     running.push(Box::pin(async move {
                         let mut nested_emit_event = |event| {
                             event_sender.send(event).map_err(|_| {
@@ -1849,13 +2468,13 @@ pub(crate) async fn execute(
                         };
                         let result = tools::execute_parallel_tool(
                             authorized,
-                            root,
-                            workspace,
-                            command_executor,
-                            interaction,
+                            &root,
+                            &workspace,
+                            &command_executor,
+                            interaction.as_ref(),
                             mcp_snapshot.as_ref(),
-                            cancellation,
-                            model_image_resize,
+                            &cancellation,
+                            model_image_resize.as_ref(),
                             &mut nested_emit_event,
                         )
                         .await;
@@ -1864,119 +2483,26 @@ pub(crate) async fn execute(
                     continue;
                 }
 
-                let previous_goal = goal.clone();
-                let previous_todos = todos.clone();
-                let mut nested_execution_started_at = None;
-                let result = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => {
-                        calls[record_index].status = "cancelled".to_owned();
-                        calls[record_index].duration_ms = Some(
-                            nested_started_at
-                                .elapsed()
-                                .as_millis()
-                                .min(u128::from(u64::MAX)) as u64,
-                        );
-                        stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(ScriptFailure::Aborted);
-                    }
-                    _ = until_deadline(deadline) => {
-                        calls[record_index].status = "cancelled".to_owned();
-                        calls[record_index].duration_ms = Some(
-                            nested_started_at
-                                .elapsed()
-                                .as_millis()
-                                .min(u128::from(u64::MAX)) as u64,
-                        );
-                        stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(ScriptFailure::Timeout);
-                    }
-                    result = Box::pin(tools::execute(
-                        &nested_call,
-                        root,
-                        workspace,
-                        command_executor,
-                        permission_mode,
-                        interaction,
-                        session_allowed_tools,
-                        mcp,
-                        goal,
-                        todos,
-                        persist_goal,
-                        persist_todos,
-                        emit_event,
-                        codemode_store,
-                        persist_codemode_store,
-                        subagent_config,
-                        background_subagents,
-                        cancellation,
-                        allowed_tools,
-                        model_image_resize,
-                        &mut nested_execution_started_at,
-                    )) => result,
+                let result = match nested_call.name.as_str() {
+                    "goal" => match job.goal.execute(&nested_call.input) {
+                        Ok(content) => ToolResult::text(content, false),
+                        Err(error) => error_result(format!("tool error: {error:#}")),
+                    },
+                    "todo" => match job.todos.execute(&nested_call.input) {
+                        Ok(content) => ToolResult::text(content, false),
+                        Err(error) => error_result(format!("tool error: {error:#}")),
+                    },
+                    name => error_result(format!("tool error: unknown tool: {name}")),
                 };
-                let mut result = result;
-                let mut persistence_errors = Vec::new();
-                let mut persisted_state_changed = false;
-                if *goal != previous_goal {
-                    match persist_goal(goal) {
-                        Ok(()) => persisted_state_changed = true,
-                        Err(error) => {
-                            *goal = previous_goal;
-                            persistence_errors
-                                .push(format!("could not persist goal state: {error:#}"));
-                        }
-                    }
-                }
-                if *todos != previous_todos {
-                    match persist_todos(todos) {
-                        Ok(()) => persisted_state_changed = true,
-                        Err(error) => {
-                            *todos = previous_todos;
-                            persistence_errors
-                                .push(format!("could not persist TODO state: {error:#}"));
-                        }
-                    }
-                }
-                if persisted_state_changed
-                    && let Err(error) = emit_event(AgentEvent::GoalTodoStateChanged {
-                        goal: goal.clone(),
-                        todos: todos.clone(),
-                    })
-                {
-                    calls[record_index].status = "error".to_owned();
-                    calls[record_index].duration_ms = Some(
-                        nested_started_at
-                            .elapsed()
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64,
-                    );
-                    calls[record_index].error = Some(format!(
-                        "could not emit goal/TODO state change: {error:#}"
-                    ));
-                    stop_runtime(&runtime_stopped, &mut stop_sender);
-                    break Err(ScriptFailure::Sandbox(format!(
-                        "could not emit goal/TODO state change: {error:#}"
-                    )));
-                }
-                if !persistence_errors.is_empty() {
-                    result.content = format!(
-                        "tool error after nested {:?} call: {}",
-                        nested_call.name,
-                        persistence_errors.join("; ")
-                    );
-                    result.is_error = true;
-                }
-
                 let reply = finish_nested_result(
                     &mut calls[record_index],
                     result,
                     nested_started_at,
-                    cancellation.is_cancelled(),
+                    job.cancellation.is_cancelled(),
                 );
                 let _ = nested.reply.send(reply);
             }
-            _ = cancellation.cancelled() => {
+            _ = job.cancellation.cancelled() => {
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Aborted);
             }
@@ -2017,6 +2543,7 @@ pub(crate) async fn execute(
     let wall_time = started_at.elapsed().as_secs_f64();
     let mut succeeded = false;
     let mut output_items = Vec::new();
+    let mut store_writes = StoreWrites::default();
     let error;
 
     match response {
@@ -2025,7 +2552,13 @@ pub(crate) async fn execute(
                 succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
                 output_items = match response_output_items(&response) {
                     Ok(items) => items,
-                    Err(message) => return error_result(message),
+                    Err(message) => {
+                        return job.into_outcome(
+                            error_result(message),
+                            StoreWrites::default(),
+                            sink.into_events(),
+                        );
+                    }
                 };
                 error = response
                     .get("error")
@@ -2040,59 +2573,49 @@ pub(crate) async fn execute(
                         text: rendered.clone(),
                         console: false,
                     });
-                    if let Err(error) = output_events.push(&format!("{rendered}\n"), emit_event) {
-                        return error_result(format!("could not emit CodeMode output: {error:#}"));
+                    if let Err(error) =
+                        output_events.push(&format!("{rendered}\n"), &mut |event| sink.emit(event))
+                    {
+                        return job.into_outcome(
+                            error_result(format!("could not emit CodeMode output: {error:#}")),
+                            StoreWrites::default(),
+                            sink.into_events(),
+                        );
                     }
                 }
                 if succeeded && let Some(raw_writes) = response.get("storeWrites") {
                     let writes = match serde_json::from_value::<StoreWrites>(raw_writes.clone()) {
                         Ok(writes) => writes,
                         Err(error) => {
-                            return error_result(format!(
-                                "codemode returned invalid store updates: {error}"
-                            ));
+                            return job.into_outcome(
+                                error_result(format!(
+                                    "codemode returned invalid store updates: {error}"
+                                )),
+                                StoreWrites::default(),
+                                sink.into_events(),
+                            );
                         }
                     };
                     if !writes.is_empty() {
-                        let mut updated_store = codemode_store.clone();
-                        apply_store_writes(&mut updated_store, &writes);
-                        if let Err(error) = validate_store(&updated_store) {
-                            return error_result(format!(
-                                "codemode store update was rejected: {error:#}"
-                            ));
-                        }
-                        if let Err(error) = authorize_store_writes(
-                            &writes,
-                            permission_mode,
-                            interaction,
-                            session_allowed_tools,
-                        )
-                        .await
-                        {
-                            return error_result(format!(
-                                "codemode store update was not authorized: {error:#}"
-                            ));
-                        }
-                        if let Err(error) = persist_codemode_store(&writes) {
-                            return error_result(format!(
-                                "could not persist CodeMode store: {error:#}"
-                            ));
-                        }
-                        *codemode_store = updated_store;
+                        store_writes = writes;
                     }
                 }
             }
             Err(error) => {
-                return error_result(format!(
-                    "codemode returned an invalid runtime result: {error}"
-                ));
+                return job.into_outcome(
+                    error_result(format!(
+                        "codemode returned an invalid runtime result: {error}"
+                    )),
+                    StoreWrites::default(),
+                    sink.into_events(),
+                );
             }
         },
         Err(ScriptFailure::Script(message)) => {
             error = Some(message);
         }
         Err(ScriptFailure::Timeout) => {
-            error = Some(match parsed.timeout {
+            error = Some(match job.parsed.timeout {
                 Some(timeout) => format!(
                     "Script timed out: Execution timed out after {} ms",
                     timeout.as_millis()
@@ -2115,18 +2638,27 @@ pub(crate) async fn execute(
         });
     }
 
-    if let Err(error) = output_events.finish(emit_event) {
-        return error_result(format!("could not emit CodeMode output: {error:#}"));
+    if let Err(error) = output_events.finish(&mut |event| sink.emit(event)) {
+        return job.into_outcome(
+            error_result(format!("could not emit CodeMode output: {error:#}")),
+            StoreWrites::default(),
+            sink.into_events(),
+        );
     }
 
-    finish_codemode_result(
-        succeeded,
-        wall_time,
-        output_items,
-        error,
-        model_usage,
-        &calls,
-        parsed.max_output_tokens,
+    let max_output_tokens = job.parsed.max_output_tokens;
+    job.into_outcome(
+        finish_codemode_result(
+            succeeded,
+            wall_time,
+            output_items,
+            error,
+            model_usage,
+            &calls,
+            max_output_tokens,
+        ),
+        store_writes,
+        sink.into_events(),
     )
 }
 
@@ -2714,14 +3246,45 @@ async fn run_script(
             let promise = ctx
                 .eval_promise(source)
                 .map_err(|error| ScriptFailure::Script(error.to_string()))?;
-            tokio::select! {
+            let outer = tokio::select! {
                 biased;
-                result = promise.into_future::<String>() => {
+                result = promise.into_future::<rquickjs::Value>() => {
                     result
                         .catch(&ctx)
                         .map_err(|error| ScriptFailure::Script(error.throw(&ctx).to_string()))
                 },
                 _ = &mut stop_receiver => Err(ScriptFailure::Aborted),
+            }?;
+            // QuickJS's async eval wraps the completion value in
+            // `{ value: ... }`, and the prelude is an async IIFE, so that
+            // property is itself a promise.
+            let wrapped = outer.as_object().and_then(|object| {
+                object
+                    .get::<_, Option<rquickjs::Value>>("value")
+                    .ok()
+                    .flatten()
+            });
+            let value = wrapped.unwrap_or(outer);
+            if value.is_promise() {
+                let promise = value.into_promise().ok_or_else(|| {
+                    ScriptFailure::Sandbox("script result promise disappeared".to_owned())
+                })?;
+                let value = tokio::select! {
+                    biased;
+                    result = promise.into_future::<rquickjs::Value>() => {
+                        result
+                            .catch(&ctx)
+                            .map_err(|error| ScriptFailure::Script(error.throw(&ctx).to_string()))
+                    },
+                    _ = &mut stop_receiver => Err(ScriptFailure::Aborted),
+                }?;
+                value
+                    .get::<String>()
+                    .map_err(|error| ScriptFailure::Script(error.to_string()))
+            } else {
+                value
+                    .get::<String>()
+                    .map_err(|error| ScriptFailure::Script(error.to_string()))
             }
         })
         .await
@@ -2950,9 +3513,12 @@ fn tool_output_schema(name: &str) -> Value {
     }
 }
 
-const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.
-- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
-- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
+const CODEMODE_DESCRIPTION_INTRO: &str = concat!(
+    "Run JavaScript that calls other tools. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
+    "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n",
+    "- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n",
+    "- Optional `yield_time_ms`: return a running cell with a `cell_id` after that many milliseconds instead of waiting for completion. Use `codemode_wait` with the id to collect the final result, or `codemode_terminate` to cancel it.",
+);
 
 fn describe_codemode_globals() -> String {
     [
@@ -3627,8 +4193,173 @@ fn error_result(content: impl Into<String>) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tempfile::tempdir;
+    use tokio::time::{sleep, timeout};
+
+    use crate::{
+        interaction::{InteractionClient, InteractionEvent, InteractionResponse},
+        tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
+        tool_fs::ToolWorkspace,
+    };
 
     use super::*;
+
+    struct TestHost {
+        _directory: tempfile::TempDir,
+        root: std::path::PathBuf,
+        workspace: ToolWorkspace,
+        command_executor: Arc<dyn ToolCommandExecutor>,
+        mcp: McpClientManager,
+        subagent_config: SubagentConfig,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            let directory = tempdir().expect("temporary workspace");
+            let root = directory.path().to_path_buf();
+            let workspace = ToolWorkspace::local(&root).expect("tool workspace");
+            let command_executor: Arc<dyn ToolCommandExecutor> =
+                Arc::new(LocalToolCommandExecutor::default());
+            let mcp = McpClientManager::empty(root.clone());
+            let subagent_config = SubagentConfig {
+                provider: "anthropic".parse().expect("provider"),
+                api: None,
+                model: "test-model".to_owned(),
+                api_key: String::new(),
+                api_key_override: None,
+                base_url_override: None,
+                base_url: None,
+                google_cloud_project: None,
+                google_cloud_location: None,
+                agent_user_dir: root.join("agent"),
+                agent_project_dir: root.join("project"),
+                request_options: ProviderRequestOptions::default(),
+                provider_overrides: HashMap::new(),
+                codemode_mode: crate::CodeModeMode::On,
+                codemode_inline_budget: None,
+                tool_execution_mode: crate::ToolExecutionMode::Sequential,
+                system_prompt: String::new(),
+            };
+            Self {
+                _directory: directory,
+                root,
+                workspace,
+                command_executor,
+                mcp,
+                subagent_config,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestSession {
+        goal: GoalState,
+        todos: TodoState,
+        allowed: HashSet<String>,
+        store: CodeModeStore,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_codemode(
+        host: &mut TestHost,
+        session: &mut TestSession,
+        input: Value,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute(
+            "test-codemode",
+            &input,
+            &host.root,
+            &host.workspace,
+            &host.command_executor,
+            permission_mode,
+            interaction,
+            &mut session.allowed,
+            &mut host.mcp,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+            &host.subagent_config,
+            None,
+            cancellation,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn run_codemode_wait(
+        session: &mut TestSession,
+        cell_id: &str,
+        yield_ms: u64,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+    ) -> ToolResult {
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute_wait(
+            &json!({"cell_id": cell_id, "yield_time_ms": yield_ms}),
+            permission_mode,
+            interaction,
+            &mut session.allowed,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+        )
+        .await
+    }
+
+    async fn run_codemode_terminate(
+        session: &mut TestSession,
+        cell_id: &str,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+    ) -> ToolResult {
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute_terminate(
+            &json!({"cell_id": cell_id}),
+            permission_mode,
+            interaction,
+            &mut session.allowed,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+        )
+        .await
+    }
+
+    fn result_cell_id(result: &ToolResult) -> String {
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("cell_id"))
+            .and_then(Value::as_str)
+            .expect("running result includes a cell id")
+            .to_owned()
+    }
 
     #[test]
     fn description_matches_the_json_input_schema() {
@@ -3684,5 +4415,244 @@ mod tests {
         assert!(declaration.contains("session_id"), "{declaration}");
         assert!(declaration.contains("exit_code"), "{declaration}");
         assert!(declaration.contains(" | "), "{declaration}");
+    }
+
+    #[test]
+    fn worker_count_parsing_is_bounded() {
+        assert_eq!(parse_codemode_workers("1"), Some(1));
+        assert_eq!(parse_codemode_workers(" 7 "), Some(7));
+        assert_eq!(parse_codemode_workers("16"), Some(16));
+        assert_eq!(parse_codemode_workers("0"), Some(1));
+        assert_eq!(parse_codemode_workers("99"), Some(16));
+        assert_eq!(parse_codemode_workers("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn bare_codemode_waits_for_completion() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": r#"return "hello";"#}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.starts_with("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("hello"), "{}", result.content);
+        assert!(!result.content.contains("Script running"));
+    }
+
+    #[tokio::test]
+    async fn start_finishes_within_the_yield_window() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": "return 7;", "yield_time_ms": 5000}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.starts_with("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(!result.content.contains("Script running"));
+    }
+
+    #[tokio::test]
+    async fn start_yields_then_wait_completes() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"text("before"); await tools.ask({question: "go?"}); return "done";"#,
+                "yield_time_ms": 0
+            }),
+            Some(&interaction),
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            started.content.contains("Script running"),
+            "{}",
+            started.content
+        );
+        let cell_id = result_cell_id(&started);
+
+        let event = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("ask request")
+            .expect("interaction event");
+        let InteractionEvent::Request(request) = event else {
+            panic!("expected an interaction request");
+        };
+
+        let partial = run_codemode_wait(
+            &mut session,
+            &cell_id,
+            0,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            partial.content.contains("Script running"),
+            "{}",
+            partial.content
+        );
+        assert!(partial.content.contains("before"), "{}", partial.content);
+
+        request
+            .respond(InteractionResponse::Answer("yes".to_owned()))
+            .expect("answer ask");
+        let finished = run_codemode_wait(
+            &mut session,
+            &cell_id,
+            5000,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            finished.content.contains("Script completed"),
+            "{}",
+            finished.content
+        );
+        assert!(finished.content.contains("done"), "{}", finished.content);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminate_cancels_a_running_loop() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": "while (true) {}", "yield_time_ms": 0}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        let cell_id = result_cell_id(&started);
+        sleep(Duration::from_millis(50)).await;
+
+        let terminated =
+            run_codemode_terminate(&mut session, &cell_id, None, PermissionMode::Allow).await;
+        assert!(
+            terminated.content.starts_with("Script terminated"),
+            "{}",
+            terminated.content
+        );
+        let waited =
+            run_codemode_wait(&mut session, &cell_id, 0, None, PermissionMode::Allow).await;
+        assert!(waited.is_error, "{}", waited.content);
+        assert!(
+            waited.content.contains("unknown or expired"),
+            "{}",
+            waited.content
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_tool_permission_still_applies() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"try {
+                    await tools.write({ path: "blocked.txt", content: "x" });
+                    return "wrote";
+                } catch (error) {
+                    return "permission: " + error;
+                }"#
+            }),
+            None,
+            PermissionMode::Ask,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.contains("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("permission:"), "{}", result.content);
+        assert!(
+            result.content.contains("requires permission"),
+            "{}",
+            result.content
+        );
+        assert!(!host.root.join("blocked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn nested_tool_cancellation_stops_the_script() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"await tools.ask({question: "hold"}); return "unreachable";"#,
+                "yield_time_ms": 0
+            }),
+            Some(&interaction),
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        let cell_id = result_cell_id(&started);
+        let event = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("ask request")
+            .expect("interaction event");
+        let InteractionEvent::Request(request) = event else {
+            panic!("expected an interaction request");
+        };
+
+        let terminated = run_codemode_terminate(
+            &mut session,
+            &cell_id,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            terminated.content.starts_with("Script terminated"),
+            "{}",
+            terminated.content
+        );
+        drop(request);
     }
 }

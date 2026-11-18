@@ -12,6 +12,29 @@ text(source.slice(0, 300));
 return { bytes: source.length };
 ```
 
+By default `codemode({ code })` waits for the script to finish and returns the
+same result shape as before. Set `yield_time_ms` to run the script in the
+background and return either the final result (if it finishes within the
+window) or a running result with a stable `cell_id` and the output produced so
+far. A bare call never returns a running cell.
+
+```js
+// Start a cell and stop waiting after 250 ms.
+const running = await tools.codemode({
+  code: "return await tools.bash({ command: 'sleep 5' });",
+  yield_time_ms: 250,
+});
+// Later, in another model tool call:
+const done = await tools.codemode_wait({ cell_id: running.cell_id });
+// Or cancel it:
+await tools.codemode_terminate({ cell_id: running.cell_id });
+```
+
+`codemode_wait` waits up to `yield_time_ms` (default 10000) and returns the
+final result or another running result. `codemode_terminate` cancels the
+script and aborts its cell worker, returning `Script terminated` with the
+partial output. Unknown, pruned, and terminated cell ids return a clear error. The registry keeps at most 64 cells and prunes finished ones.
+
 `ALL_TOOLS` lists callable tools and their descriptions. Tool names that are
 not JavaScript identifiers are available with underscores, and the original
 name remains available with bracket syntax. `text(value)` adds visible output;
@@ -37,8 +60,10 @@ loader, the `std`/`os` host libraries, or Node APIs. It exposes no filesystem,
 network, module loading, timers, or general Rust host functions. `WebAssembly`
 is removed before the script runs. The host exposes four bridges: console/text
 output, nested tool dispatch, tool discovery, and the `models` namespace.
-Nested tool calls are dispatched through the same `tools::execute` path as a
-direct model call, including permission checks and workspace restrictions.
+Nested tool calls use the same authorization, workspace, cancellation, and
+output-limit paths as direct model calls; stateless tools run through the
+parallel dispatcher, `subagent` uses its existing worker, and `goal`/`todo`
+mutate the cell's cloned state until the result is consumed.
 `models.classify()` and `models.generateImages()` are authorized before they
 run: `ask` prompts and remembers an `AllowSession` decision, `read-only`
 rejects them, and `allow` runs them. Catalog and discovery calls do not consume
@@ -47,21 +72,29 @@ provider APIs.
 Each execution has a 256 MiB QuickJS heap limit and a 512 KiB stack limit. A
 script may produce at most 100,000 text/image/console items or 16 Mi characters
 of output; the final tool result is bounded by `max_output_tokens` (default
-10,000), with longer text saved to a temp file. At most two runtimes run at
-once, and a script waits up to 60 seconds for a free worker. The default
-deadline is unset; the first-line `// @options: {"max_output_tokens": 10000,
-"timeout_ms": 60000}` directive may set a deadline up to 2,147,483,647 ms. A
-script waiting on a promise with no pending host call fails instead of waiting
-indefinitely.
+10,000), with longer text saved to a temp file. The worker limit defaults to 2
+and is bounded to 1..16. Set it process-wide with `VANORA_CODEMODE_WORKERS` or
+`codemode.workers` in `settings.json`; a configured settings value overrides
+the environment default. A script waits up to 60 seconds for a free worker.
+The default deadline is unset; the first-line `// @options:
+{"max_output_tokens": 10000, "timeout_ms": 60000}` directive may set a deadline
+up to 2,147,483,647 ms. A script waiting on a promise with no pending host call
+fails instead of waiting indefinitely.
 
 Cancellation requests an interrupt in QuickJS and drops any nested tool future
 currently being awaited. Nested tools retain their own existing cancellation
 behavior; a side effect already accepted by a tool follows that tool's normal
-lifecycle. The runtime runs on a dedicated blocking worker so synchronous
-JavaScript computation does not occupy the agent's async worker thread. If an
-engine builtin does not poll QuickJS's interrupt hook, its worker may remain
-occupied until that builtin returns; its runtime admission slot stays reserved
-for that lifetime.
+lifecycle. Background cells run as tokio tasks; the QuickJS runtime uses the
+thread-safe `rquickjs` parallel feature. If an engine builtin does not poll
+QuickJS's interrupt hook, its worker may remain occupied until that builtin
+returns; its runtime admission slot stays reserved for that lifetime.
+
+A background cell owns only cloned, owned state. Goal/TODO changes, CodeMode
+store writes, session permission grants, and buffered events are applied when
+the cell result is consumed by `codemode`, `codemode_wait`, or
+`codemode_terminate`; nested tool side effects other than that state still
+happen while the cell runs. A terminated cell's unapplied goal/TODO/store
+changes are discarded.
 
 ## Current scope
 
@@ -69,9 +102,10 @@ This is a focused port of Pi's CodeMode behavior, not its extension UI. It
 supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
 `describeTool`, `describeNamespace`, text/console/return output, `image()`,
 `exit()`, `models.classify`/`models.generateImages`, timeout and resource
-limits, conversation-scoped `store()`/`load()`, and the `codemode.mode` /
-`inlineBudget` settings. Stateless nested tools run concurrently; `subagent`
-runs on its own worker thread. Scripts can call `goal` and `todo`; state changes
-are persisted by the outer agent loop before each nested result is returned to
-the script, using the same session entries as direct calls. This also preserves
-completed state changes if the script later fails or is cancelled.
+limits, conversation-scoped `store()`/`load()`, the `codemode.mode` / `inlineBudget`
+settings, and background cells with `yield_time_ms`, `codemode_wait`, and
+`codemode_terminate`. Stateless nested tools run concurrently; `subagent` runs
+on its own worker thread. Scripts can call `goal` and `todo`; state changes are
+persisted when the cell result is consumed, using the same session entries as
+direct calls. Completed synchronous state changes are still applied even if the
+script later fails.
