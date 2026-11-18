@@ -215,6 +215,88 @@ fn label_entry_data(target: EntryId, label: Option<&str>, timestamp: Option<Valu
     Value::Object(data)
 }
 
+fn user_message_text(entry: &SessionEntry) -> Option<&str> {
+    if entry.kind != "message"
+        || entry
+            .data
+            .get("vanoraRpcBash")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let message_type = entry.data.get("type")?.as_str()?;
+    if !matches!(message_type, "user" | "user_at" | "user_with_images") {
+        return None;
+    }
+    let payload = entry.data.get("payload").unwrap_or(&entry.data);
+    payload
+        .as_str()
+        .or_else(|| payload.get("text").and_then(Value::as_str))
+}
+
+fn assistant_message_text(entry: &SessionEntry) -> Option<&str> {
+    if entry.kind != "message" || entry.data.get("type")?.as_str()? != "assistant" {
+        return None;
+    }
+    let payload = entry.data.get("payload").unwrap_or(&entry.data);
+    payload
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            payload
+                .get("replay")
+                .and_then(|replay| replay.get("content"))
+                .and_then(Value::as_array)
+                .and_then(|content| {
+                    content.iter().find_map(|block| {
+                        (block.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| block.get("text").and_then(Value::as_str))
+                            .flatten()
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                })
+        })
+}
+
+fn message_timestamp(entry: &SessionEntry) -> Option<u64> {
+    if entry.kind != "message" {
+        return None;
+    }
+    let message_type = entry.data.get("type")?.as_str()?;
+    if !matches!(
+        message_type,
+        "user" | "user_at" | "user_with_images" | "assistant"
+    ) {
+        return None;
+    }
+    let payload = entry.data.get("payload").unwrap_or(&entry.data);
+    payload
+        .get("timestamp")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            payload
+                .get("replay")
+                .and_then(|replay| replay.get("timestamp"))
+                .and_then(Value::as_u64)
+        })
+        .or(Some(entry.created_at_ms))
+}
+
+fn normalize_preview(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_preview(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut preview = text.chars().take(limit).collect::<String>();
+    preview.push_str("...");
+    preview
+}
+
 /// A loaded session snapshot, with entries in persisted order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -233,6 +315,53 @@ impl SessionSnapshot {
     /// are treated as having no display name.
     pub fn display_name(&self) -> Option<&str> {
         self.metadata.0.as_object()?.get("name")?.as_str()
+    }
+
+    /// Return the working directory recorded in `metadata.cwd`.
+    ///
+    /// Sessions written before the field existed return `None`.
+    pub fn cwd(&self) -> Option<&Path> {
+        let cwd = self
+            .metadata
+            .0
+            .as_object()?
+            .get("cwd")?
+            .as_str()
+            .filter(|cwd| !cwd.trim().is_empty())?;
+        Some(Path::new(cwd))
+    }
+
+    /// Return a short preview of the first user or assistant message on the
+    /// selected branch, falling back to persisted entry order.
+    pub fn first_message_preview(&self) -> Option<String> {
+        let entries = self.summary_entries();
+        entries
+            .iter()
+            .filter_map(|entry| user_message_text(entry))
+            .next()
+            .or_else(|| {
+                entries
+                    .iter()
+                    .filter_map(|entry| assistant_message_text(entry))
+                    .next()
+            })
+            .map(|text| truncate_preview(&normalize_preview(text), 120))
+    }
+
+    /// Return the newest timestamp from a user or assistant message on the
+    /// selected branch, falling back to persisted entry order.
+    pub fn last_message_at_ms(&self) -> Option<u64> {
+        self.summary_entries()
+            .iter()
+            .filter_map(|entry| message_timestamp(entry))
+            .max()
+    }
+
+    fn summary_entries(&self) -> Vec<&SessionEntry> {
+        match self.active_branch() {
+            Ok(branch) if !branch.is_empty() => branch,
+            _ => self.entries.iter().collect(),
+        }
     }
 
     /// Find an entry by ID.
@@ -374,6 +503,12 @@ pub struct SessionSummary {
     pub display_name: Option<String>,
     pub entry_count: usize,
     pub active_leaf: Option<EntryId>,
+    /// Working directory recorded when the session was created.
+    pub cwd: Option<String>,
+    /// Newest user or assistant message timestamp on the selected branch.
+    pub last_message_at_ms: Option<u64>,
+    /// Short preview of the first user or assistant message.
+    pub first_message_preview: Option<String>,
 }
 
 impl SessionStore {
@@ -640,40 +775,45 @@ impl SessionStore {
         Ok(ids)
     }
 
-    /// List persisted sessions by modification time, newest first. This uses
-    /// the same ordering as `--continue`. Malformed or unreadable sessions are
-    /// skipped so one bad file cannot hide the rest of the session list.
+    /// List persisted sessions by the newest user or assistant message time,
+    /// newest first. Sessions without messages fall back to the file's
+    /// modification time. Malformed or unreadable sessions are skipped so one
+    /// bad file cannot hide the rest of the session list.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut candidates = self
-            .list_session_ids()?
-            .into_iter()
-            .map(|id| {
-                let modified = fs::metadata(self.session_path(id))
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                (modified, id)
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_unstable_by(|(left_time, left_id), (right_time, right_id)| {
-            right_time
-                .cmp(left_time)
-                .then_with(|| left_id.to_string().cmp(&right_id.to_string()))
-        });
-
         let mut sessions = Vec::new();
-        for (_, id) in candidates {
+        for id in self.list_session_ids()? {
+            let modified = fs::metadata(self.session_path(id))
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(UNIX_EPOCH);
             let Ok(snapshot) = self.load(id) else {
                 continue;
             };
-            sessions.push(SessionSummary {
-                id,
-                created_at_ms: snapshot.created_at_ms,
-                display_name: snapshot.display_name().map(str::to_owned),
-                entry_count: snapshot.entries.len(),
-                active_leaf: snapshot.active_leaf,
-            });
+            sessions.push((
+                SessionSummary {
+                    id,
+                    created_at_ms: snapshot.created_at_ms,
+                    display_name: snapshot.display_name().map(str::to_owned),
+                    entry_count: snapshot.entries.len(),
+                    active_leaf: snapshot.active_leaf,
+                    cwd: snapshot.cwd().map(|cwd| cwd.to_string_lossy().into_owned()),
+                    last_message_at_ms: snapshot.last_message_at_ms(),
+                    first_message_preview: snapshot.first_message_preview(),
+                },
+                modified,
+            ));
         }
-        Ok(sessions)
+        sessions.sort_unstable_by(|(left, left_modified), (right, right_modified)| {
+            let left_time = left
+                .last_message_at_ms
+                .unwrap_or_else(|| system_time_ms(*left_modified));
+            let right_time = right
+                .last_message_at_ms
+                .unwrap_or_else(|| system_time_ms(*right_modified));
+            right_time
+                .cmp(&left_time)
+                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+        });
+        Ok(sessions.into_iter().map(|(summary, _)| summary).collect())
     }
 
     /// Copy a session's exact JSONL contents to a caller-provided writer.
@@ -1196,8 +1336,11 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    system_time_ms(SystemTime::now())
+}
+
+fn system_time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_default()
 }
@@ -1256,6 +1399,62 @@ mod tests {
             newer.id
         };
         assert_eq!(store.most_recent_session_id().unwrap(), Some(first_by_path));
+        // Listing prefers the message timestamp recorded on the older session.
+        assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
+    }
+
+    #[test]
+    fn summaries_include_cwd_preview_and_sort_by_last_message_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let cwd = directory.path().join("project-a");
+        let active = store
+            .create(SessionMetadata::new(json!({"cwd": cwd})))
+            .unwrap();
+        store
+            .append(
+                active.id,
+                "message",
+                json!({
+                    "type": "user_at",
+                    "payload": {"text": "  first\n  prompt  ", "timestamp": 1_700_000_500_000u64}
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                active.id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {"text": "done", "timestamp": 1_700_000_600_000u64}
+                }),
+            )
+            .unwrap();
+        let fallback_old = store.create(SessionMetadata::empty()).unwrap();
+        let fallback_new = store.create(SessionMetadata::empty()).unwrap();
+        set_modified(&store.session_path(active.id), 10);
+        set_modified(&store.session_path(fallback_old.id), 20);
+        set_modified(&store.session_path(fallback_new.id), 30);
+
+        let summaries = store.list_sessions().unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            [active.id, fallback_new.id, fallback_old.id]
+        );
+        let summary = &summaries[0];
+        assert_eq!(summary.cwd.as_deref(), Some(cwd.to_str().unwrap()));
+        assert_eq!(
+            summary.first_message_preview.as_deref(),
+            Some("first prompt")
+        );
+        assert_eq!(summary.last_message_at_ms, Some(1_700_000_600_000));
+        assert_eq!(summary.entry_count, 2);
+        assert_eq!(summaries[1].last_message_at_ms, None);
+        assert_eq!(summaries[1].first_message_preview, None);
     }
 
     #[test]

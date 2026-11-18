@@ -29,24 +29,28 @@ fn lists_saved_sessions_without_home_or_provider_configuration() {
         .map(|line| serde_json::from_str(line).expect("one JSON session summary per line"))
         .collect();
     sessions.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    let mut expected = [
-        json!({
-            "id": named.id,
-            "name": "Review <draft>",
-            "createdAtMs": named.created_at_ms,
-            "entryCount": 1,
-            "activeLeaf": leaf,
-        }),
-        json!({
-            "id": unnamed.id,
-            "name": null,
-            "createdAtMs": unnamed.created_at_ms,
-            "entryCount": 0,
-            "activeLeaf": null,
-        }),
-    ];
-    expected.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    assert_eq!(sessions, expected);
+    let named_summary = sessions
+        .iter()
+        .find(|session| session["id"] == json!(named.id))
+        .expect("named session summary");
+    assert_eq!(named_summary["name"], "Review <draft>");
+    assert_eq!(named_summary["createdAtMs"], named.created_at_ms);
+    assert_eq!(named_summary["entryCount"], 1);
+    assert_eq!(named_summary["activeLeaf"], json!(leaf));
+    assert_eq!(named_summary["cwd"], Value::Null);
+    assert_eq!(named_summary["firstMessagePreview"], "saved message");
+    assert!(named_summary["lastMessageAtMs"].is_u64());
+    let unnamed_summary = sessions
+        .iter()
+        .find(|session| session["id"] == json!(unnamed.id))
+        .expect("unnamed session summary");
+    assert_eq!(unnamed_summary["name"], Value::Null);
+    assert_eq!(unnamed_summary["createdAtMs"], unnamed.created_at_ms);
+    assert_eq!(unnamed_summary["entryCount"], 0);
+    assert_eq!(unnamed_summary["activeLeaf"], Value::Null);
+    assert_eq!(unnamed_summary["cwd"], Value::Null);
+    assert_eq!(unnamed_summary["firstMessagePreview"], Value::Null);
+    assert_eq!(unnamed_summary["lastMessageAtMs"], Value::Null);
 }
 
 #[test]

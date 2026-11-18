@@ -50,11 +50,36 @@ pub struct VanoraSettings {
     /// Model patterns for cycling, in the same format as `--models`.
     /// `None` leaves every authenticated model in the cycle.
     pub enabled_models: Option<Vec<String>>,
+    /// Additional skill files or directories from Pi's `skills` settings array.
+    pub skills: Option<Vec<String>>,
+    /// Additional prompt template files or directories from Pi's `prompts`
+    /// settings array.
+    pub prompts: Option<Vec<String>>,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
 }
 
 impl VanoraSettings {
+    /// Resolve configured skill paths for discovery.
+    pub fn skill_paths(&self) -> Vec<PathBuf> {
+        self.skills
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// Resolve configured prompt-template paths for discovery.
+    pub fn prompt_paths(&self) -> Vec<PathBuf> {
+        self.prompts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
     /// Load user settings followed by project settings, with project values
     /// overriding individual user values. Missing or invalid values inherit
     /// the previous layer.
@@ -116,6 +141,24 @@ impl VanoraSettings {
             read_string_array,
         ) {
             self.enabled_models = Some(patterns);
+        }
+        if let Some(paths) = read_setting(
+            path,
+            "skills",
+            fields.get("skills"),
+            "an array of strings",
+            read_string_array,
+        ) {
+            self.skills = Some(paths);
+        }
+        if let Some(paths) = read_setting(
+            path,
+            "prompts",
+            fields.get("prompts"),
+            "an array of strings",
+            read_string_array,
+        ) {
+            self.prompts = Some(paths);
         }
         if let Some(mode) = read_queue_mode(path, &fields, "steeringMode") {
             self.session_defaults.steering_mode = mode;
@@ -867,6 +910,10 @@ mod tests {
         assert_eq!(settings.default_model, None);
         assert_eq!(settings.default_thinking_level, None);
         assert_eq!(settings.enabled_models, None);
+        assert_eq!(settings.skills, None);
+        assert_eq!(settings.prompts, None);
+        assert!(settings.skill_paths().is_empty());
+        assert!(settings.prompt_paths().is_empty());
         assert_eq!(
             settings.session_defaults.steering_mode,
             QueueMode::OneAtATime
@@ -886,6 +933,66 @@ mod tests {
             20_000
         );
         assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn skills_and_prompts_paths_load_and_project_layers_replace_user_paths() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "skills": ["user-skills", "shared-skills"],
+                "prompts": ["user-prompts"]
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "skills": ["project-skills"],
+                "prompts": ["project-prompts", "shared-prompts"]
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.skills, Some(vec!["project-skills".to_owned()]));
+        assert_eq!(
+            settings.prompts,
+            Some(vec![
+                "project-prompts".to_owned(),
+                "shared-prompts".to_owned()
+            ])
+        );
+        assert_eq!(settings.skill_paths(), [PathBuf::from("project-skills")]);
+        assert_eq!(
+            settings.prompt_paths(),
+            [
+                PathBuf::from("project-prompts"),
+                PathBuf::from("shared-prompts")
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_resource_path_arrays_keep_the_previous_layer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"skills": ["user-skills"], "prompts": ["user-prompts"]}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"skills": "project-skills", "prompts": [1]}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.skills, Some(vec!["user-skills".to_owned()]));
+        assert_eq!(settings.prompts, Some(vec!["user-prompts".to_owned()]));
         Ok(())
     }
 

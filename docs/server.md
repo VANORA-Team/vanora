@@ -848,9 +848,11 @@ the owner token is required. Remote clients can download the same standalone
 document using the HTTP attachment route above.
 
 `get_commands` lists the server's Markdown prompt templates and skills.
-The server loads `<tool-dir>/.vanora/prompts/` and any paths specified on
-`vanora serve` with `--prompt-template`. Start with `--no-prompt-templates`
-to skip the project directory. Templates are loaded at startup, and every
+The server loads user prompt templates, `<tool-dir>/.vanora/prompts/`, and any
+paths specified on `vanora serve` with `--prompt-template` or the settings
+`prompts` array. User templates take precedence over project templates, which
+take precedence over explicit paths. Start with `--no-prompt-templates` to skip
+the default directories. Templates are loaded at startup, and every
 session worker uses that catalog. Both grant types may list command metadata.
 The `sourceInfo.path` field carries the file name. The command can be
 invoked in the `message` field of `prompt`, `steer`, or `follow_up` with the
@@ -876,9 +878,11 @@ See [Prompt templates](json-mode.md#prompt-templates) for file syntax.
 ```
 
 Skill entries use names such as `skill:review` and have `source: "skill"`.
-The server discovers skills in `<tool-dir>/.vanora/skills/` and
-`<tool-dir>/.agents/skills/`, alongside paths supplied with `--skill`.
-`--no-skills` skips project discovery. The catalog is shared by all of the
+The server discovers user skills, `<tool-dir>/.vanora/skills/`, and
+`<tool-dir>/.agents/skills/`, alongside paths supplied with `--skill` or the
+settings `skills` array. User skills take precedence over project skills, which
+take precedence over explicit paths. `--no-skills` skips the default
+directories. The catalog is shared by all of the
 server's session workers. Send `/skill:review` in the message field to invoke
 that skill. Both grant types can list commands, and a matching full grant
 or the owner can use a command to send a prompt. See [Skills](json-mode.md#skills)

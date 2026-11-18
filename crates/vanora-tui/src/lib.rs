@@ -158,12 +158,24 @@ struct Args {
     new_session: bool,
 
     /// Working directory exposed to file tools and used for shell commands.
-    #[arg(long, default_value = ".")]
-    tool_dir: PathBuf,
+    /// Defaults to the current directory. Resumed sessions use their recorded
+    /// working directory unless this flag is supplied.
+    #[arg(long)]
+    tool_dir: Option<PathBuf>,
 
     /// Prefill the prompt editor with this text.
     #[arg(value_name = "PROMPT", num_args = 0..)]
     prompt: Vec<String>,
+}
+
+impl Args {
+    fn tool_dir(&self) -> PathBuf {
+        self.tool_dir.clone().unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn tool_dir_is_explicit(&self) -> bool {
+        self.tool_dir.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -238,6 +250,10 @@ struct SessionSettings {
     tool_dir: PathBuf,
     agent_user_dir: PathBuf,
     agent_project_dir: PathBuf,
+    /// Additional skill paths from settings.
+    settings_skill_paths: Vec<PathBuf>,
+    /// Additional prompt-template paths from settings.
+    settings_prompt_paths: Vec<PathBuf>,
     store: vanora_core::SessionStore,
     permission_mode: PermissionModeArg,
     mcp: vanora_core::McpConfig,
@@ -3957,6 +3973,8 @@ fn handle_tui_queue_mode_command(
 fn discover_prompt_resources(
     tool_dir: &Path,
     agent_user_dir: &Path,
+    settings_prompt_paths: &[PathBuf],
+    settings_skill_paths: &[PathBuf],
 ) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
     let user_data_dir = agent_user_dir.parent();
     let user_prompt_dir = user_data_dir.map(|dir| dir.join("prompts"));
@@ -3973,12 +3991,12 @@ fn discover_prompt_resources(
         Arc::new(PromptTemplates::discover(
             Some(tool_dir),
             user_prompt_dir.as_deref(),
-            &[],
+            settings_prompt_paths,
         )),
         Arc::new(SkillCatalog::discover(
             Some(tool_dir),
             &user_skill_dirs,
-            &[],
+            settings_skill_paths,
         )),
     )
 }
@@ -4045,8 +4063,12 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
     let app = &mut tab.app;
     match mode {
         SessionMode::Local(local) => {
-            let (templates, skills) =
-                discover_prompt_resources(&local.settings.tool_dir, &local.settings.agent_user_dir);
+            let (templates, skills) = discover_prompt_resources(
+                &local.settings.tool_dir,
+                &local.settings.agent_user_dir,
+                &local.settings.settings_prompt_paths,
+                &local.settings.settings_skill_paths,
+            );
             let template_count = templates.commands().count();
             let skill_count = skills.iter().count();
             let autocomplete_items =
@@ -9956,11 +9978,22 @@ pub async fn run() -> Result<()> {
         if args.server_token.is_some() || args.session.is_some() || args.new_session {
             bail!("--server-token, --session, and --new-session require --server");
         }
-        let store = SessionStore::project(&args.tool_dir);
-        let vanora_settings = VanoraSettings::load(&args.tool_dir, &user_config_dir()?);
+        let explicit_tool_dir = args.tool_dir_is_explicit();
+        let mut tool_dir = args.tool_dir();
+        let store = SessionStore::project(&tool_dir);
         if let Some(id) = args.resume {
+            if !explicit_tool_dir {
+                let snapshot = store
+                    .load(id)
+                    .with_context(|| format!("load session {id} working directory"))?;
+                if let Some(cwd) = vanora_core::session_working_directory(&snapshot) {
+                    tool_dir = cwd;
+                    args.tool_dir = Some(tool_dir.clone());
+                }
+            }
             restore_session_model_selection(&mut args, &store, id)?;
         }
+        let vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir()?);
         let provider_name = args
             .provider
             .clone()
@@ -10102,34 +10135,28 @@ pub async fn run() -> Result<()> {
         let api_key = auth.api_key;
         let mut request_options = auth.request_options;
         vanora_settings.apply_provider_retry_options(&mut request_options);
+        if provider.is_builtin() {
+            vanora_core::refresh_provider_model_catalog(
+                provider.id(),
+                (!api_key.is_empty()).then_some(api_key.as_str()),
+                base_url.as_deref(),
+            )
+            .await;
+        }
         let thinking_selection = args
             .thinking
             .map(ThinkingArg::selection)
             .unwrap_or(ThinkingSelection::Unspecified);
-        let project_agent_dir = args.tool_dir.join(".vanora").join("agents");
+        let project_agent_dir = tool_dir.join(".vanora").join("agents");
         let agent_user_dir = user_agent_dir()?;
-        let user_data_dir = agent_user_dir.parent().map(Path::to_path_buf);
-        let user_prompt_dir = user_data_dir.as_ref().map(|dir| dir.join("prompts"));
-        let user_skill_dirs = user_data_dir
-            .as_ref()
-            .map(|dir| {
-                let mut dirs = vec![dir.join("skills")];
-                if let Some(parent) = dir.parent() {
-                    dirs.push(parent.join(".agents/skills"));
-                }
-                dirs
-            })
-            .unwrap_or_default();
-        let prompt_templates = Arc::new(PromptTemplates::discover(
-            Some(&args.tool_dir),
-            user_prompt_dir.as_deref(),
-            &[],
-        ));
-        let skills = Arc::new(SkillCatalog::discover(
-            Some(&args.tool_dir),
-            &user_skill_dirs,
-            &[],
-        ));
+        let settings_prompt_paths = vanora_settings.prompt_paths();
+        let settings_skill_paths = vanora_settings.skill_paths();
+        let (prompt_templates, skills) = discover_prompt_resources(
+            &tool_dir,
+            &agent_user_dir,
+            &settings_prompt_paths,
+            &settings_skill_paths,
+        );
         let scope_patterns = args
             .models
             .last()
@@ -10214,12 +10241,14 @@ pub async fn run() -> Result<()> {
                         .ok()
                         .filter(|value| !value.is_empty())
                 }),
-            tool_dir: args.tool_dir.clone(),
+            tool_dir: tool_dir.clone(),
             agent_user_dir,
             agent_project_dir: project_agent_dir,
+            settings_skill_paths,
+            settings_prompt_paths,
             store: store.clone(),
             permission_mode: args.permission_mode,
-            mcp: vanora_core::McpConfig::load_for_project(&args.tool_dir)?,
+            mcp: vanora_core::McpConfig::load_for_project(&tool_dir)?,
             prompt_templates,
             skills,
             scoped_models,
@@ -10229,10 +10258,15 @@ pub async fn run() -> Result<()> {
             .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
             .or_else(|| provider.chat_apis().first().copied());
         let (session, resumed_transcript) = match args.resume {
-            Some(id) => (
-                AgentSession::resume(settings.run_config(), store.clone(), id)?,
-                Some(transcript_from_session(&store, id)?),
-            ),
+            Some(id) => {
+                let config = settings.run_config();
+                let session = if explicit_tool_dir {
+                    AgentSession::resume_with_tool_dir(config, store.clone(), id)?
+                } else {
+                    AgentSession::resume(config, store.clone(), id)?
+                };
+                (session, Some(transcript_from_session(&store, id)?))
+            }
             None => (settings.create_session()?, None),
         };
         let tab = Tab::new(NewTabParams {
@@ -25496,7 +25530,7 @@ mod tests {
         )
         .unwrap();
 
-        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir);
+        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
         assert!(templates.commands().any(|command| command.name == "plan"));
         assert!(catalog.iter().any(|skill| skill.name == "review"));
 
@@ -25511,7 +25545,7 @@ mod tests {
             "---\nname: ship\ndescription: Ship a change\n---\nShip.\n",
         )
         .unwrap();
-        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir);
+        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
         let items = prompt_resource_autocomplete_items(templates.commands(), catalog.iter());
         assert!(items.iter().any(|item| item.value == "plan"));
         assert!(items.iter().any(|item| item.value == "ship"));
@@ -25520,6 +25554,58 @@ mod tests {
 
         std::fs::remove_dir_all(&base).unwrap();
     }
+    #[test]
+    fn settings_resource_paths_are_discovered_with_project_precedence() {
+        let base =
+            std::env::temp_dir().join(format!("vanora-resource-paths-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("project");
+        let agent_user_dir = base.join("vanora/agents");
+        let configured_prompts = base.join("configured/prompts");
+        let configured_skills = base.join("configured/skills");
+        std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
+        std::fs::create_dir_all(workspace.join(".vanora/skills/project-skill")).unwrap();
+        std::fs::create_dir_all(&configured_prompts).unwrap();
+        std::fs::create_dir_all(&configured_skills).unwrap();
+        std::fs::write(
+            workspace.join(".vanora/prompts/ship.md"),
+            "---\ndescription: Project ship\n---\nProject ship.",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".vanora/skills/project-skill/SKILL.md"),
+            "---\nname: project-skill\ndescription: Project skill\n---\nProject.",
+        )
+        .unwrap();
+        std::fs::write(configured_prompts.join("ship.md"), "Configured ship.").unwrap();
+        std::fs::write(configured_prompts.join("review.md"), "Configured review.").unwrap();
+        std::fs::write(
+            configured_skills.join("configured.md"),
+            "---\nname: configured\ndescription: Configured skill\n---\nConfigured.",
+        )
+        .unwrap();
+
+        let (templates, catalog) = discover_prompt_resources(
+            &workspace,
+            &agent_user_dir,
+            std::slice::from_ref(&configured_prompts),
+            std::slice::from_ref(&configured_skills),
+        );
+        assert!(templates.commands().any(|command| command.name == "review"));
+        assert!(catalog.iter().any(|skill| skill.name == "configured"));
+        // Project resources win over the additional settings paths.
+        assert_eq!(
+            templates
+                .commands()
+                .find(|command| command.name == "ship")
+                .unwrap()
+                .description,
+            "Project ship"
+        );
+        assert!(catalog.iter().any(|skill| skill.name == "project-skill"));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn tree_labels_and_timestamps_render_and_toggle() {
         let root = EntryId::new();

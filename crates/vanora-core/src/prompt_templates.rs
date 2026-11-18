@@ -58,8 +58,9 @@ pub struct PromptTemplates {
 }
 
 impl PromptTemplates {
-    /// Discover project templates under the workspace's .vanora/prompts
-    /// directory, followed by templates in the selected user directory.
+    /// Discover templates in Pi's precedence order: the selected user
+    /// directory, the workspace's .vanora/prompts directory, then explicit
+    /// paths.
     pub fn discover(
         workspace: Option<&Path>,
         user_dir: Option<&Path>,
@@ -73,14 +74,21 @@ impl PromptTemplates {
         Self::load(project_dir.as_deref(), user_dir, explicit_paths)
     }
 
-    /// Load explicit paths, the project directory, then the user directory.
-    /// The first successfully loaded template of a given name wins.
+    /// Load the user directory, the project directory, then explicit paths in
+    /// Pi's precedence order. The first successfully loaded template of a
+    /// given name wins.
     pub fn load(
         project_dir: Option<&Path>,
         user_dir: Option<&Path>,
         explicit_paths: &[PathBuf],
     ) -> Self {
         let mut catalog = Self::default();
+        if let Some(directory) = user_dir {
+            catalog.load_directory(directory, PromptTemplateScope::User, "auto");
+        }
+        if let Some(directory) = project_dir {
+            catalog.load_directory(directory, PromptTemplateScope::Project, "auto");
+        }
         for path in explicit_paths {
             let result = fs::metadata(path).and_then(|metadata| {
                 let path = absolute(path)?;
@@ -97,12 +105,6 @@ impl PromptTemplates {
                     path.display()
                 );
             }
-        }
-        if let Some(directory) = project_dir {
-            catalog.load_directory(directory, PromptTemplateScope::Project, "auto");
-        }
-        if let Some(directory) = user_dir {
-            catalog.load_directory(directory, PromptTemplateScope::User, "auto");
         }
         catalog
     }
@@ -564,7 +566,7 @@ mod tests {
             project.join("malformed.md"),
             "---\ndescription: Broken: not YAML\n---\nunavailable",
         )?;
-        fs::write(user.join("review.md"), "user review")?;
+        fs::write(user.join("build.md"), "user build")?;
         fs::write(user.join("personal.md"), "  \r\npersonal command\r\n")?;
         fs::write(explicit.join("build.md"), "explicit build")?;
         fs::write(explicit.join("lint.md"), "explicit lint")?;
@@ -575,13 +577,13 @@ mod tests {
                 .commands()
                 .map(|command| command.name.as_str())
                 .collect::<Vec<_>>(),
-            ["build", "lint", "review", "personal"]
+            ["build", "personal", "review", "lint"]
         );
         assert_eq!(
             catalog.expand("/review correctness".to_owned())?,
             "Inspect 👋 correctness."
         );
-        assert_eq!(catalog.expand("/build".to_owned())?, "explicit build");
+        assert_eq!(catalog.expand("/build".to_owned())?, "user build");
         assert_eq!(
             catalog.expand("/personal".to_owned())?,
             "  \npersonal command\n"
@@ -595,10 +597,12 @@ mod tests {
         assert_eq!(review.argument_hint.as_deref(), Some("[focus]"));
         assert_eq!(review.path.file_name().unwrap(), "review.md");
         assert!(review.path.is_absolute());
-        assert_eq!(commands[0].scope, PromptTemplateScope::Temporary);
-        assert_eq!(commands[0].source, "local");
-        assert_eq!(commands[3].scope, PromptTemplateScope::User);
-        assert_eq!(commands[3].description, "personal command");
+        assert_eq!(commands[0].scope, PromptTemplateScope::User);
+        assert_eq!(commands[0].source, "auto");
+        assert_eq!(commands[1].scope, PromptTemplateScope::User);
+        assert_eq!(commands[1].description, "personal command");
+        assert_eq!(commands[3].scope, PromptTemplateScope::Temporary);
+        assert_eq!(commands[3].source, "local");
         Ok(())
     }
 
@@ -631,7 +635,7 @@ mod tests {
                 .commands()
                 .map(|command| command.name.as_str())
                 .collect::<Vec<_>>(),
-            ["outside", "alias", "inside"]
+            ["alias", "inside", "outside"]
         );
         assert_eq!(catalog.expand("/alias".to_owned())?, "inside the project");
         assert_eq!(catalog.expand("/escape".to_owned())?, "/escape");

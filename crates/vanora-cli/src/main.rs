@@ -1,7 +1,6 @@
 //! Headless command-line frontend for the shared Vanora runtime.
 
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs::File,
@@ -15,19 +14,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
-use vanora_core::model_catalog::{
-    RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
-    merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
-    replace_authoritative_dynamic_provider_models, replace_dynamic_provider_classifier_models,
-    replace_dynamic_provider_image_models, replace_dynamic_provider_models,
-};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
     InteractionReceiver, InteractionResponse, ModelConfig, ModelRecord, PermissionDecision,
     PermissionMode, PromptTemplates, ProviderApi, RawImageContent, RunConfig, ScopedModel,
     SessionId, SessionStore, SkillCatalog, ThinkingLevel, ThinkingSelection, ToolExecutionMode,
-    VanoraSettings, fetch_radius_gateway_config, load_legacy_radius_gateway_config,
-    radius_gateway_models, radius_models_store_entry, resolve_model_scope,
+    VanoraSettings, resolve_model_scope,
 };
 
 mod json_events;
@@ -118,8 +110,10 @@ struct RuntimeArgs {
     no_session: bool,
 
     /// Working directory exposed to file tools and used for shell commands.
-    #[arg(long, default_value = ".")]
-    tool_dir: PathBuf,
+    /// Defaults to the current directory. Resumed sessions use their recorded
+    /// working directory unless this flag is supplied.
+    #[arg(long)]
+    tool_dir: Option<PathBuf>,
 
     /// Disable AGENTS.md and CLAUDE.md instruction discovery.
     #[arg(long)]
@@ -148,6 +142,16 @@ struct RuntimeArgs {
     /// Append text or file contents to the system prompt. May be repeated.
     #[arg(long = "append-system-prompt")]
     append_system_prompt: Vec<String>,
+}
+
+impl RuntimeArgs {
+    fn tool_dir(&self) -> PathBuf {
+        self.tool_dir.clone().unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn tool_dir_is_explicit(&self) -> bool {
+        self.tool_dir.is_some()
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -297,7 +301,8 @@ async fn run_cli() -> Result<ExitCode> {
     }
 
     let args = Args::parse_from(argv);
-    let store = SessionStore::project(&args.runtime.tool_dir);
+    let tool_dir = args.runtime.tool_dir();
+    let store = SessionStore::project(&tool_dir);
     if args.list_sessions {
         let mut output = io::stdout().lock();
         for session in store
@@ -312,6 +317,9 @@ async fn run_cli() -> Result<ExitCode> {
                     "createdAtMs": session.created_at_ms,
                     "entryCount": session.entry_count,
                     "activeLeaf": session.active_leaf,
+                    "cwd": session.cwd,
+                    "lastMessageAtMs": session.last_message_at_ms,
+                    "firstMessagePreview": session.first_message_preview,
                 }),
             )?;
         }
@@ -328,9 +336,9 @@ async fn run_cli() -> Result<ExitCode> {
                 .file
                 .as_deref()
                 .and_then(Path::parent)
-                .unwrap_or(&args.runtime.tool_dir)
+                .unwrap_or(&tool_dir)
         } else {
-            &args.runtime.tool_dir
+            &tool_dir
         };
         let path = vanora_core::export_saved_session_html(
             &selection.store,
@@ -390,14 +398,18 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             .most_recent_session_id()
             .context("find most recent project session")?;
     }
+    let explicit_tool_dir = args.runtime.tool_dir_is_explicit();
     if let Some(id) = session_id {
+        apply_resumed_session_working_directory(&mut args.runtime, &session_store, id)?;
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
     let user_config_dir = user_config_dir()?;
-    let settings = VanoraSettings::load(&args.runtime.tool_dir, &user_config_dir);
+    let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
     let config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
-    let templates = runtime_prompt_templates(&args.runtime, Some(&config.agent_user_dir));
-    let skills = runtime_skill_catalog(&args.runtime, Some(&config.agent_user_dir));
+    refresh_model_catalog_for_run_config(&config).await;
+    let templates =
+        runtime_prompt_templates(&args.runtime, &settings, Some(&config.agent_user_dir));
+    let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&config.agent_user_dir));
     let switch_context = rpc::SessionSwitchContext {
         config: config.clone(),
         prompt_templates: Arc::clone(&templates),
@@ -406,7 +418,11 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(settings.session_defaults))?
     } else if let Some(id) = session_id {
-        AgentSession::resume(config, session_store.clone(), id)?
+        if explicit_tool_dir {
+            AgentSession::resume_with_tool_dir(config, session_store.clone(), id)?
+        } else {
+            AgentSession::resume(config, session_store.clone(), id)?
+        }
     } else {
         AgentSession::create(
             config.with_session_defaults(settings.session_defaults),
@@ -442,7 +458,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     if json_mode {
         write_json_line(
             &mut stdout,
-            &json_session_header(agent.session_id(), &session_store, &args.runtime.tool_dir)?,
+            &json_session_header(agent.session_id(), &session_store, &args.runtime.tool_dir())?,
         )?;
     }
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -694,7 +710,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
 
-    let mut store = SessionStore::project(&args.runtime.tool_dir);
+    let mut store = SessionStore::project(args.runtime.tool_dir());
     let mut startup_session_id = None;
     if let Some(selection) = args.runtime.session.as_deref() {
         let selection = resolve_session_selection(&store, selection)?;
@@ -705,12 +721,16 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         || args.runtime.model.is_some()
         || args.runtime.api.is_some()
         || env::var_os("VANORA_PROVIDER").is_some();
-    if !explicit_model_selection && let Some(id) = startup_session_id {
-        restore_session_model_selection(&mut args.runtime, &store, id)?;
+    if let Some(id) = startup_session_id {
+        apply_resumed_session_working_directory(&mut args.runtime, &store, id)?;
+        if !explicit_model_selection {
+            restore_session_model_selection(&mut args.runtime, &store, id)?;
+        }
     }
     let user_config_dir = user_config_dir()?;
-    let settings = VanoraSettings::load(&args.runtime.tool_dir, &user_config_dir);
+    let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
     let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    refresh_model_catalog_for_run_config(&config).await;
     let resume_config =
         (explicit_model_selection || args.runtime.thinking.is_some()).then(|| config.clone());
     if config.thinking_selection == ThinkingSelection::Unspecified
@@ -718,7 +738,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     {
         config.thinking_selection = selection;
     }
-    let durable_path = args.runtime.tool_dir.join(".vanora/durable.sqlite");
+    let durable_path = args.runtime.tool_dir().join(".vanora/durable.sqlite");
     let durable = match vanora_server::DurableManager::open_with_agent(&durable_path, &config) {
         Ok(durable) => Some(durable),
         Err(error) => {
@@ -735,8 +755,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
-    let templates = runtime_prompt_templates(&args.runtime, None);
-    let skills = runtime_skill_catalog(&args.runtime, None);
+    let templates = runtime_prompt_templates(&args.runtime, &settings, None);
+    let skills = runtime_skill_catalog(&args.runtime, &settings, None);
     let sessions =
         vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills)
             .with_session_defaults(settings.session_defaults);
@@ -788,7 +808,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
     }
 
-    let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
+    let grants_database = args.runtime.tool_dir().join(".vanora/grants.sqlite");
     match (tls, durable) {
         (Some(tls), Some(durable)) => {
             vanora_server::serve_tls(
@@ -865,6 +885,7 @@ async fn build_run_config(
     settings: &VanoraSettings,
     user_config_dir: &Path,
 ) -> Result<RunConfig> {
+    let tool_dir = args.tool_dir();
     let model_config = ModelConfig::load_default()?;
     let provider_name = args
         .provider
@@ -950,14 +971,6 @@ async fn build_run_config(
     let api_key = auth.api_key;
     let mut request_options = auth.request_options;
     settings.apply_provider_retry_options(&mut request_options);
-    if provider.is_builtin() {
-        refresh_runtime_model_catalog(
-            provider.id(),
-            (!api_key.is_empty()).then_some(api_key.as_str()),
-            base_url.as_deref(),
-        )
-        .await;
-    }
     let google_cloud_project = args
         .google_cloud_project
         .clone()
@@ -1011,10 +1024,9 @@ async fn build_run_config(
         }
         _ => Vec::new(),
     };
-    let project_root = args
-        .tool_dir
+    let project_root = tool_dir
         .canonicalize()
-        .with_context(|| format!("resolve tool directory {}", args.tool_dir.display()))?;
+        .with_context(|| format!("resolve tool directory {}", tool_dir.display()))?;
     Ok(RunConfig {
         provider,
         api: args.api,
@@ -1025,7 +1037,7 @@ async fn build_run_config(
         base_url,
         google_cloud_project,
         google_cloud_location,
-        tool_dir: args.tool_dir.clone(),
+        tool_dir,
         no_context_files: args.no_context_files,
         system_prompt: args
             .system_prompt
@@ -1108,298 +1120,6 @@ fn resolve_prompt_input(input: &str, description: &str) -> String {
     input.to_owned()
 }
 
-async fn refresh_runtime_model_catalog(
-    provider_id: &str,
-    credential: Option<&str>,
-    base_url: Option<&str>,
-) {
-    if provider_id == "radius" {
-        refresh_runtime_radius_model_catalog(credential, base_url).await;
-        return;
-    }
-
-    let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
-        eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
-        replace_dynamic_provider_models(provider_id, Vec::new());
-        replace_dynamic_provider_image_models(provider_id, Vec::new());
-        replace_dynamic_provider_classifier_models(provider_id, Vec::new());
-        return;
-    };
-    let data_dir = PathBuf::from(home).join(".vanora");
-    let store_path = data_dir.join("models-store.json");
-    let (mut store, can_persist) = match std::fs::read(&store_path) {
-        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
-            Ok(store) => (store, true),
-            Err(error) => {
-                eprintln!(
-                    "vanora: cannot parse model catalog cache {}: {error}",
-                    store_path.display()
-                );
-                (BTreeMap::new(), false)
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
-        Err(error) => {
-            eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
-                store_path.display()
-            );
-            (BTreeMap::new(), false)
-        }
-    };
-    let stored = store.get(provider_id).cloned().and_then(|value| {
-        match parse_remote_model_catalog_cache(provider_id, value) {
-            Ok(cache) => Some(cache),
-            Err(error) => {
-                eprintln!(
-                    "vanora: ignoring invalid model catalog entry for {provider_id}: {error}"
-                );
-                None
-            }
-        }
-    });
-
-    let result = RemoteModelCatalogClient::default()
-        .refresh_provider(
-            provider_id,
-            stored.as_ref(),
-            RemoteCatalogRefreshOptions::default(),
-        )
-        .await;
-    let catalog = match result {
-        Ok(refresh) => {
-            if let Some(error) = refresh.error.as_deref() {
-                eprintln!("vanora: model catalog refresh for {provider_id} failed: {error}");
-            }
-            if let Some(cache) = refresh.cache {
-                match serde_json::to_value(cache) {
-                    Ok(cache) => {
-                        store.insert(provider_id.to_owned(), cache);
-                        if can_persist
-                            && let Err(error) =
-                                persist_model_catalog_store(&data_dir, &store_path, &store)
-                        {
-                            eprintln!("vanora: cannot save model catalog cache: {error}");
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("vanora: cannot serialize model catalog cache: {error}")
-                    }
-                }
-            }
-            TypedProviderCatalog {
-                models: refresh.models,
-                images: refresh.images,
-                classifiers: refresh.classifiers,
-                raw_typed_models: refresh.raw_typed_models,
-            }
-        }
-        Err(error) => {
-            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
-            stored
-                .as_ref()
-                .map(|cache| cache.catalog_newer_than(0))
-                .unwrap_or_default()
-        }
-    };
-    let TypedProviderCatalog {
-        models: remote_models,
-        images,
-        classifiers,
-        raw_typed_models,
-    } = catalog;
-    let (models, image_models, classifier_models) = if provider_id == "openrouter" {
-        let unpersonalized_models = merge_provider_models(provider_id, &remote_models);
-        let personalization_catalog = TypedProviderCatalog {
-            models: unpersonalized_models.clone(),
-            images: images.clone(),
-            classifiers: classifiers.clone(),
-            raw_typed_models,
-        };
-        match personalize_openrouter_catalog(personalization_catalog, credential, base_url, None)
-            .await
-        {
-            Ok(personalized) => (
-                personalized.models,
-                personalized.images,
-                personalized.classifiers,
-            ),
-            Err(error) => {
-                eprintln!(
-                    "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
-                );
-                (unpersonalized_models, images, classifiers)
-            }
-        }
-    } else {
-        (remote_models, images, classifiers)
-    };
-    // This is a metadata overlay only. `find_model` can still fall back to bundled static
-    // records, so OpenRouter personalization does not reject an explicitly supplied model ID.
-    replace_dynamic_provider_models(provider_id, models);
-    replace_dynamic_provider_image_models(provider_id, image_models);
-    replace_dynamic_provider_classifier_models(provider_id, classifier_models);
-}
-
-async fn refresh_runtime_radius_model_catalog(credential: Option<&str>, gateway: Option<&str>) {
-    let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
-    let mut store = BTreeMap::new();
-    let mut can_persist = false;
-    let store_paths = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(|home| {
-            let data_dir = PathBuf::from(home).join(".vanora");
-            let store_path = data_dir.join("models-store.json");
-            (data_dir, store_path)
-        });
-
-    if let Some((_, store_path)) = &store_paths {
-        match std::fs::read(store_path) {
-            Ok(bytes) => {
-                match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
-                    Ok(stored) => {
-                        store = stored;
-                        can_persist = true;
-                    }
-                    Err(error) => eprintln!(
-                        "vanora: cannot parse model catalog cache {}: {error}",
-                        store_path.display()
-                    ),
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => can_persist = true,
-            Err(error) => eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
-                store_path.display()
-            ),
-        }
-    } else {
-        eprintln!("vanora: cannot locate the home directory; Radius models will not be persisted");
-    }
-
-    let stored = store.get("radius").cloned().and_then(|value| {
-        match parse_remote_model_catalog_cache("radius", value) {
-            // Vanora previously used the generic pi.dev cache for Radius.
-            // That feed is not account-specific and cannot stand in for the
-            // gateway's authoritative `/v1/config` model list.
-            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
-            Ok(_) => None,
-            Err(error) => {
-                eprintln!("vanora: ignoring invalid Radius model catalog cache: {error}");
-                None
-            }
-        }
-    });
-
-    // A stored entry, including an empty one, is authoritative. Only import
-    // gatewayConfig from auth.json when no ModelsStore entry exists.
-    let (models, authoritative) = if let Some(stored) = &stored {
-        (stored.models.clone(), true)
-    } else {
-        match load_legacy_radius_gateway_config() {
-            Ok(Some(config)) => {
-                let models = radius_gateway_models("radius", &config);
-                let authoritative = !models.is_empty() || !use_bundled_catalog;
-                (models, authoritative)
-            }
-            Ok(None) => (Vec::new(), !use_bundled_catalog),
-            Err(error) => {
-                eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
-                (Vec::new(), !use_bundled_catalog)
-            }
-        }
-    };
-    if authoritative {
-        replace_authoritative_dynamic_provider_models("radius", models.clone());
-    } else {
-        replace_dynamic_provider_models("radius", models.clone());
-    }
-
-    let imported_legacy = stored.is_none() && authoritative;
-    if imported_legacy {
-        let checked_at = radius_catalog_checked_at();
-        store.insert(
-            "radius".to_owned(),
-            radius_models_store_entry(&models, checked_at),
-        );
-        persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
-    }
-
-    if credential.is_none_or(str::is_empty) {
-        return;
-    }
-
-    match fetch_radius_gateway_config(gateway, credential).await {
-        Ok(config) => {
-            let models = radius_gateway_models("radius", &config);
-            replace_authoritative_dynamic_provider_models("radius", models.clone());
-            store.insert(
-                "radius".to_owned(),
-                radius_models_store_entry(&models, radius_catalog_checked_at()),
-            );
-            persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
-        }
-        Err(error) => {
-            eprintln!("vanora: Radius model catalog refresh failed: {error:#}");
-        }
-    }
-}
-
-fn radius_gateway_uses_default_catalog(gateway: Option<&str>) -> bool {
-    const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
-    const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
-
-    let gateway = gateway
-        .filter(|gateway| !gateway.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| env::var(GATEWAY_ENV).ok())
-        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
-    let with_scheme = if gateway
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-        || gateway
-            .get(..8)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        gateway
-    } else {
-        format!("https://{gateway}")
-    };
-    with_scheme.trim_end_matches('/') == DEFAULT_GATEWAY
-}
-
-fn radius_catalog_checked_at() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
-}
-
-fn persist_radius_model_catalog_store(
-    paths: Option<&(PathBuf, PathBuf)>,
-    can_persist: bool,
-    store: &BTreeMap<String, serde_json::Value>,
-) {
-    let Some((data_dir, store_path)) = paths else {
-        return;
-    };
-    if can_persist && let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
-        eprintln!("vanora: cannot save Radius model catalog cache: {error}");
-    }
-}
-
-fn persist_model_catalog_store(
-    data_dir: &std::path::Path,
-    store_path: &std::path::Path,
-    store: &BTreeMap<String, serde_json::Value>,
-) -> Result<()> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("create model catalog directory {}", data_dir.display()))?;
-    let contents = serde_json::to_vec_pretty(store).context("serialize model catalog cache")?;
-    std::fs::write(store_path, contents)
-        .with_context(|| format!("write model catalog cache {}", store_path.display()))
-}
-
 fn user_config_dir() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
@@ -1409,22 +1129,31 @@ fn user_config_dir() -> Result<PathBuf> {
 
 fn runtime_prompt_templates(
     args: &RuntimeArgs,
+    settings: &VanoraSettings,
     agent_user_dir: Option<&Path>,
 ) -> Arc<PromptTemplates> {
     let defaults = !args.no_prompt_templates;
+    let tool_dir = args.tool_dir();
     let user_dir = agent_user_dir
         .filter(|_| defaults)
         .and_then(Path::parent)
         .map(|root| root.join("prompts"));
+    let mut explicit_paths = args.prompt_templates.clone();
+    explicit_paths.extend(settings.prompt_paths());
     Arc::new(PromptTemplates::discover(
-        defaults.then_some(args.tool_dir.as_path()),
+        defaults.then_some(tool_dir.as_path()),
         user_dir.as_deref(),
-        &args.prompt_templates,
+        &explicit_paths,
     ))
 }
 
-fn runtime_skill_catalog(args: &RuntimeArgs, agent_user_dir: Option<&Path>) -> Arc<SkillCatalog> {
+fn runtime_skill_catalog(
+    args: &RuntimeArgs,
+    settings: &VanoraSettings,
+    agent_user_dir: Option<&Path>,
+) -> Arc<SkillCatalog> {
     let defaults = !args.no_skills;
+    let tool_dir = args.tool_dir();
     let mut user_dirs = Vec::new();
     if let Some(data_dir) = agent_user_dir.filter(|_| defaults).and_then(Path::parent) {
         user_dirs.push(data_dir.join("skills"));
@@ -1432,10 +1161,12 @@ fn runtime_skill_catalog(args: &RuntimeArgs, agent_user_dir: Option<&Path>) -> A
             user_dirs.push(user_dir.join(".agents/skills"));
         }
     }
+    let mut explicit_paths = args.skills.clone();
+    explicit_paths.extend(settings.skill_paths());
     Arc::new(SkillCatalog::discover(
-        defaults.then_some(args.tool_dir.as_path()),
+        defaults.then_some(tool_dir.as_path()),
         &user_dirs,
-        &args.skills,
+        &explicit_paths,
     ))
 }
 
@@ -1743,6 +1474,40 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
     }
 }
 
+/// Adopt the resumed session's recorded working directory before project
+/// settings, MCP configuration, and resource discovery run. An explicit
+/// `--tool-dir` keeps the caller's directory.
+fn apply_resumed_session_working_directory(
+    args: &mut RuntimeArgs,
+    store: &SessionStore,
+    id: SessionId,
+) -> Result<()> {
+    if args.tool_dir_is_explicit() {
+        return Ok(());
+    }
+    let snapshot = store
+        .load(id)
+        .with_context(|| format!("load session {id} working directory"))?;
+    if let Some(cwd) = vanora_core::session_working_directory(&snapshot) {
+        args.tool_dir = Some(cwd);
+    }
+    Ok(())
+}
+
+/// Best-effort startup refresh for the selected built-in provider. Failures
+/// are reported by the shared helper and never block session creation.
+async fn refresh_model_catalog_for_run_config(config: &RunConfig) {
+    if !config.provider.is_builtin() {
+        return;
+    }
+    vanora_core::refresh_provider_model_catalog(
+        config.provider.id(),
+        (!config.api_key.is_empty()).then_some(config.api_key.as_str()),
+        config.base_url.as_deref(),
+    )
+    .await;
+}
+
 fn json_session_header(
     session_id: Option<SessionId>,
     store: &SessionStore,
@@ -1965,6 +1730,74 @@ mod tests {
             configured_model_patterns(&empty_flag.runtime, &settings),
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn resumed_session_uses_stored_cwd_unless_tool_dir_is_explicit() {
+        let parent = std::env::temp_dir().join(format!("vanora-resume-cwd-{}", SessionId::new()));
+        let project = parent.join("project-a");
+        let elsewhere = parent.join("project-b");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let project = project.canonicalize().unwrap();
+        let store = SessionStore::project(&project);
+        let snapshot = store
+            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+                "cwd": project
+            })))
+            .unwrap();
+
+        let mut implicit = Args::try_parse_from(["vanora", "--print"]).unwrap();
+        apply_resumed_session_working_directory(&mut implicit.runtime, &store, snapshot.id)
+            .unwrap();
+        assert_eq!(implicit.runtime.tool_dir(), project);
+
+        let mut explicit = Args::try_parse_from([
+            "vanora",
+            "--print",
+            "--tool-dir",
+            elsewhere.to_str().unwrap(),
+        ])
+        .unwrap();
+        apply_resumed_session_working_directory(&mut explicit.runtime, &store, snapshot.id)
+            .unwrap();
+        assert_eq!(explicit.runtime.tool_dir(), elsewhere);
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn settings_skill_and_prompt_paths_are_discovered() {
+        let directory = std::env::temp_dir().join(format!("vanora-resources-{}", SessionId::new()));
+        let workspace = directory.join("workspace");
+        let prompts = directory.join("configured-prompts");
+        let skills = directory.join("configured-skills");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(prompts.join("ship.md"), "Ship it.").unwrap();
+        std::fs::write(
+            skills.join("review.md"),
+            "---\nname: review\ndescription: Review work\n---\nReview.",
+        )
+        .unwrap();
+        let settings = VanoraSettings {
+            prompts: Some(vec![prompts.to_string_lossy().into_owned()]),
+            skills: Some(vec![skills.to_string_lossy().into_owned()]),
+            ..VanoraSettings::default()
+        };
+        let args = Args::try_parse_from([
+            "vanora",
+            "--print",
+            "--tool-dir",
+            workspace.to_str().unwrap(),
+        ])
+        .unwrap();
+        let agent_user_dir = directory.join("user/agents");
+        let templates = runtime_prompt_templates(&args.runtime, &settings, Some(&agent_user_dir));
+        let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&agent_user_dir));
+        assert!(templates.commands().any(|command| command.name == "ship"));
+        assert!(skills.iter().any(|skill| skill.name == "review"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

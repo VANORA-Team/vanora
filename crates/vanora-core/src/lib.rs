@@ -76,7 +76,10 @@ pub use model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_image_models,
     static_models,
 };
-pub use model_config::{ModelConfig, strip_json_comments};
+pub use model_config::{
+    MODEL_CATALOG_REFRESH_TIMEOUT_MS, ModelConfig, refresh_provider_model_catalog,
+    refresh_provider_model_catalog_with_timeout, strip_json_comments,
+};
 pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
     resolve_model_scope,
@@ -2550,7 +2553,8 @@ async fn validate_fork_preview(
         entries,
         active_leaf: fork_at,
     };
-    let config = restore_session_run_config(base, &preview).await?;
+    let mut config = restore_session_run_config(base, &preview).await?;
+    apply_session_working_directory(&mut config, &preview, preview.id, false);
     decode_persisted_session(&preview)?;
     let _probe = AgentSession::new(config.clone())?;
     Ok((config, preview))
@@ -2903,6 +2907,7 @@ fn session_metadata(
     provider: &provider::ProviderClient,
     defaults: SessionDefaults,
     parent_session: Option<&str>,
+    working_directory: &Path,
 ) -> SessionMetadata {
     let (provider, api, model) = provider.history_identity();
     let mut metadata = serde_json::json!({
@@ -2910,11 +2915,40 @@ fn session_metadata(
         "api": api,
         "model": model,
         "runtimeDefaults": defaults,
+        "cwd": working_directory.to_string_lossy(),
     });
     if let Some(parent_session) = parent_session {
         metadata["parentSession"] = Value::String(parent_session.to_owned());
     }
     SessionMetadata::new(metadata)
+}
+
+/// Return the working directory stored in a session header, if present.
+pub fn session_working_directory(snapshot: &SessionSnapshot) -> Option<PathBuf> {
+    snapshot.cwd().map(Path::to_path_buf)
+}
+
+/// Apply the session's recorded working directory to a resumed run config.
+/// Missing metadata keeps the caller's directory and emits a warning.
+fn apply_session_working_directory(
+    config: &mut RunConfig,
+    snapshot: &SessionSnapshot,
+    session_id: SessionId,
+    explicit_override: bool,
+) {
+    if explicit_override {
+        return;
+    }
+    match session_working_directory(snapshot) {
+        Some(cwd) => {
+            config.agent_project_dir = cwd.join(".vanora/agents");
+            config.tool_dir = cwd;
+        }
+        None => eprintln!(
+            "vanora: warning: session {session_id} has no stored working directory; using {}",
+            config.tool_dir.display()
+        ),
+    }
 }
 
 fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_session::SessionSnapshot {
@@ -3169,7 +3203,10 @@ fn decode_persisted_session(
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
             "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
-            kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
+            // Pi ignores entry types it does not understand so a newer writer
+            // can add bookkeeping records without making the session
+            // unresumable. Structural validation happens in the session store.
+            _ => {}
         }
     }
     let retry_excluded_messages = message_entry_ids
@@ -3707,7 +3744,9 @@ impl SessionReadHandle {
                         })?;
                 }
                 "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
-                kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
+                // Unknown entry kinds are retained on disk but ignored when
+                // projecting a transcript, matching Pi's replay behavior.
+                _ => {}
             }
         }
         let last_assistant_text = assistant_candidates
@@ -3983,7 +4022,7 @@ impl AgentSession {
         subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
         let provider = subagent_config.provider_client(None)?;
         let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
-            &provider, defaults, None,
+            &provider, defaults, None, &tool_dir,
         ))));
         let runtime_provider_overrides = HashMap::from([(
             config.provider.id().to_owned(),
@@ -4481,7 +4520,12 @@ impl AgentSession {
     ) -> Result<Self> {
         let defaults = config.defaults;
         let mut session = Self::new(config)?;
-        let metadata = session_metadata(&session.provider, defaults, parent_session);
+        let metadata = session_metadata(
+            &session.provider,
+            defaults,
+            parent_session,
+            &session.tool_dir,
+        );
         let snapshot = match reserved_id {
             Some(id) => {
                 let initial_entry = thinking_selection_entry(session.thinking_selection)
@@ -4500,8 +4544,32 @@ impl AgentSession {
     }
 
     /// Resume the active branch of a persistent Vanora conversation.
-    pub fn resume(mut config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+    ///
+    /// The session's recorded working directory replaces `config.tool_dir`
+    /// unless the caller uses [`AgentSession::resume_with_tool_dir`]. Sessions
+    /// written before working directories were recorded keep the current
+    /// directory and emit a warning.
+    pub fn resume(config: RunConfig, store: SessionStore, id: SessionId) -> Result<Self> {
+        Self::resume_inner(config, store, id, false)
+    }
+
+    /// Resume a session while explicitly keeping the caller's tool directory.
+    pub fn resume_with_tool_dir(
+        config: RunConfig,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        Self::resume_inner(config, store, id, true)
+    }
+
+    fn resume_inner(
+        mut config: RunConfig,
+        store: SessionStore,
+        id: SessionId,
+        explicit_tool_dir: bool,
+    ) -> Result<Self> {
         let snapshot = store.continue_active(id)?;
+        apply_session_working_directory(&mut config, &snapshot, id, explicit_tool_dir);
         let session_name = snapshot.display_name().map(str::to_owned);
         let persisted_selection = persisted_thinking_selection(&snapshot)?;
         let requested_selection = config.thinking_selection;
@@ -4556,7 +4624,7 @@ impl AgentSession {
             compaction_reserve_tokens: self.compaction_settings.reserve_tokens,
             compaction_keep_recent_tokens: self.compaction_settings.keep_recent_tokens,
         };
-        let metadata = session_metadata(&self.provider, defaults, parent_session);
+        let metadata = session_metadata(&self.provider, defaults, parent_session, &self.tool_dir);
         let new_persistence = if let Some(persistence) = &self.persistence {
             let snapshot = persistence.store.create(metadata.clone())?;
             if let Some(data) = thinking_selection_entry(self.thinking_selection) {
@@ -6156,6 +6224,92 @@ mod session_initialization_tests {
                 ..SessionDefaults::default()
             },
         );
+    }
+
+    #[test]
+    fn resume_ignores_unknown_entry_kinds_but_keeps_messages_and_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        store
+            .append(id, "message", json!({"type": "user", "payload": "hello"}))
+            .unwrap();
+        store
+            .append(
+                id,
+                "agent_settings_change",
+                json!({"autoCompactionEnabled": false, "autoRetryEnabled": false}),
+            )
+            .unwrap();
+        store
+            .append(id, "future_entry_kind", json!({"version": 2}))
+            .unwrap();
+        drop(session);
+
+        let resumed = AgentSession::resume(config, store, id).unwrap();
+        assert_eq!(resumed.messages.len(), 1);
+        assert!(!resumed.auto_compaction_enabled);
+        assert!(!resumed.auto_retry_enabled);
+        let projected = resumed
+            .session_read_handle()
+            .expect("persisted session exposes a read handle")
+            .load_flat()
+            .unwrap();
+        assert_eq!(projected.message_count, 1);
+        assert_eq!(projected.messages.len(), 1);
+        assert!(!projected.auto_compaction_enabled);
+        assert!(!projected.auto_retry_enabled);
+    }
+
+    #[tokio::test]
+    async fn resume_uses_the_recorded_working_directory_unless_overridden() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project-a");
+        let elsewhere = parent.path().join("project-b");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let project = project.canonicalize().unwrap();
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let store = SessionStore::project(&project);
+        let created = AgentSession::create(run_config(&project), store.clone()).unwrap();
+        let id = created.session_id().unwrap();
+        assert_eq!(vanora_core_session_cwd(&store, id), Some(project.clone()));
+        drop(created);
+
+        let mut resumed = AgentSession::resume(run_config(&elsewhere), store.clone(), id).unwrap();
+        assert_eq!(resumed.tool_dir, project);
+        let mut output = String::new();
+        let result = resumed
+            .execute_bash_rpc(
+                "pwd",
+                true,
+                &mut |delta| {
+                    output.push_str(delta);
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.output.trim(),
+            project.to_string_lossy(),
+            "bash must start in the session working directory"
+        );
+        assert_eq!(output.trim(), project.to_string_lossy());
+
+        let explicit =
+            AgentSession::resume_with_tool_dir(run_config(&elsewhere), store, id).unwrap();
+        assert_eq!(explicit.tool_dir, elsewhere);
+    }
+
+    fn vanora_core_session_cwd(store: &SessionStore, id: SessionId) -> Option<PathBuf> {
+        store
+            .load(id)
+            .ok()
+            .and_then(|snapshot| session_working_directory(&snapshot))
     }
 
     #[tokio::test]

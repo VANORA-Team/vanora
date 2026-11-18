@@ -39,7 +39,7 @@ pub struct SkillCatalog {
 }
 
 impl SkillCatalog {
-    /// Discover explicit paths, workspace directories, and user directories in order.
+    /// Discover user, workspace, and explicit paths in Pi's precedence order.
     /// The first skill of a given name wins.
     pub fn discover(
         workspace: Option<&Path>,
@@ -47,6 +47,23 @@ impl SkillCatalog {
         explicit_paths: &[PathBuf],
     ) -> Self {
         let mut loader = SkillLoader::default();
+        for path in user_dirs {
+            if let Ok(root) = path.canonicalize()
+                && root.is_dir()
+            {
+                loader.load_directory(&root, PromptTemplateScope::User, "auto");
+            }
+        }
+        if let Some(workspace) = workspace.and_then(|path| path.canonicalize().ok()) {
+            for relative in [".vanora/skills", ".agents/skills"] {
+                if let Ok(root) = workspace.join(relative).canonicalize()
+                    && root.starts_with(&workspace)
+                    && root.is_dir()
+                {
+                    loader.load_directory(&root, PromptTemplateScope::Project, "auto");
+                }
+            }
+        }
         for path in explicit_paths {
             match path.canonicalize() {
                 Ok(root) if root.is_dir() => {
@@ -63,23 +80,6 @@ impl SkillCatalog {
                     "vanora: could not resolve skill path {}: {error}",
                     path.display()
                 ),
-            }
-        }
-        if let Some(workspace) = workspace.and_then(|path| path.canonicalize().ok()) {
-            for relative in [".vanora/skills", ".agents/skills"] {
-                if let Ok(root) = workspace.join(relative).canonicalize()
-                    && root.starts_with(&workspace)
-                    && root.is_dir()
-                {
-                    loader.load_directory(&root, PromptTemplateScope::Project, "auto");
-                }
-            }
-        }
-        for path in user_dirs {
-            if let Ok(root) = path.canonicalize()
-                && root.is_dir()
-            {
-                loader.load_directory(&root, PromptTemplateScope::User, "auto");
             }
         }
         loader.catalog
@@ -383,6 +383,11 @@ mod tests {
             "explicit/manual.md",
             "---\nname: manual\ndescription: Explicit selection\n---\nUse this.",
         );
+        let explicit_lint = write(
+            temp.path(),
+            "explicit/lint.md",
+            "---\nname: lint\ndescription: Explicit lint\n---\nLint this.",
+        );
         let project_skills = project.join(".vanora/skills");
         write(&project_skills, ".gitignore", "git-ignored/\n");
         write(&project_skills, ".ignore", "ignored/\n");
@@ -438,7 +443,7 @@ mod tests {
             "---\ndescription: User default\n---\n",
         );
 
-        let catalog = SkillCatalog::discover(Some(&project), &[user], &[explicit]);
+        let catalog = SkillCatalog::discover(Some(&project), &[user], &[explicit, explicit_lint]);
         let discovered: Vec<_> = catalog
             .iter()
             .map(|skill| {
@@ -455,9 +460,15 @@ mod tests {
             [
                 (
                     "manual",
-                    "Explicit selection",
-                    PromptTemplateScope::Temporary,
-                    "local"
+                    "Lower priority",
+                    PromptTemplateScope::User,
+                    "auto"
+                ),
+                (
+                    "user-skill",
+                    "User default",
+                    PromptTemplateScope::User,
+                    "auto"
                 ),
                 (
                     "bundle",
@@ -478,10 +489,10 @@ mod tests {
                     "auto"
                 ),
                 (
-                    "user-skill",
-                    "User default",
-                    PromptTemplateScope::User,
-                    "auto"
+                    "lint",
+                    "Explicit lint",
+                    PromptTemplateScope::Temporary,
+                    "local"
                 ),
             ]
         );

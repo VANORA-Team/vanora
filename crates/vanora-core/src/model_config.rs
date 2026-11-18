@@ -11,11 +11,16 @@ use serde_json::{Map, Value};
 
 use crate::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
-    ModelInputLimits, ModelRecord, PromptCacheLifetimes, ProviderKind,
+    ModelInputLimits, ModelRecord, PromptCacheLifetimes, ProviderKind, fetch_radius_gateway_config,
+    load_legacy_radius_gateway_config,
     model_catalog::{
-        chat_models, replace_authoritative_dynamic_provider_models, replace_dynamic_provider_models,
+        RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog, chat_models,
+        merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
+        replace_authoritative_dynamic_provider_models, replace_dynamic_provider_classifier_models,
+        replace_dynamic_provider_image_models, replace_dynamic_provider_models,
     },
     provider::{ProviderApi, provider_spec},
+    radius_gateway_models, radius_models_store_entry,
 };
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -28,7 +33,7 @@ struct ModelsFile {
     )]
     schema: Option<String>,
     #[serde(default)]
-    providers: BTreeMap<String, ModelProviderConfig>,
+    providers: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -255,12 +260,37 @@ impl ModelConfig {
         let file: ModelsFile = serde_json::from_str(&contents)
             .with_context(|| format!("parse model configuration {}", path.display()))?;
         let _ = file.schema;
-        let config = Self {
-            providers: file.providers,
-        };
-        config.validate()?;
-        for provider_id in config.provider_ids() {
-            config.provider_kind(provider_id)?;
+        let mut providers = BTreeMap::new();
+        for (provider_id, value) in file.providers {
+            let config = match serde_json::from_value::<ModelProviderConfig>(value) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!(
+                        "vanora: ignoring invalid model provider {provider_id:?} in {}: {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = Self::validate_provider(&provider_id, &config) {
+                eprintln!(
+                    "vanora: ignoring invalid model provider {provider_id:?} in {}: {error:#}",
+                    path.display()
+                );
+                continue;
+            }
+            providers.insert(provider_id, config);
+        }
+        let mut config = Self { providers };
+        let provider_ids = config.provider_ids().map(str::to_owned).collect::<Vec<_>>();
+        for provider_id in provider_ids {
+            if let Err(error) = config.provider_kind(&provider_id) {
+                eprintln!(
+                    "vanora: ignoring invalid model provider {provider_id:?} in {}: {error:#}",
+                    path.display()
+                );
+                config.providers.remove(&provider_id);
+            }
         }
         Ok(config)
     }
@@ -327,143 +357,136 @@ impl ModelConfig {
         }
     }
 
-    fn validate(&self) -> Result<()> {
-        for (provider_id, config) in &self.providers {
-            if config.oauth.is_some() {
-                bail!(
-                    "provider {provider_id:?}: models.json oauth is unsupported; configure API-key auth"
-                );
+    fn validate_provider(provider_id: &str, config: &ModelProviderConfig) -> Result<()> {
+        if config.oauth.is_some() {
+            bail!(
+                "provider {provider_id:?}: models.json oauth is unsupported; configure API-key auth"
+            );
+        }
+        if let Some(api) = &config.api {
+            if api.is_empty() {
+                bail!("provider {provider_id:?}: api cannot be empty");
             }
-            if let Some(api) = &config.api {
+            api.parse::<ProviderApi>()
+                .with_context(|| format!("provider {provider_id:?} has unsupported api {api:?}"))?;
+        }
+        if let Some(base_url) = &config.base_url {
+            if base_url.is_empty() {
+                bail!("provider {provider_id:?}: baseUrl cannot be empty");
+            }
+            validate_base_url(provider_id, base_url)?;
+        }
+        validate_compat(provider_id, None, config.compat.as_ref())?;
+        if config.name.as_ref().is_some_and(|name| name.is_empty()) {
+            bail!("provider {provider_id:?}: name cannot be empty");
+        }
+        if config.api_key.as_ref().is_some_and(|key| key.is_empty()) {
+            bail!("provider {provider_id:?}: apiKey cannot be empty");
+        }
+        if config.models.is_empty()
+            && config.base_url.is_none()
+            && config.headers.is_none()
+            && config.compat.is_none()
+            && config.model_overrides.is_empty()
+            && config.api_key.is_none()
+            && config.auth_header.is_none()
+        {
+            bail!("provider {provider_id:?}: models.json entry has no configuration fields");
+        }
+        for definition in &config.models {
+            if definition.id.trim().is_empty() {
+                bail!("provider {provider_id:?} model id cannot be empty");
+            }
+            if let Some(api) = &definition.api {
                 if api.is_empty() {
-                    bail!("provider {provider_id:?}: api cannot be empty");
+                    bail!(
+                        "provider {provider_id:?}, model {:?}: api cannot be empty",
+                        definition.id
+                    );
                 }
                 api.parse::<ProviderApi>().with_context(|| {
-                    format!("provider {provider_id:?} has unsupported api {api:?}")
+                    format!(
+                        "provider {provider_id:?}, model {:?} has unsupported api {api:?}",
+                        definition.id
+                    )
                 })?;
             }
-            if let Some(base_url) = &config.base_url {
+            if let Some(base_url) = &definition.base_url {
                 if base_url.is_empty() {
-                    bail!("provider {provider_id:?}: baseUrl cannot be empty");
+                    bail!(
+                        "provider {provider_id:?}, model {:?}: baseUrl cannot be empty",
+                        definition.id
+                    );
                 }
                 validate_base_url(provider_id, base_url)?;
             }
-            validate_compat(provider_id, None, config.compat.as_ref())?;
-            if config.name.as_ref().is_some_and(|name| name.is_empty()) {
-                bail!("provider {provider_id:?}: name cannot be empty");
+            if definition.name.as_ref().is_some_and(|name| name.is_empty()) {
+                bail!(
+                    "provider {provider_id:?}, model {:?}: name cannot be empty",
+                    definition.id
+                );
             }
-            if config.api_key.as_ref().is_some_and(|key| key.is_empty()) {
-                bail!("provider {provider_id:?}: apiKey cannot be empty");
+            if definition.context_window == Some(0) || definition.max_tokens == Some(0) {
+                bail!(
+                    "provider {provider_id:?}, model {:?}: contextWindow and maxTokens must be positive",
+                    definition.id
+                );
             }
-            if config.models.is_empty()
-                && config.base_url.is_none()
-                && config.headers.is_none()
-                && config.compat.is_none()
-                && config.model_overrides.is_empty()
-                && config.api_key.is_none()
-                && config.auth_header.is_none()
+            validate_modalities(provider_id, &definition.id, definition.input.as_deref())?;
+            validate_thinking_level_map(
+                provider_id,
+                &definition.id,
+                definition.thinking_level_map.as_ref(),
+            )?;
+            validate_compat(
+                provider_id,
+                Some(&definition.id),
+                definition.compat.as_ref(),
+            )?;
+            validate_model_metadata(
+                provider_id,
+                &definition.id,
+                definition.input_limits.as_ref(),
+                definition.prompt_cache.as_ref(),
+            )?;
+            validate_thinking_level_params(
+                provider_id,
+                &definition.id,
+                definition.sampling_params_by_thinking_level.as_ref(),
+            )?;
+        }
+        for model_id in config.model_overrides.keys() {
+            let override_config = &config.model_overrides[model_id];
+            if override_config
+                .name
+                .as_ref()
+                .is_some_and(|name| name.is_empty())
             {
-                bail!("provider {provider_id:?}: models.json entry has no configuration fields");
+                bail!("provider {provider_id:?}, modelOverride {model_id:?}: name cannot be empty");
             }
-            for definition in &config.models {
-                if definition.id.trim().is_empty() {
-                    bail!("provider {provider_id:?} model id cannot be empty");
-                }
-                if let Some(api) = &definition.api {
-                    if api.is_empty() {
-                        bail!(
-                            "provider {provider_id:?}, model {:?}: api cannot be empty",
-                            definition.id
-                        );
-                    }
-                    api.parse::<ProviderApi>().with_context(|| {
-                        format!(
-                            "provider {provider_id:?}, model {:?} has unsupported api {api:?}",
-                            definition.id
-                        )
-                    })?;
-                }
-                if let Some(base_url) = &definition.base_url {
-                    if base_url.is_empty() {
-                        bail!(
-                            "provider {provider_id:?}, model {:?}: baseUrl cannot be empty",
-                            definition.id
-                        );
-                    }
-                    validate_base_url(provider_id, base_url)?;
-                }
-                if definition.name.as_ref().is_some_and(|name| name.is_empty()) {
-                    bail!(
-                        "provider {provider_id:?}, model {:?}: name cannot be empty",
-                        definition.id
-                    );
-                }
-                if definition.context_window == Some(0) || definition.max_tokens == Some(0) {
-                    bail!(
-                        "provider {provider_id:?}, model {:?}: contextWindow and maxTokens must be positive",
-                        definition.id
-                    );
-                }
-                validate_modalities(provider_id, &definition.id, definition.input.as_deref())?;
-                validate_thinking_level_map(
-                    provider_id,
-                    &definition.id,
-                    definition.thinking_level_map.as_ref(),
-                )?;
-                validate_compat(
-                    provider_id,
-                    Some(&definition.id),
-                    definition.compat.as_ref(),
-                )?;
-                validate_model_metadata(
-                    provider_id,
-                    &definition.id,
-                    definition.input_limits.as_ref(),
-                    definition.prompt_cache.as_ref(),
-                )?;
-                validate_thinking_level_params(
-                    provider_id,
-                    &definition.id,
-                    definition.sampling_params_by_thinking_level.as_ref(),
-                )?;
+            if override_config.context_window == Some(0) || override_config.max_tokens == Some(0) {
+                bail!(
+                    "provider {provider_id:?}, modelOverride {model_id:?}: contextWindow and maxTokens must be positive"
+                );
             }
-            for model_id in config.model_overrides.keys() {
-                let override_config = &config.model_overrides[model_id];
-                if override_config
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| name.is_empty())
-                {
-                    bail!(
-                        "provider {provider_id:?}, modelOverride {model_id:?}: name cannot be empty"
-                    );
-                }
-                if override_config.context_window == Some(0)
-                    || override_config.max_tokens == Some(0)
-                {
-                    bail!(
-                        "provider {provider_id:?}, modelOverride {model_id:?}: contextWindow and maxTokens must be positive"
-                    );
-                }
-                validate_modalities(provider_id, model_id, override_config.input.as_deref())?;
-                validate_thinking_level_params(
-                    provider_id,
-                    model_id,
-                    override_config.sampling_params_by_thinking_level.as_ref(),
-                )?;
-                validate_thinking_level_map(
-                    provider_id,
-                    model_id,
-                    override_config.thinking_level_map.as_ref(),
-                )?;
-                validate_compat(provider_id, Some(model_id), override_config.compat.as_ref())?;
-                validate_model_metadata(
-                    provider_id,
-                    model_id,
-                    override_config.input_limits.as_ref(),
-                    override_config.prompt_cache.as_ref(),
-                )?;
-            }
+            validate_modalities(provider_id, model_id, override_config.input.as_deref())?;
+            validate_thinking_level_params(
+                provider_id,
+                model_id,
+                override_config.sampling_params_by_thinking_level.as_ref(),
+            )?;
+            validate_thinking_level_map(
+                provider_id,
+                model_id,
+                override_config.thinking_level_map.as_ref(),
+            )?;
+            validate_compat(provider_id, Some(model_id), override_config.compat.as_ref())?;
+            validate_model_metadata(
+                provider_id,
+                model_id,
+                override_config.input_limits.as_ref(),
+                override_config.prompt_cache.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -1056,6 +1079,425 @@ pub fn strip_json_comments(input: &str) -> String {
         }
     }
     String::from_utf8(bytes).expect("replacing comments preserves UTF-8")
+}
+
+/// Timeout for the best-effort startup model catalog refresh.
+pub const MODEL_CATALOG_REFRESH_TIMEOUT_MS: u64 = 5_000;
+
+/// Refresh one provider's remote catalog metadata with the default bounded
+/// startup timeout. Failures are reported but never abort the caller.
+pub async fn refresh_provider_model_catalog(
+    provider_id: &str,
+    credential: Option<&str>,
+    base_url: Option<&str>,
+) {
+    refresh_provider_model_catalog_with_timeout(
+        provider_id,
+        credential,
+        base_url,
+        std::time::Duration::from_millis(MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+    )
+    .await;
+}
+
+/// Bounded form used by CLI, TUI, and server startup.
+pub async fn refresh_provider_model_catalog_with_timeout(
+    provider_id: &str,
+    credential: Option<&str>,
+    base_url: Option<&str>,
+    timeout: std::time::Duration,
+) -> bool {
+    await_bounded(
+        refresh_provider_model_catalog_inner(provider_id, credential, base_url),
+        timeout,
+        provider_id,
+    )
+    .await
+}
+
+async fn await_bounded<F>(future: F, timeout: std::time::Duration, provider_id: &str) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    match tokio::time::timeout(timeout, future).await {
+        Ok(()) => true,
+        Err(_) => {
+            eprintln!(
+                "vanora: model catalog refresh for {provider_id} timed out after {} ms; using the cached catalog",
+                timeout.as_millis()
+            );
+            false
+        }
+    }
+}
+
+async fn refresh_provider_model_catalog_inner(
+    provider_id: &str,
+    credential: Option<&str>,
+    base_url: Option<&str>,
+) {
+    if provider_id == "radius" {
+        refresh_radius_model_catalog_inner(credential, base_url).await;
+        return;
+    }
+
+    let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
+        eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
+        replace_dynamic_provider_models(provider_id, Vec::new());
+        replace_dynamic_provider_image_models(provider_id, Vec::new());
+        replace_dynamic_provider_classifier_models(provider_id, Vec::new());
+        return;
+    };
+    let data_dir = PathBuf::from(home).join(".vanora");
+    let store_path = data_dir.join("models-store.json");
+    let (mut store, can_persist) = match std::fs::read(&store_path) {
+        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+            Ok(store) => (store, true),
+            Err(error) => {
+                eprintln!(
+                    "vanora: cannot parse model catalog cache {}: {error}",
+                    store_path.display()
+                );
+                (BTreeMap::new(), false)
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
+        Err(error) => {
+            eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            );
+            (BTreeMap::new(), false)
+        }
+    };
+    let stored = store.get(provider_id).cloned().and_then(|value| {
+        match parse_remote_model_catalog_cache(provider_id, value) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                eprintln!(
+                    "vanora: ignoring invalid model catalog entry for {provider_id}: {error}"
+                );
+                None
+            }
+        }
+    });
+
+    let result = RemoteModelCatalogClient::default()
+        .refresh_provider(
+            provider_id,
+            stored.as_ref(),
+            RemoteCatalogRefreshOptions::default(),
+        )
+        .await;
+    let catalog = match result {
+        Ok(refresh) => {
+            if let Some(error) = refresh.error.as_deref() {
+                eprintln!("vanora: model catalog refresh for {provider_id} failed: {error}");
+            }
+            if let Some(cache) = refresh.cache {
+                match serde_json::to_value(cache) {
+                    Ok(cache) => {
+                        store.insert(provider_id.to_owned(), cache);
+                        if can_persist
+                            && let Err(error) =
+                                persist_model_catalog_store(&data_dir, &store_path, &store)
+                        {
+                            eprintln!("vanora: cannot save model catalog cache: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("vanora: cannot serialize model catalog cache: {error}")
+                    }
+                }
+            }
+            TypedProviderCatalog {
+                models: refresh.models,
+                images: refresh.images,
+                classifiers: refresh.classifiers,
+                raw_typed_models: refresh.raw_typed_models,
+            }
+        }
+        Err(error) => {
+            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+            stored
+                .as_ref()
+                .map(|cache| cache.catalog_newer_than(0))
+                .unwrap_or_default()
+        }
+    };
+    let TypedProviderCatalog {
+        models: remote_models,
+        images,
+        classifiers,
+        raw_typed_models,
+    } = catalog;
+    let (models, image_models, classifier_models) = if provider_id == "openrouter" {
+        let unpersonalized_models = merge_provider_models(provider_id, &remote_models);
+        let personalization_catalog = TypedProviderCatalog {
+            models: unpersonalized_models.clone(),
+            images: images.clone(),
+            classifiers: classifiers.clone(),
+            raw_typed_models,
+        };
+        match personalize_openrouter_catalog(personalization_catalog, credential, base_url, None)
+            .await
+        {
+            Ok(personalized) => (
+                personalized.models,
+                personalized.images,
+                personalized.classifiers,
+            ),
+            Err(error) => {
+                eprintln!(
+                    "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
+                );
+                (unpersonalized_models, images, classifiers)
+            }
+        }
+    } else {
+        (remote_models, images, classifiers)
+    };
+    // This is a metadata overlay only. `find_model` can still fall back to bundled static
+    // records, so OpenRouter personalization does not reject an explicitly supplied model ID.
+    replace_dynamic_provider_models(provider_id, models);
+    replace_dynamic_provider_image_models(provider_id, image_models);
+    replace_dynamic_provider_classifier_models(provider_id, classifier_models);
+}
+
+async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: Option<&str>) {
+    let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
+    let mut store = BTreeMap::new();
+    let mut can_persist = false;
+    let store_paths = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(|home| {
+            let data_dir = PathBuf::from(home).join(".vanora");
+            let store_path = data_dir.join("models-store.json");
+            (data_dir, store_path)
+        });
+
+    if let Some((_, store_path)) = &store_paths {
+        match std::fs::read(store_path) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+                    Ok(stored) => {
+                        store = stored;
+                        can_persist = true;
+                    }
+                    Err(error) => eprintln!(
+                        "vanora: cannot parse model catalog cache {}: {error}",
+                        store_path.display()
+                    ),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => can_persist = true,
+            Err(error) => eprintln!(
+                "vanora: cannot read model catalog cache {}: {error}",
+                store_path.display()
+            ),
+        }
+    } else {
+        eprintln!("vanora: cannot locate the home directory; Radius models will not be persisted");
+    }
+
+    let stored = store.get("radius").cloned().and_then(|value| {
+        match parse_remote_model_catalog_cache("radius", value) {
+            // Vanora previously used the generic pi.dev cache for Radius.
+            // That feed is not account-specific and cannot stand in for the
+            // gateway's authoritative `/v1/config` model list.
+            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("vanora: ignoring invalid Radius model catalog cache: {error}");
+                None
+            }
+        }
+    });
+
+    // A stored entry, including an empty one, is authoritative. Only import
+    // gatewayConfig from auth.json when no ModelsStore entry exists.
+    let (models, authoritative) = if let Some(stored) = &stored {
+        (stored.models.clone(), true)
+    } else {
+        match load_legacy_radius_gateway_config() {
+            Ok(Some(config)) => {
+                let models = radius_gateway_models("radius", &config);
+                let authoritative = !models.is_empty() || !use_bundled_catalog;
+                (models, authoritative)
+            }
+            Ok(None) => (Vec::new(), !use_bundled_catalog),
+            Err(error) => {
+                eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
+                (Vec::new(), !use_bundled_catalog)
+            }
+        }
+    };
+    if authoritative {
+        replace_authoritative_dynamic_provider_models("radius", models.clone());
+    } else {
+        replace_dynamic_provider_models("radius", models.clone());
+    }
+
+    let imported_legacy = stored.is_none() && authoritative;
+    if imported_legacy {
+        let checked_at = radius_catalog_checked_at();
+        store.insert(
+            "radius".to_owned(),
+            radius_models_store_entry(&models, checked_at),
+        );
+        persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
+    }
+
+    if credential.is_none_or(str::is_empty) {
+        return;
+    }
+
+    match fetch_radius_gateway_config(gateway, credential).await {
+        Ok(config) => {
+            let models = radius_gateway_models("radius", &config);
+            replace_authoritative_dynamic_provider_models("radius", models.clone());
+            store.insert(
+                "radius".to_owned(),
+                radius_models_store_entry(&models, radius_catalog_checked_at()),
+            );
+            persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
+        }
+        Err(error) => {
+            eprintln!("vanora: Radius model catalog refresh failed: {error:#}");
+        }
+    }
+}
+
+fn radius_gateway_uses_default_catalog(gateway: Option<&str>) -> bool {
+    const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
+    const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
+
+    let gateway = gateway
+        .filter(|gateway| !gateway.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| env::var(GATEWAY_ENV).ok())
+        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
+    let with_scheme = if gateway
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        || gateway
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        gateway
+    } else {
+        format!("https://{gateway}")
+    };
+    with_scheme.trim_end_matches('/') == DEFAULT_GATEWAY
+}
+
+fn radius_catalog_checked_at() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn persist_radius_model_catalog_store(
+    paths: Option<&(PathBuf, PathBuf)>,
+    can_persist: bool,
+    store: &BTreeMap<String, serde_json::Value>,
+) {
+    let Some((data_dir, store_path)) = paths else {
+        return;
+    };
+    if can_persist && let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
+        eprintln!("vanora: cannot save Radius model catalog cache: {error}");
+    }
+}
+
+fn persist_model_catalog_store(
+    data_dir: &std::path::Path,
+    store_path: &std::path::Path,
+    store: &BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create model catalog directory {}", data_dir.display()))?;
+    let contents = serde_json::to_vec_pretty(store).context("serialize model catalog cache")?;
+    std::fs::write(store_path, contents)
+        .with_context(|| format!("write model catalog cache {}", store_path.display()))
+}
+
+#[cfg(test)]
+mod model_config_tests {
+    use super::*;
+
+    fn write_models(contents: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+        file
+    }
+
+    #[test]
+    fn invalid_providers_are_skipped_without_dropping_valid_or_builtin_providers() {
+        let file = write_models(
+            r#"{
+                "providers": {
+                    "valid-fixture": {
+                        "api": "openai-completions",
+                        "apiKey": "fixture-key",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "models": [{"id": "fixture-model"}]
+                    },
+                    "invalid-fixture": {
+                        "api": "not-a-real-api",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "models": [{"id": "bad-model"}]
+                    },
+                    "openai": {
+                        "baseUrl": "not a URL",
+                        "models": [{"id": "broken-override"}]
+                    }
+                }
+            }"#,
+        );
+
+        let config = ModelConfig::load(Some(file.path().to_path_buf())).unwrap();
+        assert_eq!(config.provider_ids().collect::<Vec<_>>(), ["valid-fixture"]);
+        assert_eq!(config.chat_models("valid-fixture").unwrap().len(), 1);
+        assert!(config.provider_kind("invalid-fixture").unwrap().is_none());
+        // The invalid override is removed, so the bundled OpenAI catalog remains.
+        assert!(config.provider_kind("openai").unwrap().is_some());
+        assert!(!config.chat_models("openai").unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_whole_file_still_returns_an_error_and_no_providers() {
+        let file = write_models("{\"providers\": {");
+        let error = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
+        assert!(error.to_string().contains("parse model configuration"));
+    }
+
+    #[test]
+    fn bounded_catalog_refresh_returns_false_on_timeout_and_true_when_ready() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(
+                !await_bounded(
+                    std::future::pending::<()>(),
+                    std::time::Duration::from_millis(1),
+                    "fixture"
+                )
+                .await
+            );
+            assert!(
+                await_bounded(
+                    std::future::ready(()),
+                    std::time::Duration::from_millis(1),
+                    "fixture"
+                )
+                .await
+            );
+        });
+    }
 }
 
 #[cfg(test)]

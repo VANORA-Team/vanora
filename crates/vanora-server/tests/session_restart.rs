@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::test_config;
-use vanora_core::{SessionId, SessionStore, ThinkingLevel, ThinkingSelection};
+use vanora_core::{SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection};
 use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel};
 use vanora_server::{SessionHandle, SessionManager};
 
@@ -173,12 +173,14 @@ async fn failed_restore_leaves_session_retryable() {
             ThinkingSelection::Unspecified,
         ),
     );
-    let session = manager.create_session().expect("create session");
-    let id = session.session_id();
-    session
-        .set_session_name("retry-probe")
-        .await
-        .expect("set session name");
+    // Older sessions have no recorded working directory, so resume falls
+    // back to the manager's (here missing) tool directory.
+    let session = store
+        .create(SessionMetadata::new(serde_json::json!({
+            "name": "retry-probe"
+        })))
+        .expect("create session");
+    let id = session.id;
     let path = session_path(&store, id);
     let before = std::fs::read(&path).expect("read session before failure");
     manager.shutdown_workers().await.expect("shutdown workers");

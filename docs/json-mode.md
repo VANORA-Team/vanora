@@ -39,11 +39,13 @@ vanora --continue --mode rpc --tool-dir /path/to/project
 vanora --export SESSION_ID history.html --tool-dir /path/to/project
 ```
 
-`--list-sessions` writes one JSON object per saved session by modification
-time, newest first, matching `--continue`. Each row contains `id`, `name`,
-`createdAtMs`, `entryCount`, and `activeLeaf`. `name` and `activeLeaf` are
-`null` when unset. Malformed session files are skipped instead of failing the
-whole listing. `--session` and `--export` accept a full ID, a unique ID prefix,
+`--list-sessions` writes one JSON object per saved session, ordered by the
+newest user or assistant message time and falling back to file modification
+time when a session has no messages. Each row contains `id`, `name`,
+`createdAtMs`, `entryCount`, `activeLeaf`, `cwd`, `lastMessageAtMs`, and
+`firstMessagePreview`. `name`, `activeLeaf`, `cwd`, `lastMessageAtMs`, and
+`firstMessagePreview` are `null` when unset. Malformed session files are
+skipped instead of failing the whole listing. `--session` and `--export` accept a full ID, a unique ID prefix,
 or a session file path. Pass a listed ID to resume a specific session, or to
 `--export` in place of `SESSION_ID`. `--export` prints
 `Exported to: <path>`.
@@ -51,6 +53,12 @@ or a session file path. Pass a listed ID to resume a specific session, or to
 `--continue` (`-c`) resumes the most recently modified session in the project.
 It starts a fresh session if the project has no saved session to continue.
 With no `--tool-dir`, the project is the current directory.
+
+New sessions store their resolved working directory in session metadata.
+Resuming a session restores that directory for file tools, shell commands,
+project settings, MCP configuration, and resource discovery. Pass `--tool-dir`
+explicitly to override the recorded directory. Sessions written before the
+working directory was recorded keep the current directory and print a warning.
 
 Listing and exporting read `<tool-dir>/.vanora/sessions/` and work without
 provider credentials or a network connection. An export writes the complete
@@ -195,7 +203,9 @@ fields. If a file contains malformed JSON, Vanora uses the other layer.
       "timeoutMs": 120000
     }
   },
-  "enabledModels": ["claude-sonnet", "openai/gpt-6.1-sol", "github-copilot/*", "sonnet:high"]
+  "enabledModels": ["claude-sonnet", "openai/gpt-6.1-sol", "github-copilot/*", "sonnet:high"],
+  "skills": ["~/team-skills", "./shared/skills"],
+  "prompts": ["~/team-prompts", "./shared/prompts"]
 }
 ```
 
@@ -256,8 +266,10 @@ submitted as ordinary text.
 
 Vanora reads direct `.md` children of each prompt directory at startup. Use
 `--prompt-template PATH` repeatedly to include individual files or directories.
-Explicit paths take precedence over project templates, which take precedence
-over user templates. `--no-prompt-templates` skips both default directories.
+The `prompts` settings array adds more files or directories to the same
+discovery pass. Resolution follows Pi's order: user templates first, then
+project templates, then explicit CLI and settings paths. The first template of
+a given name wins. `--no-prompt-templates` skips both default directories.
 Restart the CLI or RPC process to load file changes. Template files may be
 up to 1 MiB, and expanded text may be up to 24 MiB.
 
@@ -282,12 +294,14 @@ stores the expanded message in the session transcript.
 `disable-model-invocation: true` keeps a skill available by explicit command
 and omits it from the model's skill list.
 
-The CLI searches `.vanora/skills/` and `.agents/skills/` under the working
-directory, then the matching directories under the user's home. Use
-`--skill PATH` repeatedly to add Markdown files or directories.
-Explicit paths take precedence, followed by project and then user skills.
-`--no-skills` skips the default directories. Restart the process to reload
-the catalog and manually invoked instructions.
+The CLI searches the matching skill directories under the user's home first,
+then `.vanora/skills/` and `.agents/skills/` under the working directory. Use
+`--skill PATH` repeatedly to add Markdown files or directories. The `skills`
+settings array contributes additional files or directories. Resolution follows
+Pi's order: user skills first, then project skills, then explicit CLI and
+settings paths. The first skill of a given name wins. `--no-skills` skips the
+default directories. Restart the process to reload the catalog and manually
+invoked instructions.
 
 The `read` tool can load a selected skill's bundled files by absolute path.
 A standalone or explicitly selected Markdown file grants read access to that

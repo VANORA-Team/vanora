@@ -136,6 +136,7 @@ pub fn write_session_html(snapshot: &SessionSnapshot, output: &mut impl Write) -
         .into_iter()
         .map(|entry| entry.id)
         .collect();
+    let labels = snapshot.labels();
     let title = snapshot
         .display_name()
         .filter(|name| !name.trim().is_empty())
@@ -166,7 +167,7 @@ h1{font-size:24px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}header
 .content{overflow-wrap:anywhere}.content p{white-space:pre-wrap;margin:8px 0}.content pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:60vh;margin:8px 0;padding:12px;border-radius:8px;background:#12141a;color:#d1d5db;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 .block{margin:10px 0;padding:10px 12px;border-left:3px solid #4b5563;background:#191b22;border-radius:0 7px 7px 0}.block.thinking{border-color:#c084fc;color:#c4b5fd}.block.tool{border-color:#fbbf24}.block.error{border-color:#fb7185}
 details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}.images img{max-width:min(100%,480px);max-height:420px;object-fit:contain;border-radius:8px;border:1px solid #4b5563;background:#111}
-.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:#303541;color:#cbd5e1;font-size:11px}.badge.current{background:#075985;color:#e0f2fe}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:#303541;color:#cbd5e1;font-size:11px}.badge.current{background:#075985;color:#e0f2fe}.badge.label{background:#365314;color:#ecfccb}
 .empty{color:#9ca3af;font-style:italic}.metadata{margin-top:14px}
 @media(max-width:760px){#layout{grid-template-columns:1fr}aside{position:relative;height:auto;max-height:32vh;border-right:0;border-bottom:1px solid #353944}main{padding:18px 12px}}
 </style>\n</head>\n<body>\n<div id=\"layout\">\n<aside><h2>Session tree</h2><ol>",
@@ -198,6 +199,11 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
         push_escaped(&mut html, &entry.kind);
         html.push_str("</span> ");
         push_escaped(&mut html, &preview);
+        if let Some(label) = labels.get(&entry.id) {
+            html.push_str(" <span class=\"badge label\">");
+            push_escaped(&mut html, &label.label);
+            html.push_str("</span>");
+        }
         if is_leaf {
             html.push_str(" <span class=\"badge current\">active leaf</span>");
         }
@@ -235,6 +241,7 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
             entry,
             active_path.contains(&entry.id),
             snapshot.active_leaf,
+            labels.get(&entry.id),
         );
         output.write_all(html.as_bytes())?;
     }
@@ -244,6 +251,18 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
 
 fn entry_preview(entry: &SessionEntry) -> String {
     let data = &entry.data;
+    if entry.kind == "label" {
+        let label = data
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("cleared");
+        let target = data
+            .get("targetId")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown entry");
+        return truncate_chars(&format!("{label} → {target}"), 90);
+    }
     let payload = data.get("payload").unwrap_or(data);
     let preview = if let Some(user) = user_entry_content(data) {
         user.text.map(str::to_owned)
@@ -284,6 +303,7 @@ fn render_entry(
     entry: &SessionEntry,
     is_on_active_branch: bool,
     active_leaf: Option<vanora_session::EntryId>,
+    label: Option<&vanora_session::SessionEntryLabel>,
 ) {
     let id = entry.id.to_string();
     let is_active_leaf = active_leaf == Some(entry.id);
@@ -297,6 +317,11 @@ fn render_entry(
     html.push_str("</h2><small>");
     push_escaped(html, &id);
     let _ = write!(html, " · {} Unix ms</small>", entry.created_at_ms);
+    if let Some(label) = label {
+        html.push_str("<span class=\"badge label\">");
+        push_escaped(html, &label.label);
+        html.push_str("</span>");
+    }
     if is_on_active_branch {
         html.push_str("<span class=\"badge\">active branch</span>");
     }
@@ -321,10 +346,38 @@ fn render_entry(
         }
         "model_change" => render_json_details(html, "Model selection", &entry.data),
         "agent_settings_change" => render_json_details(html, "Agent settings", &entry.data),
+        "label" => render_label(html, &entry.data),
         _ => render_json_details(html, "Entry data", &entry.data),
     }
 
     html.push_str("</div></article>");
+}
+
+fn render_label(html: &mut String, data: &Value) {
+    let target = data
+        .get("targetId")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown entry");
+    let label = data
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty());
+    html.push_str("<p><strong>Entry label:</strong> ");
+    match label {
+        Some(label) => {
+            push_escaped(html, label);
+            html.push_str(" for <a href=\"#entry-");
+            push_escaped(html, target);
+            html.push_str("\"><code>");
+            push_escaped(html, target);
+            html.push_str("</code></a></p>");
+        }
+        None => {
+            html.push_str("cleared for <code>");
+            push_escaped(html, target);
+            html.push_str("</code></p>");
+        }
+    }
 }
 
 fn render_message(html: &mut String, data: &Value) {
@@ -682,6 +735,39 @@ mod tests {
 
         assert!(html.contains("hello from user_at"));
         assert!(html.contains("<div class=\"role-user\"><p>hello from user_at</p></div>"));
+    }
+
+    #[test]
+    fn renders_entry_labels_and_their_targets() {
+        let root = user_entry(None, "label this message");
+        let label = SessionEntry {
+            id: EntryId::new(),
+            parent_id: Some(root.id),
+            created_at_ms: 0,
+            kind: "label".to_owned(),
+            data: json!({
+                "targetId": root.id.to_string(),
+                "label": "checkpoint <one>",
+                "timestamp": 7
+            }),
+        };
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries: vec![root.clone(), label.clone()],
+            active_leaf: Some(label.id),
+        };
+
+        let mut output = Vec::new();
+        write_session_html(&snapshot, &mut output).unwrap();
+        let html = String::from_utf8(output).unwrap();
+
+        assert!(html.contains("checkpoint &lt;one&gt;"));
+        assert!(html.contains("<span class=\"badge label\">checkpoint &lt;one&gt;</span>"));
+        assert!(html.contains("<strong>Entry label:</strong> checkpoint &lt;one&gt; for"));
+        assert!(html.contains(&format!("#entry-{}", root.id)));
+        assert!(html.contains(" → "));
     }
 
     #[test]
