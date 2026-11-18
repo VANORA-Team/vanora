@@ -4,6 +4,7 @@
 //! prompts, streams agent events into a scrollable transcript, and keeps the
 //! conversation open until the user closes the screen.
 
+mod login;
 mod theme;
 
 use std::{
@@ -5104,6 +5105,7 @@ struct App {
     access_panel: Option<AccessPanel>,
     model_picker: Option<ModelPicker>,
     theme_picker: Option<ThemePicker>,
+    login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
     settings_picker: Option<SettingsPicker>,
     scoped_models: Vec<ScopedModel>,
@@ -5597,7 +5599,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /scoped-models · /durable · /name · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -5630,6 +5632,7 @@ impl App {
             access_panel: None,
             model_picker: None,
             theme_picker: None,
+            login: None,
             session_picker: None,
             settings_picker: None,
             scoped_models: Vec::new(),
@@ -7236,7 +7239,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /scoped-models · /durable · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /scoped-models · /durable · /login · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -9148,6 +9151,9 @@ pub async fn run() -> Result<()> {
         while let Ok((tab_id, event)) = event_rx.try_recv() {
             dispatch_worker_event(&mut tabs, tab_id, event);
         }
+        for tab in &mut tabs {
+            login::poll(&mut tab.app);
+        }
         let mut unresolved_agent_settings = Vec::new();
         for tab in &mut tabs {
             if tab.worker.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -9237,10 +9243,15 @@ pub async fn run() -> Result<()> {
                     let input_width = usize::from(width.max(1));
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
-                    let autocomplete_action =
-                        handle_prompt_autocomplete_key(&mut tabs[active_tab].app, key);
+                    let login_handled = login::handle_key(&mut tabs[active_tab].app, key);
+                    let autocomplete_action = if login_handled {
+                        None
+                    } else {
+                        handle_prompt_autocomplete_key(&mut tabs[active_tab].app, key)
+                    };
                     let autocomplete_handled = autocomplete_action.is_some();
-                    let explicit_tab_autocomplete = autocomplete_action.is_none()
+                    let explicit_tab_autocomplete = !login_handled
+                        && autocomplete_action.is_none()
                         && key.code == KeyCode::Tab
                         && key.modifiers.is_empty()
                         && prompt_editor_active(&tabs[active_tab].app)
@@ -9257,7 +9268,9 @@ pub async fn run() -> Result<()> {
                                     | PromptAutocompleteContext::FilePath
                             ) || autocomplete_root.is_some()
                         });
-                    let action = if let Some(action) = autocomplete_action {
+                    let action = if login_handled {
+                        Action::None
+                    } else if let Some(action) = autocomplete_action {
                         action
                     } else if explicit_tab_autocomplete {
                         schedule_prompt_autocomplete(
@@ -9273,7 +9286,8 @@ pub async fn run() -> Result<()> {
                     };
                     if !matches!(&action, Action::None) {
                         tabs[active_tab].app.cancel_prompt_autocomplete();
-                    } else if !autocomplete_handled && !explicit_tab_autocomplete {
+                    } else if !login_handled && !autocomplete_handled && !explicit_tab_autocomplete
+                    {
                         schedule_prompt_autocomplete(
                             &mut tabs[active_tab].app,
                             tab_id,
@@ -9297,6 +9311,7 @@ pub async fn run() -> Result<()> {
                             };
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
+                                || login::handle_login_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
                                     &mut tabs[active_tab].app,
                                     session_reader.as_ref(),
@@ -14379,6 +14394,7 @@ fn prompt_editor_active(app: &App) -> bool {
     if app.is_view_only()
         || app.access_panel.is_some()
         || app.tool_detail_focus.is_some()
+        || app.login.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.session_picker.is_some()
@@ -14668,6 +14684,7 @@ fn prompt_model_thinking_items(
 
 fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
     match command {
+        "login" => Some(&[]),
         "model" => Some(&[]),
         "think" | "thinking" => Some(&[]),
         "auto-compact" | "auto-retry" => Some(&["on", "off"]),
@@ -14896,6 +14913,7 @@ fn prompt_command_suggestions(
             "<path>|clear",
             false,
         ),
+        ("login", "Sign in to a provider", "[provider]", false),
         (
             "model",
             "Switch this tab's model",
@@ -14964,6 +14982,9 @@ fn prompt_command_argument_suggestions(
     model_items: &[PromptAutocompleteItem],
     thinking_items: &[PromptAutocompleteItem],
 ) -> Vec<PromptAutocompleteItem> {
+    if command == "login" {
+        return login::provider_argument_suggestions(prefix);
+    }
     if command == "model" {
         return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
     }
@@ -17097,6 +17118,7 @@ fn draw(
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && app.access_panel.is_none()
+        && app.login.is_none()
         && app.model_picker.is_none()
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
@@ -17114,6 +17136,7 @@ fn draw(
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
         && app.access_panel.is_none()
+        && app.login.is_none()
         && app.model_picker.is_none()
         && app.theme_picker.is_none()
         && app.session_picker.is_none()
@@ -17616,6 +17639,9 @@ fn draw(
             ),
         ));
     }
+    if let Some(panel) = login::render_panel(app) {
+        display_text.push_str(&panel);
+    }
     if app.show_todos && app.durable_panel.is_none() {
         display_text = render_todos_panel(app);
         focused_detail_offset = None;
@@ -17698,7 +17724,9 @@ fn draw(
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
-    let editor_hint = if app.scoped_models_editor.is_some() {
+    let editor_hint = if app.login.is_some() {
+        login::editor_hint(app).unwrap_or(" · Esc cancel")
+    } else if app.scoped_models_editor.is_some() {
         " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close"
     } else if app
         .durable_panel
@@ -17731,7 +17759,8 @@ fn draw(
     } else {
         ""
     };
-    let tool_detail_hint = if app.model_picker.is_some()
+    let tool_detail_hint = if app.login.is_some()
+        || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.settings_picker.is_some()
         || app.session_picker.is_some()
@@ -17869,6 +17898,12 @@ fn draw(
             stdout,
             MoveTo(0, input_row),
             Print(access_panel_controls(panel))
+        )?;
+    } else if let Some(controls) = login::controls(app) {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground("muted", controls))
         )?;
     } else if app.scoped_models_editor.is_some() {
         queue!(
