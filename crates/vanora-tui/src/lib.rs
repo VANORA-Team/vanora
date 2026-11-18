@@ -20133,6 +20133,8 @@ fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
 
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
 /// every visible row of a thinking run.
+///
+/// The window's right margin carries the scrollbar while the rows overflow the area.
 fn draw_transcript_lines(
     frame: &mut Frame,
     app: &App,
@@ -20190,6 +20192,16 @@ fn draw_transcript_lines(
                 .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
         }
         paint_line(frame, transcript_start + row, line);
+    }
+    if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {
+        widgets::scrollbar::paint(
+            frame.buffer_mut(),
+            transcript_start,
+            column,
+            output_rows,
+            total,
+            start,
+        );
     }
     hits
 }
@@ -26016,5 +26028,74 @@ mod tests {
             }
         }
         assert_eq!(cases_run, 2 * PANEL_WIDTHS.len());
+    }
+
+    /// Paints one transcript window the way the fullscreen body does: `output_pad` columns of
+    /// padding on each side, rows wrapped to the width between them.
+    fn draw_transcript_window(
+        app: &App,
+        body: &str,
+        width: u16,
+        height: u16,
+        output_rows: usize,
+        output_pad: usize,
+    ) -> ratatui::buffer::Buffer {
+        let lines = TranscriptLines::from_text(text::wrap_ansi(
+            body,
+            usize::from(width).saturating_sub(output_pad * 2),
+        ));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        draw_transcript_lines(&mut frame, app, &lines, None, 0, output_rows, output_pad);
+        frame.buffer_mut().clone()
+    }
+
+    fn column_symbols(buffer: &ratatui::buffer::Buffer, column: u16) -> String {
+        (0..buffer.area.height)
+            .map(|row| buffer[(column, row)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn an_overflowing_transcript_draws_the_scrollbar_in_the_right_margin() {
+        init_test_theme();
+        let mut app = test_app();
+
+        let bottom = draw_transcript_window(&app, &"line\n".repeat(20), 20, 6, 6, 1);
+        assert_eq!(column_symbols(&bottom, 19), "│││││█");
+        assert_eq!(bottom[(0, 0)].symbol(), " ", "the left output padding");
+        assert_eq!(bottom[(1, 0)].symbol(), "l");
+        assert_eq!(bottom[(18, 0)].symbol(), " ", "the right output padding");
+
+        app.scroll_from_bottom = 14;
+        let top = draw_transcript_window(&app, &"line\n".repeat(20), 20, 6, 6, 1);
+        assert_eq!(column_symbols(&top, 19), "█│││││");
+        assert_eq!(top[(1, 0)].symbol(), "l");
+    }
+
+    #[test]
+    fn a_transcript_that_fits_leaves_the_right_margin_blank() {
+        init_test_theme();
+        let app = test_app();
+
+        let buffer = draw_transcript_window(&app, &"line\n".repeat(3), 20, 6, 6, 1);
+
+        assert_eq!(column_symbols(&buffer, 19), "      ");
+        assert_eq!(buffer[(1, 0)].symbol(), "l");
+    }
+
+    #[test]
+    fn without_output_padding_the_rows_own_the_last_column() {
+        init_test_theme();
+        let app = test_app();
+
+        let buffer = draw_transcript_window(&app, &"x".repeat(200), 20, 6, 6, 0);
+
+        assert_eq!(
+            column_symbols(&buffer, 19),
+            "xxxxxx",
+            "the overflowing rows keep the last column when no padding leaves it free"
+        );
     }
 }

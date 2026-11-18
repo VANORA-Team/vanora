@@ -88,6 +88,19 @@ pub(crate) fn paint_text_line(buffer: &mut Buffer, row: u16, line: &Line<'_>) {
     }
 }
 
+/// Writes one grapheme into one cell, leaving the rest of the row alone.
+///
+/// The caller owns the row layout: this only clears the cells the symbol
+/// replaces, so a row already painted by [`paint_row`] or [`paint_text_line`]
+/// keeps its text.
+pub(crate) fn paint_cell(buffer: &mut Buffer, row: u16, column: u16, symbol: &str, style: Style) {
+    if let Some(cell) = cell_mut(buffer, row, column) {
+        cell.reset();
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
+}
+
 fn blank_row(buffer: &mut Buffer, row: u16) {
     for column in 0..buffer.area.width {
         if let Some(cell) = cell_mut(buffer, row, column) {
