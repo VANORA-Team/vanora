@@ -217,6 +217,7 @@ by route.
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
+| `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
@@ -417,6 +418,7 @@ account.
 | Capability | Owner | `view` grant | `full` grant |
 | --- | --- | --- | --- |
 | Read session state and history | Yes | Yes | Yes |
+| Download a saved session as HTML | Yes | Yes | Yes |
 | Prompt, steer, queue follow-up, abort, clear queue | Yes | No | Yes |
 | Answer `ask` questions or tool permission requests | Yes | No | Yes |
 | Create or list grants; create sessions; fork over HTTP | Yes | No | No |
@@ -437,6 +439,33 @@ during direct Bash or manual compaction, and while queued work remains.
 `isBashRunning` identifies the direct Bash operation.
 `pendingMessageCount` counts queued steering and follow-up messages.
 Snapshot-only readers may omit live worker fields.
+
+## Downloading a session
+
+The download contains one saved snapshot of the entire entry tree, with the
+active branch and leaf marked. It reads persisted entries directly and works
+after server restart without starting the session worker. Changes appear in
+downloads once they are persisted.
+
+The response streams a UTF-8 HTML attachment named
+`vanora-session-<session-id>.html` and uses `Cache-Control: no-store`. Save
+it on the client using the owner token or a matching `view` or `full` grant.
+
+```sh
+curl --fail --show-error \
+  -H "Authorization: Bearer $VANORA_TOKEN" \
+  "$VANORA_URL/v2/sessions/$SESSION_ID/export.html" \
+  --output "vanora-session-$SESSION_ID.html"
+```
+
+`RemoteServerClient::download_session_html(session_id, destination)` writes
+the response into a caller-supplied async writer. If the transfer is interrupted,
+the destination can contain a partial document.
+
+An archived session returns `409 session_archived` until restored. Using a
+grant for another session returns `403`. A revoked or expired grant returns
+`401` on the next request. The server rechecks the grant after reading the
+snapshot and before streaming. An authorized transfer can finish once started.
 
 ## Forking sessions
 
@@ -641,7 +670,8 @@ and returns the written path in `data.path`. Without a path it writes
 `vanora-session-<session-id>.html` in the session working directory. The file
 is written on the CLI/server host; a remote client receives the server-side
 path. Parent directories must already exist. Session grants cannot export files;
-the owner token is required.
+the owner token is required. Remote clients can download the same standalone
+document using the HTTP attachment route above.
 
 `get_commands` lists the server's Markdown prompt templates and skills.
 The server loads `<tool-dir>/.vanora/prompts/` and any paths specified on
