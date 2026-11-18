@@ -11,6 +11,7 @@ pub(crate) mod progress;
 pub(crate) mod status;
 pub(crate) mod tab_strip;
 pub(crate) mod text;
+pub(crate) mod tool_card;
 
 #[cfg(test)]
 pub(crate) mod equivalence;

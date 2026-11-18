@@ -1,0 +1,1564 @@
+//! The collapsed and expanded tool card rows.
+//!
+//! A collapsed card summarises the call and previews its output per tool, an
+//! expanded card adds the JSON arguments and the full result. Both are rows of
+//! spans, so the transcript wraps and paints them without re-parsing ANSI.
+
+use std::path::Path;
+
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+use serde_json::Value;
+
+use crate::{
+    ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_summary,
+    widgets::text, wrap_text,
+};
+
+/// The status label, its color and the background of one call state.
+struct CardStyle {
+    status: &'static str,
+    status_color: &'static str,
+    background: &'static str,
+}
+
+impl CardStyle {
+    fn of(detail: &ToolCallDetails) -> Self {
+        match (detail.finished, detail.is_error) {
+            (false, _) => Self {
+                status: "running",
+                status_color: "warning",
+                background: "toolPendingBg",
+            },
+            (true, true) => Self {
+                status: "failed",
+                status_color: "error",
+                background: "toolErrorBg",
+            },
+            (true, false) => Self {
+                status: "completed",
+                status_color: "success",
+                background: "toolSuccessBg",
+            },
+        }
+    }
+
+    /// The card background paired with `foreground`.
+    fn row(&self, foreground: &str) -> Style {
+        theme::style(Some(foreground), Some(self.background))
+    }
+}
+
+/// The rows one tool call paints: the summary card, or the expanded detail card.
+pub(crate) fn render(
+    detail: &ToolCallDetails,
+    show_details: bool,
+    focused: bool,
+    width: usize,
+    workspace_root: Option<&Path>,
+    tool_details_key: &str,
+) -> Vec<Line<'static>> {
+    let card = CardStyle::of(detail);
+    let duration = detail
+        .duration_ms
+        .map(|duration| format!(" · {duration} ms"))
+        .unwrap_or_default();
+    if show_details {
+        expanded(detail, focused, &card, &duration)
+    } else {
+        collapsed(
+            detail,
+            focused,
+            width,
+            workspace_root,
+            tool_details_key,
+            &card,
+            &duration,
+        )
+    }
+}
+
+fn collapsed(
+    detail: &ToolCallDetails,
+    focused: bool,
+    width: usize,
+    workspace_root: Option<&Path>,
+    tool_details_key: &str,
+    card: &CardStyle,
+    duration: &str,
+) -> Vec<Line<'static>> {
+    let output_style = card.row(if detail.is_error {
+        "error"
+    } else {
+        "toolOutput"
+    });
+    let output_preview = detail.output.as_deref().unwrap_or_default();
+    let output_lines = output_preview.lines().collect::<Vec<_>>();
+    let remaining_lines = output_lines.len().saturating_sub(3);
+    let generic_preview = || {
+        output_lines
+            .iter()
+            .take(3)
+            .map(|line| styled_row(output_style, sanitize_terminal_text(line)))
+            .collect::<Vec<_>>()
+    };
+    let is_todo_list =
+        detail.name == "todo" && detail.input.get("action").and_then(Value::as_str) == Some("list");
+    let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
+        collapsed_todo_list_preview(output_preview, output_style).map_or_else(
+            || {
+                (
+                    None,
+                    generic_preview(),
+                    (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines")),
+                )
+            },
+            |(preview, omitted_items)| {
+                (
+                    None,
+                    preview,
+                    (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)")),
+                )
+            },
+        )
+    } else if detail.name == "bash" {
+        let (preview, notice) =
+            collapsed_bash_preview(output_preview, width, tool_details_key, output_style);
+        (notice, preview, None)
+    } else if detail.name == "read" {
+        let (preview, notice) = collapsed_read_preview(
+            output_preview,
+            detail.is_error,
+            tool_details_key,
+            output_style,
+        );
+        (None, preview, notice)
+    } else if detail.name == "find" {
+        let (preview, notice) =
+            collapsed_search_preview(output_preview, 20, tool_details_key, output_style);
+        (None, preview, notice)
+    } else if detail.name == "grep" {
+        let (preview, notice) =
+            collapsed_search_preview(output_preview, 15, tool_details_key, output_style);
+        (None, preview, notice)
+    } else if detail.name == "ls" {
+        let (preview, notice) =
+            collapsed_search_preview(output_preview, 20, tool_details_key, output_style);
+        (None, preview, notice)
+    } else if detail.name == "write" {
+        let (preview, notice) = collapsed_write_preview(detail, tool_details_key, output_style);
+        (None, preview, notice)
+    } else {
+        (
+            None,
+            generic_preview(),
+            (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines")),
+        )
+    };
+
+    let title = format!(
+        "{}{}",
+        if focused { "› " } else { "  " },
+        tool_call_summary(detail, workspace_root)
+    );
+    let mut lines = vec![text::line(vec![
+        text::span(card.row("toolTitle"), title),
+        text::span(
+            card.row(card.status_color),
+            format!(" · {}{duration} · + Show details", card.status),
+        ),
+    ])];
+    if let Some(preview_start_notice) = preview_start_notice {
+        lines.push(muted_row(preview_start_notice));
+    }
+    if !preview_lines.is_empty() {
+        lines.extend(preview_lines);
+        if let Some(more_notice) = more_notice {
+            lines.push(muted_row(more_notice));
+        }
+    }
+    if detail.name == "write"
+        && detail.is_error
+        && let Some(output) = detail.output.as_deref().filter(|output| !output.is_empty())
+    {
+        let (preview, notice) =
+            collapsed_search_preview(output, 10, tool_details_key, theme::fg("error"));
+        if !preview.is_empty() {
+            lines.extend(preview);
+        }
+        if let Some(notice) = notice {
+            lines.push(muted_row(notice));
+        }
+    }
+    if detail.output_truncated {
+        lines.push(muted_row("… earlier live output omitted"));
+    }
+    if let Some(preview_details) = detail.preview_details.as_ref() {
+        lines.extend(render_tool_result_details(preview_details));
+    }
+    lines
+}
+
+fn expanded(
+    detail: &ToolCallDetails,
+    focused: bool,
+    card: &CardStyle,
+    duration: &str,
+) -> Vec<Line<'static>> {
+    let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
+    let title = format!(
+        "{}{}",
+        if focused { "› " } else { "  " },
+        sanitize_single_line(&detail.name)
+    );
+    let mut rows = Rows::new();
+    rows.push_styled(card.row("toolTitle"), &title);
+    rows.push_styled(
+        card.row(card.status_color),
+        &format!(" · {}{duration} · − Hide details", card.status),
+    );
+    rows.newline();
+    rows.push_styled(card.row("muted"), "Input:");
+    rows.newline();
+    rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
+    rows.newline();
+    if let Some(output) = detail.output.as_deref() {
+        let (label, label_color) = if detail.is_error {
+            ("tool error", "error")
+        } else {
+            ("tool result", "success")
+        };
+        let output_color = if detail.is_error {
+            "error"
+        } else {
+            "toolOutput"
+        };
+        rows.push_styled(
+            card.row(label_color),
+            &format!(
+                "[{label}: {}{duration}]",
+                sanitize_single_line(&detail.name)
+            ),
+        );
+        rows.newline();
+        rows.push_styled(card.row(output_color), &sanitize_terminal_text(output));
+        rows.newline();
+    }
+    if let Some(result_details) = detail.result_details.as_ref() {
+        for line in render_tool_result_details(result_details) {
+            rows.push_spans(line.spans);
+            rows.newline();
+        }
+    }
+    if let Some(preview_details) = detail.preview_details.as_ref() {
+        for line in render_tool_result_details(preview_details) {
+            rows.push_spans(line.spans);
+            rows.newline();
+        }
+    }
+    if detail.output_truncated {
+        rows.push_styled(
+            theme::fg("muted"),
+            "[Earlier live output omitted from this preview.]",
+        );
+        rows.newline();
+    }
+    for image_preview in &detail.image_previews {
+        rows.push_lines(text::from_ansi(image_preview));
+        if !image_preview.ends_with('\n') {
+            rows.newline();
+        }
+    }
+    rows.finish()
+}
+
+/// Collects card rows the way the ANSI builder concatenated strings: appended
+/// text continues the open row, and a newline opens the next one. The row count
+/// therefore matches splitting the builder's `\n`-joined string.
+struct Rows {
+    lines: Vec<Line<'static>>,
+}
+
+impl Rows {
+    fn new() -> Self {
+        Self {
+            lines: vec![text::line(Vec::new())],
+        }
+    }
+
+    /// Appends `text` in `style`, opening a row at every newline.
+    fn push_styled(&mut self, style: Style, text: &str) {
+        for (index, row) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.newline();
+            }
+            if !row.is_empty() {
+                self.spans_mut().push(text::span(style, row.to_owned()));
+            }
+        }
+    }
+
+    /// Appends the spans of `lines`, each of which opens a row of its own.
+    fn push_lines(&mut self, lines: Vec<Line<'static>>) {
+        for (index, line) in lines.into_iter().enumerate() {
+            if index > 0 {
+                self.newline();
+            }
+            self.spans_mut().extend(line.spans);
+        }
+    }
+
+    fn push_spans(&mut self, spans: Vec<Span<'static>>) {
+        self.spans_mut().extend(spans);
+    }
+
+    fn newline(&mut self) {
+        self.lines.push(text::line(Vec::new()));
+    }
+
+    fn spans_mut(&mut self) -> &mut Vec<Span<'static>> {
+        &mut self.lines.last_mut().expect("a row is always open").spans
+    }
+
+    fn finish(self) -> Vec<Line<'static>> {
+        self.lines
+    }
+}
+
+/// One row of `text` in `style`, with no newlines kept.
+fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(style, text)])
+}
+
+fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
+    styled_row(theme::fg("muted"), text)
+}
+
+pub(crate) fn collapsed_todo_list_preview(
+    output: &str,
+    style: Style,
+) -> Option<(Vec<Line<'static>>, usize)> {
+    const MAX_VISIBLE_ITEMS: usize = 5;
+
+    let mut output_lines = output.lines();
+    let heading = output_lines.next()?;
+    if heading == "No TODO items." {
+        return Some((vec![styled_row(style, sanitize_terminal_text(heading))], 0));
+    }
+    if !heading.starts_with("TODOs (") || !heading.ends_with(" completed):") {
+        return None;
+    }
+
+    let mut preview = vec![styled_row(style, sanitize_terminal_text(heading))];
+    let mut visible_items = 0;
+    let mut omitted_items = 0;
+    let mut include_details = false;
+    for line in output_lines {
+        if line.starts_with("- [") {
+            if visible_items < MAX_VISIBLE_ITEMS {
+                visible_items += 1;
+                preview.push(styled_row(style, sanitize_terminal_text(line)));
+                include_details = true;
+            } else {
+                omitted_items += 1;
+                include_details = false;
+            }
+        } else if include_details {
+            preview.push(styled_row(style, sanitize_terminal_text(line)));
+        }
+    }
+    Some((preview, omitted_items))
+}
+
+pub(crate) fn collapsed_bash_preview(
+    output: &str,
+    width: usize,
+    tool_details_key: &str,
+    style: Style,
+) -> (Vec<Line<'static>>, Option<String>) {
+    const MAX_VISUAL_LINES: usize = 5;
+
+    if output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let sanitized = output
+        .lines()
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let visual_lines = wrap_text(&sanitized, width);
+    let omitted_lines = visual_lines.len().saturating_sub(MAX_VISUAL_LINES);
+    let preview = visual_lines
+        .into_iter()
+        .skip(omitted_lines)
+        .map(|line| styled_row(style, line))
+        .collect::<Vec<_>>();
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} earlier lines · {tool_details_key} to expand"));
+    (preview, notice)
+}
+
+pub(crate) fn collapsed_search_preview(
+    output: &str,
+    max_lines: usize,
+    tool_details_key: &str,
+    style: Style,
+) -> (Vec<Line<'static>>, Option<String>) {
+    if output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let output_lines = output.lines().collect::<Vec<_>>();
+    let preview = output_lines
+        .iter()
+        .take(max_lines)
+        .map(|line| styled_row(style, sanitize_terminal_text(line)))
+        .collect::<Vec<_>>();
+    let omitted_lines = output_lines.len().saturating_sub(max_lines);
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+    (preview, notice)
+}
+
+pub(crate) fn collapsed_write_preview(
+    detail: &ToolCallDetails,
+    tool_details_key: &str,
+    style: Style,
+) -> (Vec<Line<'static>>, Option<String>) {
+    let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
+        return (Vec::new(), None);
+    };
+    if content.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut lines = content.lines().collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let total_lines = lines.len();
+    let preview = lines
+        .iter()
+        .take(10)
+        .map(|line| styled_row(style, sanitize_terminal_text(line)))
+        .collect::<Vec<_>>();
+    let remaining = total_lines.saturating_sub(preview.len());
+    let notice = (remaining > 0).then(|| {
+        format!("… {remaining} more lines, {total_lines} total · {tool_details_key} to expand")
+    });
+    (preview, notice)
+}
+
+pub(crate) fn collapsed_read_preview(
+    output: &str,
+    is_error: bool,
+    tool_details_key: &str,
+    style: Style,
+) -> (Vec<Line<'static>>, Option<String>) {
+    const MAX_ERROR_LINES: usize = 10;
+
+    if !is_error || output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let output_lines = output.lines().collect::<Vec<_>>();
+    let preview = output_lines
+        .iter()
+        .take(MAX_ERROR_LINES)
+        .map(|line| styled_row(style, sanitize_terminal_text(line)))
+        .collect::<Vec<_>>();
+    let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
+    let notice = (omitted_lines > 0)
+        .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+    (preview, notice)
+}
+
+pub(crate) fn render_tool_result_details(details: &Value) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(calls) = details.get("calls").and_then(Value::as_array) {
+        let start = calls.len().saturating_sub(8);
+        if start > 0 {
+            lines.push(muted_row(format!("… {start} earlier call(s)")));
+        }
+        let mut total_cost = 0.0;
+        let mut priced_calls = 0usize;
+        for call in calls.iter().skip(start) {
+            let status = call
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let (icon, color) = match status {
+                "ok" => ("✓", "success"),
+                "error" => ("✗", "error"),
+                "cancelled" => ("⊘", "muted"),
+                _ => ("…", "warning"),
+            };
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("?");
+            let args = call.get("args").and_then(Value::as_str).unwrap_or("");
+            let duration = call
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .map(|ms| format!(" · {ms} ms"))
+                .unwrap_or_default();
+            let cost = call.get("cost").and_then(Value::as_f64);
+            if let Some(cost) = cost {
+                total_cost += cost;
+                priced_calls += 1;
+            }
+            let mut spans = vec![
+                text::span(theme::fg(color), icon),
+                text::plain(" "),
+                text::span(theme::fg("toolTitle"), name.to_owned()),
+            ];
+            if !args.is_empty() {
+                spans.push(text::plain(" "));
+                spans.push(text::span(theme::fg("muted"), sanitize_single_line(args)));
+            }
+            if !duration.is_empty() {
+                spans.push(text::plain(duration));
+            }
+            if let Some(cost) = cost {
+                spans.push(text::span(theme::fg("dim"), format!(" · ${cost:.4}")));
+            }
+            lines.push(text::line(spans));
+            if let Some(error) = call.get("error").and_then(Value::as_str) {
+                for line in error.lines() {
+                    lines.push(text::line(vec![
+                        text::plain("    "),
+                        text::span(theme::fg("error"), sanitize_terminal_text(line)),
+                    ]));
+                }
+            }
+        }
+        if priced_calls > 1 {
+            lines.push(muted_row(format!("Model calls: ${total_cost:.4}")));
+        }
+    }
+    if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
+        lines.push(muted_row(format!(
+            "[Full output: {}]",
+            sanitize_single_line(path)
+        )));
+    }
+    if let Some(truncation) = details.get("truncation")
+        && truncation
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        let omitted_bytes = truncation
+            .get("omittedBytes")
+            .and_then(Value::as_u64)
+            .map(|bytes| format!(" · {bytes} bytes omitted"))
+            .unwrap_or_default();
+        let omitted_lines = truncation
+            .get("omittedLines")
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+            .map(|count| format!(" · {count} lines omitted"))
+            .unwrap_or_default();
+        lines.push(text::line(vec![text::plain(format!(
+            "[Output truncated{omitted_bytes}{omitted_lines}]"
+        ))]));
+        if let Some(full_output) = truncation.get("fullOutput") {
+            if full_output
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                if let Some(path) = full_output.get("path").and_then(Value::as_str) {
+                    lines.push(text::line(vec![text::plain(format!(
+                        "[Full output: {}]",
+                        sanitize_single_line(path)
+                    ))]));
+                }
+            } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
+                lines.push(text::line(vec![text::plain(format!(
+                    "[Full output unavailable: {}]",
+                    sanitize_single_line(reason)
+                ))]));
+            }
+        }
+    }
+
+    if let Some(edit_diff) = details.get("editDiff") {
+        let path = edit_diff.get("path").and_then(Value::as_str).unwrap_or("?");
+        let replacements = edit_diff
+            .get("replacementCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let added = edit_diff
+            .get("addedLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let removed = edit_diff
+            .get("removedLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lines.push(text::line(vec![
+            text::span(
+                theme::fg("muted"),
+                format!(
+                    "[Edit: {} · {replacements} replacement(s) · ",
+                    sanitize_single_line(path)
+                ),
+            ),
+            text::span(theme::fg("toolDiffAdded"), format!("+{added}")),
+            text::span(theme::fg("muted"), "/"),
+            text::span(theme::fg("toolDiffRemoved"), format!("−{removed}")),
+            text::span(theme::fg("muted"), " lines]"),
+        ]));
+        if let Some(diff) = edit_diff
+            .get("diff")
+            .or_else(|| details.get("diff"))
+            .and_then(Value::as_str)
+        {
+            for line in diff.lines() {
+                let sanitized = sanitize_terminal_text(line);
+                let color = match line.as_bytes().first() {
+                    Some(b'+') => "toolDiffAdded",
+                    Some(b'-') => "toolDiffRemoved",
+                    Some(b' ') => "toolDiffContext",
+                    _ => "muted",
+                };
+                lines.push(text::line(vec![text::span(theme::fg(color), sanitized)]));
+            }
+        }
+    }
+
+    if lines.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
+        let details = serde_json::to_string_pretty(details).unwrap_or_else(|_| "{}".to_owned());
+        // The pretty JSON spans rows; the brackets stay around the whole blob.
+        for row in format!("[Tool details: {}]", sanitize_terminal_text(&details)).split('\n') {
+            lines.push(text::line(vec![text::plain(row.to_owned())]));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        AnsiStyleTracker, update_style_tracker_from_text,
+        widgets::{equivalence::assert_same_rows, init_test_theme},
+    };
+
+    fn text_of(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn texts(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(text_of).collect()
+    }
+
+    #[test]
+    fn tool_cards_paint_the_same_cells_as_the_ansi_builders() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, detail) in fixtures() {
+            for show_details in [false, true] {
+                for focused in [false, true] {
+                    for width in [40u16, 120] {
+                        let lines = render(
+                            &detail,
+                            show_details,
+                            focused,
+                            usize::from(width),
+                            None,
+                            "Ctrl+O",
+                        );
+                        let legacy = legacy_rows(
+                            &detail,
+                            show_details,
+                            focused,
+                            usize::from(width),
+                            None,
+                            "Ctrl+O",
+                        );
+                        assert_same_rows(
+                            &format!(
+                                "{label} details {show_details} focused {focused} width {width}"
+                            ),
+                            &lines,
+                            &legacy,
+                            width,
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 184);
+    }
+
+    #[test]
+    fn collapsed_bash_preview_keeps_last_five_logical_lines() {
+        init_test_theme();
+        let (preview, notice) =
+            collapsed_bash_preview("1\n2\n3\n4\n5\n6\n7", 80, "Ctrl+O", theme::fg("toolOutput"));
+
+        assert_eq!(texts(&preview), ["3", "4", "5", "6", "7"]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 2 earlier lines · Ctrl+O to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_bash_preview_counts_wrapped_visual_lines() {
+        init_test_theme();
+        let (preview, notice) = collapsed_bash_preview(
+            "abcdefghi\n2\n3\n4\n5\n6",
+            4,
+            "Ctrl+O",
+            theme::fg("toolOutput"),
+        );
+
+        assert_eq!(texts(&preview), ["2", "3", "4", "5", "6"]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 3 earlier lines · Ctrl+O to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_hides_success_output() {
+        init_test_theme();
+        let (preview, notice) =
+            collapsed_read_preview("line 1\nline 2", false, "Ctrl+O", theme::fg("toolOutput"));
+
+        assert!(preview.is_empty());
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn collapsed_read_preview_limits_errors_to_ten_lines() {
+        init_test_theme();
+        let output = (1..=12)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, notice) = collapsed_read_preview(&output, true, "Ctrl+O", theme::fg("error"));
+
+        assert_eq!(
+            texts(&preview),
+            ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+        );
+        assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+O to expand"));
+    }
+
+    #[test]
+    fn collapsed_search_preview_respects_pi_line_limits() {
+        init_test_theme();
+        let output = (1..=25)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, notice) =
+            collapsed_search_preview(&output, 20, "Ctrl+O", theme::fg("toolOutput"));
+        assert_eq!(preview.len(), 20);
+        assert_eq!(text_of(&preview[0]), "1");
+        assert_eq!(text_of(&preview[19]), "20");
+        assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+O to expand"));
+
+        let (preview, notice) =
+            collapsed_search_preview(&output, 15, "Ctrl+O", theme::fg("toolOutput"));
+        assert_eq!(preview.len(), 15);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 10 more lines · Ctrl+O to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_write_preview_shows_first_ten_content_lines() {
+        init_test_theme();
+        let content = (1..=13)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\n";
+        let detail = tool_detail("write", json!({"path": "out.txt", "content": content}));
+        let (preview, notice) = collapsed_write_preview(&detail, "Ctrl+O", theme::fg("toolOutput"));
+
+        assert_eq!(preview.len(), 10);
+        assert_eq!(text_of(&preview[0]), "1");
+        assert_eq!(text_of(&preview[9]), "10");
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 3 more lines, 13 total · Ctrl+O to expand")
+        );
+    }
+
+    fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
+        ToolCallDetails {
+            name: name.to_owned(),
+            input,
+            output: None,
+            preview_details: None,
+            result_details: None,
+            finished: true,
+            output_truncated: false,
+            image_previews: Vec::new(),
+            is_error: false,
+            duration_ms: None,
+        }
+    }
+
+    fn with_output(mut detail: ToolCallDetails, output: &str) -> ToolCallDetails {
+        detail.output = Some(output.to_owned());
+        detail
+    }
+
+    fn failed(mut detail: ToolCallDetails) -> ToolCallDetails {
+        detail.is_error = true;
+        detail
+    }
+
+    fn running(mut detail: ToolCallDetails) -> ToolCallDetails {
+        detail.finished = false;
+        detail
+    }
+
+    fn fixtures() -> Vec<(&'static str, ToolCallDetails)> {
+        let numbered = |count: usize| {
+            (1..=count)
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut duration = tool_detail("bash", json!({"command": "cargo test"}));
+        duration.duration_ms = Some(1234);
+        let mut truncated = tool_detail("bash", json!({"command": "cargo test"}));
+        truncated.output_truncated = true;
+        let mut truncated = with_output(truncated, "tail one\ntail two");
+        truncated.preview_details =
+            Some(json!({"truncation": {"truncated": true, "omittedBytes": 4096}}));
+        let mut todo = tool_detail("todo", json!({"action": "list"}));
+        todo.output = Some(
+            "TODOs (2/7 completed):\n- [x] 1. Done item\n  details for one\n- [ ] 2. Second item\n- [ ] 3. Third item\n- [ ] 4. Fourth item\n- [ ] 5. Fifth item\n- [ ] 6. Sixth item\n- [ ] 7. Seventh item"
+                .to_owned(),
+        );
+        let mut todo_empty = tool_detail("todo", json!({"action": "list"}));
+        todo_empty.output = Some("No TODO items.".to_owned());
+        let edit_diff = json!({
+            "editDiff": {
+                "path": "src/lib.rs",
+                "replacementCount": 1,
+                "addedLines": 2,
+                "removedLines": 1,
+                "diff": " context row\n-removed row\n+added row\n+another added row"
+            }
+        });
+        let mut edit = tool_detail(
+            "edit",
+            json!({"path": "src/lib.rs", "oldText": "a", "newText": "b"}),
+        );
+        edit.preview_details = Some(edit_diff.clone());
+        let mut edit_expanded = tool_detail(
+            "edit",
+            json!({
+                "path": "src/lib.rs",
+                "edits": [{"oldText": "a", "newText": "b"}, {"oldText": "c", "newText": "d"}]
+            }),
+        );
+        edit_expanded.preview_details = Some(edit_diff);
+        let mut calls = tool_detail("mcp", json!({"tool": "search"}));
+        calls.result_details = Some(json!({
+            "calls": [
+                {"status": "ok", "name": "search", "args": "{\"query\":\"x\"}", "durationMs": 12, "cost": 0.0012},
+                {"status": "error", "name": "fetch", "error": "boom\nsecond error row"},
+                {"status": "cancelled", "name": "plan"},
+                {"status": "running", "name": "summarise", "args": "{}"}
+            ],
+            "fullOutputPath": "/tmp/tool-output.log",
+            "truncation": {
+                "truncated": true,
+                "omittedBytes": 2048,
+                "omittedLines": 12,
+                "fullOutput": {"available": true, "path": "/tmp/full.log"}
+            }
+        }));
+        let mut unavailable = tool_detail("mcp", json!({"tool": "search"}));
+        unavailable.result_details = Some(json!({
+            "truncation": {
+                "truncated": true,
+                "fullOutput": {"available": false, "reason": "too large"}
+            }
+        }));
+        let mut unknown_details = tool_detail("custom", json!({"query": "hello"}));
+        unknown_details.preview_details = Some(json!({"unknown": {"nested": [1, 2, 3]}}));
+        let mut images = tool_detail("read", json!({"path": "chart.png"}));
+        images.image_previews = vec![
+            "\x1b[38;2;255;0;0;48;2;0;0;255m▀\x1b[38;2;10;20;30;48;2;40;50;60m▀\x1b[0m\n\x1b[38;2;1;2;3;49m▀\x1b[0m\n".to_owned(),
+            "[Additional image previews omitted (limit: 4 per tool result).]".to_owned(),
+        ];
+        let mut expandable = tool_detail(
+            "bash",
+            json!({"command": "cargo test", "env": {"RUST_LOG": "debug"}, "timeout": 60}),
+        );
+        expandable.output = Some("running 3 tests\nok\nok\nok\ntest result: ok".to_owned());
+        expandable.duration_ms = Some(987);
+
+        vec![
+            (
+                "bash collapsed",
+                with_output(
+                    tool_detail("bash", json!({"command": "cargo test"})),
+                    "1\n2\n3\n4",
+                ),
+            ),
+            (
+                "bash running",
+                running(with_output(
+                    tool_detail("bash", json!({"command": "cargo test"})),
+                    "compiling\nlinking",
+                )),
+            ),
+            (
+                "bash failed",
+                failed(with_output(
+                    tool_detail("bash", json!({"command": "cargo test"})),
+                    "error: something failed\n  --> src/main.rs:1:1",
+                )),
+            ),
+            ("bash duration", with_output(duration, "1\n2\n3")),
+            (
+                "bash earlier lines notice",
+                with_output(
+                    tool_detail("bash", json!({"command": "make"})),
+                    &numbered(9),
+                ),
+            ),
+            ("bash truncated output", truncated),
+            (
+                "read collapsed",
+                with_output(
+                    tool_detail(
+                        "read",
+                        json!({"path": "src/lib.rs", "offset": 10, "limit": 5}),
+                    ),
+                    "line 1\nline 2",
+                ),
+            ),
+            (
+                "read failed",
+                failed(with_output(
+                    tool_detail("read", json!({"path": "missing.rs"})),
+                    &numbered(12),
+                )),
+            ),
+            (
+                "grep collapsed",
+                with_output(
+                    tool_detail(
+                        "grep",
+                        json!({"pattern": "fn main", "path": "crates", "glob": "*.rs", "limit": 10}),
+                    ),
+                    &numbered(25),
+                ),
+            ),
+            (
+                "find collapsed",
+                with_output(
+                    tool_detail(
+                        "find",
+                        json!({"pattern": "*.rs", "path": "src", "limit": 20}),
+                    ),
+                    &numbered(22),
+                ),
+            ),
+            (
+                "ls collapsed",
+                with_output(
+                    tool_detail("ls", json!({"path": "docs"})),
+                    "a.md\nb.md\nc.md",
+                ),
+            ),
+            (
+                "write collapsed",
+                with_output(
+                    tool_detail("write", json!({"path": "out.txt", "content": numbered(13)})),
+                    "wrote out.txt",
+                ),
+            ),
+            (
+                "write failed",
+                failed(with_output(
+                    tool_detail("write", json!({"path": "out.txt", "content": numbered(3)})),
+                    "permission denied\nsecond row",
+                )),
+            ),
+            ("edit diff preview", with_output(edit, "")),
+            ("edit expanded args", edit_expanded),
+            ("todo list preview", todo),
+            ("todo list empty", todo_empty),
+            (
+                "generic tool preview",
+                with_output(tool_detail("custom", json!({"query": "x"})), &numbered(5)),
+            ),
+            ("expanded json args", expandable),
+            ("model call details", calls),
+            ("full output unavailable", unavailable),
+            ("unknown details fallback", unknown_details),
+            ("image preview lines", images),
+        ]
+    }
+
+    /// The ANSI collapsed previews these rows replaced, frozen as the oracle reference.
+    fn legacy_collapsed_todo_list_preview(output: &str) -> Option<(Vec<&str>, usize)> {
+        const MAX_VISIBLE_ITEMS: usize = 5;
+
+        let mut output_lines = output.lines();
+        let heading = output_lines.next()?;
+        if heading == "No TODO items." {
+            return Some((vec![heading], 0));
+        }
+        if !heading.starts_with("TODOs (") || !heading.ends_with(" completed):") {
+            return None;
+        }
+
+        let mut preview = vec![heading];
+        let mut visible_items = 0;
+        let mut omitted_items = 0;
+        let mut include_details = false;
+        for line in output_lines {
+            if line.starts_with("- [") {
+                if visible_items < MAX_VISIBLE_ITEMS {
+                    visible_items += 1;
+                    preview.push(line);
+                    include_details = true;
+                } else {
+                    omitted_items += 1;
+                    include_details = false;
+                }
+            } else if include_details {
+                preview.push(line);
+            }
+        }
+        Some((preview, omitted_items))
+    }
+
+    fn legacy_collapsed_bash_preview(
+        output: &str,
+        width: usize,
+        tool_details_key: &str,
+    ) -> (Vec<String>, Option<String>) {
+        const MAX_VISUAL_LINES: usize = 5;
+
+        if output.is_empty() {
+            return (Vec::new(), None);
+        }
+        let sanitized = output
+            .lines()
+            .map(sanitize_terminal_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let visual_lines = wrap_text(&sanitized, width);
+        let omitted_lines = visual_lines.len().saturating_sub(MAX_VISUAL_LINES);
+        let preview = visual_lines
+            .into_iter()
+            .skip(omitted_lines)
+            .collect::<Vec<_>>();
+        let notice = (omitted_lines > 0)
+            .then(|| format!("… {omitted_lines} earlier lines · {tool_details_key} to expand"));
+        (preview, notice)
+    }
+
+    fn legacy_collapsed_search_preview(
+        output: &str,
+        max_lines: usize,
+        tool_details_key: &str,
+    ) -> (Vec<String>, Option<String>) {
+        if output.is_empty() {
+            return (Vec::new(), None);
+        }
+        let output_lines = output.lines().collect::<Vec<_>>();
+        let preview = output_lines
+            .iter()
+            .take(max_lines)
+            .map(|line| sanitize_terminal_text(line))
+            .collect::<Vec<_>>();
+        let omitted_lines = output_lines.len().saturating_sub(max_lines);
+        let notice = (omitted_lines > 0)
+            .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+        (preview, notice)
+    }
+
+    fn legacy_collapsed_write_preview(
+        detail: &ToolCallDetails,
+        tool_details_key: &str,
+    ) -> (Vec<String>, Option<String>) {
+        let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
+            return (Vec::new(), None);
+        };
+        if content.is_empty() {
+            return (Vec::new(), None);
+        }
+        let mut lines = content.lines().collect::<Vec<_>>();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        let total_lines = lines.len();
+        let preview = lines
+            .iter()
+            .take(10)
+            .map(|line| sanitize_terminal_text(line))
+            .collect::<Vec<_>>();
+        let remaining = total_lines.saturating_sub(preview.len());
+        let notice = (remaining > 0).then(|| {
+            format!("… {remaining} more lines, {total_lines} total · {tool_details_key} to expand")
+        });
+        (preview, notice)
+    }
+
+    fn legacy_collapsed_read_preview(
+        output: &str,
+        is_error: bool,
+        tool_details_key: &str,
+    ) -> (Vec<String>, Option<String>) {
+        const MAX_ERROR_LINES: usize = 10;
+
+        if !is_error || output.is_empty() {
+            return (Vec::new(), None);
+        }
+        let output_lines = output.lines().collect::<Vec<_>>();
+        let preview = output_lines
+            .iter()
+            .take(MAX_ERROR_LINES)
+            .map(|line| sanitize_terminal_text(line))
+            .collect::<Vec<_>>();
+        let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
+        let notice = (omitted_lines > 0)
+            .then(|| format!("… {omitted_lines} more lines · {tool_details_key} to expand"));
+        (preview, notice)
+    }
+
+    /// The rows the ANSI path paints: the frozen builder's rows, each carrying the SGR state in
+    /// force where it starts, the way the transcript pipeline prefixes a continued row.
+    fn legacy_rows(
+        detail: &ToolCallDetails,
+        show_details: bool,
+        focused: bool,
+        width: usize,
+        workspace_root: Option<&Path>,
+        tool_details_key: &str,
+    ) -> Vec<String> {
+        let rendered = legacy_render_tool_call_details(
+            detail,
+            show_details,
+            focused,
+            width,
+            workspace_root,
+            tool_details_key,
+        );
+        let mut tracker = AnsiStyleTracker::default();
+        let mut rows = Vec::new();
+        for row in rendered.split('\n') {
+            rows.push(format!("{}{row}", tracker.active_codes()));
+            update_style_tracker_from_text(row, &mut tracker);
+        }
+        rows
+    }
+
+    fn legacy_render_tool_call_details(
+        detail: &ToolCallDetails,
+        show_details: bool,
+        focused: bool,
+        width: usize,
+        workspace_root: Option<&Path>,
+        tool_details_key: &str,
+    ) -> String {
+        let (status, status_color, background) = match (detail.finished, detail.is_error) {
+            (false, _) => ("running", "warning", "toolPendingBg"),
+            (true, true) => ("failed", "error", "toolErrorBg"),
+            (true, false) => ("completed", "success", "toolSuccessBg"),
+        };
+        let duration = detail
+            .duration_ms
+            .map(|duration| format!(" · {duration} ms"))
+            .unwrap_or_default();
+        if !show_details {
+            let output_preview = detail.output.as_deref().unwrap_or_default();
+            let output_lines = output_preview.lines().collect::<Vec<_>>();
+            let remaining_lines = output_lines.len().saturating_sub(3);
+            let generic_preview_lines = output_lines
+                .iter()
+                .take(3)
+                .map(|line| (*line).to_owned())
+                .collect::<Vec<_>>();
+            let is_todo_list = detail.name == "todo"
+                && detail.input.get("action").and_then(Value::as_str) == Some("list");
+            let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
+                if let Some((preview, omitted_items)) =
+                    legacy_collapsed_todo_list_preview(output_preview)
+                {
+                    let more_notice =
+                        (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)"));
+                    (
+                        None,
+                        preview.into_iter().map(str::to_owned).collect(),
+                        more_notice,
+                    )
+                } else {
+                    let more_notice =
+                        (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+                    (None, generic_preview_lines, more_notice)
+                }
+            } else if detail.name == "bash" {
+                let (preview, omitted_notice) =
+                    legacy_collapsed_bash_preview(output_preview, width, tool_details_key);
+                (omitted_notice, preview, None)
+            } else if detail.name == "read" {
+                let (preview, omitted_notice) = legacy_collapsed_read_preview(
+                    output_preview,
+                    detail.is_error,
+                    tool_details_key,
+                );
+                (None, preview, omitted_notice)
+            } else if detail.name == "find" {
+                let (preview, omitted_notice) =
+                    legacy_collapsed_search_preview(output_preview, 20, tool_details_key);
+                (None, preview, omitted_notice)
+            } else if detail.name == "grep" {
+                let (preview, omitted_notice) =
+                    legacy_collapsed_search_preview(output_preview, 15, tool_details_key);
+                (None, preview, omitted_notice)
+            } else if detail.name == "ls" {
+                let (preview, omitted_notice) =
+                    legacy_collapsed_search_preview(output_preview, 20, tool_details_key);
+                (None, preview, omitted_notice)
+            } else if detail.name == "write" {
+                let (preview, omitted_notice) =
+                    legacy_collapsed_write_preview(detail, tool_details_key);
+                (None, preview, omitted_notice)
+            } else {
+                let more_notice =
+                    (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+                (None, generic_preview_lines, more_notice)
+            };
+            let title = format!(
+                "{}{}",
+                if focused { "› " } else { "  " },
+                tool_call_summary(detail, workspace_root)
+            );
+            let mut collapsed = format!(
+                "{}{}",
+                theme::styled(Some("toolTitle"), Some(background), &title),
+                theme::styled(
+                    Some(status_color),
+                    Some(background),
+                    &format!(" · {status}{duration} · + Show details")
+                )
+            );
+            if let Some(preview_start_notice) = preview_start_notice {
+                collapsed.push('\n');
+                collapsed.push_str(&theme::foreground("muted", &preview_start_notice));
+            }
+            if !preview_lines.is_empty() {
+                collapsed.push('\n');
+                collapsed.push_str(
+                    &preview_lines
+                        .iter()
+                        .map(|line| {
+                            theme::styled(
+                                Some(if detail.is_error {
+                                    "error"
+                                } else {
+                                    "toolOutput"
+                                }),
+                                Some(background),
+                                &sanitize_terminal_text(line),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                if let Some(more_notice) = more_notice {
+                    collapsed.push_str(&format!("\n{}", theme::foreground("muted", &more_notice)));
+                }
+            }
+            if detail.name == "write"
+                && detail.is_error
+                && let Some(output) = detail.output.as_deref().filter(|output| !output.is_empty())
+            {
+                let (preview, notice) =
+                    legacy_collapsed_search_preview(output, 10, tool_details_key);
+                if !preview.is_empty() {
+                    collapsed.push('\n');
+                    collapsed.push_str(
+                        &preview
+                            .iter()
+                            .map(|line| theme::foreground("error", line))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+                if let Some(notice) = notice {
+                    collapsed.push_str(&format!("\n{}", theme::foreground("muted", &notice)));
+                }
+            }
+            if detail.output_truncated {
+                collapsed.push_str(&format!(
+                    "\n{}",
+                    theme::foreground("muted", "… earlier live output omitted")
+                ));
+            }
+            if let Some(preview_details) = detail.preview_details.as_ref() {
+                for line in legacy_render_tool_result_details(preview_details) {
+                    collapsed.push('\n');
+                    collapsed.push_str(&line);
+                }
+            }
+            return collapsed;
+        }
+
+        let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
+        let title = format!(
+            "{}{}",
+            if focused { "› " } else { "  " },
+            sanitize_single_line(&detail.name)
+        );
+        let mut expanded = format!(
+            "{}{}\n{}\n{}\n",
+            theme::styled(Some("toolTitle"), Some(background), &title),
+            theme::styled(
+                Some(status_color),
+                Some(background),
+                &format!(" · {status}{duration} · − Hide details")
+            ),
+            theme::styled(Some("muted"), Some(background), "Input:"),
+            theme::styled(
+                Some("toolOutput"),
+                Some(background),
+                &sanitize_terminal_text(&input)
+            )
+        );
+        if let Some(output) = detail.output.as_deref() {
+            let label = if detail.is_error {
+                "tool error"
+            } else {
+                "tool result"
+            };
+            let label_color = if detail.is_error { "error" } else { "success" };
+            expanded.push_str(&format!(
+                "{}\n{}\n",
+                theme::styled(
+                    Some(label_color),
+                    Some(background),
+                    &format!(
+                        "[{label}: {}{duration}]",
+                        sanitize_single_line(&detail.name)
+                    )
+                ),
+                theme::styled(
+                    Some(if detail.is_error {
+                        "error"
+                    } else {
+                        "toolOutput"
+                    }),
+                    Some(background),
+                    &sanitize_terminal_text(output)
+                )
+            ));
+        }
+        if let Some(result_details) = detail.result_details.as_ref() {
+            for line in legacy_render_tool_result_details(result_details) {
+                expanded.push_str(&line);
+                expanded.push('\n');
+            }
+        }
+        if let Some(preview_details) = detail.preview_details.as_ref() {
+            for line in legacy_render_tool_result_details(preview_details) {
+                expanded.push_str(&line);
+                expanded.push('\n');
+            }
+        }
+        if detail.output_truncated {
+            expanded.push_str(&theme::foreground(
+                "muted",
+                "[Earlier live output omitted from this preview.]",
+            ));
+            expanded.push('\n');
+        }
+        for image_preview in &detail.image_previews {
+            expanded.push_str(image_preview);
+            if !image_preview.ends_with('\n') {
+                expanded.push('\n');
+            }
+        }
+        expanded
+    }
+
+    fn legacy_render_tool_result_details(details: &Value) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(calls) = details.get("calls").and_then(Value::as_array) {
+            let start = calls.len().saturating_sub(8);
+            if start > 0 {
+                lines.push(theme::foreground(
+                    "muted",
+                    &format!("… {start} earlier call(s)"),
+                ));
+            }
+            let mut total_cost = 0.0;
+            let mut priced_calls = 0usize;
+            for call in calls.iter().skip(start) {
+                let status = call
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running");
+                let (icon, color) = match status {
+                    "ok" => ("✓", "success"),
+                    "error" => ("✗", "error"),
+                    "cancelled" => ("⊘", "muted"),
+                    _ => ("…", "warning"),
+                };
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("?");
+                let args = call.get("args").and_then(Value::as_str).unwrap_or("");
+                let duration = call
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .map(|ms| format!(" · {ms} ms"))
+                    .unwrap_or_default();
+                let cost = call.get("cost").and_then(Value::as_f64);
+                if let Some(cost) = cost {
+                    total_cost += cost;
+                    priced_calls += 1;
+                }
+                let mut line = format!(
+                    "{} {}{}{}",
+                    theme::foreground(color, icon),
+                    theme::foreground("toolTitle", name),
+                    if args.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " {}",
+                            theme::foreground("muted", &sanitize_single_line(args))
+                        )
+                    },
+                    duration,
+                );
+                if let Some(cost) = cost {
+                    line.push_str(&theme::foreground("dim", &format!(" · ${cost:.4}")));
+                }
+                lines.push(line);
+                if let Some(error) = call.get("error").and_then(Value::as_str) {
+                    for line in error.lines() {
+                        lines.push(format!(
+                            "    {}",
+                            theme::foreground("error", &sanitize_terminal_text(line))
+                        ));
+                    }
+                }
+            }
+            if priced_calls > 1 {
+                lines.push(theme::foreground(
+                    "muted",
+                    &format!("Model calls: ${total_cost:.4}"),
+                ));
+            }
+        }
+        if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
+            lines.push(theme::foreground(
+                "muted",
+                &format!("[Full output: {}]", sanitize_single_line(path)),
+            ));
+        }
+        if let Some(truncation) = details.get("truncation")
+            && truncation
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            let omitted_bytes = truncation
+                .get("omittedBytes")
+                .and_then(Value::as_u64)
+                .map(|bytes| format!(" · {bytes} bytes omitted"))
+                .unwrap_or_default();
+            let omitted_lines = truncation
+                .get("omittedLines")
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 0)
+                .map(|count| format!(" · {count} lines omitted"))
+                .unwrap_or_default();
+            lines.push(format!("[Output truncated{omitted_bytes}{omitted_lines}]"));
+            if let Some(full_output) = truncation.get("fullOutput") {
+                if full_output
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    if let Some(path) = full_output.get("path").and_then(Value::as_str) {
+                        lines.push(format!("[Full output: {}]", sanitize_single_line(path)));
+                    }
+                } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
+                    lines.push(format!(
+                        "[Full output unavailable: {}]",
+                        sanitize_single_line(reason)
+                    ));
+                }
+            }
+        }
+
+        if let Some(edit_diff) = details.get("editDiff") {
+            let path = edit_diff.get("path").and_then(Value::as_str).unwrap_or("?");
+            let replacements = edit_diff
+                .get("replacementCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let added = edit_diff
+                .get("addedLines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let removed = edit_diff
+                .get("removedLines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lines.push(format!(
+                "{}{}{}{}{}",
+                theme::foreground(
+                    "muted",
+                    &format!(
+                        "[Edit: {} · {replacements} replacement(s) · ",
+                        sanitize_single_line(path)
+                    )
+                ),
+                theme::foreground("toolDiffAdded", &format!("+{added}")),
+                theme::foreground("muted", "/"),
+                theme::foreground("toolDiffRemoved", &format!("−{removed}")),
+                theme::foreground("muted", " lines]")
+            ));
+            if let Some(diff) = edit_diff
+                .get("diff")
+                .or_else(|| details.get("diff"))
+                .and_then(Value::as_str)
+            {
+                for line in diff.lines() {
+                    let sanitized = sanitize_terminal_text(line);
+                    let color = match line.as_bytes().first() {
+                        Some(b'+') => "toolDiffAdded",
+                        Some(b'-') => "toolDiffRemoved",
+                        Some(b' ') => "toolDiffContext",
+                        _ => "muted",
+                    };
+                    lines.push(theme::foreground(color, &sanitized));
+                }
+            }
+        }
+
+        if lines.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
+            let details = serde_json::to_string_pretty(details).unwrap_or_else(|_| "{}".to_owned());
+            lines.push(format!(
+                "[Tool details: {}]",
+                sanitize_terminal_text(&details)
+            ));
+        }
+        lines
+    }
+}
