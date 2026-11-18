@@ -159,6 +159,9 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
                 Some(InteractionKind::Permission { .. }) => Some(text::line(vec![text::plain(
                     " a Allow once · s Allow session · d Deny · Esc cancel ",
                 )])),
+                Some(InteractionKind::PlanApproval { .. }) => Some(text::line(vec![text::plain(
+                    " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel ",
+                )])),
                 Some(InteractionKind::Question { .. }) | None => None,
             }
         }

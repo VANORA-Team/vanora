@@ -4647,6 +4647,9 @@ fn emit_interaction(
             tool_name: tool_name.clone(),
             input: input.clone(),
         },
+        InteractionKind::PlanApproval { plan } => {
+            ProtocolInteractionKind::PlanApproval { plan: plan.clone() }
+        }
     };
     let mut pending = mutex_lock(pending);
     if pending.closed {
@@ -4684,6 +4687,18 @@ fn resolve_interaction(
                     vanora_core::PermissionDecision::AllowSession
                 }
                 vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
+            })
+        }
+        ProtocolInteractionResponse::Plan(decision) => {
+            CoreInteractionResponse::Plan(match decision {
+                vanora_protocol::PlanDecision::Execute => vanora_core::PlanDecision::Execute,
+                vanora_protocol::PlanDecision::AcceptEdits => {
+                    vanora_core::PlanDecision::AcceptEdits
+                }
+                vanora_protocol::PlanDecision::KeepPlanning => {
+                    vanora_core::PlanDecision::KeepPlanning
+                }
+                vanora_protocol::PlanDecision::Deny => vanora_core::PlanDecision::Deny,
             })
         }
     };

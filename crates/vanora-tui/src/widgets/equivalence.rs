@@ -305,7 +305,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 18);
+        assert_eq!(cases, 21);
     }
 
     #[test]
@@ -655,6 +655,20 @@ mod tests {
                 "reply needed".to_owned(),
                 test_app(),
                 vec![idle_tab(1), waiting_tab(2, question())],
+                0,
+            ),
+            (
+                "reply needed by a plan".to_owned(),
+                test_app(),
+                vec![
+                    idle_tab(1),
+                    waiting_tab(
+                        2,
+                        InteractionKind::PlanApproval {
+                            plan: "1. Wire the plan prompt".to_owned(),
+                        },
+                    ),
+                ],
                 0,
             ),
         ]
@@ -1043,6 +1057,7 @@ mod tests {
                 {
                     Some(InteractionKind::Question { .. }) => "ask",
                     Some(InteractionKind::Permission { .. }) => "permission",
+                    Some(InteractionKind::PlanApproval { .. }) => "plan",
                     None => "reply",
                 };
                 format!("Tab {} ({kind})", tab.id)

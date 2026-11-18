@@ -1102,6 +1102,12 @@ pub(crate) async fn authorize(
                 call.name
             )
         }
+        InteractionResponse::Plan(_) => {
+            bail!(
+                "permission request for tool {:?} received a plan decision",
+                call.name
+            )
+        }
     }
 }
 
@@ -1384,6 +1390,9 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
         InteractionResponse::Answer(answer) => Ok(answer),
         InteractionResponse::Permission(_) => {
             bail!("question request received a permission decision")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("question request received a plan decision")
         }
     }
 }
@@ -2037,6 +2046,9 @@ async fn confirm_project_agents(
         }
         InteractionResponse::Answer(_) => {
             bail!("project subagent confirmation received an answer instead of a permission")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("project subagent confirmation received a plan decision")
         }
     }
 }

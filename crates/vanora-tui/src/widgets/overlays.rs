@@ -204,6 +204,21 @@ fn interaction(app: &App) -> Vec<Line<'static>> {
                 "Press a/s/d or ↑/↓ and Enter.",
             )]));
         }
+        InteractionKind::PlanApproval { plan } => {
+            rows.extend(plain_rows(&sanitize_terminal_text(plan)));
+            for (index, (_, label)) in crate::PLAN_APPROVAL_CHOICES.iter().enumerate() {
+                let marker = if index == app.interaction_choice {
+                    "›"
+                } else {
+                    " "
+                };
+                rows.push(text::line(vec![text::plain(format!(
+                    " {marker} {}. {label}",
+                    index + 1
+                ))]));
+            }
+            rows.push(text::line(vec![text::plain("Press 1-4 or ↑/↓ and Enter.")]));
+        }
     }
     block(rows)
 }
@@ -1352,6 +1367,19 @@ mod tests {
                         overlay.push_str(&format!(" {marker} {}\n", choice));
                     }
                     overlay.push_str("Press a/s/d or ↑/↓ and Enter.\n");
+                }
+                InteractionKind::PlanApproval { plan } => {
+                    overlay.push_str(&sanitize_terminal_text(plan));
+                    overlay.push('\n');
+                    for (index, (_, label)) in crate::PLAN_APPROVAL_CHOICES.iter().enumerate() {
+                        let marker = if index == app.interaction_choice {
+                            "›"
+                        } else {
+                            " "
+                        };
+                        overlay.push_str(&format!(" {marker} {}. {label}\n", index + 1));
+                    }
+                    overlay.push_str("Press 1-4 or ↑/↓ and Enter.\n");
                 }
             }
         }

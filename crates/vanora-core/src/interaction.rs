@@ -23,6 +23,8 @@ pub enum InteractionKind {
     },
     /// Ask whether a tool call is allowed to run.
     Permission { tool_name: String, input: Value },
+    /// Ask the user to approve a plan before the agent acts on it.
+    PlanApproval { plan: String },
 }
 
 /// A frontend's answer to an interaction request.
@@ -31,6 +33,7 @@ pub enum InteractionKind {
 pub enum InteractionResponse {
     Answer(String),
     Permission(PermissionDecision),
+    Plan(PlanDecision),
 }
 
 /// The outcome of a tool permission prompt.
@@ -39,6 +42,19 @@ pub enum InteractionResponse {
 pub enum PermissionDecision {
     AllowOnce,
     AllowSession,
+    Deny,
+}
+
+/// The user's answer to a plan approval prompt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanDecision {
+    /// Run the plan without further prompts.
+    Execute,
+    /// Run the plan but keep approving each edit.
+    AcceptEdits,
+    /// Do not run the plan; stay in the planning turn.
+    KeepPlanning,
     Deny,
 }
 
@@ -281,6 +297,9 @@ fn ensure_response_matches(
         ) | (
             InteractionKind::Permission { .. },
             InteractionResponse::Permission(_)
+        ) | (
+            InteractionKind::PlanApproval { .. },
+            InteractionResponse::Plan(_)
         )
     );
 
@@ -296,6 +315,51 @@ fn ensure_response_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_approval_accepts_only_plan_decisions() {
+        let kind = InteractionKind::PlanApproval {
+            plan: "1. Port the plan prompt".to_owned(),
+        };
+        for decision in [
+            PlanDecision::Execute,
+            PlanDecision::AcceptEdits,
+            PlanDecision::KeepPlanning,
+            PlanDecision::Deny,
+        ] {
+            assert!(
+                ensure_response_matches(1, &kind, &InteractionResponse::Plan(decision)).is_ok()
+            );
+        }
+
+        let error = ensure_response_matches(
+            1,
+            &kind,
+            &InteractionResponse::Permission(PermissionDecision::AllowOnce),
+        )
+        .expect_err("a permission decision must not answer a plan approval");
+        assert!(
+            error.to_string().contains("wrong kind"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            ensure_response_matches(1, &kind, &InteractionResponse::Answer("yes".to_owned()))
+                .is_err()
+        );
+
+        let permission = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: Value::Null,
+        };
+        assert!(
+            ensure_response_matches(
+                2,
+                &permission,
+                &InteractionResponse::Plan(PlanDecision::Deny)
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn interaction_ids_advance_and_stop_at_javascript_safe_limit() {

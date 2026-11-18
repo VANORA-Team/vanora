@@ -27,6 +27,7 @@ pub(crate) fn status_line(
             {
                 Some(InteractionKind::Question { .. }) => "ask",
                 Some(InteractionKind::Permission { .. }) => "permission",
+                Some(InteractionKind::PlanApproval { .. }) => "plan",
                 None => "reply",
             };
             format!("Tab {} ({kind})", tab.id)

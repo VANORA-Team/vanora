@@ -569,6 +569,9 @@ fn to_protocol_interaction(kind: &CoreInteractionKind) -> InteractionKind {
             tool_name: tool_name.clone(),
             input: input.clone(),
         },
+        CoreInteractionKind::PlanApproval { plan } => {
+            InteractionKind::PlanApproval { plan: plan.clone() }
+        }
     }
 }
 
@@ -637,6 +640,12 @@ fn handle_interaction_response(
                 vanora_protocol::PermissionDecision::Deny => vanora_core::PermissionDecision::Deny,
             })
         }
+        InteractionResponse::Plan(decision) => CoreInteractionResponse::Plan(match decision {
+            vanora_protocol::PlanDecision::Execute => vanora_core::PlanDecision::Execute,
+            vanora_protocol::PlanDecision::AcceptEdits => vanora_core::PlanDecision::AcceptEdits,
+            vanora_protocol::PlanDecision::KeepPlanning => vanora_core::PlanDecision::KeepPlanning,
+            vanora_protocol::PlanDecision::Deny => vanora_core::PlanDecision::Deny,
+        }),
     };
     let request = {
         let mut state = lock(pending);

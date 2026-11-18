@@ -17,9 +17,9 @@ use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
     InteractionReceiver, InteractionResponse, ModelConfig, ModelRecord, PermissionDecision,
-    PermissionMode, PromptTemplates, ProviderApi, RawImageContent, RunConfig, ScopedModel,
-    SessionId, SessionStore, SkillCatalog, ThinkingLevel, ThinkingSelection, ToolExecutionMode,
-    VanoraSettings, resolve_model_scope,
+    PermissionMode, PlanDecision, PromptTemplates, ProviderApi, RawImageContent, RunConfig,
+    ScopedModel, SessionId, SessionStore, SkillCatalog, ThinkingLevel, ThinkingSelection,
+    ToolExecutionMode, VanoraSettings, resolve_model_scope,
 };
 
 mod json_events;
@@ -1269,6 +1269,11 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
             eprintln!("Input: {input}");
             eprint!("[a]llow once, [s]ession, [d]eny: ");
         }
+        InteractionKind::PlanApproval { plan } => {
+            eprintln!("\nPlan approval requested:");
+            eprintln!("{}", sanitize_terminal_text(plan));
+            eprint!("[e]xecute, [a]ccept edits, [k]eep planning, [d]eny: ");
+        }
     }
     io::stderr().flush().is_ok()
 }
@@ -1293,6 +1298,17 @@ fn build_interaction_response(kind: &InteractionKind, input: &str) -> Interactio
                 _ => PermissionDecision::Deny,
             };
             InteractionResponse::Permission(decision)
+        }
+        InteractionKind::PlanApproval { .. } => {
+            let decision = match input.trim().to_ascii_lowercase().as_str() {
+                "e" | "execute" | "run" | "1" => PlanDecision::Execute,
+                "a" | "accept-edits" | "accept_edits" | "accept" | "2" => PlanDecision::AcceptEdits,
+                "k" | "keep-planning" | "keep_planning" | "keep" | "3" => {
+                    PlanDecision::KeepPlanning
+                }
+                _ => PlanDecision::Deny,
+            };
+            InteractionResponse::Plan(decision)
         }
     }
 }
@@ -1558,6 +1574,45 @@ fn json_session_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_approval_keys_map_to_plan_decisions() {
+        let kind = InteractionKind::PlanApproval {
+            plan: "1. Port the plan prompt".to_owned(),
+        };
+        for (input, decision) in [
+            ("e", PlanDecision::Execute),
+            ("execute\n", PlanDecision::Execute),
+            ("1", PlanDecision::Execute),
+            ("a", PlanDecision::AcceptEdits),
+            ("A", PlanDecision::AcceptEdits),
+            ("2", PlanDecision::AcceptEdits),
+            ("k", PlanDecision::KeepPlanning),
+            ("keep-planning", PlanDecision::KeepPlanning),
+            ("3", PlanDecision::KeepPlanning),
+            ("d", PlanDecision::Deny),
+            ("", PlanDecision::Deny),
+            ("nonsense", PlanDecision::Deny),
+        ] {
+            assert_eq!(
+                build_interaction_response(&kind, input),
+                InteractionResponse::Plan(decision),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_approval_does_not_reuse_permission_keys() {
+        let permission = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({ "command": "ls" }),
+        };
+        assert_eq!(
+            build_interaction_response(&permission, "s"),
+            InteractionResponse::Permission(PermissionDecision::AllowSession)
+        );
+    }
 
     fn argv(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()

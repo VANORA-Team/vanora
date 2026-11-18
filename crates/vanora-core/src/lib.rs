@@ -67,7 +67,7 @@ pub use export_html::{export_saved_session_html, write_session_html};
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision,
+    InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
 };
 pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
 pub use model::{ImageContent, RawImageContent};

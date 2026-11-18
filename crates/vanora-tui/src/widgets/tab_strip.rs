@@ -61,7 +61,9 @@ pub(crate) fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str)
             .current_interaction()
             .map(UiInteractionRequest::kind)
         {
-            Some(InteractionKind::Permission { .. }) => ("!".to_owned(), "warning"),
+            Some(InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. }) => {
+                ("!".to_owned(), "warning")
+            }
             _ => ("?".to_owned(), "warning"),
         },
         TabActivity::Error => ("✗".to_owned(), "error"),

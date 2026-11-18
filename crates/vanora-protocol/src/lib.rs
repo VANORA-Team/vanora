@@ -1110,6 +1110,9 @@ pub enum InteractionKind {
         #[serde(default)]
         input: Value,
     },
+    PlanApproval {
+        plan: String,
+    },
 }
 
 /// Response forms supported by the current Vanora interaction channel.
@@ -1118,6 +1121,7 @@ pub enum InteractionKind {
 pub enum InteractionResponse {
     Answer(String),
     Permission(PermissionDecision),
+    Plan(PlanDecision),
 }
 
 /// Result data for `reply_interaction`, including rejected replies.
@@ -1146,6 +1150,16 @@ pub enum InteractionReplyStatus {
 pub enum PermissionDecision {
     AllowOnce,
     AllowSession,
+    Deny,
+}
+
+/// Outcome of a plan approval interaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanDecision {
+    Execute,
+    AcceptEdits,
+    KeepPlanning,
     Deny,
 }
 
@@ -1512,6 +1526,67 @@ mod tests {
         assert_eq!(wire["input"]["action"], "set");
         assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
         assert!(serde_json::from_value::<RpcCommand>(json!({"type": "set_goal"})).is_err());
+    }
+
+    #[test]
+    fn plan_approval_kind_and_response_round_trip() {
+        let kind = InteractionKind::PlanApproval {
+            plan: "1. Wire the interaction".to_owned(),
+        };
+        let wire = serde_json::to_value(&kind).unwrap();
+        assert_eq!(
+            wire,
+            json!({"type": "plan_approval", "plan": "1. Wire the interaction"})
+        );
+        assert_eq!(
+            serde_json::from_value::<InteractionKind>(wire).unwrap(),
+            kind
+        );
+
+        for (decision, tag) in [
+            (PlanDecision::Execute, "execute"),
+            (PlanDecision::AcceptEdits, "accept_edits"),
+            (PlanDecision::KeepPlanning, "keep_planning"),
+            (PlanDecision::Deny, "deny"),
+        ] {
+            let response = InteractionResponse::Plan(decision);
+            let wire = serde_json::to_value(&response).unwrap();
+            assert_eq!(wire, json!({"type": "plan", "value": tag}));
+            assert_eq!(
+                serde_json::from_value::<InteractionResponse>(wire).unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn reply_interaction_round_trips_a_plan_decision() {
+        let command: RpcCommand = serde_json::from_value(json!({
+            "type": "reply_interaction",
+            "id": "reply-1",
+            "interactionId": 7,
+            "response": {"type": "plan", "value": "keep_planning"},
+        }))
+        .unwrap();
+        assert_eq!(command.id(), Some("reply-1"));
+        assert_eq!(command.command_name(), COMMAND_REPLY_INTERACTION);
+        assert!(matches!(
+            &command,
+            RpcCommand::ReplyInteraction {
+                interaction_id: 7,
+                response: InteractionResponse::Plan(PlanDecision::KeepPlanning),
+                ..
+            }
+        ));
+
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["type"], "reply_interaction");
+        assert_eq!(wire["interactionId"], 7);
+        assert_eq!(
+            wire["response"],
+            json!({"type": "plan", "value": "keep_planning"})
+        );
+        assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
     }
 
     #[test]

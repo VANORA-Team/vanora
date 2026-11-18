@@ -71,15 +71,16 @@ use vanora_core::{
     ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
-        InteractionRequest, InteractionResponse, PermissionDecision,
+        InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
     },
 };
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
+    PermissionDecision as RpcPermissionDecision, PlanDecision as RpcPlanDecision,
+    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcThinkingLevel,
 };
 use widgets::{markdown::MarkdownLayout, text};
 
@@ -718,6 +719,14 @@ impl UiInteractionRequest {
                             PermissionDecision::AllowOnce => RpcPermissionDecision::AllowOnce,
                             PermissionDecision::AllowSession => RpcPermissionDecision::AllowSession,
                             PermissionDecision::Deny => RpcPermissionDecision::Deny,
+                        })
+                    }
+                    InteractionResponse::Plan(decision) => {
+                        RpcInteractionResponse::Plan(match decision {
+                            PlanDecision::Execute => RpcPlanDecision::Execute,
+                            PlanDecision::AcceptEdits => RpcPlanDecision::AcceptEdits,
+                            PlanDecision::KeepPlanning => RpcPlanDecision::KeepPlanning,
+                            PlanDecision::Deny => RpcPlanDecision::Deny,
                         })
                     }
                 },
@@ -4030,6 +4039,18 @@ fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Plan approval choices in panel order, paired with their panel label.
+const PLAN_APPROVAL_CHOICES: [(PlanDecision, &str); 4] = [
+    (PlanDecision::Execute, "Execute the plan"),
+    (PlanDecision::AcceptEdits, "Execute and approve each edit"),
+    (PlanDecision::KeepPlanning, "Keep planning"),
+    (PlanDecision::Deny, "Deny the plan"),
+];
+
+fn plan_approval_decision(choice: usize) -> PlanDecision {
+    PLAN_APPROVAL_CHOICES[choice.min(PLAN_APPROVAL_CHOICES.len() - 1)].0
 }
 
 fn is_question_interaction(app: &App) -> bool {
@@ -9575,6 +9596,7 @@ impl App {
             Some(InteractionKind::Permission { tool_name, .. }) => {
                 format!("Permission required: {}", sanitize_single_line(tool_name))
             }
+            Some(InteractionKind::PlanApproval { .. }) => "Approve the proposed plan".to_owned(),
             None => "Interaction required".to_owned(),
         };
     }
@@ -12980,12 +13002,20 @@ fn reject_shutdown_event(event: UiEvent) {
 }
 
 fn deny_or_drop_interaction(request: UiInteractionRequest) {
-    if let UiInteractionRequest::Local(request) = request
-        && matches!(request.kind(), InteractionKind::Permission { .. })
-    {
-        let _ = request.respond(InteractionResponse::Permission(PermissionDecision::Deny));
-    }
     // Remote interactions are left unresolved when this tab detaches.
+    let UiInteractionRequest::Local(request) = request else {
+        return;
+    };
+    let denial = match request.kind() {
+        InteractionKind::Permission { .. } => {
+            Some(InteractionResponse::Permission(PermissionDecision::Deny))
+        }
+        InteractionKind::PlanApproval { .. } => Some(InteractionResponse::Plan(PlanDecision::Deny)),
+        InteractionKind::Question { .. } => None,
+    };
+    if let Some(denial) = denial {
+        let _ = request.respond(denial);
+    }
 }
 
 async fn forward_interactions(
@@ -15462,6 +15492,7 @@ fn handle_remote_record(
                 RpcInteractionKind::Permission { tool_name, input } => {
                     InteractionKind::Permission { tool_name, input }
                 }
+                RpcInteractionKind::PlanApproval { plan } => InteractionKind::PlanApproval { plan },
             };
             event_tx
                 .send((
@@ -19519,6 +19550,38 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                         _ => Action::None,
                     }
                 }
+                Some(InteractionKind::PlanApproval { .. }) => {
+                    let last_choice = PLAN_APPROVAL_CHOICES.len() - 1;
+                    let selected = match key.code {
+                        KeyCode::Char(ch @ '1'..='4') => Some(ch as usize - '1' as usize),
+                        KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
+                        KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
+                        _ => None,
+                    };
+                    if let Some(choice) = selected {
+                        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                            app.interaction_choice = choice;
+                            return Action::None;
+                        }
+                        return Action::Respond(InteractionResponse::Plan(plan_approval_decision(
+                            choice,
+                        )));
+                    }
+                    match key.code {
+                        KeyCode::Enter => Action::Respond(InteractionResponse::Plan(
+                            plan_approval_decision(app.interaction_choice),
+                        )),
+                        KeyCode::PageUp => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                            Action::None
+                        }
+                        KeyCode::PageDown => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                            Action::None
+                        }
+                        _ => Action::None,
+                    }
+                }
                 None => Action::None,
             }
         }
@@ -23507,6 +23570,73 @@ mod tests {
                 question: "Continue?".to_owned(),
                 choices: Vec::new(),
             },
+        }
+    }
+
+    fn plan_approval_interaction() -> UiInteractionRequest {
+        UiInteractionRequest::Remote {
+            id: 2,
+            kind: InteractionKind::PlanApproval {
+                plan: "1. Wire the plan prompt\n2. Ship it".to_owned(),
+            },
+        }
+    }
+
+    fn awaiting_plan_app() -> App {
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions
+            .push_back(plan_approval_interaction());
+        app
+    }
+
+    #[test]
+    fn plan_approval_selection_reaches_all_four_choices() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Down walks every plan choice instead of stopping at the three-option
+        // permission list, and Up walks back.
+        let mut app = awaiting_plan_app();
+        for expected in [1, 2, 3, 3] {
+            assert!(matches!(
+                handle_key(&mut app, key(KeyCode::Down), 80),
+                Action::None
+            ));
+            assert_eq!(app.interaction_choice, expected);
+        }
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Up), 80),
+            Action::None
+        ));
+        assert_eq!(app.interaction_choice, 2);
+
+        // Number keys answer immediately.
+        for (code, decision) in [
+            (KeyCode::Char('1'), PlanDecision::Execute),
+            (KeyCode::Char('2'), PlanDecision::AcceptEdits),
+            (KeyCode::Char('3'), PlanDecision::KeepPlanning),
+            (KeyCode::Char('4'), PlanDecision::Deny),
+        ] {
+            let mut app = awaiting_plan_app();
+            match handle_key(&mut app, key(code), 80) {
+                Action::Respond(InteractionResponse::Plan(got)) => assert_eq!(got, decision),
+                _ => panic!("number key {code:?} must answer with {decision:?}"),
+            }
+        }
+
+        // Enter answers with the highlighted choice.
+        let mut app = awaiting_plan_app();
+        app.interaction_choice = 3;
+        match handle_key(&mut app, key(KeyCode::Enter), 80) {
+            Action::Respond(InteractionResponse::Plan(PlanDecision::Deny)) => {}
+            _ => panic!("Enter must answer with the highlighted plan choice"),
+        }
+
+        let mut app = awaiting_plan_app();
+        app.interaction_choice = 1;
+        match handle_key(&mut app, key(KeyCode::Enter), 80) {
+            Action::Respond(InteractionResponse::Plan(PlanDecision::AcceptEdits)) => {}
+            _ => panic!("Enter must answer with the highlighted plan choice"),
         }
     }
 

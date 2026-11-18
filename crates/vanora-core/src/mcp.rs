@@ -918,6 +918,9 @@ impl McpClientManager {
                     InteractionResponse::Answer(_) => {
                         bail!("project MCP permission request received a non-permission response");
                     }
+                    InteractionResponse::Plan(_) => {
+                        bail!("project MCP permission request received a plan decision");
+                    }
                 }
             }
             PermissionMode::ReadOnly => ProjectMcpPolicy::ReadOnly,

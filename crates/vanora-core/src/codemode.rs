@@ -439,6 +439,9 @@ async fn authorize_model_call(
         InteractionResponse::Answer(_) => {
             bail!("models.{operation} permission request received an answer")
         }
+        InteractionResponse::Plan(_) => {
+            bail!("models.{operation} permission request received a plan decision")
+        }
     }
 }
 
@@ -487,6 +490,9 @@ async fn authorize_store_writes(
         }
         InteractionResponse::Answer(_) => {
             bail!("CodeMode store permission request received an answer")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("CodeMode store permission request received a plan decision")
         }
     }
 }
