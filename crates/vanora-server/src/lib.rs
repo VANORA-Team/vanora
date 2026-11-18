@@ -73,7 +73,7 @@ use vanora_core::{
     RetryControlHandle, RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId,
     SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig,
     SessionStore, SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
-    configured_chat_models_with_config, parse_image_contents,
+    configured_chat_models_with_config, parse_image_contents, pi_iso_timestamp,
 };
 use vanora_durable::{
     ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
@@ -6028,7 +6028,11 @@ fn capture_session_snapshot(
         cursor: activity.cursor,
         state,
         entries: GetEntriesResult {
-            entries: snapshot.entries,
+            entries: snapshot
+                .entries
+                .iter()
+                .map(pi_compatible_session_entry)
+                .collect(),
             leaf_id: snapshot.active_leaf,
         },
         active_run: activity.active_run,
@@ -6129,8 +6133,13 @@ fn session_read_response(
             id.clone(),
             "get_entries",
             session_read_value(reader, |snapshot| {
+                let entries = snapshot
+                    .entries_since(since.as_deref())?
+                    .iter()
+                    .map(pi_compatible_session_entry)
+                    .collect();
                 Ok(serde_json::to_value(GetEntriesResult {
-                    entries: snapshot.entries_since(since.as_deref())?,
+                    entries,
                     leaf_id: snapshot.active_leaf,
                 })?)
             }),
@@ -6143,7 +6152,7 @@ fn session_read_response(
                     tree: snapshot.nested_tree(
                         SessionTreeOrder::Append,
                         MAX_RPC_TREE_JSON_DEPTH,
-                        serde_json::Value::clone,
+                        pi_compatible_session_entry,
                     )?,
                     leaf_id: snapshot.active_leaf,
                 })?)
@@ -6201,6 +6210,48 @@ fn session_read_value(
     let reader =
         reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
     build(reader.load_flat()?)
+}
+
+/// Add Pi's label-entry discriminator and fields to the server's otherwise
+/// Vanora-shaped entry. Existing `kind`/`data` fields remain so protocol v4
+/// clients can keep projecting the slot and tree.
+fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
+    if entry.get("kind").and_then(serde_json::Value::as_str) != Some("label") {
+        return entry.clone();
+    }
+    let Some(created_at_ms) = entry
+        .get("created_at_ms")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return entry.clone();
+    };
+    let Some(target_id) = entry
+        .pointer("/data/targetId")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return entry.clone();
+    };
+    let Some(timestamp) = pi_iso_timestamp(created_at_ms) else {
+        return entry.clone();
+    };
+
+    let mut mapped = entry.clone();
+    let Some(object) = mapped.as_object_mut() else {
+        return entry.clone();
+    };
+    object.insert("type".to_owned(), json!("label"));
+    object.insert("targetId".to_owned(), json!(target_id));
+    if let Some(parent_id) = entry.get("parent_id").filter(|parent| !parent.is_null()) {
+        object.insert("parentId".to_owned(), parent_id.clone());
+    }
+    if let Some(label) = entry
+        .pointer("/data/label")
+        .and_then(serde_json::Value::as_str)
+    {
+        object.insert("label".to_owned(), json!(label));
+    }
+    object.insert("timestamp".to_owned(), json!(timestamp));
+    mapped
 }
 
 #[cfg(test)]
@@ -6301,5 +6352,39 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).expect("decode error body");
         assert_eq!(body["error"]["code"], "session_not_found");
         assert_eq!(body["error"]["retryable"], false);
+    }
+
+    #[test]
+    fn label_entries_keep_server_fields_and_add_pi_shape() {
+        let id = EntryId::new();
+        let target = EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "label",
+            "data": {"targetId": target.to_string(), "label": "checkpoint"},
+        });
+
+        let mapped = pi_compatible_session_entry(&entry);
+        assert_eq!(mapped["kind"], json!("label"));
+        assert_eq!(mapped["type"], json!("label"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(target.to_string()));
+        assert_eq!(mapped["targetId"], json!(target.to_string()));
+        assert_eq!(mapped["label"], json!("checkpoint"));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+
+        let cleared = json!({
+            "id": id.to_string(),
+            "parent_id": null,
+            "created_at_ms": 0,
+            "kind": "label",
+            "data": {"targetId": target.to_string()},
+        });
+        let mapped = pi_compatible_session_entry(&cleared);
+        assert_eq!(mapped["type"], json!("label"));
+        assert!(mapped.get("label").is_none());
+        assert!(mapped.get("parentId").is_none());
     }
 }

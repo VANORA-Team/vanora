@@ -170,6 +170,51 @@ pub struct SessionEntry {
     pub data: Value,
 }
 
+const LABEL_ENTRY_KIND: &str = "label";
+
+/// The current label applied to a session entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEntryLabel {
+    /// Latest non-empty label text for the target entry.
+    pub label: String,
+    /// Timestamp of the label entry that established this label, in Unix ms.
+    pub timestamp_ms: u64,
+}
+
+fn label_target_id(entry: &SessionEntry) -> Option<EntryId> {
+    entry
+        .data
+        .get("targetId")
+        .and_then(Value::as_str)?
+        .parse()
+        .ok()
+}
+
+fn label_text(entry: &SessionEntry) -> Option<&str> {
+    entry.data.get("label").and_then(Value::as_str)
+}
+
+fn label_timestamp_ms(entry: &SessionEntry) -> u64 {
+    entry
+        .data
+        .get("timestamp")
+        .or_else(|| entry.data.get("timestamp_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(entry.created_at_ms)
+}
+
+fn label_entry_data(target: EntryId, label: Option<&str>, timestamp: Option<Value>) -> Value {
+    let mut data = serde_json::Map::new();
+    data.insert("targetId".to_owned(), Value::String(target.to_string()));
+    if let Some(label) = label {
+        data.insert("label".to_owned(), Value::String(label.to_owned()));
+    }
+    if let Some(timestamp) = timestamp {
+        data.insert("timestamp".to_owned(), timestamp);
+    }
+    Value::Object(data)
+}
+
 /// A loaded session snapshot, with entries in persisted order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -247,6 +292,58 @@ impl SessionSnapshot {
             Some(id) => self.branch_to(id),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Resolve the current label for every targeted entry, matching Pi's
+    /// `labelsById` map. Entries are scanned in append order; a later label
+    /// replaces the previous label, while a missing or empty label clears it.
+    pub fn labels(&self) -> HashMap<EntryId, SessionEntryLabel> {
+        self.resolved_label_entries()
+            .into_iter()
+            .map(|(target, entry)| {
+                (
+                    target,
+                    SessionEntryLabel {
+                        label: label_text(entry)
+                            .expect("resolved labels only contain label text")
+                            .to_owned(),
+                        timestamp_ms: label_timestamp_ms(entry),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Resolve labels whose target entries are on the active branch.
+    pub fn active_labels(&self) -> Result<HashMap<EntryId, SessionEntryLabel>, SessionError> {
+        let branch_ids = self
+            .active_branch()?
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<HashSet<_>>();
+        Ok(self
+            .labels()
+            .into_iter()
+            .filter(|(target, _)| branch_ids.contains(target))
+            .collect())
+    }
+
+    fn resolved_label_entries(&self) -> HashMap<EntryId, &SessionEntry> {
+        let mut labels = HashMap::new();
+        for entry in &self.entries {
+            if entry.kind != LABEL_ENTRY_KIND {
+                continue;
+            }
+            let Some(target) = label_target_id(entry) else {
+                continue;
+            };
+            if label_text(entry).is_some_and(|label| !label.is_empty()) {
+                labels.insert(target, entry);
+            } else {
+                labels.remove(&target);
+            }
+        }
+        labels
     }
 
     fn push_entry(&mut self, kind: String, data: Value) -> &SessionEntry {
@@ -364,14 +461,22 @@ impl SessionStore {
             Some(entry_id) => source.branch_to(entry_id)?,
             None => Vec::new(),
         };
+        let source_labels = source.resolved_label_entries();
         let metadata = branch_metadata(&source.metadata, source_id, at);
         let entry_ids = source_path
             .iter()
+            .filter(|source_entry| source_entry.kind != LABEL_ENTRY_KIND)
             .map(|source_entry| (source_entry.id, EntryId::new()))
             .collect::<HashMap<_, _>>();
         let mut entries = Vec::with_capacity(source_path.len());
         let mut parent_id = None;
         for source_entry in source_path {
+            // Pi recreates labels for entries on the retained path instead of
+            // copying label nodes, so later entries parent the last real entry
+            // rather than a label entry that may no longer exist there.
+            if source_entry.kind == LABEL_ENTRY_KIND {
+                continue;
+            }
             let entry = SessionEntry {
                 id: entry_ids[&source_entry.id],
                 parent_id,
@@ -381,6 +486,39 @@ impl SessionStore {
                     &source_entry.kind,
                     &source_entry.data,
                     &entry_ids,
+                ),
+            };
+            parent_id = Some(entry.id);
+            entries.push(entry);
+        }
+
+        // Preserve only labels whose target survives on the copied path. Pi's
+        // createBranchedSession applies the same rule. Sort by timestamp so the
+        // resulting append order is deterministic.
+        let mut labels_to_copy = source_labels
+            .into_iter()
+            .filter_map(|(target, label_entry)| {
+                entry_ids
+                    .get(&target)
+                    .copied()
+                    .map(|target| (target, label_entry))
+            })
+            .collect::<Vec<_>>();
+        labels_to_copy.sort_by(|(left_target, left_entry), (right_target, right_entry)| {
+            label_timestamp_ms(left_entry)
+                .cmp(&label_timestamp_ms(right_entry))
+                .then_with(|| left_target.to_string().cmp(&right_target.to_string()))
+        });
+        for (target, label_entry) in labels_to_copy {
+            let entry = SessionEntry {
+                id: EntryId::new(),
+                parent_id,
+                created_at_ms: label_timestamp_ms(label_entry),
+                kind: LABEL_ENTRY_KIND.to_owned(),
+                data: label_entry_data(
+                    target,
+                    label_text(label_entry),
+                    label_entry.data.get("timestamp").cloned(),
                 ),
             };
             parent_id = Some(entry.id);
@@ -1308,6 +1446,130 @@ mod tests {
         ));
         assert_eq!(store.load(target).unwrap(), forked);
         assert_eq!(store.load(source.id).unwrap(), original);
+    }
+
+    #[test]
+    fn labels_resolve_in_append_order_and_persist() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let message = store.append(session.id, "message", json!("hello")).unwrap();
+        let label = store
+            .append(
+                session.id,
+                "label",
+                json!({"targetId": message.id.to_string(), "label": "checkpoint"}),
+            )
+            .unwrap();
+
+        let loaded = store.load(session.id).unwrap();
+        assert_eq!(
+            loaded.labels()[&message.id],
+            SessionEntryLabel {
+                label: "checkpoint".to_owned(),
+                timestamp_ms: label.created_at_ms,
+            }
+        );
+
+        let timestamped = store
+            .append(
+                session.id,
+                "label",
+                json!({
+                    "targetId": message.id.to_string(),
+                    "label": "stamped",
+                    "timestamp": 42
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            store.load(session.id).unwrap().labels()[&message.id].timestamp_ms,
+            42
+        );
+        assert_ne!(timestamped.id, label.id);
+
+        store
+            .append(
+                session.id,
+                "label",
+                json!({"targetId": message.id.to_string()}),
+            )
+            .unwrap();
+        assert!(store.load(session.id).unwrap().labels().is_empty());
+    }
+
+    #[test]
+    fn branch_copy_recreates_only_labels_for_retained_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let source = store.create(SessionMetadata::empty()).unwrap();
+        let first = store.append(source.id, "message", json!("first")).unwrap();
+        let first_label = store
+            .append(
+                source.id,
+                "label",
+                json!({"targetId": first.id.to_string(), "label": "first label"}),
+            )
+            .unwrap();
+        let second = store.append(source.id, "message", json!("second")).unwrap();
+        // This label is a descendant of the fork point. Pi still restores it
+        // because its target is on the retained path.
+        let second_label = store
+            .append(
+                source.id,
+                "label",
+                json!({"targetId": second.id.to_string(), "label": "second label"}),
+            )
+            .unwrap();
+        let third = store.append(source.id, "message", json!("third")).unwrap();
+        store
+            .append(
+                source.id,
+                "label",
+                json!({"targetId": third.id.to_string(), "label": "off branch"}),
+            )
+            .unwrap();
+
+        let forked = store.create_branch(source.id, Some(second.id)).unwrap();
+        let labels = forked.labels();
+        assert_eq!(labels.len(), 2);
+        assert!(!labels.values().any(|label| label.label == "off branch"));
+
+        let copied_first = forked
+            .entries
+            .iter()
+            .find(|entry| entry.data == json!("first"))
+            .unwrap();
+        let copied_second = forked
+            .entries
+            .iter()
+            .find(|entry| entry.data == json!("second"))
+            .unwrap();
+        assert_ne!(copied_first.id, first.id);
+        assert_eq!(labels[&copied_first.id].label, "first label");
+        assert_eq!(labels[&copied_second.id].label, "second label");
+
+        let label_entries = forked
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "label")
+            .collect::<Vec<_>>();
+        assert_eq!(label_entries.len(), 2);
+        assert_eq!(label_entries[0].parent_id, Some(copied_second.id));
+        assert_eq!(label_entries[1].parent_id, Some(label_entries[0].id));
+        let copied_first_label = label_entries
+            .iter()
+            .find(|entry| entry.data["targetId"] == json!(copied_first.id.to_string()))
+            .unwrap();
+        assert_eq!(copied_first_label.created_at_ms, first_label.created_at_ms);
+        let copied_second_label = label_entries
+            .iter()
+            .find(|entry| entry.data["targetId"] == json!(copied_second.id.to_string()))
+            .unwrap();
+        assert_eq!(
+            copied_second_label.created_at_ms,
+            second_label.created_at_ms
+        );
     }
 
     #[test]

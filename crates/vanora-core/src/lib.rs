@@ -130,7 +130,8 @@ pub use tool_fs::{
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{
-    EntryId, SessionError, SessionId, SessionMetadata, SessionSnapshot, SessionStore,
+    EntryId, SessionEntryLabel, SessionError, SessionId, SessionMetadata, SessionSnapshot,
+    SessionStore,
 };
 
 /// Parse bounded Pi-style RPC image content while retaining the original
@@ -2825,6 +2826,14 @@ pub struct AgentSession {
     provider: provider::ProviderClient,
     tool_dir: PathBuf,
     system_prompt: String,
+    /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
+    context_files_enabled: bool,
+    /// Directory whose parent supplies the global user instruction file.
+    context_agent_dir: PathBuf,
+    /// Explicit system prompt supplied at construction, before context files.
+    custom_system_prompt: Option<String>,
+    /// Extra system instructions supplied at construction, in order.
+    append_system_prompt: Vec<String>,
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
@@ -3158,7 +3167,7 @@ fn decode_persisted_session(
                     })?;
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
-            "thinking_level_change" | "model_change" | "agent_settings_change" => {}
+            "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
             kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
         }
     }
@@ -3282,6 +3291,8 @@ pub struct SessionReadSnapshot {
     pub messages: Vec<Value>,
     pub fork_messages: Vec<Value>,
     pub entries: Vec<Value>,
+    /// Current labels by target entry ID, matching Pi's `labelsById` map.
+    pub labels: HashMap<String, SessionEntryLabel>,
     /// Nested projection of the entries. Empty when loaded with
     /// [`SessionReadHandle::load_flat`].
     pub tree: Vec<Value>,
@@ -3492,7 +3503,9 @@ impl SessionReadSnapshot {
         max_json_depth: usize,
         encode_entry: impl FnMut(&Value) -> Value,
     ) -> Result<Vec<Value>> {
-        build_session_tree(&self.entries, order, max_json_depth, encode_entry)
+        let mut tree = build_session_tree(&self.entries, order, max_json_depth, encode_entry)?;
+        attach_session_tree_labels(&mut tree, &self.labels);
+        Ok(tree)
     }
 
     /// Return every session entry after `since`, in append order. The cursor
@@ -3692,7 +3705,7 @@ impl SessionReadHandle {
                             format!("decode persisted CodeMode store entry {}", entry.id)
                         })?;
                 }
-                "thinking_level_change" | "model_change" | "agent_settings_change" => {}
+                "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
@@ -3717,6 +3730,11 @@ impl SessionReadHandle {
                 None,
             ),
         };
+        let labels = snapshot
+            .labels()
+            .into_iter()
+            .map(|(target, label)| (target.to_string(), label))
+            .collect();
         let view = SessionReadSnapshot {
             session_id,
             session_name: snapshot.display_name().map(str::to_owned),
@@ -3731,6 +3749,7 @@ impl SessionReadHandle {
             messages,
             fork_messages,
             entries,
+            labels,
             tree: Vec::new(),
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
             last_assistant_text,
@@ -3832,6 +3851,74 @@ fn build_session_tree(
     Ok(roots)
 }
 
+fn attach_session_tree_labels(nodes: &mut [Value], labels: &HashMap<String, SessionEntryLabel>) {
+    if labels.is_empty() {
+        return;
+    }
+    let mut stack = nodes.iter_mut().collect::<Vec<_>>();
+    while let Some(node) = stack.pop() {
+        let label = node
+            .get("entry")
+            .and_then(|entry| entry.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|id| labels.get(id))
+            .cloned();
+        if let Some(label) = label
+            && let Some(object) = node.as_object_mut()
+        {
+            object.insert("label".to_owned(), Value::String(label.label));
+            if let Some(timestamp) = pi_iso_timestamp(label.timestamp_ms) {
+                object.insert("labelTimestamp".to_owned(), Value::String(timestamp));
+            }
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            stack.extend(children.iter_mut());
+        }
+    }
+}
+
+/// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
+/// Pi's SessionEntry timestamp representation. Values outside the JavaScript
+/// Date range return `None`.
+pub fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
+    const DAY_MS: u64 = 86_400_000;
+    const MAX_DATE_MS: u64 = 8_640_000_000_000_000;
+    if timestamp_ms > MAX_DATE_MS {
+        return None;
+    }
+
+    let days = (timestamp_ms / DAY_MS) as i64;
+    let time_of_day = timestamp_ms % DAY_MS;
+    let hour = time_of_day / 3_600_000;
+    let minute = (time_of_day / 60_000) % 60;
+    let second = (time_of_day / 1_000) % 60;
+    let millisecond = time_of_day % 1_000;
+
+    // Convert days since 1970-01-01 to the proleptic Gregorian calendar.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let year = match year {
+        0..=9_999 => format!("{year:04}"),
+        year if year > 9_999 => format!("+{year:06}"),
+        year => format!("-{:06}", 1 - year),
+    };
+    Some(format!(
+        "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
+    ))
+}
+
 fn json_fits_depth(value: &Value, remaining: usize) -> bool {
     match value {
         Value::Array(values) => remaining
@@ -3871,18 +3958,22 @@ impl AgentSession {
         })?;
         let tool_workspace = ToolWorkspace::local(&tool_dir)?;
         let command_executor = Arc::new(LocalToolCommandExecutor::default());
-        let context_files = if config.no_context_files {
-            Vec::new()
+        let context_files_enabled = !config.no_context_files;
+        let context_agent_dir = config
+            .agent_user_dir
+            .parent()
+            .unwrap_or(&config.agent_user_dir)
+            .to_path_buf();
+        let custom_system_prompt = config.system_prompt.clone();
+        let append_system_prompt = config.append_system_prompt.clone();
+        let context_files = if context_files_enabled {
+            context_files::load_project_context_files(&tool_dir, &context_agent_dir)
         } else {
-            let agent_dir = config
-                .agent_user_dir
-                .parent()
-                .unwrap_or(&config.agent_user_dir);
-            context_files::load_project_context_files(&tool_dir, agent_dir)
+            Vec::new()
         };
         let system_prompt = agent::build_system_prompt(
-            config.system_prompt.as_deref(),
-            &config.append_system_prompt,
+            custom_system_prompt.as_deref(),
+            &append_system_prompt,
             &context_files,
         );
         let mut subagent_config = SubagentConfig::from_run_config(&config);
@@ -3908,6 +3999,10 @@ impl AgentSession {
             provider,
             tool_dir,
             system_prompt,
+            context_files_enabled,
+            context_agent_dir,
+            custom_system_prompt,
+            append_system_prompt,
             tool_workspace,
             command_executor,
             messages: Vec::new(),
@@ -4661,6 +4756,48 @@ impl AgentSession {
         self.session_name_control_handle().set(name)
     }
 
+    /// Set or clear a Pi-compatible label on an entry in the active branch.
+    ///
+    /// The label change is appended as a `label` entry and persisted when this
+    /// session has a store. Passing `None` (or an empty label) clears the
+    /// resolved label, matching Pi's `appendLabelChange`.
+    pub fn set_entry_label(&mut self, target: EntryId, label: Option<String>) -> Result<()> {
+        let snapshot = match &self.persistence {
+            Some(persistence) => persistence.store.load(persistence.id)?,
+            None => self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
+        if !snapshot
+            .active_branch()?
+            .iter()
+            .any(|entry| entry.id == target)
+        {
+            anyhow::bail!("session entry {target} is not on the active branch");
+        }
+
+        let mut data = serde_json::json!({ "targetId": target.to_string() });
+        if let Some(label) = label {
+            data["label"] = Value::String(label);
+        }
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "label",
+            data,
+        )?;
+        if let Some(persistence) = &self.persistence {
+            *self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                persistence.store.load(persistence.id)?;
+        }
+        Ok(())
+    }
+
     /// Return cloneable control for a frontend that may change the session
     /// name while the agent is borrowed by an active operation.
     pub fn session_name_control_handle(&self) -> SessionNameHandle {
@@ -4867,6 +5004,32 @@ impl AgentSession {
                 .append_to_system_prompt(&mut prompt);
         }
         prompt
+    }
+
+    /// Re-read AGENTS.md/CLAUDE.md context files and rebuild the base system
+    /// prompt with the same construction-time inputs.
+    ///
+    /// Provider settings, model selection, session history, and persistence are
+    /// left untouched. Returns whether the rebuilt prompt changed. Skill
+    /// commands remain appended by the next prompt through the normal prompt
+    /// composition path.
+    pub fn reload_context_files(&mut self) -> Result<bool> {
+        if !self.context_files_enabled {
+            return Ok(false);
+        }
+        let context_files =
+            context_files::load_project_context_files(&self.tool_dir, &self.context_agent_dir);
+        let system_prompt = agent::build_system_prompt(
+            self.custom_system_prompt.as_deref(),
+            &self.append_system_prompt,
+            &context_files,
+        );
+        if system_prompt == self.system_prompt {
+            return Ok(false);
+        }
+        self.system_prompt = system_prompt.clone();
+        self.subagent_config.system_prompt = system_prompt;
+        Ok(true)
     }
 
     /// Submit one prompt while retaining prior turns in this conversation.
@@ -6438,6 +6601,170 @@ mod session_initialization_tests {
 
         assert_eq!(result.selected_text.as_deref(), Some("fork from user_at"));
         assert!(result.selected_images.is_empty());
+    }
+
+    #[test]
+    fn labels_persist_resume_and_appear_in_read_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let message = store
+            .append(id, "message", json!({"type": "user", "payload": "hello"}))
+            .unwrap();
+
+        session
+            .set_entry_label(message.id, Some("checkpoint".to_owned()))
+            .unwrap();
+
+        let stored = store.load(id).unwrap();
+        let label_entry = stored.active_branch().unwrap().pop().unwrap();
+        assert_eq!(label_entry.kind, "label");
+        assert_eq!(label_entry.data["targetId"], json!(message.id.to_string()));
+        assert_eq!(label_entry.data["label"], json!("checkpoint"));
+
+        let view = session.session_read_handle().unwrap().load().unwrap();
+        let label = &view.labels[&message.id.to_string()];
+        assert_eq!(label.label, "checkpoint");
+        assert_eq!(label.timestamp_ms, label_entry.created_at_ms);
+        assert_eq!(view.fork_messages.len(), 1);
+        assert_eq!(view.stats.total_messages, 1);
+        let node = view
+            .tree
+            .iter()
+            .find(|node| node["entry"]["id"] == json!(message.id.to_string()))
+            .unwrap();
+        assert_eq!(node["label"], json!("checkpoint"));
+        assert_eq!(
+            node["labelTimestamp"],
+            json!(pi_iso_timestamp(label_entry.created_at_ms).unwrap())
+        );
+
+        let mut resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+        let resumed_view = resumed.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(
+            resumed_view.labels[&message.id.to_string()].label,
+            "checkpoint"
+        );
+
+        resumed.set_entry_label(message.id, None).unwrap();
+        assert!(store.load(id).unwrap().labels().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_restores_only_labels_for_entries_on_the_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let first = store
+            .append(id, "message", json!({"type": "user", "payload": "first"}))
+            .unwrap();
+        session
+            .set_entry_label(first.id, Some("first label".to_owned()))
+            .unwrap();
+        let second = store
+            .append(id, "message", json!({"type": "user", "payload": "second"}))
+            .unwrap();
+        session
+            .set_entry_label(second.id, Some("second label".to_owned()))
+            .unwrap();
+        let third = store
+            .append(id, "message", json!({"type": "user", "payload": "third"}))
+            .unwrap();
+        session
+            .set_entry_label(third.id, Some("off branch".to_owned()))
+            .unwrap();
+
+        let fork = session
+            .fork_session(Some(second.id), SessionForkPosition::At)
+            .await
+            .unwrap();
+        let branch = store.load(fork.session_id).unwrap();
+        let labels = branch.labels();
+        assert_eq!(labels.len(), 2);
+        assert!(!labels.values().any(|label| label.label == "off branch"));
+        let branch_first = branch
+            .entries
+            .iter()
+            .find(|entry| entry.data["payload"] == json!("first"))
+            .unwrap();
+        let branch_second = branch
+            .entries
+            .iter()
+            .find(|entry| entry.data["payload"] == json!("second"))
+            .unwrap();
+        assert_eq!(labels[&branch_first.id].label, "first label");
+        assert_eq!(labels[&branch_second.id].label, "second label");
+        assert_ne!(branch_first.id, first.id);
+        assert_eq!(branch.entries.last().unwrap().kind, "label");
+    }
+
+    #[test]
+    fn labels_require_a_target_on_the_active_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let first = store
+            .append(id, "message", json!({"type": "user", "payload": "first"}))
+            .unwrap();
+        let second = store
+            .append(id, "message", json!({"type": "user", "payload": "second"}))
+            .unwrap();
+        store.fork(id, first.id).unwrap();
+
+        let error = session
+            .set_entry_label(second.id, Some("off branch".to_owned()))
+            .unwrap_err();
+        assert!(error.to_string().contains("not on the active branch"));
+    }
+
+    #[test]
+    fn reload_context_files_rebuilds_the_next_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "first instructions\n").unwrap();
+        let mut config = run_config(&workspace);
+        config.no_context_files = false;
+        config.system_prompt = Some("base prompt".to_owned());
+        config.append_system_prompt = vec!["appended prompt".to_owned()];
+        config.agent_user_dir = workspace.join(".vanora/agents");
+        let mut session = AgentSession::new(config).unwrap();
+
+        let prompt = session.system_prompt_with_skills();
+        assert!(prompt.contains("base prompt"));
+        assert!(prompt.contains("appended prompt"));
+        assert!(prompt.contains("first instructions"));
+        assert!(!session.reload_context_files().unwrap());
+
+        std::fs::write(workspace.join("AGENTS.md"), "second instructions\n").unwrap();
+        assert!(session.reload_context_files().unwrap());
+        let prompt = session.system_prompt_with_skills();
+        assert!(prompt.contains("second instructions"));
+        assert!(!prompt.contains("first instructions"));
+        assert!(prompt.contains("appended prompt"));
+        assert!(
+            session
+                .subagent_config
+                .system_prompt
+                .contains("second instructions")
+        );
+        assert!(!session.reload_context_files().unwrap());
+
+        let mut disabled = run_config(&workspace);
+        disabled.no_context_files = true;
+        let mut disabled = AgentSession::new(disabled).unwrap();
+        assert!(!disabled.reload_context_files().unwrap());
+        assert!(
+            !disabled
+                .system_prompt_with_skills()
+                .contains("second instructions")
+        );
     }
 }
 
