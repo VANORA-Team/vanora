@@ -1004,7 +1004,7 @@ fn validate_base_url(provider_id: &str, base_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn strip_json_comments(input: &str) -> String {
+pub fn strip_json_comments(input: &str) -> String {
     let mut bytes = input.as_bytes().to_vec();
     let mut index = 0;
     let mut in_string = false;
@@ -1026,6 +1026,8 @@ fn strip_json_comments(input: &str) -> String {
             in_string = true;
             index += 1;
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            bytes[index] = b' ';
+            bytes[index + 1] = b' ';
             index += 2;
             while index < bytes.len() && bytes[index] != b'\n' {
                 if bytes[index] != b'\r' {
@@ -1034,6 +1036,8 @@ fn strip_json_comments(input: &str) -> String {
                 index += 1;
             }
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            bytes[index] = b' ';
+            bytes[index + 1] = b' ';
             index += 2;
             while index < bytes.len() {
                 if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
@@ -1052,4 +1056,24 @@ fn strip_json_comments(input: &str) -> String {
         }
     }
     String::from_utf8(bytes).expect("replacing comments preserves UTF-8")
+}
+
+#[cfg(test)]
+mod json_comment_tests {
+    #[test]
+    fn strips_line_and_block_comments_without_touching_strings() {
+        let input = r#"{
+            // line comment
+            "url": "https://example.com/a//b",
+            /* block comment */
+            "value": 1
+        }"#;
+        let stripped = super::strip_json_comments(input);
+        assert!(!stripped.contains("// line comment"));
+        assert!(!stripped.contains("/* block comment */"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&stripped).expect("stripped settings are valid JSON");
+        assert_eq!(parsed["url"], "https://example.com/a//b");
+        assert_eq!(parsed["value"], 1);
+    }
 }
