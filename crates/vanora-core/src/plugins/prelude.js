@@ -67,6 +67,40 @@
             throw new Error(result.error || "plugin fs.write failed");
           }
           return { path: result.path };
+        },
+        async read(path) {
+          const raw = globalThis.__vanoraFsRead(
+            String(path || ""),
+            String(data.cwd || "")
+          );
+          const result = JSON.parse(raw);
+          if (!result.ok) {
+            throw new Error(result.error || "plugin fs.read failed");
+          }
+          return result.content;
+        },
+        async list(path) {
+          const raw = globalThis.__vanoraFsList(
+            String(path || ""),
+            String(data.cwd || "")
+          );
+          const result = JSON.parse(raw);
+          if (!result.ok) {
+            throw new Error(result.error || "plugin fs.list failed");
+          }
+          return result.entries;
+        }
+      },
+      session: {
+        async info() {
+          return {
+            id: data.sessionId || "",
+            cwd: data.cwd || "",
+            name: null,
+            model: null,
+            thinkingLevel: null,
+            mode: "headless"
+          };
         }
       }
     };

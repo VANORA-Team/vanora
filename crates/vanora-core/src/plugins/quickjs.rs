@@ -536,9 +536,23 @@ async fn load_state(
                 },
             )
             .map_err(|error| format!("create fs bridge: {error}"))?;
+            let fs_read = Function::new(ctx.clone(), move |path: String, cwd: String| {
+                read_plugin_file(&path, &cwd, fs_enabled)
+            })
+            .map_err(|error| format!("create fs read bridge: {error}"))?;
+            let fs_list = Function::new(ctx.clone(), move |path: String, cwd: String| {
+                list_plugin_file(&path, &cwd, fs_enabled)
+            })
+            .map_err(|error| format!("create fs list bridge: {error}"))?;
             ctx.globals()
                 .set("__vanoraFsWrite", fs_write)
                 .map_err(|error| format!("install fs bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraFsRead", fs_read)
+                .map_err(|error| format!("install fs read bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraFsList", fs_list)
+                .map_err(|error| format!("install fs list bridge: {error}"))?;
             ctx.eval::<(), _>(meta_source)
                 .map_err(|error| format!("install plugin metadata: {error}"))?;
             ctx.eval::<(), _>(PRELUDE)
@@ -578,6 +592,96 @@ async fn load_state(
         commands,
         events,
     })
+}
+
+fn read_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
+    let result = (|| -> Result<String, String> {
+        if !enabled {
+            return Err("permission_denied: plugin did not request fs permission".to_owned());
+        }
+        let target = resolve_plugin_path(path, cwd)?;
+        let metadata = fs::metadata(&target)
+            .map_err(|error| format!("cannot stat {}: {error}", target.display()))?;
+        if !metadata.is_file() {
+            return Err("path is not a regular file".to_owned());
+        }
+        if metadata.len() > 16 * 1024 * 1024 {
+            return Err("file exceeds the 16 MiB plugin limit".to_owned());
+        }
+        let content = fs::read_to_string(&target)
+            .map_err(|error| format!("cannot read {}: {error}", target.display()))?;
+        Ok(content)
+    })();
+    match result {
+        Ok(content) => json!({ "ok": true, "content": content }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn list_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
+    let result = (|| -> Result<Vec<Value>, String> {
+        if !enabled {
+            return Err("permission_denied: plugin did not request fs permission".to_owned());
+        }
+        let target = resolve_plugin_path(path, cwd)?;
+        let metadata = fs::metadata(&target)
+            .map_err(|error| format!("cannot stat {}: {error}", target.display()))?;
+        if !metadata.is_dir() {
+            return Err("path is not a directory".to_owned());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&target)
+            .map_err(|error| format!("cannot list {}: {error}", target.display()))?
+        {
+            let entry = entry.map_err(|error| format!("cannot read directory entry: {error}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("cannot stat directory entry: {error}"))?;
+            entries.push(json!({
+                "name": entry.file_name().to_string_lossy(),
+                "path": entry.path().to_string_lossy(),
+                "isDir": file_type.is_dir(),
+            }));
+            if entries.len() >= 1000 {
+                break;
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.get("name")
+                .and_then(Value::as_str)
+                .cmp(&right.get("name").and_then(Value::as_str))
+        });
+        Ok(entries)
+    })();
+    match result {
+        Ok(entries) => json!({ "ok": true, "entries": entries }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn resolve_plugin_path(path: &str, cwd: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    let path = PathBuf::from(path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("path must be relative to the session working directory".to_owned());
+    }
+    let cwd = PathBuf::from(cwd)
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve session cwd: {error}"))?;
+    let target = cwd.join(path);
+    let target = target
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve {}: {error}", target.display()))?;
+    if !target.starts_with(&cwd) {
+        return Err("path escapes the session working directory".to_owned());
+    }
+    Ok(target)
 }
 
 fn write_plugin_file(path: &str, content: &str, cwd: &str, enabled: bool) -> String {
@@ -1177,6 +1281,56 @@ module.exports = function (vanora) {
         };
         assert_eq!(error.code, PluginErrorCode::Runtime);
         assert!(!root.join("blocked.txt").exists());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fs_read_list_and_session_info_are_available() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(root.join("input.txt"), "hello from plugin").expect("input");
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerTool({
+    name: "inspect",
+    description: "Inspect",
+    parameters: { type: "object" },
+    async execute(_args, ctx) {
+      const content = await ctx.fs.read("input.txt");
+      const entries = await ctx.fs.list(".");
+      const session = await ctx.session.info();
+      return { content, details: { entries, session } };
+    }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "fs-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+            "permissions": { "fs": true }
+        }))
+        .expect("manifest");
+        let mut host = QuickJsHost::load(&manifest, root)
+            .await
+            .expect("load plugin");
+        let result = host
+            .execute_tool("inspect", json!({}), root, "s1")
+            .await
+            .expect("inspect");
+        assert_eq!(result.content, "hello from plugin");
+        let details = result.details.expect("details");
+        assert!(
+            details["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "input.txt"))
+        );
+        assert_eq!(details["session"]["id"], json!("s1"));
         host.shutdown().await;
     }
 }
