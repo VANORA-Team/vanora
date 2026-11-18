@@ -287,7 +287,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 48);
+        assert_eq!(cases, 54);
     }
 
     #[test]
@@ -598,6 +598,10 @@ mod tests {
         ];
         qualified.current_model_value = Some("anthropic/claude".to_owned());
         qualified.model_label = "claude".to_owned();
+        let mut routed = used_app();
+        routed.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+        routed.model_label = "openrouter/auto".to_owned();
+        routed.last_routed_model = Some("anthropic/claude-sonnet-4-5".to_owned());
 
         let mut long_pwd = idle_tab(1);
         long_pwd.autocomplete_root = Some(PathBuf::from("/workspace/a-very-long-project-name/x"));
@@ -618,6 +622,7 @@ mod tests {
             ("context error".to_owned(), error, plain_tab()),
             ("thinking level".to_owned(), thinking, plain_tab()),
             ("qualified model".to_owned(), qualified, plain_tab()),
+            ("routed model".to_owned(), routed, plain_tab()),
             ("long pwd".to_owned(), test_app(), vec![long_pwd]),
             (
                 "branch and session name".to_owned(),
@@ -989,8 +994,15 @@ mod tests {
             ThinkingSelection::Off => " • thinking off".to_owned(),
             selection => format!(" • {}", thinking_selection_label(selection)),
         };
-        let right_side_without_provider =
-            format!("{}{thinking}", sanitize_single_line(&app.model_label));
+        let routed = app
+            .last_routed_model
+            .as_deref()
+            .map(|model| format!(" → {model}"))
+            .unwrap_or_default();
+        let right_side_without_provider = format!(
+            "{}{thinking}{routed}",
+            sanitize_single_line(&app.model_label)
+        );
         let providers = app
             .model_autocomplete_items
             .iter()

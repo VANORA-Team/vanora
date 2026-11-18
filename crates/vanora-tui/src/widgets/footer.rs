@@ -188,15 +188,23 @@ fn current_model_provider(app: &App) -> Option<&str> {
 }
 
 /// Match Pi's footer: qualify the model with its provider only when more than
-/// one provider is available and the qualified label still fits.
+/// one provider is available and the qualified label still fits, and show the
+/// provider-routed model after the thinking level.
 fn footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
     let thinking = match app.thinking_selection {
         crate::ThinkingSelection::Unspecified => String::new(),
         crate::ThinkingSelection::Off => " • thinking off".to_owned(),
         selection => format!(" • {}", thinking_selection_label(selection)),
     };
-    let right_side_without_provider =
-        format!("{}{thinking}", sanitize_single_line(&app.model_label));
+    let routed = app
+        .last_routed_model
+        .as_deref()
+        .map(|model| format!(" → {model}"))
+        .unwrap_or_default();
+    let right_side_without_provider = format!(
+        "{}{thinking}{routed}",
+        sanitize_single_line(&app.model_label)
+    );
     if available_provider_count(app) > 1
         && let Some(provider) = current_model_provider(app)
     {
@@ -237,6 +245,26 @@ mod tests {
 
         app.model_autocomplete_items.truncate(1);
         assert_eq!(footer_model_right(&app, 10, 80), "gpt-5 • thinking off");
+    }
+
+    #[test]
+    fn a_routed_model_follows_the_thinking_level() {
+        let mut app = test_app();
+        app.model_label = "openrouter/auto".to_owned();
+        app.thinking_selection = ThinkingSelection::Level(crate::ThinkingLevel::High);
+        assert_eq!(footer_model_right(&app, 10, 80), "openrouter/auto • high");
+
+        app.last_routed_model = Some("anthropic/claude-sonnet-4-5".to_owned());
+        assert_eq!(
+            footer_model_right(&app, 10, 80),
+            "openrouter/auto • high → anthropic/claude-sonnet-4-5"
+        );
+
+        app.thinking_selection = ThinkingSelection::Unspecified;
+        assert_eq!(
+            footer_model_right(&app, 10, 80),
+            "openrouter/auto → anthropic/claude-sonnet-4-5"
+        );
     }
 
     #[test]

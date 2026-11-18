@@ -6636,6 +6636,10 @@ struct App {
     prompt_resource_items: Vec<PromptAutocompleteItem>,
     current_model_value: Option<String>,
     last_assistant_text: Option<String>,
+    /// Provider-reported model of the last assistant response when it differed
+    /// from the selected model, such as an OpenRouter router picking a concrete
+    /// model.
+    last_routed_model: Option<String>,
     pending_images: Vec<RawImageContent>,
     pending_image_source_bytes: usize,
     transcript: Transcript,
@@ -7230,6 +7234,7 @@ impl App {
             prompt_resource_items: Vec::new(),
             current_model_value: None,
             last_assistant_text: None,
+            last_routed_model: None,
             pending_images: Vec::new(),
             pending_image_source_bytes: 0,
             prompt,
@@ -7719,6 +7724,12 @@ impl App {
                     if !text.trim().is_empty() {
                         self.last_assistant_text = Some(text);
                     }
+                    let selected_model = message.get("model").and_then(Value::as_str);
+                    self.last_routed_model = message
+                        .get("responseModel")
+                        .and_then(Value::as_str)
+                        .filter(|routed| !routed.is_empty() && selected_model != Some(*routed))
+                        .map(sanitize_single_line);
                     if message
                         .get("content")
                         .and_then(Value::as_array)
@@ -23207,6 +23218,39 @@ mod tests {
             Some("fallback")
         );
         assert_eq!(last_assistant_text_from_entries(&[]), None);
+    }
+
+    #[test]
+    fn a_response_model_different_from_the_selected_model_is_recorded_as_routed() {
+        let mut app = test_app();
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: json!({
+                "role": "assistant",
+                "model": "auto",
+                "responseModel": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "hi"}],
+            }),
+        });
+        assert_eq!(app.last_routed_model.as_deref(), Some("claude-sonnet-4-5"));
+
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: json!({
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "responseModel": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "hi"}],
+            }),
+        });
+        assert_eq!(app.last_routed_model, None);
+
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: json!({
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+            }),
+        });
+        assert_eq!(app.last_routed_model, None);
     }
 
     #[test]
