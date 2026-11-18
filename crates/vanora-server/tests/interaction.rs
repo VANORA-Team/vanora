@@ -1,6 +1,7 @@
 mod common;
 
 use std::{
+    collections::VecDeque,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -79,6 +80,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         RemoteServerClient::new(&server_url, &full_grant.bearer_token).expect("full client");
 
     let mut owner_socket = Socket::connect(&owner, &session_id).await;
+    let owner_cursor = owner_socket.ready_cursor().await;
     owner_socket
         .send(RpcInputRecord::Command(RpcCommand::Prompt {
             id: Some("prompt".to_owned()),
@@ -102,6 +104,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     assert_forbidden(view.reply("view-answer", question.id, answer(), None).await);
 
     let mut full = Socket::connect(&operator, &session_id).await;
+    let full_cursor = full.ready_cursor().await;
     assert_eq!(full.interaction().await, question);
     full.send(RpcInputRecord::InteractionResponse(
         InteractionResponseMessage {
@@ -136,8 +139,10 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
 
     full.disconnect().await;
     view.disconnect().await;
-    let mut full = Socket::connect(&operator, &session_id).await;
+    let mut full = Socket::connect_after(&operator, &session_id, full_cursor).await;
     assert_eq!(full.interaction().await, permission);
+    let mut owner_again = Socket::connect_after(&owner, &session_id, owner_cursor).await;
+    assert_eq!(owner_again.interaction().await, permission);
     let retry = full
         .reply(
             "answer-retry",
@@ -199,6 +204,61 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         ANSWER
     );
 
+    let owner_state = owner_again
+        .query(
+            "owner-state",
+            RpcCommand::GetState {
+                id: Some("owner-state".to_owned()),
+            },
+        )
+        .await;
+    let full_state = full
+        .query(
+            "full-state",
+            RpcCommand::GetState {
+                id: Some("full-state".to_owned()),
+            },
+        )
+        .await;
+    let view_state = view
+        .query(
+            "view-state",
+            RpcCommand::GetState {
+                id: Some("view-state".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(owner_state, full_state, "owner and full session state");
+    assert_eq!(view_state, full_state, "view and full session state");
+    assert_eq!(full_state["isBusy"], false, "{full_state}");
+
+    let owner_messages = owner_again
+        .query(
+            "owner-messages",
+            RpcCommand::GetMessages {
+                id: Some("owner-messages".to_owned()),
+            },
+        )
+        .await;
+    let full_messages = full
+        .query(
+            "full-messages",
+            RpcCommand::GetMessages {
+                id: Some("full-messages".to_owned()),
+            },
+        )
+        .await;
+    let view_messages = view
+        .query(
+            "view-messages",
+            RpcCommand::GetMessages {
+                id: Some("view-messages".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(owner_messages, full_messages, "owner and full messages");
+    assert_eq!(view_messages, full_messages, "view and full messages");
+
     {
         let requests = model_requests.lock().expect("model requests");
         assert_eq!(requests.len(), 3);
@@ -224,6 +284,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
 struct Socket {
     writer: RemoteSessionWriter,
     reader: RemoteSessionReader,
+    buffered: VecDeque<RpcOutputRecord>,
 }
 
 impl Socket {
@@ -233,11 +294,68 @@ impl Socket {
             .await
             .expect("connect session")
             .into_parts();
-        Self { writer, reader }
+        Self {
+            writer,
+            reader,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    async fn connect_after(client: &RemoteServerClient, session_id: &str, cursor: u64) -> Self {
+        let (writer, reader) = client
+            .connect_session_after(session_id, Some(cursor))
+            .await
+            .expect("reconnect session")
+            .into_parts();
+        Self {
+            writer,
+            reader,
+            buffered: VecDeque::new(),
+        }
     }
 
     async fn send(&mut self, record: RpcInputRecord) {
         self.writer.send_record(record).await.expect("send RPC");
+    }
+
+    async fn ready_cursor(&mut self) -> u64 {
+        let mut buffered = Vec::new();
+        let cursor = timeout(WAIT, async {
+            loop {
+                let record = self
+                    .reader
+                    .receive_record()
+                    .await
+                    .expect("read WebSocket record")
+                    .expect("server closed WebSocket");
+                match record {
+                    RpcOutputRecord::SessionEvent(envelope)
+                        if envelope.event["type"] == "server_event_stream_ready" =>
+                    {
+                        return envelope.cursor;
+                    }
+                    other => buffered.push(other),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for session stream ready");
+        self.buffered.extend(buffered);
+        cursor
+    }
+
+    async fn query(&mut self, id: &str, command: RpcCommand) -> Value {
+        self.send(RpcInputRecord::Command(command)).await;
+        let response = self
+            .receive(id, |record| match record {
+                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
+                    Some(response)
+                }
+                _ => None,
+            })
+            .await;
+        assert!(response.success, "{response:?}");
+        response.data.unwrap_or(Value::Null)
     }
 
     async fn receive<T>(
@@ -246,6 +364,11 @@ impl Socket {
         mut find: impl FnMut(RpcOutputRecord) -> Option<T>,
     ) -> T {
         timeout(WAIT, async {
+            while let Some(record) = self.buffered.pop_front() {
+                if let Some(found) = find(record) {
+                    return found;
+                }
+            }
             loop {
                 let record = self
                     .reader
