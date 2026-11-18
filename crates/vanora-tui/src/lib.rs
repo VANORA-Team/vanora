@@ -113,6 +113,11 @@ struct Args {
     #[arg(long, value_enum)]
     thinking: Option<ThinkingArg>,
 
+    /// Comma-separated model patterns for Ctrl+P cycling. Overrides
+    /// `enabledModels` for this session; the last occurrence wins.
+    #[arg(long, value_name = "PATTERNS", action = clap::ArgAction::Append)]
+    models: Vec<String>,
+
     /// Choose the initial TUI theme without changing the saved preference.
     #[arg(long = "use-theme")]
     use_theme: Option<String>,
@@ -231,6 +236,7 @@ struct SessionSettings {
     mcp: vanora_core::McpConfig,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
+    scoped_models: Vec<vanora_core::ScopedModel>,
 }
 
 impl SessionSettings {
@@ -256,7 +262,7 @@ impl SessionSettings {
             permission_mode: self.permission_mode.into(),
             tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
-            scoped_models: Vec::new(),
+            scoped_models: self.scoped_models.clone(),
         }
     }
 
@@ -8037,6 +8043,15 @@ fn next_terminal_event(deferred: &mut VecDeque<Event>) -> Result<Option<Event>> 
 }
 
 /// Run the interactive terminal frontend with the process arguments.
+fn split_model_patterns(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     theme::initialize(args.use_theme.as_deref())?;
@@ -8120,6 +8135,7 @@ pub async fn run() -> Result<()> {
                 })
             })
             .transpose()?;
+        let requested_provider_for_scope = requested_provider.clone();
         if requested_provider.is_none()
             && (args.model.is_some()
                 || args.api_key.is_some()
@@ -8252,6 +8268,33 @@ pub async fn run() -> Result<()> {
             &user_skill_dirs,
             &[],
         ));
+        let scope_patterns = args
+            .models
+            .last()
+            .map(|patterns| split_model_patterns(patterns))
+            .or_else(|| vanora_settings.enabled_models.clone())
+            .unwrap_or_default();
+        let scoped_models = if scope_patterns.is_empty() {
+            Vec::new()
+        } else {
+            let scope_providers = vanora_core::configured_chat_models_with_config(
+                requested_provider_for_scope.clone(),
+                args.api,
+                args.api_key.clone(),
+                args.base_url.as_deref(),
+                Some(&model_config),
+            )
+            .await?;
+            let scope_records = scope_providers
+                .into_iter()
+                .flat_map(|provider| provider.models)
+                .collect::<Vec<vanora_core::ModelRecord>>();
+            let resolved = vanora_core::resolve_model_scope(&scope_patterns, &scope_records);
+            for diagnostic in &resolved.diagnostics {
+                eprintln!("vanora-tui: warning: {}", diagnostic.message);
+            }
+            resolved.models
+        };
         let settings = SessionSettings {
             provider: provider.clone(),
             api: args.api,
@@ -8317,6 +8360,7 @@ pub async fn run() -> Result<()> {
             mcp: vanora_core::McpConfig::load_for_project(&args.tool_dir)?,
             prompt_templates,
             skills,
+            scoped_models,
         };
         let display_api = args
             .api
@@ -20323,6 +20367,15 @@ mod tests {
             is_error: false,
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn model_scope_patterns_split_on_commas_and_trim() {
+        assert_eq!(
+            split_model_patterns(" openai/gpt-5 , anthropic/*,,"),
+            vec!["openai/gpt-5".to_owned(), "anthropic/*".to_owned()]
+        );
+        assert!(split_model_patterns(" , ").is_empty());
     }
 
     #[test]
