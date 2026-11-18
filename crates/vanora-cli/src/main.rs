@@ -254,9 +254,7 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool) -> bool {
         "--no-session",
     ];
     if tokens.iter().any(|token| {
-        HEADLESS.contains(token)
-            || token.starts_with("--mode=")
-            || token.starts_with("--export=")
+        HEADLESS.contains(token) || token.starts_with("--mode=") || token.starts_with("--export=")
     }) {
         return false;
     }
@@ -1513,7 +1511,13 @@ mod tests {
         for args in [
             &["vanora", "--resume", "00000000-0000-4000-8000-000000000000"][..],
             &["vanora", "--server", "http://127.0.0.1:1"],
-            &["vanora", "--server", "http://127.0.0.1:1", "--session", "id"],
+            &[
+                "vanora",
+                "--server",
+                "http://127.0.0.1:1",
+                "--session",
+                "id",
+            ],
             &["vanora", "--new-session", "--server", "http://127.0.0.1:1"],
             &["vanora", "--use-theme", "dark"],
         ] {
