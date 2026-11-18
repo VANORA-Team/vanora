@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsString,
     fs::File,
     io::{self, BufRead, IsTerminal, Read, Write},
     net::SocketAddr,
@@ -13,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Args as ClapArgs, Parser, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
 use vanora_core::model_catalog::{
     RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog,
     merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
@@ -147,11 +148,28 @@ struct RuntimeArgs {
     name = "vanora",
     version,
     about = "Headless Rust coding agent",
-    after_help = "Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]"
+    after_help = "Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]",
+    group(ArgGroup::new("offline_session_action")
+        .args(["list_sessions", "export"])
+        .conflicts_with_all([
+            "session", "no_session", "continue_recent", "name", "images", "print", "mode", "prompt",
+        ]))
 )]
 struct Args {
     #[command(flatten)]
     runtime: RuntimeArgs,
+
+    /// Continue the most recently modified project session, or start a new one.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "no_session"])]
+    continue_recent: bool,
+
+    /// List saved project sessions as JSONL without starting an agent.
+    #[arg(long)]
+    list_sessions: bool,
+
+    /// Export a saved project session to standalone HTML and exit.
+    #[arg(long, action = ArgAction::Set, num_args = 1..=2, value_names = ["SESSION_ID", "OUTPUT"])]
+    export: Vec<OsString>,
 
     /// Set the session display name.
     #[arg(short = 'n', long = "name")]
@@ -222,10 +240,46 @@ async fn run_cli() -> Result<ExitCode> {
     }
 
     let args = Args::parse_from(argv);
-    run_agent(args).await
+    let store = SessionStore::project(&args.runtime.tool_dir);
+    if args.list_sessions {
+        let mut output = io::stdout().lock();
+        for session in store
+            .list_sessions()
+            .context("list saved project sessions")?
+        {
+            write_json_line(
+                &mut output,
+                &serde_json::json!({
+                    "id": session.id,
+                    "name": session.display_name,
+                    "createdAtMs": session.created_at_ms,
+                    "entryCount": session.entry_count,
+                    "activeLeaf": session.active_leaf,
+                }),
+            )?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(id_arg) = args.export.first() {
+        let id: SessionId = id_arg
+            .to_str()
+            .context("session ID must be valid UTF-8")?
+            .parse()
+            .with_context(|| format!("invalid session ID {id_arg:?}"))?;
+        let output_path = args.export.get(1).map(Path::new);
+        let path = vanora_core::export_saved_session_html(
+            &store,
+            id,
+            &args.runtime.tool_dir,
+            output_path,
+        )?;
+        writeln!(io::stdout().lock(), "{}", path.display()).context("report HTML export path")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    run_agent(args, store).await
 }
 
-async fn run_agent(mut args: Args) -> Result<ExitCode> {
+async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
@@ -247,7 +301,11 @@ async fn run_agent(mut args: Args) -> Result<ExitCode> {
     } else {
         Some(read_prompt(args.prompt)?)
     };
-    let session_store = SessionStore::project(&args.runtime.tool_dir);
+    if args.continue_recent {
+        args.runtime.session = session_store
+            .most_recent_session_id()
+            .context("find most recent project session")?;
+    }
     if let Some(id) = args.runtime.session {
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }

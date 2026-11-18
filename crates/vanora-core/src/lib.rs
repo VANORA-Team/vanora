@@ -57,7 +57,7 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
-pub use export_html::{export_session_html, write_session_html};
+pub use export_html::{export_saved_session_html, write_session_html};
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
@@ -2768,7 +2768,7 @@ impl SessionReadHandle {
     /// A relative output path is resolved from the session working directory.
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
         let snapshot = self.load_session_snapshot()?;
-        export_session_html(
+        export_html::export_session_html(
             &snapshot,
             &self.working_directory,
             output_path.map(Path::new),

@@ -26,6 +26,31 @@ persistence is disabled.
 {"type":"session","version":3,"id":"<session-id>","timestamp":"2026-11-18T00:00:00.000Z","cwd":"/path/to/project"}
 ```
 
+## Saved project sessions
+
+```sh
+vanora --list-sessions --tool-dir /path/to/project
+vanora --continue --print --tool-dir /path/to/project 'Summarize where we left off'
+vanora --continue --mode rpc --tool-dir /path/to/project
+vanora --export SESSION_ID history.html --tool-dir /path/to/project
+```
+
+`--list-sessions` writes one JSON object per saved session in creation order,
+newest first. Each row contains `id`, `name`, `createdAtMs`, `entryCount`, and
+`activeLeaf`. `name` and `activeLeaf` are `null` when unset. Pass a listed ID
+to `--session` to resume a specific session, or to `--export` in place of
+`SESSION_ID`.
+
+`--continue` (`-c`) resumes the most recently modified session in the project.
+It starts a fresh session if the project has no saved session to continue.
+With no `--tool-dir`, the project is the current directory.
+
+Listing and exporting read `<tool-dir>/.vanora/sessions/` and work without
+provider credentials or a network connection. An export writes the complete
+session tree as standalone HTML and prints its path. Relative output paths are
+resolved under `--tool-dir`. The default is `vanora-session-<session-id>.html`.
+An existing export is replaced after rendering completes.
+
 ## Pi event mapping
 
 JSON mode and RPC event output share one mapper based on Pi's

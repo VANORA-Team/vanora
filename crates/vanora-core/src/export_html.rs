@@ -12,26 +12,66 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use vanora_session::{SessionEntry, SessionId, SessionSnapshot};
+use vanora_session::{SessionEntry, SessionId, SessionSnapshot, SessionStore};
+
+/// Export a saved session without starting an agent. The output file is
+/// replaced only after rendering completes.
+pub fn export_saved_session_html(
+    store: &SessionStore,
+    id: SessionId,
+    working_directory: &Path,
+    output_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let snapshot = store
+        .load(id)
+        .with_context(|| format!("load session {id} for HTML export"))?;
+    let path = resolve_session_export_path(working_directory, id, output_path)?;
+    let store_dir = store
+        .sessions_dir()
+        .canonicalize()
+        .context("resolve session store for HTML export")?;
+    if path.starts_with(store_dir)
+        && path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
+        })
+    {
+        anyhow::bail!(
+            "HTML export would overwrite session storage at {}",
+            path.display()
+        );
+    }
+
+    let context = || format!("write HTML session export at {}", path.display());
+    let directory = path
+        .parent()
+        .context("HTML export path has no parent directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
+    write_html(&snapshot, file.as_file_mut()).with_context(context)?;
+    file.persist(&path).with_context(context)?;
+    Ok(path)
+}
 
 /// Export a complete session snapshot as a standalone HTML file.
 ///
 /// The default filename is `vanora-session-{id}.html`. Relative paths are
 /// resolved from `working_directory`. The destination's parent directory
 /// must exist and an existing file at the destination will be overwritten.
-pub fn export_session_html(
+pub(super) fn export_session_html(
     snapshot: &SessionSnapshot,
     working_directory: &Path,
     output_path: Option<&Path>,
 ) -> Result<PathBuf> {
     let path = resolve_session_export_path(working_directory, snapshot.id, output_path)?;
     let context = || format!("write HTML session export at {}", path.display());
-    let file = File::create(&path).with_context(context)?;
-    let mut output = BufWriter::new(file);
-    write_session_html(snapshot, &mut output)
-        .and_then(|()| output.flush())
-        .with_context(context)?;
+    let mut file = File::create(&path).with_context(context)?;
+    write_html(snapshot, &mut file).with_context(context)?;
     Ok(path)
+}
+
+fn write_html(snapshot: &SessionSnapshot, file: &mut File) -> io::Result<()> {
+    let mut output = BufWriter::new(file);
+    write_session_html(snapshot, &mut output)?;
+    output.flush()
 }
 
 fn resolve_session_export_path(
