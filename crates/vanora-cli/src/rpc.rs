@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, BufRead, Write},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -15,9 +16,10 @@ use vanora_core::{
     CancellationToken, InteractionEvent, InteractionIdAllocator,
     InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
-    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle,
-    SessionForkPosition, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
-    SessionTreeOrder, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, RunConfig, SessionForkPosition, SessionId, SessionNameHandle,
+    SessionReadHandle, SessionReadSnapshot, SessionStore, SessionTreeOrder, SkillCatalog,
+    ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -25,8 +27,8 @@ use vanora_protocol::{
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
     InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH, RpcCommand,
     RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, parse_input_record,
-    serialize_jsonl_record,
+    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, SwitchSessionResult,
+    parse_input_record, serialize_jsonl_record,
 };
 
 use crate::json_events::{PiJsonEventMapper, pi_usage};
@@ -97,6 +99,24 @@ enum LimitedLine {
 struct PendingNewSession {
     id: Option<String>,
     parent_session: Option<String>,
+}
+
+/// Runtime inputs needed to rebuild an [`AgentSession`] from a session file.
+#[derive(Clone)]
+pub(crate) struct SessionSwitchContext {
+    pub config: RunConfig,
+    pub prompt_templates: Arc<PromptTemplates>,
+    pub skill_catalog: Arc<SkillCatalog>,
+}
+
+struct SwitchTarget {
+    store: SessionStore,
+    id: SessionId,
+}
+
+struct PendingSwitchSession {
+    id: Option<String>,
+    target: SwitchTarget,
 }
 
 struct PendingManualCompaction {
@@ -245,6 +265,123 @@ fn write_failure(
     write_response(output, RpcResponse::failure(id, command, error))
 }
 
+fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> {
+    if session_path.trim().is_empty() {
+        anyhow::bail!("sessionPath cannot be empty");
+    }
+    let requested = Path::new(session_path);
+    let path = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve sessionPath relative to the working directory")?
+            .join(requested)
+    };
+    if !path.is_file() {
+        anyhow::bail!("session file not found: {}", path.display());
+    }
+    let snapshot = SessionStore::load_path(&path)
+        .with_context(|| format!("load Vanora session file {}", path.display()))?;
+    let expected_name = format!("{}.jsonl", snapshot.id);
+    if path.file_name().and_then(std::ffi::OsStr::to_str) != Some(expected_name.as_str()) {
+        anyhow::bail!(
+            "session file {} must be named {expected_name}",
+            path.display()
+        );
+    }
+    let sessions_dir = path
+        .parent()
+        .context("session file path has no parent directory")?;
+    Ok(SwitchTarget {
+        store: SessionStore::from_sessions_dir(sessions_dir),
+        id: snapshot.id,
+    })
+}
+
+async fn prepare_switched_agent(
+    context: &SessionSwitchContext,
+    target: &SwitchTarget,
+) -> Result<AgentSession> {
+    let snapshot = target
+        .store
+        .load(target.id)
+        .with_context(|| format!("load Vanora session {}", target.id))?;
+    let config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
+    let mut agent = AgentSession::resume(config, target.store.clone(), target.id)?;
+    agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
+    agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
+    Ok(agent)
+}
+
+async fn settle_outgoing_session(agent: &AgentSession) {
+    let queue = agent.queue_handle();
+    queue.abort();
+    queue.clear_queue();
+    queue.wait_for_idle().await;
+    let bash_control = agent.bash_control_handle();
+    bash_control.abort_bash();
+    bash_control.wait_for_idle().await;
+}
+
+fn effective_thinking_level(agent: &AgentSession) -> RpcThinkingLevel {
+    rpc_effective_thinking_level(agent.thinking_selection(), agent.model_info().ok().as_ref())
+}
+
+async fn complete_switch_session(
+    agent: &mut AgentSession,
+    context: &SessionSwitchContext,
+    output: &Output,
+    id: Option<String>,
+    target: &SwitchTarget,
+    cancelled: bool,
+) -> Result<bool> {
+    let new_agent = match prepare_switched_agent(context, target).await {
+        Ok(agent) => agent,
+        Err(error) => {
+            write_failure(output, id, "switch_session", format!("{error:#}"))?;
+            return Ok(false);
+        }
+    };
+    let previous_thinking = effective_thinking_level(agent);
+    settle_outgoing_session(agent).await;
+    *agent = new_agent;
+    write_session_info_changed(output, agent.session_name())?;
+    let thinking_level = effective_thinking_level(agent);
+    if previous_thinking != thinking_level {
+        write_record(
+            output,
+            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+        )?;
+    }
+    QueueUpdateEmitter::new(agent.queue_handle()).emit_if_changed(output, true)?;
+    write_response(
+        output,
+        RpcResponse::success(
+            id,
+            "switch_session",
+            Some(serde_json::to_value(SwitchSessionResult { cancelled })?),
+        ),
+    )?;
+    Ok(true)
+}
+
+async fn respond_switch_session(
+    agent: &mut AgentSession,
+    context: &SessionSwitchContext,
+    output: &Output,
+    id: Option<String>,
+    session_path: &str,
+) -> Result<bool> {
+    let target = match resolve_switch_target(session_path) {
+        Ok(target) => target,
+        Err(error) => {
+            write_failure(output, id, "switch_session", format!("{error:#}"))?;
+            return Ok(false);
+        }
+    };
+    complete_switch_session(agent, context, output, id, &target, false).await
+}
+
 fn write_export_html_response(
     output: &Output,
     id: Option<String>,
@@ -353,6 +490,7 @@ fn known_record_type(command: &str) -> bool {
             | "new_session"
             | "fork"
             | "clone"
+            | "switch_session"
             | "get_state"
             | "get_messages"
             | "get_fork_messages"
@@ -663,15 +801,15 @@ fn respond_new_session(
 }
 
 /// Run one headless JSONL RPC process over stdin/stdout.
-pub async fn run(agent: &mut AgentSession) -> Result<()> {
+pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot::default();
     model_snapshot.refresh(agent).await;
-    let queue = agent.queue_handle();
-    let queue_updates = QueueUpdateEmitter::new(queue.clone());
-    let retry_control = agent.retry_control_handle();
-    let bash_control = agent.bash_control_handle();
-    let bash_executor = agent.rpc_bash_execution_handle();
-    let session_name = agent.session_name_control_handle();
+    let mut queue = agent.queue_handle();
+    let mut queue_updates = QueueUpdateEmitter::new(queue.clone());
+    let mut retry_control = agent.retry_control_handle();
+    let mut bash_control = agent.bash_control_handle();
+    let mut bash_executor = agent.rpc_bash_execution_handle();
+    let mut session_name = agent.session_name_control_handle();
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
@@ -683,7 +821,20 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
         match input_receiver.recv().await {
             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(_))) => {}
             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                if let RpcCommand::Compact {
+                if let RpcCommand::SwitchSession { id, session_path } = command {
+                    if respond_switch_session(agent, &switch_context, &output, id, &session_path)
+                        .await?
+                    {
+                        queue = agent.queue_handle();
+                        queue_updates = QueueUpdateEmitter::new(queue.clone());
+                        retry_control = agent.retry_control_handle();
+                        bash_control = agent.bash_control_handle();
+                        bash_executor = agent.rpc_bash_execution_handle();
+                        session_name = agent.session_name_control_handle();
+                        model_snapshot.refresh(agent).await;
+                    }
+                    session_reader = agent.session_read_handle();
+                } else if let RpcCommand::Compact {
                     id,
                     custom_instructions,
                 } = command
@@ -768,7 +919,8 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                     .await;
                     close_pending_interactions(&pending, &output)?;
                     agent.clear_interaction_client();
-                    let (eof, new_session, manual_compaction) = prompt_result?;
+                    let (eof, new_session, manual_compaction, pending_session_switch) =
+                        prompt_result?;
                     if let Some(new_session) = new_session {
                         respond_new_session(
                             agent,
@@ -797,6 +949,25 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                         if compact_eof {
                             break;
                         }
+                    }
+                    if let Some(pending_session_switch) = pending_session_switch
+                        && complete_switch_session(
+                            agent,
+                            &switch_context,
+                            &output,
+                            pending_session_switch.id,
+                            &pending_session_switch.target,
+                            true,
+                        )
+                        .await?
+                    {
+                        queue = agent.queue_handle();
+                        queue_updates = QueueUpdateEmitter::new(queue.clone());
+                        retry_control = agent.retry_control_handle();
+                        bash_control = agent.bash_control_handle();
+                        bash_executor = agent.rpc_bash_execution_handle();
+                        session_name = agent.session_name_control_handle();
+                        model_snapshot.refresh(agent).await;
                     }
                     if eof {
                         break;
@@ -1383,6 +1554,7 @@ async fn run_prompt(
     bool,
     Option<PendingNewSession>,
     Option<PendingManualCompaction>,
+    Option<PendingSwitchSession>,
 )> {
     let CliRunPromptParams {
         agent,
@@ -1405,11 +1577,12 @@ async fn run_prompt(
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
-    let (result, accepted, eof, new_session, manual_compaction) = {
+    let (result, accepted, eof, new_session, manual_compaction, pending_session_switch) = {
         let mut accepted = false;
         let mut eof = false;
         let mut new_session = None;
         let mut manual_compaction = None;
+        let mut pending_session_switch = None;
         let prompt_id = id.clone();
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
@@ -1450,6 +1623,7 @@ async fn run_prompt(
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
                                 let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
+                                let is_session_switch = matches!(&command, RpcCommand::SwitchSession { .. });
                                 handle_running_command(CliHandleRunningCommandParams {
                                     command,
                                     queue: &queue,
@@ -1464,12 +1638,15 @@ async fn run_prompt(
                                     input_sender: &input_sender,
                                     pending_new_session: &mut new_session,
                                     pending_manual_compaction: &mut manual_compaction,
+                                    pending_session_switch: &mut pending_session_switch,
                                     cancellation: &cancellation,
                                     abort_ids: &mut abort_ids,
                                     model_snapshot,
                                     pending_switch: &pending_switch,
                                 }).await?;
-                                if is_new_session && new_session.is_some() {
+                                if (is_new_session && new_session.is_some())
+                                    || (is_session_switch && pending_session_switch.is_some())
+                                {
                                     cancellation.cancel();
                                     close_pending_interactions(&pending, &output)?;
                                     input_closed = true;
@@ -1508,7 +1685,14 @@ async fn run_prompt(
             }
         };
         drop(sink);
-        (result, accepted, eof, new_session, manual_compaction)
+        (
+            result,
+            accepted,
+            eof,
+            new_session,
+            manual_compaction,
+            pending_session_switch,
+        )
     };
 
     queue.wait_for_idle().await;
@@ -1525,7 +1709,7 @@ async fn run_prompt(
     for id in abort_ids {
         write_response(&output, RpcResponse::success(id, "abort", None))?;
     }
-    Ok((eof, new_session, manual_compaction))
+    Ok((eof, new_session, manual_compaction, pending_session_switch))
 }
 
 struct CliHandleRunningCommandParams<'a> {
@@ -1542,6 +1726,7 @@ struct CliHandleRunningCommandParams<'a> {
     input_sender: &'a mpsc::UnboundedSender<InputRecord>,
     pending_new_session: &'a mut Option<PendingNewSession>,
     pending_manual_compaction: &'a mut Option<PendingManualCompaction>,
+    pending_session_switch: &'a mut Option<PendingSwitchSession>,
     cancellation: &'a CancellationToken,
     abort_ids: &'a mut Vec<Option<String>>,
     model_snapshot: &'a RpcModelSnapshot,
@@ -1563,6 +1748,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         input_sender,
         pending_new_session,
         pending_manual_compaction,
+        pending_session_switch,
         cancellation,
         abort_ids,
         model_snapshot,
@@ -1794,6 +1980,14 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                     "cannot start a new session while a manual compaction is pending",
                 );
             }
+            if pending_session_switch.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "cannot start a new session while a session switch is pending",
+                );
+            }
             match reserve_pending_new_session(pending_new_session, id.clone(), parent_session) {
                 Ok(()) => Ok(()),
                 Err(()) => write_failure(
@@ -1802,6 +1996,32 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                     "new_session",
                     "a new session is already pending; retry after it starts",
                 ),
+            }
+        }
+        RpcCommand::SwitchSession { id, session_path } => {
+            if pending_new_session.is_some() || pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "switch_session",
+                    "cannot switch sessions while another session change is pending",
+                );
+            }
+            if pending_session_switch.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "switch_session",
+                    "a session switch is already pending; retry after it settles",
+                );
+            }
+            match resolve_switch_target(&session_path) {
+                Ok(target) => {
+                    *pending_session_switch = Some(PendingSwitchSession { id, target });
+                    cancellation.cancel();
+                    close_pending_interactions(pending, output)
+                }
+                Err(error) => write_failure(output, id, "switch_session", format!("{error:#}")),
             }
         }
         RpcCommand::Fork { id, .. } => {
@@ -2394,15 +2614,34 @@ mod tests {
 
     #[test]
     fn unknown_commands_keep_their_request_id_and_name() {
-        let line = br#"{"type": "switch_session", "id": "req-1", "sessionPath": "x"}"#;
+        let line = br#"{"type": "set_theme", "id": "req-1"}"#;
         assert!(parse_input_record(line).is_err());
         assert_eq!(
             unknown_command_record(line),
-            Some((Some("req-1".to_owned()), "switch_session".to_owned()))
+            Some((Some("req-1".to_owned()), "set_theme".to_owned()))
         );
-        assert!(!known_record_type("switch_session"));
+        assert!(!known_record_type("set_theme"));
+        assert!(known_record_type("switch_session"));
         assert!(known_record_type("get_state"));
         assert_eq!(unknown_command_record(b"not json"), None);
+    }
+
+    #[test]
+    fn switch_session_requires_a_camel_case_path() {
+        let record = parse_input_record(
+            br#"{"type": "switch_session", "id": "req-1", "sessionPath": "s.jsonl"}"#,
+        )
+        .unwrap();
+        let RpcInputRecord::Command(RpcCommand::SwitchSession { id, session_path }) = record else {
+            panic!("expected switch_session command");
+        };
+        assert_eq!(id.as_deref(), Some("req-1"));
+        assert_eq!(session_path, "s.jsonl");
+
+        assert!(
+            parse_input_record(br#"{"type": "switch_session", "session_path": "s.jsonl"}"#)
+                .is_err()
+        );
     }
 
     #[test]

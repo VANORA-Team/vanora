@@ -99,6 +99,8 @@ pub const COMMAND_NEW_SESSION: &str = "new_session";
 pub const COMMAND_FORK: &str = "fork";
 /// Clone the current active branch into a new session.
 pub const COMMAND_CLONE: &str = "clone";
+/// Switch the live session to another persisted Vanora session file.
+pub const COMMAND_SWITCH_SESSION: &str = "switch_session";
 /// Read current session state.
 pub const COMMAND_GET_STATE: &str = "get_state";
 /// Read conversation messages.
@@ -283,6 +285,13 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Replace the live session with the session stored at `sessionPath`.
+    SwitchSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "sessionPath")]
+        session_path: String,
+    },
     GetState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -354,6 +363,7 @@ impl RpcCommand {
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
             | Self::Clone { id }
+            | Self::SwitchSession { id, .. }
             | Self::GetState { id }
             | Self::GetMessages { id }
             | Self::GetForkMessages { id }
@@ -393,6 +403,7 @@ impl RpcCommand {
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
             Self::Clone { .. } => COMMAND_CLONE,
+            Self::SwitchSession { .. } => COMMAND_SWITCH_SESSION,
             Self::GetState { .. } => COMMAND_GET_STATE,
             Self::GetMessages { .. } => COMMAND_GET_MESSAGES,
             Self::GetForkMessages { .. } => COMMAND_GET_FORK_MESSAGES,
@@ -517,6 +528,15 @@ pub struct NewSessionResult {
     /// persistent sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+/// Result data returned by `switch_session`. A cancelled switch leaves the
+/// previous session active.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchSessionResult {
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// The current headless session state exposed by Vanora's Rust runtime.
@@ -1437,6 +1457,30 @@ mod tests {
             false
         );
     }
+    #[test]
+    fn switch_session_round_trips_its_camel_case_session_path() {
+        let command: RpcCommand = serde_json::from_value(json!({
+            "type": "switch_session",
+            "id": "switch-1",
+            "sessionPath": "/tmp/sessions/session.jsonl",
+        }))
+        .unwrap();
+        assert_eq!(command.id(), Some("switch-1"));
+        assert_eq!(command.command_name(), COMMAND_SWITCH_SESSION);
+        assert!(matches!(
+            &command,
+            RpcCommand::SwitchSession { session_path, .. }
+                if session_path == "/tmp/sessions/session.jsonl"
+        ));
+
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["type"], "switch_session");
+        assert_eq!(wire["sessionPath"], "/tmp/sessions/session.jsonl");
+        assert!(wire.get("session_path").is_none());
+        assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
+        assert!(serde_json::from_value::<RpcCommand>(json!({"type": "switch_session"})).is_err());
+    }
+
     #[test]
     fn cycle_model_direction_defaults_to_forward_and_round_trips_backward() {
         let forward: RpcCommand =

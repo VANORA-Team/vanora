@@ -3311,6 +3311,7 @@ fn authorize_rpc_input(
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. }
+            | RpcCommand::SwitchSession { .. }
     ) {
         return Ok(RpcAccess::Forbidden);
     }
@@ -3350,7 +3351,8 @@ fn authorize_rpc_input(
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
-            | RpcCommand::Clone { .. } => RpcAccess::Forbidden,
+            | RpcCommand::Clone { .. }
+            | RpcCommand::SwitchSession { .. } => RpcAccess::Forbidden,
         },
     })
 }

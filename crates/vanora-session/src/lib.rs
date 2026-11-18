@@ -298,6 +298,14 @@ impl SessionStore {
         }
     }
 
+    /// Use an explicitly supplied directory that directly contains session files.
+    /// This lets a frontend resume a session file outside its project store.
+    pub fn from_sessions_dir(sessions_dir: impl AsRef<Path>) -> Self {
+        Self {
+            sessions_dir: sessions_dir.as_ref().to_path_buf(),
+        }
+    }
+
     /// Return the directory containing session JSONL files.
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions_dir
@@ -420,6 +428,15 @@ impl SessionStore {
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;
         self.load_unlocked(id)
+    }
+
+    /// Validate and load a session file at an arbitrary path.
+    ///
+    /// The file must be a complete Vanora session JSONL sequence. The header
+    /// supplies the session ID, so a foreign JSONL document fails while parsing
+    /// instead of being accepted as an empty Vanora session.
+    pub fn load_path(path: impl AsRef<Path>) -> Result<SessionSnapshot, SessionError> {
+        Self::load_file(path.as_ref(), None)
     }
 
     /// Find the session with the most recently modified file and a valid header.
@@ -643,12 +660,21 @@ impl SessionStore {
     }
 
     fn load_unlocked(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
-        let path = self.session_path(id);
-        let file = File::open(&path).map_err(|source| {
+        Self::load_file(&self.session_path(id), Some(id))
+    }
+
+    fn load_file(
+        path: &Path,
+        expected_id: Option<SessionId>,
+    ) -> Result<SessionSnapshot, SessionError> {
+        let file = File::open(path).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
-                SessionError::SessionNotFound(id)
+                expected_id.map_or_else(
+                    || SessionError::io(path.to_path_buf(), source),
+                    SessionError::SessionNotFound,
+                )
             } else {
-                SessionError::io(path.clone(), source)
+                SessionError::io(path.to_path_buf(), source)
             }
         })?;
         let mut reader = BufReader::new(file);
@@ -662,7 +688,7 @@ impl SessionStore {
             line.clear();
             let read = reader
                 .read_line(&mut line)
-                .map_err(|source| SessionError::io(path.clone(), source))?;
+                .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
             if read == 0 {
                 break;
             }
@@ -672,14 +698,14 @@ impl SessionStore {
             }
             let record: DiskRecord =
                 serde_json::from_str(&line).map_err(|source| SessionError::InvalidJsonLine {
-                    path: path.clone(),
+                    path: path.to_path_buf(),
                     line: line_number,
                     source,
                 })?;
             let version = record.version();
             if version != SESSION_SCHEMA_VERSION {
                 return Err(SessionError::UnsupportedVersion {
-                    path,
+                    path: path.to_path_buf(),
                     line: line_number,
                     version,
                 });
@@ -694,20 +720,22 @@ impl SessionStore {
                 } => {
                     if snapshot.is_some() {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: "header must be the first record".into(),
                         });
                     }
-                    if header_id != id {
+                    if let Some(expected_id) = expected_id
+                        && header_id != expected_id
+                    {
                         return Err(SessionError::SessionIdMismatch {
-                            path,
-                            expected: id,
+                            path: path.to_path_buf(),
+                            expected: expected_id,
                             actual: header_id,
                         });
                     }
                     snapshot = Some(SessionSnapshot {
-                        id,
+                        id: header_id,
                         created_at_ms,
                         metadata,
                         entries: Vec::new(),
@@ -719,20 +747,20 @@ impl SessionStore {
                         snapshot
                             .as_mut()
                             .ok_or_else(|| SessionError::InvalidRecordSequence {
-                                path: path.clone(),
+                                path: path.to_path_buf(),
                                 line: line_number,
                                 message: "entry appears before header".into(),
                             })?;
                     if saw_head {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: "entry appears after active-leaf record".into(),
                         });
                     }
                     if seen_entry_ids.contains(&entry.id) {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: format!("duplicate entry ID {}", entry.id),
                         });
@@ -741,7 +769,7 @@ impl SessionStore {
                         && !seen_entry_ids.contains(&parent_id)
                     {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: format!(
                                 "parent entry {parent_id} is missing or appears later"
@@ -756,13 +784,13 @@ impl SessionStore {
                         snapshot
                             .as_mut()
                             .ok_or_else(|| SessionError::InvalidRecordSequence {
-                                path: path.clone(),
+                                path: path.to_path_buf(),
                                 line: line_number,
                                 message: "active-leaf record appears before header".into(),
                             })?;
                     if saw_head {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: "duplicate active-leaf record".into(),
                         });
@@ -771,7 +799,7 @@ impl SessionStore {
                         && !seen_entry_ids.contains(&entry_id)
                     {
                         return Err(SessionError::InvalidRecordSequence {
-                            path,
+                            path: path.to_path_buf(),
                             line: line_number,
                             message: format!("active leaf {entry_id} does not exist"),
                         });
@@ -783,13 +811,13 @@ impl SessionStore {
         }
 
         let snapshot = snapshot.ok_or_else(|| SessionError::InvalidRecordSequence {
-            path: path.clone(),
+            path: path.to_path_buf(),
             line: 1,
             message: "session file is empty".into(),
         })?;
         if !saw_head {
             return Err(SessionError::InvalidRecordSequence {
-                path,
+                path: path.to_path_buf(),
                 line: line_number,
                 message: "active-leaf record is missing".into(),
             });
@@ -1280,5 +1308,38 @@ mod tests {
         ));
         assert_eq!(store.load(target).unwrap(), forked);
         assert_eq!(store.load(source.id).unwrap(), original);
+    }
+
+    #[test]
+    fn load_path_reads_a_session_outside_its_managed_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({"name": "portable"})))
+            .unwrap();
+        store.append(session.id, "message", json!("saved")).unwrap();
+        let path = store.session_path(session.id);
+
+        let loaded = SessionStore::load_path(&path).unwrap();
+        assert_eq!(loaded.id, session.id);
+        assert_eq!(loaded.display_name(), Some("portable"));
+        assert_eq!(loaded.entries.len(), 1);
+
+        let reopened = SessionStore::from_sessions_dir(store.sessions_dir())
+            .load(session.id)
+            .unwrap();
+        assert_eq!(reopened, loaded);
+
+        let foreign = directory.path().join("foreign.jsonl");
+        fs::write(
+            &foreign,
+            b"{\"type\":\"session\",\"version\":1,\"id\":\"foreign\"}\n",
+        )
+        .unwrap();
+        let error = SessionStore::load_path(&foreign).unwrap_err();
+        assert!(
+            matches!(error, SessionError::InvalidJsonLine { .. }),
+            "unexpected foreign-format error: {error}"
+        );
     }
 }

@@ -212,12 +212,16 @@ impl TestProject {
     }
 
     fn write_model_config(&self) -> PathBuf {
+        self.write_model_config_at("http://127.0.0.1:9/v1")
+    }
+
+    fn write_model_config_at(&self, base_url: &str) -> PathBuf {
         let models = json!({
             "providers": {
                 (PROVIDER): {
                     "api": "openai-completions",
                     "apiKey": "session-fixture-key",
-                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "baseUrl": base_url,
                     "models": [{"id": MODEL}],
                 },
             },
@@ -228,7 +232,25 @@ impl TestProject {
     }
 
     async fn rpc_response(&self, args: &[&str], input: &[u8]) -> Value {
+        self.rpc_records(args, input)
+            .await
+            .into_iter()
+            .find(|record| record["type"] == "response")
+            .expect("RPC response record")
+    }
+
+    async fn rpc_records(&self, args: &[&str], input: &[u8]) -> Vec<Value> {
         let models_path = self.write_model_config();
+        self.rpc_records_with_models(args, input, &models_path)
+            .await
+    }
+
+    async fn rpc_records_with_models(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        models_path: &Path,
+    ) -> Vec<Value> {
         let mut child = tokio::process::Command::from(self.command())
             .env("USERPROFILE", &self.0)
             .env("VANORA_MODELS_PATH", models_path)
@@ -262,8 +284,7 @@ impl TestProject {
         output
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).expect("decode RPC record"))
-            .find(|record| record["type"] == "response")
-            .expect("RPC response record")
+            .collect()
     }
 
     async fn rpc_state(&self, args: &[&str]) -> Value {
@@ -573,11 +594,11 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
     let response = project
         .rpc_response(
             &["--no-session"],
-            b"{\"type\":\"switch_session\",\"id\":\"switch-1\",\"sessionPath\":\"x\"}\n",
+            b"{\"type\":\"set_theme\",\"id\":\"theme-1\"}\n",
         )
         .await;
-    assert_eq!(response["id"], "switch-1");
-    assert_eq!(response["command"], "switch_session");
+    assert_eq!(response["id"], "theme-1");
+    assert_eq!(response["command"], "set_theme");
     assert_eq!(response["success"], false);
     assert!(
         response["error"]
@@ -585,6 +606,189 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
             .is_some_and(|error| error.contains("unsupported command")),
         "{response}"
     );
+}
+
+#[tokio::test]
+async fn rpc_switch_session_replaces_the_idle_session() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let first = create_session(&store, Some("First fixture"));
+    append_message(&store, first.id, "first message");
+    let second = create_session(&store, Some("Second fixture"));
+    append_message(&store, second.id, "second message one");
+    append_message(&store, second.id, "second message two");
+
+    let first_path = store.sessions_dir().join(format!("{}.jsonl", first.id));
+    let second_path = store.sessions_dir().join(format!("{}.jsonl", second.id));
+    let cwd = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let second_relative = second_path
+        .strip_prefix(cwd)
+        .expect("fixture session lives below the process working directory")
+        .to_string_lossy()
+        .into_owned();
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "type": "switch_session",
+            "id": "switch-to-second",
+            "sessionPath": second_relative,
+        }),
+        json!({
+            "type": "set_session_name",
+            "id": "rename-second",
+            "name": "Renamed second",
+        }),
+        json!({"type": "get_state", "id": "state-second"}),
+        json!({
+            "type": "switch_session",
+            "id": "switch-to-first",
+            "sessionPath": first_path.to_string_lossy(),
+        }),
+        json!({"type": "get_state", "id": "state-first"}),
+    );
+    let records = project
+        .rpc_records(&["--session", &first.id.to_string()], input.as_bytes())
+        .await;
+
+    let switched = rpc_response_with_id(&records, "switch-to-second");
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["cancelled"], false);
+    let second_state = rpc_response_with_id(&records, "state-second");
+    assert_eq!(second_state["success"], true, "{second_state}");
+    assert_eq!(second_state["data"]["sessionId"], json!(second.id));
+    assert_eq!(second_state["data"]["sessionName"], "Renamed second");
+    assert_eq!(second_state["data"]["messageCount"], 2);
+    assert_eq!(
+        store.load(second.id).unwrap().display_name(),
+        Some("Renamed second")
+    );
+    assert!(records.iter().any(|record| {
+        record["type"] == "session_info_changed" && record["name"] == "Second fixture"
+    }));
+
+    let switched_back = rpc_response_with_id(&records, "switch-to-first");
+    assert_eq!(switched_back["success"], true, "{switched_back}");
+    assert_eq!(switched_back["data"]["cancelled"], false);
+    let first_state = rpc_response_with_id(&records, "state-first");
+    assert_eq!(first_state["data"]["sessionId"], json!(first.id));
+    assert_eq!(first_state["data"]["messageCount"], 1);
+}
+
+#[tokio::test]
+async fn rpc_switch_session_rejects_invalid_files_without_replacing_the_session() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let current = create_session(&store, Some("Current fixture"));
+    append_message(&store, current.id, "still here");
+
+    let missing = project.0.join("missing.jsonl");
+    let foreign_id = SessionId::new();
+    let foreign = store.sessions_dir().join(format!("{foreign_id}.jsonl"));
+    fs::write(
+        &foreign,
+        format!("{{\"type\":\"session\",\"version\":1,\"id\":\"{foreign_id}\"}}\n"),
+    )
+    .expect("write foreign-format JSONL");
+
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "type": "switch_session",
+            "id": "switch-missing",
+            "sessionPath": missing,
+        }),
+        json!({
+            "type": "switch_session",
+            "id": "switch-foreign",
+            "sessionPath": foreign,
+        }),
+        json!({"type": "get_state", "id": "state-after"}),
+    );
+    let records = project
+        .rpc_records(&["--session", &current.id.to_string()], input.as_bytes())
+        .await;
+
+    let missing_response = rpc_response_with_id(&records, "switch-missing");
+    assert_eq!(missing_response["success"], false, "{missing_response}");
+    assert_eq!(missing_response["command"], "switch_session");
+    assert!(
+        missing_response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("session file not found")),
+        "{missing_response}"
+    );
+    let foreign_response = rpc_response_with_id(&records, "switch-foreign");
+    assert_eq!(foreign_response["success"], false, "{foreign_response}");
+    assert_eq!(foreign_response["command"], "switch_session");
+    assert!(
+        foreign_response["error"].as_str().is_some_and(
+            |error| error.contains("Invalid session") || error.contains("invalid JSON")
+        ),
+        "{foreign_response}"
+    );
+    let state = rpc_response_with_id(&records, "state-after");
+    assert_eq!(state["success"], true, "{state}");
+    assert_eq!(state["data"]["sessionId"], json!(current.id));
+    assert_eq!(state["data"]["messageCount"], 1);
+}
+
+#[tokio::test]
+async fn rpc_switch_session_cancels_an_active_run_before_switching() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let running = create_session(&store, Some("Running fixture"));
+    let target = create_session(&store, Some("Target fixture"));
+    append_message(&store, target.id, "target history");
+    let target_path = store.sessions_dir().join(format!("{}.jsonl", target.id));
+
+    let model_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind a provider socket that never responds");
+    let base_url = format!(
+        "http://{}/v1",
+        model_listener.local_addr().expect("provider address")
+    );
+    let models_path = project.write_model_config_at(&base_url);
+    let hold_request = tokio::spawn(async move {
+        if let Ok((socket, _)) = model_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        }
+    });
+
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"type": "prompt", "id": "prompt-1", "message": "hold"}),
+        json!({
+            "type": "switch_session",
+            "id": "switch-running",
+            "sessionPath": target_path.to_string_lossy(),
+        }),
+        json!({"type": "get_state", "id": "state-after-switch"}),
+    );
+    let records = project
+        .rpc_records_with_models(
+            &["--session", &running.id.to_string()],
+            input.as_bytes(),
+            &models_path,
+        )
+        .await;
+    hold_request.abort();
+
+    let switched = rpc_response_with_id(&records, "switch-running");
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["cancelled"], true);
+    let state = rpc_response_with_id(&records, "state-after-switch");
+    assert_eq!(state["success"], true, "{state}");
+    assert_eq!(state["data"]["sessionId"], json!(target.id));
+    assert_eq!(state["data"]["messageCount"], 1);
+}
+
+fn rpc_response_with_id<'a>(records: &'a [Value], id: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|record| record["type"] == "response" && record["id"] == id)
+        .unwrap_or_else(|| panic!("missing RPC response {id:?} in {records:?}"))
 }
 
 fn successful_stdout(output: Output) -> String {

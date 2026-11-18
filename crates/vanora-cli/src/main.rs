@@ -398,6 +398,11 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
     let templates = runtime_prompt_templates(&args.runtime, Some(&config.agent_user_dir));
     let skills = runtime_skill_catalog(&args.runtime, Some(&config.agent_user_dir));
+    let switch_context = rpc::SessionSwitchContext {
+        config: config.clone(),
+        prompt_templates: Arc::clone(&templates),
+        skill_catalog: Arc::clone(&skills),
+    };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(settings.session_defaults))?
     } else if let Some(id) = session_id {
@@ -414,7 +419,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        rpc::run(&mut agent).await?;
+        rpc::run(&mut agent, switch_context).await?;
         return Ok(ExitCode::SUCCESS);
     }
     let interaction_worker = if io::stdin().is_terminal() {
