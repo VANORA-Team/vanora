@@ -117,6 +117,8 @@ async fn read_remote_session(
                 let _last_run = snapshot.last_run;
                 let _active_bash = snapshot.active_bash;
                 let _last_bash = snapshot.last_bash;
+                let _active_compaction = snapshot.active_compaction;
+                let _last_compaction = snapshot.last_compaction;
             }
             RemoteSessionUpdate::RequestOutcomeUnknown { command, command_id, .. } => {
                 eprintln!("{command} ({command_id}) has an unknown outcome; inspect history first");
@@ -433,9 +435,11 @@ interaction replies, but it does not allow a grant holder to create grants or
 change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
-`goal`, `todos`, `isBusy`, `isBashRunning`, and `pendingMessageCount`. For a
-live worker, `isBusy` is true from prompt preparation through settlement,
-during direct Bash or manual compaction, and while queued work remains.
+`goal`, `todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
+`pendingMessageCount`. For a live worker, `isBusy` is true from prompt
+preparation through settlement, during direct Bash or manual compaction, and
+while queued work remains. `isCompacting` identifies active manual or
+automatic compaction.
 `isBashRunning` identifies the direct Bash operation.
 `pendingMessageCount` counts queued steering and follow-up messages.
 Snapshot-only readers may omit live worker fields.
@@ -810,6 +814,20 @@ exit code. Start and summary metadata carry the optional caller `id` when
 it fits a 1,024-byte bound. The worker keeps this activity and summary in
 memory. A replacement worker restores completed Bash output from the
 persisted transcript.
+
+During manual or automatic context compaction, `state.isCompacting` is true
+and `activeCompaction` describes the operation at the snapshot cursor. Match
+it to subsequent `compaction_start` and `compaction_end` events by
+`compactionId`. The reason is `manual`, `threshold`, or `overflow`. A manual
+operation may carry its RPC `commandId`; automatic operations carry their
+prompt `runId`.
+
+`lastCompaction` holds the same identifier and reason with a terminal
+`outcome` of `completed`, `skipped`, `aborted`, or `failed`. It also carries
+`willRetry` and an optional error preview. The live `compaction_end` event
+includes the same outcome alongside its existing result and retry fields.
+The worker keeps the live operation and last outcome in memory. Successful
+checkpoints are stored in the session transcript and restored after a restart.
 
 The per-session event journal is bounded to 256 records and 8 MiB, with a
 256 KiB maximum per record. If the requested cursor predates retained history,
