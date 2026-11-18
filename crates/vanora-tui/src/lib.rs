@@ -9,6 +9,7 @@ mod keymap;
 mod login;
 mod paint;
 mod preferences;
+mod program_status;
 mod theme;
 mod widgets;
 
@@ -44,6 +45,7 @@ use crossterm::{
 };
 use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
+use program_status::{BlockedKind, ProgramOutcome, ProgramStatus, ProgramStatusReporter};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -6734,6 +6736,9 @@ struct App {
     agent_setting_uncertain: HashSet<AutoAgentSetting>,
     manual_compaction_pending: bool,
     manual_compaction_uncertain: bool,
+    /// Result of the last run or manual compaction, reported to the terminal until
+    /// the next run starts.
+    program_outcome: ProgramOutcome,
     pending_queue_input: Option<QueuedInputRequest>,
     uncertain_queue_drafts: Vec<QueuedInputRequest>,
     queue_input_uncertain: bool,
@@ -7335,6 +7340,7 @@ impl App {
             agent_setting_uncertain: HashSet::new(),
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
+            program_outcome: ProgramOutcome::Idle,
             pending_queue_input: None,
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
@@ -7576,6 +7582,45 @@ impl App {
             || self.thinking_switch_pending
             || self.agent_setting_pending.is_some()
             || self.manual_compaction_pending
+    }
+
+    /// What the terminal reports for this tab: a dialog that waits for the user
+    /// wins, then an active run or compaction, then the last run's outcome.
+    /// A connecting tab has no run yet, so it reports that outcome, and an
+    /// unavailable session reports an error. Prompts and assistant output are
+    /// never reported.
+    fn program_status(&self) -> ProgramStatus {
+        if let Some(request) = self.current_interaction() {
+            return match request.kind() {
+                InteractionKind::Permission { tool_name, .. } => ProgramStatus::blocked(
+                    BlockedKind::Permission,
+                    Some(&format!("Permission required: {tool_name}")),
+                ),
+                InteractionKind::Question { question, .. } => {
+                    ProgramStatus::blocked(BlockedKind::Question, Some(question))
+                }
+                InteractionKind::PlanApproval { .. } => ProgramStatus::blocked(
+                    BlockedKind::Permission,
+                    Some("Approve the proposed plan"),
+                ),
+            };
+        }
+        if self.manual_compaction_pending {
+            return ProgramStatus::working(Some("Compacting context"));
+        }
+        if matches!(
+            self.state,
+            RunState::Running
+                | RunState::AwaitingInteraction
+                | RunState::Cancelling
+                | RunState::Uncertain
+        ) {
+            return ProgramStatus::working(self.session_name.as_deref());
+        }
+        if self.state == RunState::Unavailable {
+            return ProgramStatus::error(self.program_outcome.error_message());
+        }
+        self.program_outcome.status(self.session_name.as_deref())
     }
 
     fn pending_remote_agent_setting(&self) -> Option<SharedAgentSettingPending> {
@@ -8893,6 +8938,15 @@ impl App {
             } => {
                 self.manual_compaction_pending = false;
                 self.manual_compaction_uncertain = uncertain;
+                self.program_outcome = if uncertain {
+                    // An aborted or unconfirmed compaction has no outcome to report.
+                    ProgramOutcome::Idle
+                } else {
+                    match &error {
+                        Some(message) => ProgramOutcome::error(message),
+                        None => ProgramOutcome::Done,
+                    }
+                };
                 if let Some(result) = result {
                     self.state = RunState::Editing;
                     self.manual_compaction_uncertain = false;
@@ -9104,6 +9158,10 @@ impl App {
                 self.clear_prompt_text();
                 self.cursor = 0;
                 self.state = RunState::Editing;
+                self.program_outcome = match &error {
+                    Some(message) => ProgramOutcome::error(message),
+                    None => ProgramOutcome::Done,
+                };
                 if error.is_some() {
                     let turn_failure_already_rendered =
                         self.status.starts_with("Turn ") && self.status.ends_with(" failed");
@@ -9132,6 +9190,8 @@ impl App {
             UiEvent::Interrupted => {
                 self.abandon_interactions();
                 self.state = RunState::Editing;
+                // An interrupted run has no outcome worth reporting.
+                self.program_outcome = ProgramOutcome::Idle;
                 if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
                 {
                     self.status = "Interrupted · enter another prompt".to_owned();
@@ -9157,6 +9217,7 @@ impl App {
                 self.thinking_switch_pending = false;
                 self.agent_setting_pending = None;
                 self.manual_compaction_pending = false;
+                self.program_outcome = ProgramOutcome::error(&message);
                 self.abandon_interactions();
                 self.transcript.push_str(&format!(
                     "\n[session unavailable] {}\n",
@@ -9325,6 +9386,7 @@ impl App {
                 self.clear_prompt_text();
                 self.cursor = 0;
                 self.state = RunState::Editing;
+                self.program_outcome = ProgramOutcome::Done;
                 self.status = self.with_uncertain_session_status(Self::completed_status());
             }
             UiEvent::RemotePromptRecovered => {
@@ -9346,6 +9408,7 @@ impl App {
                 self.remote_turn_uncertain = false;
                 self.manual_compaction_uncertain = false;
                 self.state = RunState::Editing;
+                self.program_outcome = ProgramOutcome::Idle;
                 if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
                 {
                     self.status = "Interrupted · enter another prompt".to_owned();
@@ -9355,6 +9418,7 @@ impl App {
                 self.abandon_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
+                self.program_outcome = ProgramOutcome::error(&message);
                 let turn_failure_already_rendered =
                     self.status.starts_with("Turn ") && self.status.ends_with(" failed");
                 if !turn_failure_already_rendered {
@@ -10473,6 +10537,9 @@ struct TerminalState {
     // Bumped whenever the alternate screen is entered or left, so the frame
     // loop knows the terminal no longer shows the previous frame.
     generation: u64,
+    // The OSC 7501 status and window title the terminal was told last. They
+    // outlive the alternate screen, so the session clears and re-reports them.
+    program_status: ProgramStatusReporter,
 }
 
 impl TerminalIo {
@@ -10490,9 +10557,11 @@ impl TerminalIo {
         let mut state = self.lock();
         if !state.restored {
             state.restored = true;
+            let program_status = state.program_status.clear();
             restore_terminal(
                 state.keyboard_enhancement_pushed,
                 state.modify_other_keys_active,
+                &program_status,
             );
             state.generation = state.generation.wrapping_add(1);
         }
@@ -10541,7 +10610,7 @@ impl TerminalSession {
             EnableBracketedPaste,
             EnableMouseCapture
         ) {
-            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active);
+            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
             return Err(error).context("enter alternate screen");
         }
         #[cfg(unix)]
@@ -10557,7 +10626,7 @@ impl TerminalSession {
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                 )
             ) {
-                restore_terminal(false, modify_other_keys_active);
+                restore_terminal(false, modify_other_keys_active, &[]);
                 return Err(error).context("enable enhanced terminal keyboard input");
             }
             keyboard_enhancement_pushed = true;
@@ -10568,7 +10637,7 @@ impl TerminalSession {
             // confirms Kitty is unsupported; a timeout leaves input mode alone.
             if matches!(terminal::supports_keyboard_enhancement(), Ok(false)) {
                 if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
-                    restore_terminal(keyboard_enhancement_pushed, false);
+                    restore_terminal(keyboard_enhancement_pushed, false, &[]);
                     return Err(error).context("enable modifyOtherKeys fallback");
                 }
                 modify_other_keys_active = true;
@@ -10576,7 +10645,7 @@ impl TerminalSession {
         }
         #[cfg(unix)]
         if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
-            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active);
+            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
             return Err(error).context("limit terminal mouse events to clicks and wheel input");
         }
         let mut state = self.terminal_io.lock();
@@ -10584,6 +10653,12 @@ impl TerminalSession {
         state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
         state.modify_other_keys_active = modify_other_keys_active;
         state.generation = state.generation.wrapping_add(1);
+        // Suspend and the external editor release the terminal, which clears the
+        // status and title; report them again now that the screen is ours.
+        for sequence in state.program_status.replay() {
+            write!(stdout, "{sequence}").context("report terminal program status")?;
+        }
+        stdout.flush().context("flush terminal program status")?;
         Ok(())
     }
 
@@ -10598,10 +10673,20 @@ impl Drop for TerminalSession {
     }
 }
 
-fn restore_terminal(_keyboard_enhancement_pushed: bool, modify_other_keys_active: bool) {
+fn restore_terminal(
+    _keyboard_enhancement_pushed: bool,
+    modify_other_keys_active: bool,
+    program_status: &[String],
+) {
     let mut stdout = io::stdout();
     // Restore each terminal mode independently so one failed escape write does
     // not prevent the remaining best-effort cleanup actions.
+    // The program status and title are terminal state rather than screen content,
+    // so they are cleared here: leaving them behind would keep a stale "working"
+    // marker in the tab and tmux titles after the TUI is gone.
+    for sequence in program_status {
+        let _ = write!(stdout, "{sequence}");
+    }
     let _ = execute!(stdout, DisableBracketedPaste);
     let _ = execute!(stdout, DisableMouseCapture);
     #[cfg(unix)]
@@ -12559,13 +12644,29 @@ pub async fn run() -> Result<()> {
             // Hold the terminal lock for the whole frame. `restore()` runs on the
             // signal thread and writes LeaveAlternateScreen, so letting it run between
             // ratatui's cells and its trailing flush would leave garbage in the shell.
-            let terminal_state = terminal_io.lock();
+            let mut terminal_state = terminal_io.lock();
             if terminal_state.restored {
                 // The shell owns the terminal, so no frame may be written at all: an
                 // all-blank frame would erase the shell. Stop looking due so the loop
                 // sleeps, and let the generation check repaint once it is ours again.
                 dirty = false;
             } else {
+                // OSC 7501 and the window title are out-of-band: they move no cell,
+                // so writing them next to the frame cannot desynchronise ratatui's
+                // buffer. Only a changed status or title is written, never a frame
+                // that would just repeat the previous report.
+                let app = &tabs[active_tab].app;
+                let program_sequences = terminal_state
+                    .program_status
+                    .update(app.program_status(), app.session_name.as_deref());
+                if !program_sequences.is_empty() {
+                    let mut stdout = io::stdout();
+                    for sequence in program_sequences {
+                        execute!(stdout, Print(sequence))
+                            .context("write terminal program status")?;
+                    }
+                    stdout.flush().context("flush terminal program status")?;
+                }
                 if terminal_state.generation != seen_generation {
                     seen_generation = terminal_state.generation;
                     // ratatui still holds the previous frame, and the alternate screen
@@ -26562,6 +26663,113 @@ mod tests {
             column_symbols(&buffer, 19),
             "xxxxxx",
             "the overflowing rows keep the last column when no padding leaves it free"
+        );
+    }
+
+    #[test]
+    fn program_status_reports_a_run_with_the_session_name() {
+        let mut app = test_app();
+        app.session_name = Some("Fix login".to_owned());
+        assert_eq!(app.program_status(), ProgramStatus::idle());
+
+        for state in [RunState::Running, RunState::Cancelling, RunState::Uncertain] {
+            app.state = state;
+            assert_eq!(
+                app.program_status(),
+                ProgramStatus::working(Some("Fix login"))
+            );
+        }
+    }
+
+    #[test]
+    fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
+        let mut app = test_app();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::blocked(BlockedKind::Question, Some("Continue?"))
+        );
+
+        app.pending_interactions.clear();
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions
+            .push_back(UiInteractionRequest::Remote {
+                id: 3,
+                kind: InteractionKind::Permission {
+                    tool_name: "bash".to_owned(),
+                    input: json!({ "command": "ls" }),
+                },
+            });
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::blocked(BlockedKind::Permission, Some("Permission required: bash"))
+        );
+
+        app.pending_interactions.clear();
+        app.state = RunState::Running;
+        assert_eq!(app.program_status(), ProgramStatus::working(None));
+    }
+
+    #[test]
+    fn program_status_reports_a_manual_compaction_and_its_result() {
+        let mut app = test_app();
+        app.manual_compaction_pending = true;
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::working(Some("Compacting context"))
+        );
+
+        app.handle_worker_event(UiEvent::ManualCompactionFinished {
+            command: "/compact".to_owned(),
+            result: None,
+            error: Some("No model configured\n{stack}".to_owned()),
+            uncertain: false,
+        });
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::error(Some("No model configured"))
+        );
+    }
+
+    #[test]
+    fn a_finished_prompt_reports_its_outcome_until_the_next_run() {
+        let mut app = test_app();
+        app.session_name = Some("Session".to_owned());
+        app.state = RunState::Running;
+        app.handle_worker_event(UiEvent::PromptFinished {
+            error: None,
+            previous_session_id: None,
+            session_id: None,
+        });
+        assert_eq!(app.program_status(), ProgramStatus::done(Some("Session")));
+
+        app.state = RunState::Running;
+        app.handle_worker_event(UiEvent::PromptFinished {
+            error: Some("provider overloaded\n{stack}".to_owned()),
+            previous_session_id: None,
+            session_id: None,
+        });
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::error(Some("provider overloaded"))
+        );
+
+        app.state = RunState::Running;
+        app.handle_worker_event(UiEvent::Interrupted);
+        assert_eq!(app.program_status(), ProgramStatus::idle());
+    }
+
+    #[test]
+    fn program_status_reports_an_unavailable_session_as_an_error() {
+        let mut app = test_app();
+        app.handle_worker_event(UiEvent::SessionUnavailable {
+            message: "worker stopped".to_owned(),
+            previous_session_id: None,
+        });
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::error(Some("worker stopped"))
         );
     }
 }
