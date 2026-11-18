@@ -1389,7 +1389,19 @@ mod tests {
 
         assert_eq!(store.most_recent_session_id().unwrap(), Some(newer.id));
         assert_eq!(store.list_sessions().unwrap()[0].id, newer.id);
-        store.append(older.id, "message", json!("resumed")).unwrap();
+        store
+            .append(
+                older.id,
+                "message",
+                json!({
+                    "type": "user_at",
+                    "payload": {
+                        "text": "resumed",
+                        "timestamp": 1_700_000_900_000u64,
+                    },
+                }),
+            )
+            .unwrap();
         assert_eq!(store.most_recent_session_id().unwrap(), Some(older.id));
         assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
 
