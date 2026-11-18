@@ -115,7 +115,9 @@ jobs:
           echo "AR=$AR" >> "$GITHUB_ENV"
 
       - name: Build Linux release binaries
-        run: cargo build --release --locked --package vanora-cli --target ${{ matrix.target }}
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli --target ${{ matrix.target }}
 
       - name: Package Linux release archive
         env:
