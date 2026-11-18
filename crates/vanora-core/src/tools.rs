@@ -51,7 +51,7 @@ const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
-const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
+const MAX_PROCESS_WAIT: Duration = Duration::from_secs(300);
 const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
 const BASH_YIELD_MAX_MS: u64 = 30_000;
 const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
@@ -223,7 +223,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "command": {"type": "string", "description": "Shell command to start."},
                     "sessionId": {"type": "string", "description": "ID returned by process start."},
                     "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
-                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."}
                 },
                 "required": ["action"],
@@ -754,7 +754,6 @@ async fn dispatch_stateless(
                     command_executor.as_ref(),
                     cancellation,
                     &call.id,
-                    !call.id.starts_with("codemode-"),
                     emit_event,
                 )
                 .await
@@ -4583,7 +4582,6 @@ async fn run_shell(
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
     call_id: &str,
-    allow_session_handoff: bool,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
     let command_text = string_arg(input, "command")?;
@@ -4595,164 +4593,18 @@ async fn run_shell(
         result = executor.working_directory(root) => result?,
     };
     let yield_wait = bash_yield(input)?;
-    if !allow_session_handoff {
-        return run_shell_to_completion(
-            command_text,
-            working_directory,
-            timeout,
-            started_at,
-            executor,
-            cancellation,
-            call_id,
-            emit_event,
-        )
-        .await;
-    }
     run_shell_with_session(
         command_text,
         working_directory,
         timeout,
         yield_wait,
+        started_at,
         executor,
         cancellation,
         call_id,
         emit_event,
     )
     .await
-}
-
-/// Run a command to completion while streaming its output. CodeMode nested
-/// calls use this path because a script awaits the finished result.
-#[allow(clippy::too_many_arguments)]
-async fn run_shell_to_completion(
-    command_text: &str,
-    working_directory: crate::tool_fs::ToolPath,
-    timeout: Option<Duration>,
-    started_at: Instant,
-    executor: &dyn ToolCommandExecutor,
-    cancellation: &CancellationToken,
-    call_id: &str,
-    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
-) -> Result<ToolResult> {
-    let mut output = BashOutputAccumulator::default();
-    let mut decoder = LossyUtf8Stream::default();
-    let mut output_events = ToolOutputEventEmitter::new(call_id);
-    let execution = {
-        let (output_sender, mut output_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut on_output = move |bytes: &[u8]| -> Result<()> {
-            output_sender
-                .send(bytes.to_vec())
-                .map_err(|_| anyhow::anyhow!("command output receiver closed"))
-        };
-        let command = executor.execute_combined_stream(
-            ToolCommandRequest {
-                command: command_text.to_owned(),
-                working_directory,
-                timeout,
-            },
-            &mut on_output as &mut ToolCommandOutputCallback<'_>,
-        );
-        tokio::pin!(command);
-        let mut output_open = true;
-        let execution = loop {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => break None,
-                result = &mut command => break Some(result),
-                chunk = output_receiver.recv(), if output_open => {
-                    match chunk {
-                        Some(bytes) => {
-                            let decoded = decoder.push(&bytes);
-                            output.push(&decoded);
-                            output_events.push(&decoded, emit_event)?;
-                        }
-                        None => output_open = false,
-                    }
-                }
-            }
-        };
-        while let Ok(bytes) = output_receiver.try_recv() {
-            let decoded = decoder.push(&bytes);
-            output.push(&decoded);
-            output_events.push(&decoded, emit_event)?;
-        }
-        execution
-    };
-    let final_output = decoder.finish();
-    output.push(&final_output);
-    output_events.push(&final_output, emit_event)?;
-    output_events.finish(emit_event)?;
-    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
-    let raw_display_output = combined.clone();
-    if let Some(notice) = truncation.notice() {
-        combined.push_str("\n\n");
-        combined.push_str(&notice);
-    }
-    if truncation.truncated {
-        let full_output_notice = match (full_output_path.as_deref(), full_output_error.as_deref()) {
-            (Some(path), _) => format!("[Full output: {path}]"),
-            (None, Some(error)) => format!("[Full output unavailable: {error}]"),
-            (None, None) => "[Full output unavailable]".to_owned(),
-        };
-        combined.push_str(&format!("\n\n{full_output_notice}"));
-    }
-    let unavailable_reason = full_output_error
-        .as_deref()
-        .map(|error| format!("Full output could not be saved: {error}"))
-        .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
-    let details = bash_output_truncation_details(
-        &truncation,
-        full_output_path.as_deref(),
-        &unavailable_reason,
-    );
-
-    let exit_code = match execution {
-        None => {
-            append_bash_status(&mut combined, "Command aborted");
-            return Ok(tool_error_result(combined, details));
-        }
-        Some(Err(error)) => {
-            if combined.is_empty() {
-                return Err(error);
-            }
-            combined.push_str(&format!("\ncommand failed: {error:#}"));
-            return Ok(tool_error_result(combined, details));
-        }
-        Some(Ok(exit_code)) => exit_code,
-    };
-    let structured_output = exit_code.map(|exit_code| {
-        build_bash_structured_output(
-            raw_display_output,
-            full_output_path.as_deref(),
-            truncation.truncated,
-            exit_code,
-            started_at.elapsed(),
-        )
-    });
-    if exit_code != Some(0) {
-        let status = exit_code.map_or_else(
-            || "Command terminated without an exit code".to_owned(),
-            |code| format!("Command exited with code {code}"),
-        );
-        if combined.is_empty() {
-            combined.push_str("(no output)");
-        }
-        append_bash_status(&mut combined, &status);
-        return Ok(match structured_output {
-            Some(value) => tool_error_result_with_codemode(combined, details, value),
-            None => tool_error_result(combined, details),
-        });
-    }
-    if combined.is_empty() {
-        combined.push_str("(no output)");
-    }
-    Ok(ToolResult {
-        content: combined,
-        is_error: false,
-        content_blocks: Vec::new(),
-        details,
-        codemode_value: structured_output,
-    })
 }
 
 /// Run a command in a persistent session and yield its session ID when it is
@@ -4765,6 +4617,7 @@ async fn run_shell_with_session(
     working_directory: crate::tool_fs::ToolPath,
     timeout: Option<Duration>,
     yield_wait: Duration,
+    started_at: Instant,
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
     call_id: &str,
@@ -4842,18 +4695,31 @@ async fn run_shell_with_session(
         output.push(&final_chunk);
         output_events.push(&final_chunk, emit_event)?;
         output_events.finish(emit_event)?;
-        let (mut combined, truncation, _, _) = output.finish(false);
+        let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
         if let Some(notice) = truncation.notice() {
             combined.push_str("\n\n");
             combined.push_str(&notice);
         }
+        if truncation.truncated {
+            let full_output_notice =
+                match (full_output_path.as_deref(), full_output_error.as_deref()) {
+                    (Some(path), _) => format!("[Full output: {path}]"),
+                    (None, Some(error)) => format!("[Full output unavailable: {error}]"),
+                    (None, None) => "[Full output unavailable]".to_owned(),
+                };
+            combined.push_str(&format!("\n\n{full_output_notice}"));
+        }
         append_bash_status(&mut combined, "Command aborted");
+        let unavailable_reason = full_output_error
+            .as_deref()
+            .map(|error| format!("Full output could not be saved: {error}"))
+            .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
         return Ok(tool_error_result(
             combined,
             bash_output_truncation_details(
                 &truncation,
-                None,
-                "Bash output is retained as a bounded tail.",
+                full_output_path.as_deref(),
+                &unavailable_reason,
             ),
         ));
     }
@@ -4864,14 +4730,20 @@ async fn run_shell_with_session(
     output_events.finish(emit_event)?;
 
     let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
-    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(!running);
+    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
+    let raw_display_output = combined.clone();
     if let Some(notice) = truncation.notice() {
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
-    if truncation.truncated && !running {
+    if truncation.truncated {
+        let label = if running {
+            "Full output so far"
+        } else {
+            "Full output"
+        };
         let full_output_notice = match (full_output_path.as_deref(), full_output_error.as_deref()) {
-            (Some(path), _) => format!("[Full output: {path}]"),
+            (Some(path), _) => format!("[{label}: {path}]"),
             (None, Some(error)) => format!("[Full output unavailable: {error}]"),
             (None, None) => "[Full output unavailable]".to_owned(),
         };
@@ -4882,10 +4754,14 @@ async fn run_shell_with_session(
             "\n[{discarded_bytes} earlier output bytes were dropped by the process session buffer]"
         ));
     }
-    let unavailable_reason = full_output_error
-        .as_deref()
-        .map(|error| format!("Full output could not be saved: {error}"))
-        .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
+    let unavailable_reason = if running {
+        "The command is still running; the file contains output received before the process session handoff.".to_owned()
+    } else {
+        full_output_error
+            .as_deref()
+            .map(|error| format!("Full output could not be saved: {error}"))
+            .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned())
+    };
     let mut details = bash_output_truncation_details(
         &truncation,
         full_output_path.as_deref(),
@@ -4900,15 +4776,21 @@ async fn run_shell_with_session(
             combined.push_str(&format!(
                 "\n\nCommand still running as process session `{session_id}`. Use the process tool with sessionId `{session_id}` to read more output, write stdin, or terminate it."
             ));
+            let structured_output = json!({
+                "output": raw_display_output,
+                "truncated": truncation.truncated,
+                "session_id": session_id,
+                "wall_time_seconds": (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            });
             let details = details.get_or_insert_with(|| json!({}));
-            details["sessionId"] = json!(session_id);
+            details["sessionId"] = structured_output["session_id"].clone();
             details["status"] = json!("running");
             Ok(ToolResult {
                 content: combined,
                 is_error: false,
                 content_blocks: Vec::new(),
                 details: Some(details.clone()),
-                codemode_value: None,
+                codemode_value: Some(structured_output),
             })
         }
         ToolCommandSessionStatus::Exited { exit_code } => {
@@ -4923,6 +4805,15 @@ async fn run_shell_with_session(
                 );
                 return Ok(tool_error_result(combined, details));
             }
+            let structured_output = exit_code.map(|exit_code| {
+                build_bash_structured_output(
+                    raw_display_output,
+                    full_output_path.as_deref(),
+                    truncation.truncated,
+                    exit_code,
+                    started_at.elapsed(),
+                )
+            });
             if exit_code != Some(0) {
                 let status = exit_code.map_or_else(
                     || "Command terminated without an exit code".to_owned(),
@@ -4932,7 +4823,10 @@ async fn run_shell_with_session(
                     combined.push_str("(no output)");
                 }
                 append_bash_status(&mut combined, &status);
-                return Ok(tool_error_result(combined, details));
+                return Ok(match structured_output {
+                    Some(value) => tool_error_result_with_codemode(combined, details, value),
+                    None => tool_error_result(combined, details),
+                });
             }
             if combined.is_empty() {
                 combined.push_str("(no output)");
@@ -4942,7 +4836,7 @@ async fn run_shell_with_session(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details,
-                codemode_value: None,
+                codemode_value: structured_output,
             })
         }
     }
@@ -5557,11 +5451,12 @@ fn process_wait(input: &Value) -> Result<Duration> {
     match input.get("waitMs") {
         None => Ok(Duration::from_secs(1)),
         Some(value) => {
-            let milliseconds = value
-                .as_u64()
-                .context("process field `waitMs` must be an integer from 0 to 5000")?;
-            if milliseconds > MAX_PROCESS_WAIT.as_millis() as u64 {
-                bail!("process field `waitMs` must be from 0 to 5000");
+            let max_milliseconds = MAX_PROCESS_WAIT.as_millis();
+            let milliseconds = value.as_u64().with_context(|| {
+                format!("process field `waitMs` must be an integer from 0 to {max_milliseconds}")
+            })?;
+            if u128::from(milliseconds) > max_milliseconds {
+                bail!("process field `waitMs` must be from 0 to {max_milliseconds}");
             }
             Ok(Duration::from_millis(milliseconds))
         }

@@ -25,6 +25,10 @@ use crate::tool_fs::ToolPath;
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 32;
+/// When the session table is full, keep this many of the most recently used
+/// exited sessions and evict older ones, so a model cannot wedge itself by
+/// leaving drained-looking sessions behind.
+const MAX_PROTECTED_EXITED_SESSIONS: usize = 8;
 const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
 const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -254,16 +258,16 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
                 prune_sessions(&mut sessions, None);
                 if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                    evict_exited_sessions(&mut sessions);
+                }
+                if sessions.len() >= MAX_ACTIVE_SESSIONS {
                     bail!(
-                        "at most {MAX_ACTIVE_SESSIONS} command sessions can be retained at once; read or terminate existing sessions before starting another"
+                        "at most {MAX_ACTIVE_SESSIONS} running command sessions can be retained at once; read or terminate existing sessions before starting another"
                     );
                 }
 
-                let id = format!(
-                    "cmd-{}-{}",
-                    std::process::id(),
-                    self.next_session_id.fetch_add(1, Ordering::Relaxed)
-                );
+                let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                let id = format!("cmd-{}-{sequence}", std::process::id());
                 let mut command = shell_command(&request.command);
                 command
                     .current_dir(local_path(&request.working_directory))
@@ -286,7 +290,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .take()
                     .context("capture persistent command standard error")?;
                 let (terminate, terminate_rx) = mpsc::unbounded_channel();
-                let session = Arc::new(LocalCommandSession::new(stdin, terminate, process_id));
+                let session = Arc::new(LocalCommandSession::new(
+                    stdin, terminate, process_id, sequence,
+                ));
                 sessions.insert(id.clone(), Arc::clone(&session));
                 (id, session, stdout, stderr, child, terminate_rx)
             };
@@ -401,6 +407,31 @@ fn prune_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>>, keep
     });
 }
 
+/// Evict the oldest exited sessions once the table is full. Running sessions,
+/// and the most recent exited ones, are retained so the model can still read
+/// their pending output.
+fn evict_exited_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>>) {
+    let mut exited = sessions
+        .iter()
+        .filter_map(|(id, session)| {
+            let state = session.state.try_lock().ok()?;
+            state
+                .exit_code
+                .is_some()
+                .then(|| (session.sequence, id.clone(), Arc::clone(session)))
+        })
+        .collect::<Vec<_>>();
+    if exited.len() <= MAX_PROTECTED_EXITED_SESSIONS {
+        return;
+    }
+    exited.sort_by_key(|(sequence, _, _)| *sequence);
+    let evict = exited.len() - MAX_PROTECTED_EXITED_SESSIONS;
+    for (_, id, session) in exited.into_iter().take(evict) {
+        session.terminate_process_tree();
+        sessions.remove(&id);
+    }
+}
+
 impl Drop for LocalToolCommandExecutor {
     fn drop(&mut self) {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -471,6 +502,7 @@ struct LocalCommandSession {
     notify: Notify,
     terminate: mpsc::UnboundedSender<()>,
     process_id: Option<u32>,
+    sequence: u64,
 }
 
 struct LocalCommandSessionState {
@@ -500,6 +532,7 @@ impl LocalCommandSession {
         stdin: ChildStdin,
         terminate: mpsc::UnboundedSender<()>,
         process_id: Option<u32>,
+        sequence: u64,
     ) -> Self {
         Self {
             stdin: Mutex::new(Some(stdin)),
@@ -516,6 +549,7 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
+            sequence,
         }
     }
 
