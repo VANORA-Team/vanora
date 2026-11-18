@@ -33,17 +33,24 @@ session branch and restore them when resumed or forked.
 The runtime is embedded with `rquickjs` and is created without QuickJS's module
 loader, the `std`/`os` host libraries, or Node APIs. It exposes no filesystem,
 network, module loading, timers, or general Rust host functions. `WebAssembly`
-is removed before the script runs. The only bridge to the host is the list of
-tool wrappers; each nested call is dispatched through the same `tools::execute`
-path as a direct model call, including permission checks and the configured
-workspace restrictions.
+is removed before the script runs. The host exposes four bridges: console/text
+output, nested tool dispatch, tool discovery, and the `models` namespace.
+Nested tool calls are dispatched through the same `tools::execute` path as a
+direct model call, including permission checks and workspace restrictions.
+`models.classify()` and `models.generateImages()` are authorized before they
+run: `ask` prompts and remembers an `AllowSession` decision, `read-only`
+rejects them, and `allow` runs them. Catalog and discovery calls do not consume
+provider APIs.
 
-Each execution has a 64 MiB QuickJS heap limit, a 256 KiB stack limit, a
-128 KiB source limit, at most 64 nested tool calls, and at most 64 KiB of final
-tool output. At most two runtimes run at once. The default deadline is 60
-seconds and the first-line `// @options: {"timeout_ms": 30000}` directive may
-set a shorter deadline, up to 120 seconds. A script waiting on a promise with
-no pending tool call fails instead of waiting indefinitely.
+Each execution has a 256 MiB QuickJS heap limit and a 512 KiB stack limit. A
+script may produce at most 100,000 text/image/console items or 16 Mi characters
+of output; the final tool result is bounded by `max_output_tokens` (default
+10,000), with longer text saved to a temp file. At most two runtimes run at
+once, and a script waits up to 60 seconds for a free worker. The default
+deadline is unset; the first-line `// @options: {"max_output_tokens": 10000,
+"timeout_ms": 60000}` directive may set a deadline up to 2,147,483,647 ms. A
+script waiting on a promise with no pending host call fails instead of waiting
+indefinitely.
 
 Cancellation requests an interrupt in QuickJS and drops any nested tool future
 currently being awaited. Nested tools retain their own existing cancellation
@@ -57,11 +64,12 @@ for that lifetime.
 ## Current scope
 
 This is a focused port of Pi's CodeMode behavior, not its extension UI. It
-supports JavaScript, nested built-in tools, `ALL_TOOLS`, text/console output,
-return values, `exit()`, timeout, resource limits, and conversation-scoped
-`store()`/`load()`. Image output, discovery/model globals, TypeScript
-declarations, and extension hooks are not implemented. Scripts can call `goal`
-and `todo`; state changes are persisted by the outer agent loop before each
-nested result is returned to the script, using the same session entries as
-direct calls. This also preserves completed state changes if the script later
-fails or is cancelled.
+supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
+`describeTool`, `describeNamespace`, text/console/return output, `image()`,
+`exit()`, `models.classify`/`models.generateImages`, timeout and resource
+limits, conversation-scoped `store()`/`load()`, and the `codemode.mode` /
+`inlineBudget` settings. Stateless nested tools run concurrently; `subagent`
+runs on its own worker thread. Scripts can call `goal` and `todo`; state changes
+are persisted by the outer agent loop before each nested result is returned to
+the script, using the same session entries as direct calls. This also preserves
+completed state changes if the script later fails or is cancelled.
