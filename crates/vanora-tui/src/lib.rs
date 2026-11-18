@@ -78,6 +78,7 @@ use vanora_core::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
     },
+    plugins::{PluginLoadConfig, PluginManager, load_plugins},
 };
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
@@ -185,6 +186,18 @@ struct Args {
     /// working directory unless this flag is supplied.
     #[arg(long)]
     tool_dir: Option<PathBuf>,
+
+    /// Load a plugin directory. May be repeated.
+    #[arg(long = "plugin", value_name = "PATH")]
+    plugins: Vec<PathBuf>,
+
+    /// Trust project plugins for this run.
+    #[arg(long)]
+    trust_project: bool,
+
+    /// Disable plugin loading.
+    #[arg(long)]
+    no_plugins: bool,
 
     /// Prefill the prompt editor with this text.
     #[arg(value_name = "PROMPT", num_args = 0..)]
@@ -11471,8 +11484,35 @@ pub async fn run() -> Result<()> {
         let session_defaults = vanora_settings.session_defaults_for_model(provider.id(), &model);
         let project_agent_dir = tool_dir.join(".vanora").join("agents");
         let agent_user_dir = user_agent_dir()?;
-        let settings_prompt_paths = vanora_settings.prompt_paths();
-        let settings_skill_paths = vanora_settings.skill_paths();
+        let mut plugin_manager = PluginManager::empty();
+        if !args.no_plugins {
+            let plugin_config = PluginLoadConfig {
+                workspace: &tool_dir,
+                user_config_dir: &user_config_dir,
+                settings: &vanora_settings,
+                cli_plugins: &args.plugins,
+                trust_project: args.trust_project,
+            };
+            for error in load_plugins(&mut plugin_manager, &plugin_config).await {
+                eprintln!("vanora-tui: plugin: {error}");
+            }
+        }
+        let plugin_manager = Arc::new(plugin_manager);
+        vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
+        let mut settings_prompt_paths = vanora_settings.prompt_paths();
+        let mut settings_skill_paths = vanora_settings.skill_paths();
+        settings_prompt_paths.extend(
+            plugin_manager
+                .prompt_paths()
+                .into_iter()
+                .map(|(_, path)| path),
+        );
+        settings_skill_paths.extend(
+            plugin_manager
+                .skill_roots()
+                .into_iter()
+                .map(|(_, path)| path),
+        );
         let (prompt_templates, skills) = discover_prompt_resources(
             &tool_dir,
             &agent_user_dir,
@@ -11506,6 +11546,20 @@ pub async fn run() -> Result<()> {
             }
             resolved.models
         };
+        let mut mcp = vanora_core::McpConfig::load_for_project(&tool_dir)?;
+        for (plugin, path) in plugin_manager.mcp_paths() {
+            match vanora_core::McpConfig::load_from_path(&path) {
+                Ok(plugin_mcp) => {
+                    for (name, server) in plugin_mcp.servers {
+                        mcp.servers.insert(format!("{plugin}__{name}"), server);
+                    }
+                }
+                Err(error) => eprintln!(
+                    "vanora-tui: plugin {plugin} MCP config {}: {error:#}",
+                    path.display()
+                ),
+            }
+        }
         let settings = SessionSettings {
             provider: provider.clone(),
             api: args.api,
@@ -11576,7 +11630,7 @@ pub async fn run() -> Result<()> {
                 .map(str::parse)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
-            mcp: vanora_core::McpConfig::load_for_project(&tool_dir)?,
+            mcp,
             prompt_templates,
             skills,
             scoped_models,

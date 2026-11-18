@@ -10,6 +10,7 @@ use std::{
     error::Error as StdError,
     fmt,
     path::{Component, Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use serde::Deserialize;
@@ -579,6 +580,19 @@ mod tests {
         assert!(error.to_string().contains("grill-me"));
         assert!(error.to_string().contains("fs access denied"));
     }
+}
+
+static GLOBAL_PLUGINS: OnceLock<Arc<PluginManager>> = OnceLock::new();
+
+/// Install the process-wide plugin manager used by sessions that are created
+/// outside the CLI's explicit injection path (TUI tabs and server workers).
+pub fn set_global_plugins(manager: Arc<PluginManager>) -> bool {
+    GLOBAL_PLUGINS.set(manager).is_ok()
+}
+
+/// Return the process-wide plugin manager when one has been installed.
+pub fn global_plugins() -> Option<Arc<PluginManager>> {
+    GLOBAL_PLUGINS.get().cloned()
 }
 
 fn validate_resources(manifest: &PluginManifest, root: &Path) -> PluginResult<()> {

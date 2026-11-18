@@ -450,17 +450,19 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             }
         }
     }
+    let plugin_manager = Arc::new(plugin_manager);
+    vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
     let templates = runtime_prompt_templates(
         &args.runtime,
         &settings,
         Some(&config.agent_user_dir),
-        Some(&plugin_manager),
+        Some(plugin_manager.as_ref()),
     );
     let skills = runtime_skill_catalog(
         &args.runtime,
         &settings,
         Some(&config.agent_user_dir),
-        Some(&plugin_manager),
+        Some(plugin_manager.as_ref()),
     );
     let switch_context = rpc::SessionSwitchContext {
         config: config.clone(),
@@ -482,7 +484,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             session_store.clone(),
         )?
     };
-    agent.set_plugins(Arc::new(plugin_manager));
+    agent.set_plugins(plugin_manager);
     agent.set_prompt_templates(templates);
     agent.set_skill_catalog(skills);
     if let Some(name) = args.name.as_deref() {
@@ -894,7 +896,38 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     fs::create_dir_all(&user_config_dir)
         .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
+    let mut plugin_manager = PluginManager::empty();
+    if !args.runtime.no_plugins {
+        let plugin_config = PluginLoadConfig {
+            workspace: &args.runtime.tool_dir(),
+            user_config_dir: &user_config_dir,
+            settings: &settings,
+            cli_plugins: &args.runtime.plugins,
+            trust_project: args.runtime.trust_project,
+        };
+        for error in load_plugins(&mut plugin_manager, &plugin_config).await {
+            eprintln!("vanora: plugin: {error}");
+        }
+    }
+    let plugin_manager = Arc::new(plugin_manager);
+    vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
     let mut config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
+    for (plugin, path) in plugin_manager.mcp_paths() {
+        match McpConfig::load_from_path(&path) {
+            Ok(plugin_mcp) => {
+                for (name, server) in plugin_mcp.servers {
+                    config
+                        .mcp
+                        .servers
+                        .insert(format!("{plugin}__{name}"), server);
+                }
+            }
+            Err(error) => eprintln!(
+                "vanora: plugin {plugin} MCP config {}: {error:#}",
+                path.display()
+            ),
+        }
+    }
     refresh_model_catalog_for_run_config(&config).await;
     let resume_config =
         (explicit_model_selection || args.runtime.thinking.is_some()).then(|| config.clone());
@@ -921,8 +954,18 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
-    let templates = runtime_prompt_templates(&args.runtime, &settings, None, None);
-    let skills = runtime_skill_catalog(&args.runtime, &settings, None, None);
+    let templates = runtime_prompt_templates(
+        &args.runtime,
+        &settings,
+        None,
+        Some(plugin_manager.as_ref()),
+    );
+    let skills = runtime_skill_catalog(
+        &args.runtime,
+        &settings,
+        None,
+        Some(plugin_manager.as_ref()),
+    );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let sessions = vanora_server::SessionManager::with_prompt_resources_at(
         store,

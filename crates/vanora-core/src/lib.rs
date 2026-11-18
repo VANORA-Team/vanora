@@ -4446,6 +4446,8 @@ impl AgentSession {
             .join(".vanora")
             .join("subagents")
             .join("tasks.json");
+        let plugins =
+            plugins::global_plugins().unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let session = Self {
             provider,
             credential_type,
@@ -4497,9 +4499,10 @@ impl AgentSession {
             queue: AgentQueueHandle::new(defaults),
             pending_switch: PendingSwitchHandle::default(),
             mcp,
-            plugins: Arc::new(plugins::PluginManager::empty()),
+            plugins: Arc::clone(&plugins),
             plugins_started: false,
         };
+        session.queue.set_plugins(plugins);
         session.persist_current_thinking_selection()?;
         Ok(session)
     }
