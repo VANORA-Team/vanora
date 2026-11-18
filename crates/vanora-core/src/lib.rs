@@ -94,7 +94,7 @@ pub use provider::{
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
 pub use session_history::{SessionHistoryPage, session_history_page};
-pub use settings::VanoraSettings;
+pub use settings::{ProviderRetrySettings, VanoraSettings};
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
     ParsedSubagentInvocation, SubagentInvocation, SubagentTask, parse_subagent_invocation,

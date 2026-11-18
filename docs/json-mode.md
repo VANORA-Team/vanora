@@ -177,7 +177,14 @@ fields. If a file contains malformed JSON, Vanora uses the other layer.
   "steeringMode": "all",
   "followUpMode": "one-at-a-time",
   "compaction": { "enabled": true },
-  "retry": { "enabled": false }
+  "retry": {
+    "enabled": false,
+    "provider": {
+      "maxRetries": 3,
+      "maxRetryDelayMs": 60000,
+      "timeoutMs": 120000
+    }
+  }
 }
 ```
 
@@ -188,12 +195,21 @@ and falls back to automatic selection when the pair is unavailable.
 `--model` selects a model explicitly. `--thinking` overrides the configured
 thinking level, which otherwise applies to new sessions.
 
-Queue modes accept `all` or `one-at-a-time`. The compaction and retry switches
-are booleans. New sessions capture these four values at creation. Resuming or
+Queue modes accept `all` or `one-at-a-time`. The `compaction.enabled` and
+`retry.enabled` switches are booleans. New sessions capture these four values at
+creation. Resuming or
 forking a session restores its captured queue modes and the compaction and retry
 settings at the selected branch. RPC can change queue modes for the current
 session process. Changes to automatic compaction and retry are saved on the
 active branch.
+
+`retry.provider.maxRetries` and `retry.provider.maxRetryDelayMs` accept
+non-negative integers; zero `maxRetryDelayMs` disables the cap.
+`retry.provider.timeoutMs` accepts a positive integer. These keys configure
+provider HTTP retries and request timeouts; they do not control agent-level
+automatic retry, which uses `retry.enabled`. When a key is absent, the provider
+adapter default remains in effect (including the 60,000 ms default cap for
+server-requested delays).
 
 ## Prompt templates
 

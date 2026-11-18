@@ -833,7 +833,8 @@ async fn build_run_config(
     };
     let base_url = args.base_url.clone().or(auth.base_url);
     let api_key = auth.api_key;
-    let request_options = auth.request_options;
+    let mut request_options = auth.request_options;
+    settings.apply_provider_retry_options(&mut request_options);
     if provider.is_builtin() {
         refresh_runtime_model_catalog(
             provider.id(),

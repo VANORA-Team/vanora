@@ -10,9 +10,31 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{CodeModeMode, QueueMode, SessionDefaults, ThinkingLevel, ThinkingSelection};
+use crate::{
+    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, ThinkingLevel,
+    ThinkingSelection,
+};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+/// Provider HTTP retry and timeout overrides from `retry.provider`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProviderRetrySettings {
+    /// Maximum retry attempts after the initial provider request.
+    pub max_retries: Option<u32>,
+    /// Maximum server-requested retry delay in milliseconds; zero disables the cap.
+    pub max_retry_delay_ms: Option<u64>,
+    /// Provider HTTP request timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+impl ProviderRetrySettings {
+    fn merge(&mut self, next: Self) {
+        self.max_retries = next.max_retries.or(self.max_retries);
+        self.max_retry_delay_ms = next.max_retry_delay_ms.or(self.max_retry_delay_ms);
+        self.timeout_ms = next.timeout_ms.or(self.timeout_ms);
+    }
+}
 
 /// Defaults loaded from Vanora's user and project settings files.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +43,7 @@ pub struct VanoraSettings {
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingSelection>,
     pub session_defaults: SessionDefaults,
+    pub provider_retry: ProviderRetrySettings,
 }
 
 impl VanoraSettings {
@@ -32,6 +55,22 @@ impl VanoraSettings {
         settings.load_layer(&user_config_dir.join("settings.json"), None);
         settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
         settings
+    }
+
+    /// Apply configured provider HTTP retry and timeout values to request options.
+    ///
+    /// Values absent from settings leave `options` unchanged so adapters keep
+    /// their own defaults.
+    pub fn apply_provider_retry_options(&self, options: &mut ProviderRequestOptions) {
+        if let Some(max_retries) = self.provider_retry.max_retries {
+            options.max_retries = Some(max_retries);
+        }
+        if let Some(max_retry_delay_ms) = self.provider_retry.max_retry_delay_ms {
+            options.max_retry_delay_ms = Some(max_retry_delay_ms);
+        }
+        if let Some(timeout_ms) = self.provider_retry.timeout_ms {
+            options.timeout_ms = Some(timeout_ms);
+        }
     }
 
     fn load_layer(&mut self, path: &Path, workspace: Option<&Path>) {
@@ -72,6 +111,9 @@ impl VanoraSettings {
         }
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;
+        }
+        if let Some(provider_retry) = read_provider_retry(path, &fields) {
+            self.provider_retry.merge(provider_retry);
         }
         if let Some(codemode) = fields.get("codemode").and_then(Value::as_object) {
             if let Some(mode) = read_setting(
@@ -197,6 +239,45 @@ fn read_enabled(path: &Path, fields: &Map<String, Value>, key: &str) -> Option<b
     )
 }
 
+fn read_provider_retry(path: &Path, fields: &Map<String, Value>) -> Option<ProviderRetrySettings> {
+    let retry = fields.get("retry")?.as_object()?;
+    let provider = retry.get("provider")?;
+    let provider = read_setting(
+        path,
+        "retry.provider",
+        Some(provider),
+        "an object",
+        Value::as_object,
+    )?;
+    let settings = ProviderRetrySettings {
+        max_retries: read_setting(
+            path,
+            "retry.provider.maxRetries",
+            provider.get("maxRetries"),
+            "a non-negative integer",
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        ),
+        max_retry_delay_ms: read_setting(
+            path,
+            "retry.provider.maxRetryDelayMs",
+            provider.get("maxRetryDelayMs"),
+            "a non-negative integer",
+            Value::as_u64,
+        ),
+        timeout_ms: read_setting(
+            path,
+            "retry.provider.timeoutMs",
+            provider.get("timeoutMs"),
+            "a positive integer",
+            |value| value.as_u64().filter(|value| *value > 0),
+        ),
+    };
+    (settings.max_retries.is_some()
+        || settings.max_retry_delay_ms.is_some()
+        || settings.timeout_ms.is_some())
+    .then_some(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::PathBuf};
@@ -227,7 +308,134 @@ mod tests {
         );
         assert!(settings.session_defaults.auto_compaction_enabled);
         assert!(settings.session_defaults.auto_retry_enabled);
+        assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
         Ok(())
+    }
+
+    #[test]
+    fn provider_retry_settings_load_and_project_values_override_fields() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "retry": {
+                    "provider": {
+                        "maxRetries": 2,
+                        "maxRetryDelayMs": 30000,
+                        "timeoutMs": 120000
+                    }
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "retry": {
+                    "provider": {
+                        "maxRetries": 0,
+                        "maxRetryDelayMs": 0
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.provider_retry,
+            ProviderRetrySettings {
+                max_retries: Some(0),
+                max_retry_delay_ms: Some(0),
+                timeout_ms: Some(120000),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_provider_retry_settings_are_ignored() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "retry": {
+                    "provider": {
+                        "maxRetries": 4,
+                        "maxRetryDelayMs": 45000,
+                        "timeoutMs": 90000
+                    }
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "retry": {
+                    "provider": {
+                        "maxRetries": "3",
+                        "maxRetryDelayMs": -1,
+                        "timeoutMs": 0
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.provider_retry,
+            ProviderRetrySettings {
+                max_retries: Some(4),
+                max_retry_delay_ms: Some(45000),
+                timeout_ms: Some(90000),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_retry_settings_apply_to_request_options() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "retry": {
+                    "provider": {
+                        "maxRetries": 5,
+                        "maxRetryDelayMs": 15000,
+                        "timeoutMs": 240000
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        let mut options = ProviderRequestOptions::default();
+        settings.apply_provider_retry_options(&mut options);
+
+        assert_eq!(options.max_retries, Some(5));
+        assert_eq!(options.max_retry_delay_ms, Some(15000));
+        assert_eq!(options.timeout_ms, Some(240000));
+        Ok(())
+    }
+
+    #[test]
+    fn absent_provider_retry_settings_leave_request_options_untouched() {
+        let mut options = ProviderRequestOptions {
+            max_retries: Some(7),
+            max_retry_delay_ms: Some(8000),
+            timeout_ms: Some(9000),
+            ..ProviderRequestOptions::default()
+        };
+        VanoraSettings::default().apply_provider_retry_options(&mut options);
+
+        assert_eq!(options.max_retries, Some(7));
+        assert_eq!(options.max_retry_delay_ms, Some(8000));
+        assert_eq!(options.timeout_ms, Some(9000));
     }
 
     #[test]

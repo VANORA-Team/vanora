@@ -51,7 +51,7 @@ use vanora_core::{
     ModelConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions,
     RawImageContent, RunConfig, SessionId, SessionReadHandle, SessionStore, ThinkingLevel,
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath,
+    ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision,
@@ -6789,6 +6789,7 @@ async fn main() -> Result<()> {
             bail!("--server-token, --session, and --new-session require --server");
         }
         let store = SessionStore::project(&args.tool_dir);
+        let vanora_settings = VanoraSettings::load(&args.tool_dir, &user_config_dir()?);
         if let Some(id) = args.resume {
             restore_session_model_selection(&mut args, &store, id)?;
         }
@@ -6909,7 +6910,8 @@ async fn main() -> Result<()> {
         }
         let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
-        let request_options = auth.request_options;
+        let mut request_options = auth.request_options;
+        vanora_settings.apply_provider_retry_options(&mut request_options);
         let thinking_selection = args
             .thinking
             .map(ThinkingArg::selection)
@@ -8344,13 +8346,17 @@ fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
     transcript.begin_markdown();
 }
 
-fn user_agent_dir() -> Result<PathBuf> {
+fn user_config_dir() -> Result<PathBuf> {
     env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .map(|home| home.join(".vanora").join("agents"))
-        .context("cannot locate the home directory for user subagent definitions")
+        .map(|home| home.join(".vanora"))
+        .context("cannot locate the home directory for Vanora configuration")
+}
+
+fn user_agent_dir() -> Result<PathBuf> {
+    user_config_dir().map(|directory| directory.join("agents"))
 }
 
 async fn shutdown_tab(
