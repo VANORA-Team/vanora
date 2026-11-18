@@ -970,6 +970,141 @@ impl CodeModeModelRuntime {
         }
     }
 
+    fn validate_classifier_context(value: &Value) -> Result<(), String> {
+        let context = value.as_object().ok_or_else(|| {
+            "models.classify() expects a context object as its second argument".to_owned()
+        })?;
+        let state = context
+            .get("state")
+            .ok_or_else(|| "models.classify() context.state must be an object".to_owned())?;
+        if !state.is_object() {
+            return Err("models.classify() context.state must be an object".to_owned());
+        }
+        if let Some(images) = context.get("images") {
+            let images = images
+                .as_array()
+                .ok_or_else(|| "models.classify() context.images must be an array".to_owned())?;
+            for (index, image) in images.iter().enumerate() {
+                let valid = image
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind == "image")
+                    && image.get("data").and_then(Value::as_str).is_some()
+                    && image.get("mimeType").and_then(Value::as_str).is_some();
+                if !valid {
+                    return Err(format!(
+                        "models.classify() context.images[{index}] must be an image block {{ type: \"image\", data, mimeType }}"
+                    ));
+                }
+            }
+        }
+        let questions = context
+            .get("questions")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                "models.classify() context.questions must map question IDs to questions".to_owned()
+            })?;
+        if questions.is_empty() {
+            return Err(
+                "models.classify() context.questions must map question IDs to questions".to_owned(),
+            );
+        }
+        for (id, question) in questions {
+            let at = format!("context.questions.{id}");
+            let question = question
+                .as_object()
+                .ok_or_else(|| format!("models.classify() {at} must be a question object"))?;
+            if !question.get("instructions").is_some_and(Value::is_string) {
+                return Err(format!(
+                    "models.classify() {at}.instructions must be a string"
+                ));
+            }
+            match question.get("type").and_then(Value::as_str) {
+                Some("choice") => {
+                    let Some(criteria) = question.get("criteria").and_then(Value::as_object) else {
+                        return Err(format!(
+                            "models.classify() {at} is a \"choice\" question, so criteria must map each label to its meaning"
+                        ));
+                    };
+                    if !criteria.values().all(Value::is_string) {
+                        return Err(format!(
+                            "models.classify() {at} is a \"choice\" question, so criteria must map each label to its meaning"
+                        ));
+                    }
+                }
+                Some("score") => {
+                    let Some(criteria) = question.get("criteria").and_then(Value::as_array) else {
+                        return Err(format!(
+                            "models.classify() {at} is a \"score\" question, so criteria must list the levels as strings, lowest first"
+                        ));
+                    };
+                    if criteria.is_empty() || !criteria.iter().all(Value::is_string) {
+                        return Err(format!(
+                            "models.classify() {at} is a \"score\" question, so criteria must list the levels as strings, lowest first"
+                        ));
+                    }
+                }
+                Some("bool") => {
+                    let valid = question.get("criteria").is_some_and(|criteria| {
+                        criteria.get("true").is_some_and(Value::is_string)
+                            && criteria.get("false").is_some_and(Value::is_string)
+                    });
+                    if !valid {
+                        return Err(format!(
+                            "models.classify() {at} is a \"bool\" question, so criteria must be {{ true: string, false: string }}"
+                        ));
+                    }
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "models.classify() {at}.type must be \"choice\", \"score\", or \"bool\", got {other:?}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "models.classify() {at}.type must be \"choice\", \"score\", or \"bool\""
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_images_context(value: &Value) -> Result<(), String> {
+        let context = value.as_object().ok_or_else(|| {
+            "models.generateImages() expects a context object as its second argument".to_owned()
+        })?;
+        let input = context
+            .get("input")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                "models.generateImages() context.input must be a non-empty array of blocks"
+                    .to_owned()
+            })?;
+        if input.is_empty() {
+            return Err(
+                "models.generateImages() context.input must be a non-empty array of blocks"
+                    .to_owned(),
+            );
+        }
+        for (index, block) in input.iter().enumerate() {
+            let valid = match block.get("type").and_then(Value::as_str) {
+                Some("text") => block.get("text").is_some_and(Value::is_string),
+                Some("image") => {
+                    block.get("data").is_some_and(Value::is_string)
+                        && block.get("mimeType").is_some_and(Value::is_string)
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(format!(
+                    "models.generateImages() context.input[{index}] must be a text or image block"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn model_ref(value: &Value) -> Result<(&str, &str), String> {
         let object = value
             .as_object()
@@ -1029,6 +1164,7 @@ impl CodeModeModelRuntime {
         if !auth.configured {
             return Err(format!("Provider is not configured: {provider}"));
         }
+        Self::validate_classifier_context(context)?;
         let context: ClassifierContext = serde_json::from_value(context.clone())
             .map_err(|error| format!("models.classify() invalid context: {error}"))?;
         let signal = ClassifierSignal::new();
@@ -1108,6 +1244,7 @@ impl CodeModeModelRuntime {
         if !auth.configured {
             return Err(format!("Provider is not configured: {provider}"));
         }
+        Self::validate_images_context(context)?;
         let context: ImagesContext = serde_json::from_value(context.clone())
             .map_err(|error| format!("models.generateImages() invalid context: {error}"))?;
         let options = ImagesOptions {
