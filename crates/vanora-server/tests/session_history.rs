@@ -1,0 +1,422 @@
+mod common;
+
+use std::{net::Ipv4Addr, path::Path, time::Duration};
+
+use common::test_config;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use vanora_client::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionUpdate,
+};
+use vanora_core::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+use vanora_server::{DurableManager, SessionManager, serve};
+
+const OWNER_TOKEN: &str = "loopback-only-vanora-session-history-test-token";
+const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_after_restart() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let session = create_session(&store, "Pagination fixture");
+    let session_id = session.to_string();
+    let root = append_message(&store, session, "root");
+    let shared = append_message(&store, session, "common history");
+    let ancestor = append_message(&store, session, "first message on the selected branch");
+    let selected = append_message(&store, session, "selected branch");
+    let leaf = append_message(&store, session, "selected tip");
+    store
+        .fork(session, shared)
+        .expect("switch to shared ancestor");
+    let sibling = append_message(&store, session, "inactive sibling");
+    store
+        .continue_branch(session, leaf)
+        .expect("select older leaf");
+    let empty_id = create_session(&store, "Empty session").to_string();
+
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let full = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::Full)
+        .await
+        .expect("create full grant");
+    let view = owner
+        .create_session_grant(&session_id, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+    let viewer = server.client(&view.bearer_token);
+    let participant = server.client(&full.bearer_token);
+
+    let empty = owner
+        .session_snapshot_recent(&empty_id, 2)
+        .await
+        .expect("read an empty active branch");
+    assert_eq!(empty.state.message_count, 0);
+    assert!(empty.entries.entries.is_empty());
+    assert!(empty.entries.leaf_id.is_none());
+    assert!(
+        empty
+            .recent_history
+            .expect("recent marker")
+            .older_before
+            .is_none()
+    );
+
+    let page = viewer
+        .session_snapshot_recent(&session_id, 2)
+        .await
+        .expect("read selected branch tail with a view grant");
+    assert_eq!(
+        page.state.session_name.as_deref(),
+        Some("Pagination fixture")
+    );
+    assert_eq!(page.state.message_count, 5);
+    assert_eq!(page.entries.leaf_id, Some(leaf.to_string()));
+    assert_page_entries(&page.entries.entries, &[selected, leaf]);
+    assert_eq!(page.entries.entries[0]["parent_id"], ancestor.to_string());
+    let before = page
+        .recent_history
+        .as_ref()
+        .expect("recent marker")
+        .older_before
+        .as_deref()
+        .expect("cursor before selected branch tail");
+    assert_eq!(before, selected.to_string());
+
+    for client in [&viewer, &participant] {
+        let matching = client
+            .session_snapshot_recent(&session_id, 2)
+            .await
+            .expect("read history with a matching grant");
+        assert_eq!(matching.entries, page.entries);
+        let older = client
+            .session_history_before(&session_id, before, 1)
+            .await
+            .expect("fetch the next older page");
+        assert_eq!(older.before, before);
+        assert_eq!(older.older_before, Some(ancestor.to_string()));
+        assert_page_entries(&older.entries, &[ancestor]);
+        assert_http_error(
+            client
+                .session_snapshot_recent(&empty_id, 2)
+                .await
+                .unwrap_err(),
+            403,
+            None,
+        );
+        assert_http_error(
+            client
+                .session_history_before(&empty_id, before, 2)
+                .await
+                .unwrap_err(),
+            403,
+            None,
+        );
+    }
+
+    let from_root = owner
+        .session_history_before(&session_id, &shared.to_string(), 2)
+        .await
+        .expect("reach the root");
+    assert_page_entries(&from_root.entries, &[root]);
+    assert!(from_root.older_before.is_none());
+    assert!(
+        owner
+            .session_history_before(&session_id, &root.to_string(), 2)
+            .await
+            .expect("fetch before the root")
+            .entries
+            .is_empty()
+    );
+    assert_http_error(
+        viewer
+            .session_history_before(&session_id, &EntryId::new().to_string(), 2)
+            .await
+            .unwrap_err(),
+        404,
+        Some(RemoteServerHttpErrorCode::SessionEntryNotFound),
+    );
+    let complete = owner
+        .session_snapshot(&session_id)
+        .await
+        .expect("read full snapshot");
+    assert!(complete.recent_history.is_none());
+    assert_page_entries(
+        &complete.entries.entries,
+        &[root, shared, ancestor, selected, leaf, sibling],
+    );
+
+    server.stop().await;
+    store
+        .continue_branch(session, sibling)
+        .expect("select sibling branch");
+    let new_leaf = append_message(&store, session, "appended after first connection");
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let viewer = server.client(&view.bearer_token);
+    let after_restart = viewer
+        .session_history_before(&session_id, before, 2)
+        .await
+        .expect("recover old ancestry after restart and branch switch");
+    assert_page_entries(&after_restart.entries, &[shared, ancestor]);
+    assert_eq!(after_restart.older_before, Some(shared.to_string()));
+    let new_page = viewer
+        .session_snapshot_recent(&session_id, 1)
+        .await
+        .expect("read new tail");
+    assert_page_entries(&new_page.entries.entries, &[new_leaf]);
+    assert_eq!(new_page.state.message_count, 4);
+
+    assert_recovery_and_live_event(viewer.clone(), &owner, &session_id, &new_page).await;
+    owner
+        .revoke_session_grant(&view.grant.grant_id)
+        .await
+        .expect("revoke view grant");
+    assert_http_error(
+        viewer
+            .session_snapshot_recent(&session_id, 1)
+            .await
+            .unwrap_err(),
+        401,
+        None,
+    );
+    assert_http_error(
+        viewer
+            .session_history_before(&session_id, before, 2)
+            .await
+            .unwrap_err(),
+        401,
+        None,
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn recent_history_pages_losslessly_by_encoded_entry_size() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let session = create_session(&store, "Byte limit fixture");
+    let session_id = session.to_string();
+    // JSON escaping makes each of the first two entries about 720 KB on the wire.
+    let escaped = "\\\"".repeat(180_000);
+    let oversized = "x".repeat(1_100_000);
+    let root = append_message(&store, session, &escaped);
+    let older = append_message(&store, session, &escaped);
+    let large = append_message(&store, session, &oversized);
+    let leaf = append_message(&store, session, "small newest message");
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+
+    let recent = owner
+        .session_snapshot_recent(&session_id, 50)
+        .await
+        .expect("read bounded tail");
+    assert_page_entries(&recent.entries.entries, &[leaf]);
+    assert_eq!(recent.state.message_count, 4);
+    let mut before = recent.recent_history.expect("recent marker").older_before;
+    assert_eq!(before, Some(leaf.to_string()));
+    for (anchor, entry, payload, more) in [
+        (leaf, large, oversized.as_str(), true),
+        (large, older, escaped.as_str(), true),
+        (older, root, escaped.as_str(), false),
+    ] {
+        let anchor = anchor.to_string();
+        assert_eq!(before.as_deref(), Some(anchor.as_str()));
+        let page = owner
+            .session_history_before(&session_id, before.as_deref().expect("older cursor"), 50)
+            .await
+            .expect("read the next byte-limited page");
+        assert_page_entries(&page.entries, &[entry]);
+        assert!(
+            page.entries[0]["data"]["payload"].as_str() == Some(payload),
+            "entry payload changed"
+        );
+        assert_eq!(page.older_before.is_some(), more);
+        before = page.older_before;
+    }
+    server.stop().await;
+}
+
+async fn assert_recovery_and_live_event(
+    viewer: RemoteServerClient,
+    owner: &RemoteServerClient,
+    session_id: &str,
+    page: &vanora_protocol::SessionSnapshotResponse,
+) {
+    let mut coordinator =
+        RemoteSessionCoordinator::spawn_recent(viewer, session_id, Some(u64::MAX), 1)
+            .expect("start recent coordinator with stale cursor");
+    timeout(WAIT, async {
+        let mut resyncing = false;
+        let mut recovered = false;
+        while let Some(update) = coordinator.next_update().await {
+            match update {
+                RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Resyncing {
+                    ..
+                }) => {
+                    resyncing = true;
+                }
+                RemoteSessionUpdate::Snapshot(snapshot) => {
+                    assert!(resyncing);
+                    assert_eq!(snapshot.cursor, Some(page.cursor));
+                    assert_eq!(snapshot.recent_history, page.recent_history);
+                    assert_eq!(snapshot.flat_entries.as_ref(), Some(&page.entries));
+                    assert_eq!(snapshot.state.message_count, page.state.message_count);
+                    assert_eq!(
+                        snapshot.messages.messages,
+                        vec![page.entries.entries[0]["data"].clone()]
+                    );
+                    assert!(snapshot.tree.tree.is_empty());
+                    assert_eq!(snapshot.tree.leaf_id, page.entries.leaf_id);
+                    recovered = true;
+                }
+                RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(_)) => {
+                    assert!(recovered, "event arrived before recent history recovery");
+                }
+                RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Ready {
+                    cursor,
+                    continuity,
+                }) => {
+                    assert!(
+                        recovered,
+                        "stream became ready before recent history recovery"
+                    );
+                    assert_eq!(cursor, Some(page.cursor));
+                    assert_eq!(continuity, RemoteSessionContinuity::Recovered);
+                    return;
+                }
+                RemoteSessionUpdate::SnapshotFailed { error } => panic!("snapshot failed: {error}"),
+                _ => {}
+            }
+        }
+        panic!("coordinator closed before recovering recent history");
+    })
+    .await
+    .expect("recover recent history from cursor gap");
+
+    let (mut writer, _reader) = owner
+        .connect_session(session_id)
+        .await
+        .expect("connect owner")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetSessionName {
+            id: Some("rename-from-owner".to_owned()),
+            name: "Renamed after recovery".to_owned(),
+        }))
+        .await
+        .expect("request session rename");
+    timeout(WAIT, async {
+        while let Some(update) = coordinator.next_update().await {
+            if let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) = update
+                && event.event["type"] == "session_info_changed"
+            {
+                assert_eq!(event.session_id, session_id);
+                assert!(event.cursor > page.cursor);
+                assert!(!event.replayed);
+                assert_eq!(event.event["name"], "Renamed after recovery");
+                return;
+            }
+        }
+        panic!("coordinator closed before receiving the live rename");
+    })
+    .await
+    .expect("receive event after recent history recovery");
+    writer.close().await.expect("close owner connection");
+    coordinator.close().await.expect("close coordinator");
+}
+
+fn create_session(store: &SessionStore, name: &str) -> SessionId {
+    store
+        .create(SessionMetadata::new(
+            json!({"provider": "openai", "model": "chat-latest", "name": name}),
+        ))
+        .expect("create fixture session")
+        .id
+}
+
+fn append_message(store: &SessionStore, session: SessionId, payload: &str) -> EntryId {
+    store
+        .append(
+            session,
+            "message",
+            json!({"type": "user", "payload": payload}),
+        )
+        .expect("append fixture message")
+        .id
+}
+
+fn assert_page_entries(entries: &[Value], expected: &[EntryId]) {
+    let ids: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("entry ID"))
+        .collect();
+    let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
+    assert_eq!(ids, expected);
+}
+
+fn assert_http_error(error: anyhow::Error, status: u16, code: Option<RemoteServerHttpErrorCode>) {
+    let http = error
+        .downcast_ref::<RemoteServerHttpError>()
+        .unwrap_or_else(|| panic!("expected HTTP error, got {error:#}"));
+    assert_eq!(http.status(), status);
+    assert_eq!(http.code(), code);
+}
+
+struct TestServer {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(project: &Path) -> Self {
+        let project = project.to_path_buf();
+        let (ready, address) = oneshot::channel();
+        let (shutdown, stopping) = oneshot::channel();
+        // Dropping this runtime releases the listener and grants database between starts.
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build server runtime")
+                .block_on(async move {
+                    let config = test_config(&project, "chat-latest", ThinkingSelection::Unspecified);
+                    let sessions = SessionManager::new(SessionStore::project(&project), config);
+                    let durable = DurableManager::open(project.join("durable.sqlite")).expect("open Durable database");
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind server");
+                    let url = format!("http://{}", listener.local_addr().expect("server address"));
+                    ready.send(url).expect("report server address");
+                    tokio::select! {
+                        result = serve(listener, sessions.clone(), durable, OWNER_TOKEN.to_owned(), project.join("grants.sqlite")) => panic!("test server stopped early: {result:?}"),
+                        _ = stopping => {},
+                    }
+                    sessions.shutdown_workers().await.expect("stop session workers");
+                });
+        });
+        let url = timeout(WAIT, address)
+            .await
+            .expect("server startup timeout")
+            .expect("server address");
+        Self {
+            url,
+            shutdown,
+            task,
+        }
+    }
+
+    fn client(&self, token: &str) -> RemoteServerClient {
+        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).expect("stop server");
+        timeout(WAIT, self.task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server runtime");
+    }
+}
