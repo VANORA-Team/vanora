@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 /// Current on-disk schema version. Every JSONL record carries this version.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+const MAX_SESSION_HEADER_SCAN_BYTES: u64 = 1024 * 1024;
 
 /// Identifier for a persisted session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -420,17 +422,51 @@ impl SessionStore {
         self.load_unlocked(id)
     }
 
+    /// Find the session with the most recently modified file and a valid header.
+    ///
+    /// Discovery skips unreadable files and headers outside the scan limit.
+    /// Call `load` to validate and read the selected session.
+    pub fn most_recent_session_id(&self) -> Result<Option<SessionId>, SessionError> {
+        let Some(read_dir) = self.read_dir()? else {
+            return Ok(None);
+        };
+        let mut candidates = Vec::new();
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+            let path = entry.path();
+            let Some(id) = session_id_from_path(&path) else {
+                continue;
+            };
+            if path != self.session_path(id) {
+                continue;
+            }
+            // DirEntry metadata describes the entry itself, including symlinks.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_file()
+                && let Ok(modified) = metadata.modified()
+            {
+                candidates.push((modified, path, id));
+            }
+        }
+        candidates.sort_unstable_by(|(left_time, left_path, _), (right_time, right_path, _)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left_path.cmp(right_path))
+        });
+        Ok(candidates
+            .into_iter()
+            .find(|(_, path, id)| has_session_header(path, *id))
+            .map(|(_, _, id)| id))
+    }
+
     /// List persisted sessions, newest first. A malformed session is returned
     /// as an error rather than silently omitted from the listing.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
-        let read_dir = match fs::read_dir(&self.sessions_dir) {
-            Ok(read_dir) => read_dir,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
-            Err(source) => {
-                return Err(SessionError::io(self.sessions_dir.clone(), source));
-            }
+        let Some(read_dir) = self.read_dir()? else {
+            return Ok(Vec::new());
         };
 
         let mut ids = Vec::new();
@@ -440,16 +476,9 @@ impl SessionStore {
             let file_type = entry
                 .file_type()
                 .map_err(|source| SessionError::io(entry.path(), source))?;
-            if !file_type.is_file()
-                || entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            if file_type.is_file()
+                && let Some(id) = session_id_from_path(&entry.path())
             {
-                continue;
-            }
-            let path = entry.path();
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if let Ok(id) = stem.parse::<SessionId>() {
                 ids.push(id);
             }
         }
@@ -831,6 +860,45 @@ impl SessionStore {
     fn session_path(&self, id: SessionId) -> PathBuf {
         self.sessions_dir.join(format!("{id}.jsonl"))
     }
+
+    fn read_dir(&self) -> Result<Option<fs::ReadDir>, SessionError> {
+        match fs::read_dir(&self.sessions_dir) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(SessionError::io(self.sessions_dir.clone(), source)),
+        }
+    }
+}
+
+fn session_id_from_path(path: &Path) -> Option<SessionId> {
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".jsonl")?
+        .parse()
+        .ok()
+}
+
+fn has_session_header(path: &Path, expected_id: SessionId) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    // The extra byte distinguishes a header at the limit from a truncated one.
+    let mut reader = BufReader::new(file).take(MAX_SESSION_HEADER_SCAN_BYTES + 1);
+    let mut line = String::new();
+    while let Ok(1..) = reader.read_line(&mut line) {
+        if reader.limit() == 0 {
+            return false;
+        }
+        if line.trim().is_empty() {
+            line.clear();
+            continue;
+        }
+        return matches!(
+            serde_json::from_str(&line),
+            Ok(DiskRecord::Header { version: SESSION_SCHEMA_VERSION, id, .. }) if id == expected_id
+        );
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -966,6 +1034,94 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn set_modified(path: &Path, seconds: u64) {
+        let time = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + seconds);
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[test]
+    fn recent_session_uses_modification_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut older = store.create(SessionMetadata::empty()).unwrap();
+        let mut newer = store.create(SessionMetadata::empty()).unwrap();
+        older.created_at_ms = 10;
+        newer.created_at_ms = 20;
+        store.persist(&older).unwrap();
+        store.persist(&newer).unwrap();
+        let older_path = store.session_path(older.id);
+        let newer_path = store.session_path(newer.id);
+        set_modified(&older_path, 10);
+        set_modified(&newer_path, 20);
+
+        assert_eq!(store.most_recent_session_id().unwrap(), Some(newer.id));
+        store.append(older.id, "message", json!("resumed")).unwrap();
+        assert_eq!(store.most_recent_session_id().unwrap(), Some(older.id));
+        assert_eq!(store.list_sessions().unwrap()[0].id, newer.id);
+
+        set_modified(&older_path, 30);
+        set_modified(&newer_path, 30);
+        let first_by_path = if older_path < newer_path {
+            older.id
+        } else {
+            newer.id
+        };
+        assert_eq!(store.most_recent_session_id().unwrap(), Some(first_by_path));
+    }
+
+    #[test]
+    fn recent_session_validates_only_the_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        assert_eq!(store.most_recent_session_id().unwrap(), None);
+        assert!(!store.sessions_dir().exists());
+
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let path = store.session_path(session.id);
+        set_modified(&path, 10);
+        let unsupported_id = SessionId::new();
+        let header = |version, id| {
+            serde_json::to_vec(&DiskRecord::Header {
+                version,
+                id,
+                created_at_ms: 0,
+                metadata: SessionMetadata::empty(),
+            })
+            .unwrap()
+        };
+        for (bad_path, bytes) in [
+            (store.session_path(SessionId::new()), b"bad header".to_vec()),
+            (
+                store.session_path(SessionId::new()),
+                header(SESSION_SCHEMA_VERSION, session.id),
+            ),
+            (
+                store.session_path(unsupported_id),
+                header(SESSION_SCHEMA_VERSION + 1, unsupported_id),
+            ),
+            (
+                store.session_path(SessionId::new()),
+                vec![b' '; MAX_SESSION_HEADER_SCAN_BYTES as usize + 1],
+            ),
+        ] {
+            fs::write(&bad_path, bytes).unwrap();
+            set_modified(&bad_path, 20);
+        }
+        assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
+        assert!(store.list_sessions().is_err());
+
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"bad transcript").unwrap();
+        drop(file);
+        assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
+        assert!(store.load(session.id).is_err());
+    }
 
     #[test]
     fn load_reports_invalid_entry_references_in_record_order() {
