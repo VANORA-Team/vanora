@@ -1,5 +1,6 @@
 //! Headless agent loop shared by every frontend.
 
+pub(crate) mod branch_summary;
 mod compaction;
 
 use std::{

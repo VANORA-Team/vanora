@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use vanora_session::{SessionEntry, SessionId, SessionSnapshot, SessionStore};
+use vanora_session::{
+    BRANCH_SUMMARY_ENTRY_KIND, SessionEntry, SessionId, SessionSnapshot, SessionStore,
+};
 
 use crate::model::user_entry_content;
 
@@ -264,8 +266,20 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
     output.write_all(b"</main></div></body></html>\n")
 }
 
+fn normalize_preview(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn entry_preview(entry: &SessionEntry) -> String {
     let data = &entry.data;
+    if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
+        let summary = data
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(normalize_preview)
+            .unwrap_or_else(|| "branch summary".to_owned());
+        return truncate_chars(&summary, 90);
+    }
     if entry.kind == "label" {
         let label = data
             .get("label")
@@ -362,10 +376,52 @@ fn render_entry(
         "model_change" => render_json_details(html, "Model selection", &entry.data),
         "agent_settings_change" => render_json_details(html, "Agent settings", &entry.data),
         "label" => render_label(html, &entry.data),
+        "branch_summary" => render_branch_summary(html, entry),
         _ => render_json_details(html, "Entry data", &entry.data),
     }
 
     html.push_str("</div></article>");
+}
+
+fn render_branch_summary(html: &mut String, entry: &SessionEntry) {
+    let from_id = entry
+        .data
+        .get("fromId")
+        .and_then(Value::as_str)
+        .unwrap_or("root");
+    html.push_str("<p><strong>Branch summary</strong> from ");
+    render_entry_link_or_root(html, from_id);
+    html.push_str(" to ");
+    match entry.parent_id {
+        Some(target) => {
+            let target = target.to_string();
+            render_entry_link_or_root(html, &target);
+        }
+        None => html.push_str("<code>root</code>"),
+    }
+    html.push_str("</p>");
+    if let Some(summary) = entry.data.get("summary").and_then(Value::as_str) {
+        render_text(html, summary);
+    }
+    if let Some(details) = entry
+        .data
+        .get("details")
+        .filter(|details| !details.is_null())
+    {
+        render_json_details(html, "Branch summary details", details);
+    }
+}
+
+fn render_entry_link_or_root(html: &mut String, entry_id: &str) {
+    if entry_id == "root" {
+        html.push_str("<code>root</code>");
+        return;
+    }
+    html.push_str("<a href=\"#entry-");
+    push_escaped(html, entry_id);
+    html.push_str("\"><code>");
+    push_escaped(html, entry_id);
+    html.push_str("</code></a>");
 }
 
 fn render_label(html: &mut String, data: &Value) {

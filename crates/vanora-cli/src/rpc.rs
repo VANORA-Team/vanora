@@ -2304,8 +2304,40 @@ fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
             }
             mapped
         }
+        "branch_summary" => {
+            let Some(summary) = pi_branch_summary_fields(data, base) else {
+                return entry.clone();
+            };
+            summary
+        }
         _ => entry.clone(),
     }
+}
+
+/// Map a stored branch summary to Pi's `BranchSummaryEntry` fields.
+fn pi_branch_summary_fields(
+    data: &serde_json::Value,
+    base: impl FnOnce() -> serde_json::Value,
+) -> Option<serde_json::Value> {
+    let from_id = data.get("fromId")?.as_str()?;
+    let summary = data.get("summary")?.as_str()?;
+    let mut mapped = base();
+    mapped["type"] = json!("branch_summary");
+    mapped["fromId"] = json!(from_id);
+    mapped["summary"] = json!(summary);
+    if let Some(details) = data.get("details") {
+        mapped["details"] = details.clone();
+    }
+    if let Some(usage) = data.get("usage") {
+        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
+            .map(|usage| pi_usage(&usage))
+            .unwrap_or_else(|_| usage.clone());
+        mapped["usage"] = usage;
+    }
+    if let Some(from_hook) = data.get("fromHook") {
+        mapped["fromHook"] = from_hook.clone();
+    }
+    Some(mapped)
 }
 
 /// Map Vanora's stored conversation envelope to Pi's AgentMessage.
@@ -2421,6 +2453,19 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
             }
             Some(message)
         }
+        "branch_summary" => {
+            let from_id = payload.get("fromId")?.as_str()?;
+            let summary = payload.get("summary")?.as_str()?;
+            Some(json!({
+                "role": "branchSummary",
+                "summary": summary,
+                "fromId": from_id,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
         "tool_result" => {
             if let Some(replay) = payload.get("replay") {
                 return pi_message_with_role(replay, "toolResult");
@@ -2465,6 +2510,9 @@ fn pi_agent_messages(messages: Vec<serde_json::Value>) -> Result<Vec<serde_json:
     messages
         .into_iter()
         .map(|message| {
+            if message.get("role").is_some() {
+                return Ok(message);
+            }
             let kind = message
                 .get("type")
                 .and_then(serde_json::Value::as_str)
@@ -2556,9 +2604,17 @@ mod tests {
                     },
                 },
             }),
+            json!({
+                "type": "branch_summary",
+                "payload": {
+                    "fromId": "old-leaf",
+                    "summary": "abandoned branch",
+                    "details": {"readFiles": ["src/lib.rs"]},
+                },
+            }),
         ];
         let converted = pi_agent_messages(messages).unwrap();
-        assert_eq!(converted.len(), 5);
+        assert_eq!(converted.len(), 6);
         for message in &converted {
             assert!(message.get("role").is_some());
             assert!(message.get("type").is_none());
@@ -2573,6 +2629,10 @@ mod tests {
         assert_eq!(converted[3]["content"][0]["text"], "answer");
         assert_eq!(converted[4]["role"], "toolResult");
         assert_eq!(converted[4]["toolCallId"], "call-1");
+        assert_eq!(converted[5]["role"], "branchSummary");
+        assert_eq!(converted[5]["fromId"], "old-leaf");
+        assert_eq!(converted[5]["summary"], "abandoned branch");
+        assert_eq!(converted[5]["timestamp"], 0);
     }
 
     #[test]
@@ -2607,6 +2667,45 @@ mod tests {
         let mapped = pi_session_entry(&cleared);
         assert_eq!(mapped["type"], json!("label"));
         assert!(mapped.get("label").is_none());
+    }
+
+    #[test]
+    fn session_entries_map_pi_branch_summary_entries() {
+        let id = vanora_core::EntryId::new();
+        let target = vanora_core::EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "branch_summary",
+            "data": {
+                "fromId": "old-leaf",
+                "summary": "branch context",
+                "details": {"readFiles": ["src/lib.rs"], "modifiedFiles": []},
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+                "fromHook": true,
+            },
+        });
+
+        let mapped = pi_session_entry(&entry);
+        assert_eq!(mapped["type"], json!("branch_summary"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(target.to_string()));
+        assert_eq!(mapped["fromId"], json!("old-leaf"));
+        assert_eq!(mapped["summary"], json!("branch context"));
+        assert_eq!(mapped["details"]["readFiles"], json!(["src/lib.rs"]));
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(true));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+        assert!(mapped.get("kind").is_none());
+        assert!(mapped.get("data").is_none());
     }
 
     #[test]

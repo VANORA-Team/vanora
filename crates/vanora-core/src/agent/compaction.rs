@@ -1014,7 +1014,7 @@ fn combine_summary_usage(
     }
 }
 
-fn estimate_message_tokens(message: &Message) -> u64 {
+pub(super) fn estimate_message_tokens(message: &Message) -> u64 {
     let chars = match message {
         Message::User(text) | Message::UserAt { text, .. } => text.chars().count() as u64,
         Message::UserWithImages { text, images, .. } => (text.chars().count() as u64)
@@ -1165,7 +1165,7 @@ fn checkpoint_from_message(message: &Message) -> Option<CompactionCheckpoint> {
     (checkpoint.version == 1 && !checkpoint.summary.trim().is_empty()).then_some(checkpoint)
 }
 
-enum SummaryResult {
+pub(super) enum SummaryResult {
     Complete {
         summary: String,
         usage: Option<crate::ProviderUsage>,
@@ -1202,6 +1202,33 @@ async fn generate_summary(
     auto_retry_enabled: bool,
     retry_policy: super::RetryPolicy,
 ) -> Result<SummaryResult> {
+    generate_summary_with_system(
+        provider,
+        prompt,
+        SUMMARY_SYSTEM_PROMPT,
+        "context compaction summary",
+        cancellation,
+        request_options,
+        auto_retry_enabled,
+        retry_policy,
+    )
+    .await
+}
+
+/// Generate a standalone summary completion through the shared compaction
+/// transport. Branch summaries reuse the same retry, cancellation, and usage
+/// handling while supplying Pi's branch-summarization system prompt.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn generate_summary_with_system(
+    provider: &ProviderClient,
+    prompt: String,
+    system_prompt: &str,
+    operation: &str,
+    cancellation: &CancellationToken,
+    request_options: &ProviderRequestOptions,
+    auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
+) -> Result<SummaryResult> {
     let summary_options = summary_request_options(request_options);
     let summary_messages = [Message::User(prompt)];
     let mut on_text = |_text: &str| Ok(());
@@ -1215,7 +1242,7 @@ async fn generate_summary(
             // on the same worker. Keep the provider future on the heap.
             let mut completion_future = Box::pin(provider.complete(
                 &summary_messages,
-                SUMMARY_SYSTEM_PROMPT,
+                system_prompt,
                 &[],
                 &observed_options,
                 &mut on_text,
@@ -1271,7 +1298,9 @@ async fn generate_summary(
     let completion = match completion {
         Some(Ok(completion)) => completion,
         Some(Err(_)) if cancellation.is_cancelled() => return Ok(SummaryResult::Cancelled),
-        Some(Err(error)) => return Err(error).context("generate context compaction summary"),
+        Some(Err(error)) => {
+            return Err(error).with_context(|| format!("generate {operation}"));
+        }
         None => return Ok(SummaryResult::Cancelled),
     };
     if matches!(
@@ -1279,7 +1308,7 @@ async fn generate_summary(
         Some("error" | "aborted" | "length")
     ) {
         anyhow::bail!(
-            "context compaction summary failed: {}",
+            "{operation} failed: {}",
             completion
                 .error_message
                 .as_deref()
@@ -1295,7 +1324,7 @@ async fn generate_summary(
             .iter()
             .any(|block| matches!(block, PiAssistantContent::ToolCall(_)))
     {
-        anyhow::bail!("context compaction summary attempted to call a tool");
+        anyhow::bail!("{operation} attempted to call a tool");
     }
 
     let summary = if completion.text.is_empty() {
@@ -1315,7 +1344,7 @@ async fn generate_summary(
     };
     let summary = summary.trim().to_owned();
     if summary.is_empty() {
-        anyhow::bail!("context compaction summary failed: provider returned no text");
+        anyhow::bail!("{operation} failed: provider returned no text");
     }
     Ok(SummaryResult::Complete {
         summary,

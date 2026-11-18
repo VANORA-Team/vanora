@@ -174,6 +174,38 @@ pub struct SessionEntry {
 
 const LABEL_ENTRY_KIND: &str = "label";
 
+/// Session entry kind for a summary of an abandoned conversation branch.
+pub const BRANCH_SUMMARY_ENTRY_KIND: &str = "branch_summary";
+
+/// Pi-compatible payload for a [`BRANCH_SUMMARY_ENTRY_KIND`] entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSummaryData {
+    /// Leaf of the abandoned branch, or `"root"` before any entry existed.
+    pub from_id: String,
+    pub summary: String,
+    /// Extension-specific data. Pi stores read/modified file lists here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    /// Usage from the model call that produced the summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    /// True when an extension produced the summary instead of the built-in
+    /// branch summarizer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_hook: Option<bool>,
+}
+
+impl BranchSummaryData {
+    /// Decode a branch summary payload from a stored entry.
+    pub fn from_entry(entry: &SessionEntry) -> Option<Self> {
+        if entry.kind != BRANCH_SUMMARY_ENTRY_KIND {
+            return None;
+        }
+        serde_json::from_value(entry.data.clone()).ok()
+    }
+}
+
 /// The current label applied to a session entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEntryLabel {
@@ -475,6 +507,50 @@ impl SessionSnapshot {
             }
         }
         labels
+    }
+
+    /// Switch the active leaf and append entries as one persisted update.
+    ///
+    /// Entries are parented from the new leaf in order. Passing no entries only
+    /// moves the cursor. The target may be any existing entry; callers that
+    /// require a current branch leaf should validate that beforehand.
+    pub fn apply_branch_navigation(
+        &mut self,
+        leaf: Option<EntryId>,
+        entries: impl IntoIterator<Item = (String, Value)>,
+    ) -> Result<Vec<SessionEntry>, SessionError> {
+        if let Some(leaf_id) = leaf
+            && self.entry(leaf_id).is_none()
+        {
+            return Err(SessionError::EntryNotFound(leaf_id));
+        }
+        self.active_leaf = leaf;
+        Ok(entries
+            .into_iter()
+            .map(|(kind, data)| self.push_entry(kind, data).clone())
+            .collect())
+    }
+
+    /// Append a Pi-compatible label change at the active leaf.
+    ///
+    /// Unlike [`SessionStore::set_display_name`], the target does not have to
+    /// be on the active branch. Pi's `appendLabelChange` only requires that the
+    /// target entry exists, which matters when navigation moves the leaf to a
+    /// selected user message's parent while labeling the message itself.
+    pub fn append_label_change(
+        &mut self,
+        target: EntryId,
+        label: Option<&str>,
+    ) -> Result<SessionEntry, SessionError> {
+        if self.entry(target).is_none() {
+            return Err(SessionError::EntryNotFound(target));
+        }
+        Ok(self
+            .push_entry(
+                LABEL_ENTRY_KIND.to_owned(),
+                label_entry_data(target, label, None),
+            )
+            .clone())
     }
 
     fn push_entry(&mut self, kind: String, data: Value) -> &SessionEntry {
@@ -915,6 +991,42 @@ impl SessionStore {
     /// a convenience for frontends that want an explicit continue operation.
     pub fn continue_active(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
         self.load(id)
+    }
+
+    /// Move the active leaf and append entries in one atomic session update.
+    ///
+    /// This is the persistence primitive used by tree navigation. The target
+    /// must exist, but it may be an internal node. A `branch_summary` entry can
+    /// be included in `entries` so the leaf move and summary commit together.
+    pub fn apply_branch_navigation(
+        &self,
+        id: SessionId,
+        leaf: Option<EntryId>,
+        entries: impl IntoIterator<Item = (String, Value)>,
+    ) -> Result<Vec<SessionEntry>, SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let appended = snapshot.apply_branch_navigation(leaf, entries)?;
+        self.persist(&snapshot)?;
+        Ok(appended)
+    }
+
+    /// Append a label change at the active leaf, targeting any existing entry.
+    ///
+    /// The target does not have to be on the active branch; this mirrors Pi's
+    /// `appendLabelChange` and supports labeling a user message after tree
+    /// navigation moves the leaf to its parent.
+    pub fn append_label_change(
+        &self,
+        id: SessionId,
+        target: EntryId,
+        label: Option<&str>,
+    ) -> Result<SessionEntry, SessionError> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let entry = snapshot.append_label_change(target, label)?;
+        self.persist(&snapshot)?;
+        Ok(entry)
     }
 
     fn set_active_leaf(
@@ -1782,6 +1894,60 @@ mod tests {
         assert_eq!(
             copied_second_label.created_at_ms,
             second_label.created_at_ms
+        );
+    }
+
+    #[test]
+    fn branch_summary_navigation_commits_the_new_leaf_and_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let first = store.append(session.id, "message", json!("first")).unwrap();
+        let second = store
+            .append(session.id, "message", json!("abandoned"))
+            .unwrap();
+
+        let summary = BranchSummaryData {
+            from_id: second.id.to_string(),
+            summary: "branch context".to_owned(),
+            details: Some(json!({"readFiles": ["src/lib.rs"], "modifiedFiles": []})),
+            usage: Some(json!({"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})),
+            from_hook: None,
+        };
+        let appended = store
+            .apply_branch_navigation(
+                session.id,
+                Some(first.id),
+                [(
+                    BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
+                    serde_json::to_value(&summary).unwrap(),
+                )],
+            )
+            .unwrap();
+        let [entry] = appended.as_slice() else {
+            panic!("expected one branch summary entry");
+        };
+        assert_eq!(entry.parent_id, Some(first.id));
+        assert_eq!(entry.kind, BRANCH_SUMMARY_ENTRY_KIND);
+        assert_eq!(BranchSummaryData::from_entry(entry), Some(summary));
+
+        store
+            .append_label_change(session.id, entry.id, Some("summary label"))
+            .unwrap();
+        let loaded = store.load(session.id).unwrap();
+        assert_eq!(
+            loaded.active_leaf,
+            loaded.entries.last().map(|entry| entry.id)
+        );
+        assert_eq!(loaded.labels()[&entry.id].label, "summary label");
+        assert_eq!(
+            loaded
+                .branch_to(loaded.active_leaf.unwrap())
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [first.id, entry.id, loaded.entries.last().unwrap().id]
         );
     }
 

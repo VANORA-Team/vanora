@@ -6539,41 +6539,83 @@ fn session_read_value(
 /// Vanora-shaped entry. Existing `kind`/`data` fields remain so protocol v4
 /// clients can keep projecting the slot and tree.
 fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
-    if entry.get("kind").and_then(serde_json::Value::as_str) != Some("label") {
-        return entry.clone();
+    let kind = entry.get("kind").and_then(serde_json::Value::as_str);
+    match kind {
+        Some("label") => pi_compatible_label_entry(entry),
+        Some("branch_summary") => pi_compatible_branch_summary_entry(entry),
+        _ => entry.clone(),
     }
-    let Some(created_at_ms) = entry
-        .get("created_at_ms")
-        .and_then(serde_json::Value::as_u64)
-    else {
-        return entry.clone();
-    };
+}
+
+fn pi_compatible_entry_base(
+    entry: &serde_json::Value,
+    entry_type: &str,
+) -> Option<serde_json::Value> {
+    let created_at_ms = entry.get("created_at_ms")?.as_u64()?;
+    let timestamp = pi_iso_timestamp(created_at_ms)?;
+    let mut mapped = entry.clone();
+    let object = mapped.as_object_mut()?;
+    object.insert("type".to_owned(), json!(entry_type));
+    if let Some(parent_id) = entry.get("parent_id").filter(|parent| !parent.is_null()) {
+        object.insert("parentId".to_owned(), parent_id.clone());
+    }
+    object.insert("timestamp".to_owned(), json!(timestamp));
+    Some(mapped)
+}
+
+fn pi_compatible_label_entry(entry: &serde_json::Value) -> serde_json::Value {
     let Some(target_id) = entry
         .pointer("/data/targetId")
         .and_then(serde_json::Value::as_str)
     else {
         return entry.clone();
     };
-    let Some(timestamp) = pi_iso_timestamp(created_at_ms) else {
+    let Some(mut mapped) = pi_compatible_entry_base(entry, "label") else {
         return entry.clone();
     };
-
-    let mut mapped = entry.clone();
     let Some(object) = mapped.as_object_mut() else {
         return entry.clone();
     };
-    object.insert("type".to_owned(), json!("label"));
     object.insert("targetId".to_owned(), json!(target_id));
-    if let Some(parent_id) = entry.get("parent_id").filter(|parent| !parent.is_null()) {
-        object.insert("parentId".to_owned(), parent_id.clone());
-    }
     if let Some(label) = entry
         .pointer("/data/label")
         .and_then(serde_json::Value::as_str)
     {
         object.insert("label".to_owned(), json!(label));
     }
-    object.insert("timestamp".to_owned(), json!(timestamp));
+    mapped
+}
+
+fn pi_compatible_branch_summary_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let Some(data) = entry.get("data") else {
+        return entry.clone();
+    };
+    let Some(from_id) = data.get("fromId").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(summary) = data.get("summary").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(mut mapped) = pi_compatible_entry_base(entry, "branch_summary") else {
+        return entry.clone();
+    };
+    let Some(object) = mapped.as_object_mut() else {
+        return entry.clone();
+    };
+    object.insert("fromId".to_owned(), json!(from_id));
+    object.insert("summary".to_owned(), json!(summary));
+    if let Some(details) = data.get("details") {
+        object.insert("details".to_owned(), details.clone());
+    }
+    if let Some(usage) = data.get("usage") {
+        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
+            .map(|usage| pi_usage_value(&usage))
+            .unwrap_or_else(|_| usage.clone());
+        object.insert("usage".to_owned(), usage);
+    }
+    if let Some(from_hook) = data.get("fromHook") {
+        object.insert("fromHook".to_owned(), from_hook.clone());
+    }
     mapped
 }
 
@@ -6769,5 +6811,43 @@ mod tests {
         assert_eq!(mapped["type"], json!("label"));
         assert!(mapped.get("label").is_none());
         assert!(mapped.get("parentId").is_none());
+    }
+
+    #[test]
+    fn branch_summary_entries_keep_server_fields_and_add_pi_shape() {
+        let id = EntryId::new();
+        let target = EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": target.to_string(),
+            "created_at_ms": 0,
+            "kind": "branch_summary",
+            "data": {
+                "fromId": "old-leaf",
+                "summary": "branch context",
+                "details": {"readFiles": ["src/lib.rs"], "modifiedFiles": []},
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+                "fromHook": true,
+            },
+        });
+
+        let mapped = pi_compatible_session_entry(&entry);
+        assert_eq!(mapped["kind"], json!("branch_summary"));
+        assert_eq!(mapped["type"], json!("branch_summary"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(target.to_string()));
+        assert_eq!(mapped["fromId"], json!("old-leaf"));
+        assert_eq!(mapped["summary"], json!("branch context"));
+        assert_eq!(mapped["details"]["readFiles"], json!(["src/lib.rs"]));
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(true));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
     }
 }

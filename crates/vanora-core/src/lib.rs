@@ -135,8 +135,8 @@ pub use tool_fs::{
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{
-    EntryId, SessionEntryLabel, SessionError, SessionId, SessionMetadata, SessionSnapshot,
-    SessionStore,
+    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, EntryId, SessionEntry, SessionEntryLabel,
+    SessionError, SessionId, SessionMetadata, SessionSnapshot, SessionStore,
 };
 
 /// Parse bounded Pi-style RPC image content while retaining the original
@@ -241,6 +241,34 @@ pub struct SessionForkResult {
     pub session_id: SessionId,
     pub selected_text: Option<String>,
     pub selected_images: Vec<ImageContent>,
+}
+
+/// Options for navigating within a session tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateTreeOptions {
+    /// Summarize the abandoned path before switching leaves.
+    #[serde(default)]
+    pub summarize: bool,
+    /// Additional focus, or a replacement prompt when `replace_instructions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    /// Replace the built-in summary instructions instead of appending to them.
+    #[serde(default)]
+    pub replace_instructions: bool,
+    /// Label applied to the summary entry, or to the target without a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Outcome of navigating within a session tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavigateTreeResult {
+    /// Text that should be placed in the editor when the target is a user
+    /// message. Navigating to a user message installs its parent as the leaf.
+    pub editor_text: Option<String>,
+    /// The persisted branch summary, when one was generated.
+    pub summary_entry: Option<SessionEntry>,
 }
 
 /// Whether a prompt submitted during an active run should interrupt at the
@@ -3285,6 +3313,17 @@ fn decode_persisted_session(
                     })?;
                 codemode::apply_store_writes(&mut codemode_store, &writes);
             }
+            "branch_summary" => {
+                let summary = BranchSummaryData::from_entry(entry).with_context(|| {
+                    format!("decode persisted branch summary entry {}", entry.id)
+                })?;
+                if !summary.summary.trim().is_empty() {
+                    messages.push(model::Message::UserAt {
+                        text: agent::branch_summary::branch_summary_context_text(&summary.summary),
+                        timestamp: entry.created_at_ms,
+                    });
+                }
+            }
             "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
             // Pi ignores entry types it does not understand so a newer writer
             // can add bookkeeping records without making the session
@@ -3469,6 +3508,14 @@ fn compute_session_stats(
         ..SessionStatsSnapshot::default()
     };
     for entry in &snapshot.entries {
+        if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
+            if let Some(summary) = BranchSummaryData::from_entry(entry)
+                && let Some(usage) = summary.usage.as_ref()
+            {
+                add_session_usage(&mut stats, usage);
+            }
+            continue;
+        }
         if entry.kind != "message" {
             continue;
         }
@@ -3765,6 +3812,22 @@ impl SessionReadHandle {
 
         for (index, entry) in branch.iter().enumerate() {
             match entry.kind.as_str() {
+                "branch_summary" => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
+                    let summary = BranchSummaryData::from_entry(entry).with_context(|| {
+                        format!("decode persisted branch summary entry {}", entry.id)
+                    })?;
+                    if summary.summary.trim().is_empty() {
+                        continue;
+                    }
+                    messages.push(serde_json::json!({
+                        "type": "branch_summary",
+                        "payload": serde_json::to_value(summary)?,
+                    }));
+                }
                 "message" => {
                     message_count += 1;
                     if index < projected_start {
@@ -4909,6 +4972,180 @@ impl AgentSession {
             session_id: branch.id,
             selected_text,
             selected_images,
+        })
+    }
+
+    fn active_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
+        match &self.persistence {
+            Some(persistence) => Ok(persistence.store.load(persistence.id)?),
+            None => Ok(self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+        }
+    }
+
+    fn apply_session_navigation(
+        &mut self,
+        leaf: Option<EntryId>,
+        entries: Vec<(String, Value)>,
+    ) -> Result<Vec<SessionEntry>> {
+        if let Some(persistence) = &self.persistence {
+            return Ok(persistence
+                .store
+                .apply_branch_navigation(persistence.id, leaf, entries)?);
+        }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(snapshot.apply_branch_navigation(leaf, entries)?)
+    }
+
+    fn append_active_label(&mut self, target: EntryId, label: &str) -> Result<()> {
+        if let Some(persistence) = &self.persistence {
+            persistence
+                .store
+                .append_label_change(persistence.id, target, Some(label))?;
+            return Ok(());
+        }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.append_label_change(target, Some(label))?;
+        Ok(())
+    }
+
+    fn refresh_from_active_branch(&mut self) -> Result<()> {
+        let snapshot = self.active_session_snapshot()?;
+        let (messages, retry_excluded_messages, goal, todos, codemode_store, _settings) =
+            decode_persisted_session(&snapshot)?;
+        self.messages = messages;
+        self.retry_excluded_messages = retry_excluded_messages;
+        self.goal = goal;
+        self.todos = todos;
+        self.codemode_store = codemode_store;
+        *self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        Ok(())
+    }
+
+    /// Navigate to another entry in the session tree, optionally summarizing
+    /// the abandoned branch.
+    ///
+    /// This mirrors Pi's `AgentSession.navigateTree`. The session must be idle.
+    /// Navigating to a user message installs its parent as the new leaf and
+    /// returns the message text for the editor. Other targets become the new
+    /// leaf. With `summarize`, a `branch_summary` entry is appended at the new
+    /// leaf and records the abandoned leaf in `fromId`.
+    pub async fn navigate_tree(
+        &mut self,
+        target: EntryId,
+        options: NavigateTreeOptions,
+    ) -> Result<NavigateTreeResult> {
+        if self.queue.snapshot().running {
+            anyhow::bail!(
+                "Wait for the current response to finish before navigating the session tree."
+            );
+        }
+        if self.compaction_active.load(Ordering::Acquire) {
+            anyhow::bail!(
+                "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+            );
+        }
+
+        let snapshot = self.active_session_snapshot()?;
+        let old_leaf = snapshot.active_leaf;
+        if old_leaf == Some(target) {
+            return Ok(NavigateTreeResult::default());
+        }
+        let target_entry = snapshot
+            .entry(target)
+            .ok_or_else(|| anyhow::anyhow!("Entry {target} not found"))?;
+        let target_user =
+            model::user_entry_content(&target_entry.data).filter(|user| !user.rpc_bash);
+        let (new_leaf, editor_text) = match target_user {
+            Some(user) => (
+                target_entry.parent_id,
+                Some(user.text.unwrap_or_default().to_owned()),
+            ),
+            None => (Some(target), None),
+        };
+
+        let (entries_to_summarize, _common_ancestor) =
+            agent::branch_summary::collect_entries_for_branch_summary(&snapshot, old_leaf, target)?;
+        let generated = if options.summarize && !entries_to_summarize.is_empty() {
+            let cancellation = CancellationToken::new();
+            Some(
+                agent::branch_summary::generate_branch_summary(
+                    &self.provider,
+                    &entries_to_summarize,
+                    options.custom_instructions.as_deref(),
+                    options.replace_instructions,
+                    &cancellation,
+                    &self.request_options,
+                    self.auto_retry_enabled,
+                    self.retry_policy,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let summary_entry = if let Some(generated) = generated {
+            let data = BranchSummaryData {
+                from_id: old_leaf.map_or_else(|| "root".to_owned(), |leaf| leaf.to_string()),
+                summary: generated.summary,
+                details: Some(generated.details),
+                usage: generated
+                    .usage
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()?,
+                from_hook: None,
+            };
+            let appended = self.apply_session_navigation(
+                new_leaf,
+                vec![(
+                    BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
+                    serde_json::to_value(data)?,
+                )],
+            )?;
+            let summary_entry = appended
+                .into_iter()
+                .next()
+                .context("branch summary entry was not persisted")?;
+            if options
+                .label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty())
+            {
+                self.append_active_label(
+                    summary_entry.id,
+                    options.label.as_deref().unwrap_or_default(),
+                )?;
+            }
+            Some(summary_entry)
+        } else {
+            self.apply_session_navigation(new_leaf, Vec::new())?;
+            if options
+                .label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty())
+            {
+                self.append_active_label(target, options.label.as_deref().unwrap_or_default())?;
+            }
+            None
+        };
+        self.refresh_from_active_branch()?;
+        Ok(NavigateTreeResult {
+            editor_text,
+            summary_entry,
         })
     }
 
@@ -7355,5 +7592,381 @@ mod model_cycle_tests {
         assert_eq!(clamp_thinking_level("xhigh", &target_levels), "low");
         assert_eq!(clamp_thinking_level("max", &["off", "minimal"]), "minimal");
         assert_eq!(clamp_thinking_level("off", &target_levels), "off");
+    }
+}
+
+#[cfg(test)]
+mod branch_navigation_tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        ProviderHttpRequest, ProviderHttpResponse, ProviderResponse, ProviderResponseBody,
+        ProviderTransport,
+    };
+
+    fn run_config(directory: &Path) -> RunConfig {
+        RunConfig {
+            provider: "openai".parse().unwrap(),
+            api: Some(ProviderApi::OpenAiResponses),
+            model: "gpt-4o-mini".into(),
+            api_key: "test-key".into(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: directory.to_path_buf(),
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: directory.join("user-agents"),
+            agent_project_dir: directory.join("project-agents"),
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Unspecified,
+            permission_mode: Default::default(),
+            tool_execution_mode: Default::default(),
+            mcp: Default::default(),
+            scoped_models: Vec::new(),
+        }
+    }
+
+    fn summary_sse(text: &str) -> String {
+        let events = [
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_summary", "model": "gpt-4o-mini"},
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "message", "id": "msg_summary"},
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_summary",
+                    "status": "completed",
+                    "model": "gpt-4o-mini",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 20,
+                        "total_tokens": 120,
+                    },
+                },
+            }),
+        ];
+        let mut body = events
+            .iter()
+            .map(|event| format!("data: {}\n\n", serde_json::to_string(event).unwrap()))
+            .collect::<String>();
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    struct SummaryTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+        body: Vec<u8>,
+    }
+
+    impl SummaryTransport {
+        fn new(summary: &str) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                body: summary_sse(summary).into_bytes(),
+            }
+        }
+    }
+
+    impl ProviderTransport for SummaryTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request);
+            let body = self.body.clone();
+            Box::pin(async move {
+                let (sender, response_body) = ProviderResponseBody::channel(1);
+                sender
+                    .send(Ok(body))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("summary response receiver dropped"))?;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body: response_body,
+                })
+            })
+        }
+    }
+
+    fn append_message(session: &mut AgentSession, message: model::Message) -> SessionEntry {
+        let entry = append_session_entry(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(&message).unwrap(),
+        )
+        .unwrap();
+        session.messages.push(message);
+        entry
+    }
+
+    fn user(text: &str, timestamp: u64) -> model::Message {
+        model::Message::UserAt {
+            text: text.to_owned(),
+            timestamp,
+        }
+    }
+
+    fn assistant(text: &str, _timestamp: u64) -> model::Message {
+        model::Message::Assistant {
+            text: text.to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("stop".to_owned()),
+            response_id: None,
+            replay: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_to_user_message_with_summary_persists_from_id_usage_and_editor_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let transport = Arc::new(SummaryTransport::new("## Goal\nShip the branch summary"));
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let session_id = session.session_id().unwrap();
+
+        let first = append_message(&mut session, user("first prompt", 1));
+        let mut assistant_one = assistant("working", 2);
+        if let model::Message::Assistant { tool_calls, .. } = &mut assistant_one {
+            tool_calls.push(model::ToolCall {
+                id: "call_read".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "src/lib.rs"}),
+                arguments_error: None,
+            });
+        }
+        append_message(&mut session, assistant_one);
+        append_message(&mut session, user("second prompt", 3));
+        let old_leaf = append_message(&mut session, assistant("abandoned", 4));
+
+        let result = session
+            .navigate_tree(
+                first.id,
+                NavigateTreeOptions {
+                    summarize: true,
+                    custom_instructions: Some("Focus on files".to_owned()),
+                    replace_instructions: false,
+                    label: Some("branch context".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.editor_text.as_deref(), Some("first prompt"));
+        let summary_entry = result.summary_entry.expect("summary entry");
+        let data = BranchSummaryData::from_entry(&summary_entry).expect("branch summary data");
+        assert_eq!(data.from_id, old_leaf.id.to_string());
+        assert_eq!(summary_entry.parent_id, None);
+        assert!(data.summary.starts_with(
+            "The user explored a different conversation branch before returning here."
+        ));
+        assert!(data.summary.contains("Ship the branch summary"));
+        let usage = data.usage.expect("summary usage");
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["output_tokens"], 20);
+        assert_eq!(usage["total_tokens"], 120);
+        assert_eq!(
+            data.details.expect("summary details")["readFiles"],
+            json!(["src/lib.rs"])
+        );
+
+        let snapshot = store.load(session_id).unwrap();
+        assert_eq!(snapshot.labels()[&summary_entry.id].label, "branch context");
+        assert_eq!(
+            snapshot.active_leaf,
+            snapshot.entries.last().map(|entry| entry.id)
+        );
+        assert_eq!(
+            snapshot.entries.last().map(|entry| entry.kind.as_str()),
+            Some("label")
+        );
+
+        let requests = transport
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8(requests[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains("Create a structured summary of this conversation branch"));
+        assert!(body.contains("Additional focus: Focus on files"));
+        // The target entry is the common ancestor, so Pi summarizes only the
+        // abandoned entries after it.
+        assert!(body.contains("second prompt"));
+        drop(requests);
+
+        assert_eq!(session.messages.len(), 1);
+        let model::Message::UserAt { text, .. } = &session.messages[0] else {
+            panic!("expected branch summary context message");
+        };
+        assert!(text.starts_with(
+            "The following is a summary of a branch that this conversation came back from:"
+        ));
+        assert!(text.contains("Ship the branch summary"));
+
+        let read = session.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(read.messages.len(), 1);
+        assert_eq!(read.messages[0]["type"], "branch_summary");
+        assert_eq!(read.messages[0]["payload"]["summary"], data.summary);
+
+        let resumed =
+            AgentSession::resume(run_config(directory.path()), store, session_id).unwrap();
+        assert_eq!(resumed.messages.len(), 1);
+        let model::Message::UserAt { text, .. } = &resumed.messages[0] else {
+            panic!("expected resumed branch summary context message");
+        };
+        assert!(text.contains("The following is a summary of a branch"));
+        assert!(text.contains("Ship the branch summary"));
+    }
+
+    #[tokio::test]
+    async fn navigate_without_summary_moves_to_target_and_labels_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let session_id = session.session_id().unwrap();
+
+        let first = append_message(&mut session, user("first prompt", 1));
+        let answer = append_message(&mut session, assistant("answer", 2));
+        let entry_count = store.load(session_id).unwrap().entries.len();
+
+        let no_op = session
+            .navigate_tree(answer.id, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(no_op, NavigateTreeResult::default());
+        assert_eq!(store.load(session_id).unwrap().entries.len(), entry_count);
+
+        let result = session
+            .navigate_tree(
+                first.id,
+                NavigateTreeOptions {
+                    label: Some("bookmark".to_owned()),
+                    ..NavigateTreeOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.editor_text.as_deref(), Some("first prompt"));
+        assert!(result.summary_entry.is_none());
+        assert!(session.messages.is_empty());
+
+        let snapshot = store.load(session_id).unwrap();
+        assert!(
+            !snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.kind == BRANCH_SUMMARY_ENTRY_KIND)
+        );
+        let label_entry = snapshot.entries.last().expect("label entry");
+        assert_eq!(label_entry.kind, "label");
+        assert_eq!(label_entry.data["targetId"], json!(first.id.to_string()));
+        assert_eq!(snapshot.labels()[&first.id].label, "bookmark");
+        assert_eq!(snapshot.active_leaf, Some(label_entry.id));
+    }
+
+    #[tokio::test]
+    async fn navigate_to_root_without_summary_resets_the_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let first = append_session_entry(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(user("root prompt", 1)).unwrap(),
+        )
+        .unwrap();
+        let _answer = append_session_entry(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(assistant("answer", 2)).unwrap(),
+        )
+        .unwrap();
+
+        let result = session
+            .navigate_tree(first.id, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.editor_text.as_deref(), Some("root prompt"));
+        assert!(session.messages.is_empty());
+        assert_eq!(
+            session
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_leaf,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn navigate_refuses_while_running_or_compacting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let target = EntryId::new();
+
+        let run = session
+            .queue
+            .start(QueueRunState::Prompt, CancellationToken::new())
+            .unwrap();
+        let error = session
+            .navigate_tree(target, NavigateTreeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Wait for the current response to finish"),
+            "{error:#}"
+        );
+        drop(run);
+
+        session.compaction_active.store(true, Ordering::Release);
+        let error = session
+            .navigate_tree(target, NavigateTreeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Wait for the current compaction or tree navigation"),
+            "{error:#}"
+        );
+        session.compaction_active.store(false, Ordering::Release);
     }
 }
