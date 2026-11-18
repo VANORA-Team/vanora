@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use ratatui::{
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -181,6 +181,36 @@ pub(crate) fn pad(line: Line<'static>, width: u16) -> Line<'static> {
     }
 }
 
+/// Extends one row of a user message into the full-width `userMessageBg` band.
+///
+/// The band is the message's background, so it fills the cells a span leaves to the terminal
+/// default as well as the padding after the text; a span that sets a background of its own keeps
+/// it. The padding takes the band style because the last span may have closed the band with a
+/// reset, unlike [`pad`], whose ANSI builders padded inside the styled segment.
+pub(crate) fn user_message_band_row(line: Line<'static>, width: u16) -> Line<'static> {
+    let band = crate::theme::bg("userMessageBg");
+    let used = line_width(&line);
+    let Line {
+        style,
+        mut spans,
+        alignment,
+    } = line;
+    for span in &mut spans {
+        if matches!(span.style.bg, None | Some(Color::Reset)) {
+            span.style.bg = band.bg;
+        }
+    }
+    let width = usize::from(width);
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), band));
+    }
+    Line {
+        style,
+        spans,
+        alignment,
+    }
+}
+
 /// `text` clipped to `width` columns, dropping a grapheme that does not fit.
 ///
 /// The ANSI truncation helpers append a style reset to what they return, which
@@ -280,6 +310,41 @@ mod tests {
 
         assert_eq!(text_of(&padded), "ab  ");
         assert_eq!(padded.spans[2].style, background);
+    }
+
+    #[test]
+    fn user_message_band_row_fills_the_rest_of_the_row_with_the_band() {
+        init_test_theme();
+        let padded = user_message_band_row(line(vec![plain("abc")]), 5);
+
+        assert_eq!(line_width(&padded), 5);
+        assert_eq!(text_of(&padded), "abc  ");
+        assert_eq!(
+            padded.spans[1].style.bg,
+            crate::theme::bg("userMessageBg").bg
+        );
+        assert_eq!(
+            padded.spans[0].style.bg,
+            crate::theme::bg("userMessageBg").bg,
+            "the cells a span left to the terminal default take the band"
+        );
+    }
+
+    #[test]
+    fn user_message_band_row_keeps_a_span_background_and_a_kept_foreground() {
+        init_test_theme();
+        let code = crate::theme::style(Some("accent"), Some("selectedBg"));
+        let padded = user_message_band_row(line(vec![span(code, "abc")]), 4);
+
+        assert_eq!(padded.spans[0].style, code);
+        assert_eq!(
+            padded.spans[1].style.bg,
+            crate::theme::bg("userMessageBg").bg
+        );
+        assert_eq!(
+            padded.spans[1].style.fg, None,
+            "the padding paints the background only"
+        );
     }
 
     #[test]
