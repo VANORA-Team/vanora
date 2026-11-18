@@ -1004,7 +1004,10 @@ impl Transcript {
         };
         detail.output = Some(output);
         if detail.name == "edit" {
-            if result_details
+            if is_error {
+                // A failed write never applied the previewed diff.
+                detail.preview_details = None;
+            } else if result_details
                 .as_ref()
                 .is_some_and(|details| details.get("diff").and_then(Value::as_str).is_some())
             {
