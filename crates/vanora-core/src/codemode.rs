@@ -990,7 +990,29 @@ impl CodeModeModelRuntime {
         let model = classifier_models(Some(provider))
             .into_iter()
             .find(|model| model.id == id)
-            .ok_or_else(|| format!("Unknown classifier model \"{provider}/{id}\"."))?;
+            .ok_or_else(|| {
+                let actual = if self
+                    .config
+                    .chat_models(provider)
+                    .ok()
+                    .is_some_and(|models| models.iter().any(|model| model.id == id))
+                {
+                    Some("chat")
+                } else if image_models(Some(provider))
+                    .into_iter()
+                    .any(|model| model.id == id)
+                {
+                    Some("image")
+                } else {
+                    None
+                };
+                match actual {
+                    Some(actual) => {
+                        format!("\"{provider}/{id}\" is a {actual} model, not a classifier model.")
+                    }
+                    None => format!("Unknown classifier model \"{provider}/{id}\"."),
+                }
+            })?;
         let spec =
             provider_spec(provider).ok_or_else(|| format!("Unknown provider: {provider}"))?;
         if !spec.classifier_apis.contains(&model.api.as_str()) {
@@ -1047,7 +1069,29 @@ impl CodeModeModelRuntime {
         let model = image_models(Some(provider))
             .into_iter()
             .find(|model| model.id == id)
-            .ok_or_else(|| format!("Unknown image model \"{provider}/{id}\"."))?;
+            .ok_or_else(|| {
+                let actual = if self
+                    .config
+                    .chat_models(provider)
+                    .ok()
+                    .is_some_and(|models| models.iter().any(|model| model.id == id))
+                {
+                    Some("chat")
+                } else if classifier_models(Some(provider))
+                    .into_iter()
+                    .any(|model| model.id == id)
+                {
+                    Some("classifier")
+                } else {
+                    None
+                };
+                match actual {
+                    Some(actual) => {
+                        format!("\"{provider}/{id}\" is a {actual} model, not an image model.")
+                    }
+                    None => format!("Unknown image model \"{provider}/{id}\"."),
+                }
+            })?;
         let spec =
             provider_spec(provider).ok_or_else(|| format!("Unknown provider: {provider}"))?;
         if !spec.image_apis.contains(&model.api.as_str()) {
