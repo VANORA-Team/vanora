@@ -33,7 +33,7 @@ use reqwest::{Client, header::HeaderMap};
 use serde_json::Value;
 
 use crate::{
-    AssistantStreamEvent, ProviderUsage, ProviderUsageCost,
+    AssistantStreamEvent, ConstrainedSampling, ProviderUsage, ProviderUsageCost, StrictSampling,
     model::{Completion, Message, ToolSpec},
     model_catalog::{ModelCost, find_model},
     provider::{
@@ -611,6 +611,271 @@ impl ProviderClient {
             .unwrap_or("off")
     }
 
+    /// Request option names accepted by this adapter. Fields that Pi accepts but
+    /// an adapter does not consume are listed here so configuration shared by
+    /// every provider cannot make an otherwise valid request fail.
+    fn supported_request_option_names(&self) -> &'static [&'static str] {
+        match &self.adapter {
+            ProviderAdapter::OpenAiResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "service_tier",
+                "reasoning_summary",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::OpenAiCompletions(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "thinking_budgets",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::Anthropic(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
+                "cache_retention",
+                "session_id",
+                "disable_continuation",
+                "metadata",
+            ],
+            ProviderAdapter::GoogleGenAi(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "google_thinking",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::GoogleVertex(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "google_thinking",
+                "project",
+                "location",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::PiMessages(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+                "debug",
+            ],
+            ProviderAdapter::OpenAiCodexResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "max_retries",
+                "max_retry_delay_ms",
+                "websocket_connect_timeout_ms",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "service_tier",
+                "reasoning_summary",
+                "text_verbosity",
+                "transport",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::AzureResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "reasoning_summary",
+                "sampling_params",
+                "cache_retention",
+                "session_id",
+                "azure_api_version",
+                "azure_resource_name",
+                "azure_base_url",
+                "azure_deployment_name",
+            ],
+            ProviderAdapter::Bedrock(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "max_retries",
+                "max_retry_delay_ms",
+                "signal",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "request_metadata",
+                "bearer_token",
+                "region",
+                "profile",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::Mistral(_) => &[
+                "api_key",
+                "signal",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "max_retries",
+                "max_retry_delay_ms",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "mistral_prompt_mode",
+                "mistral_reasoning_effort",
+                "cache_retention",
+                "session_id",
+            ],
+        }
+    }
+
+    fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
+        let supported = self.supported_request_option_names();
+        let unsupported = options
+            .non_default_option_names()
+            .into_iter()
+            .filter(|name| !supported.contains(name))
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            bail!(
+                "provider API {} does not support request options: {}",
+                self.api_name(),
+                unsupported.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     /// Identity of the request model used to decide which provider-specific
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
@@ -772,247 +1037,7 @@ impl ProviderClient {
             system
         };
         let options = &effective_options;
-        let supported_options: &[&str] = match &self.adapter {
-            ProviderAdapter::OpenAiResponses(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "sampling_params",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "service_tier",
-                "reasoning_summary",
-                "cache_retention",
-                "session_id",
-            ],
-            ProviderAdapter::OpenAiCompletions(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "sampling_params",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "thinking_budgets",
-                "cache_retention",
-                "session_id",
-            ],
-            ProviderAdapter::Anthropic(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "thinking_budgets",
-                "thinking_display",
-                "interleaved_thinking",
-                "cache_retention",
-                "session_id",
-                "disable_continuation",
-                "metadata",
-            ],
-            ProviderAdapter::GoogleGenAi(_) => &[
-                "api_key",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "reasoning",
-                "thinking_budgets",
-                "google_thinking",
-            ],
-            ProviderAdapter::GoogleVertex(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "reasoning",
-                "thinking_budgets",
-                "google_thinking",
-                "project",
-                "location",
-            ],
-            ProviderAdapter::PiMessages(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "cache_retention",
-                "session_id",
-                "debug",
-            ],
-            ProviderAdapter::OpenAiCodexResponses(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "max_retries",
-                "max_retry_delay_ms",
-                "websocket_connect_timeout_ms",
-                "http_transport",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "service_tier",
-                "reasoning_summary",
-                "text_verbosity",
-                "transport",
-                "cache_retention",
-                "session_id",
-            ],
-            ProviderAdapter::AzureResponses(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "signal",
-                "http_transport",
-                "max_retries",
-                "max_retry_delay_ms",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "mid_convo",
-                "reasoning",
-                "reasoning_summary",
-                "sampling_params",
-                "session_id",
-                "azure_api_version",
-                "azure_resource_name",
-                "azure_base_url",
-                "azure_deployment_name",
-            ],
-            ProviderAdapter::Bedrock(_) => &[
-                "api_key",
-                "env",
-                "headers",
-                "identity",
-                "signal",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "request_metadata",
-                "bearer_token",
-                "region",
-                "profile",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "reasoning",
-                "thinking_budgets",
-                "thinking_display",
-                "interleaved_thinking",
-                "cache_retention",
-                "session_id",
-            ],
-            ProviderAdapter::Mistral(_) => &[
-                "api_key",
-                "signal",
-                "headers",
-                "identity",
-                "timeout_ms",
-                "http_transport",
-                "on_payload",
-                "on_response",
-                "on_provider_stream_event",
-                "temperature",
-                "max_tokens",
-                "tool_choice",
-                "reasoning",
-                "mistral_prompt_mode",
-                "mistral_reasoning_effort",
-                "cache_retention",
-                "session_id",
-            ],
-        };
-        let unsupported = options
-            .non_default_option_names()
-            .into_iter()
-            .filter(|name| !supported_options.contains(name))
-            .collect::<Vec<_>>();
-        if !unsupported.is_empty() {
-            bail!(
-                "provider API {} does not support request options: {}",
-                self.api_name(),
-                unsupported.join(", ")
-            );
-        }
+        self.ensure_supported_request_options(options)?;
 
         let completion = match &self.adapter {
             ProviderAdapter::OpenAiResponses(provider) => {
@@ -1233,11 +1258,23 @@ fn calculate_usage_cost(
         .iter()
         .filter(|tier| input_tokens > tier.input_tokens_above)
         .max_by_key(|tier| tier.input_tokens_above);
-    let rate = |base: Option<f64>, tier_rate: Option<f64>| tier_rate.or(base).unwrap_or_default();
-    let input_rate = rate(model.input, tier.and_then(|tier| tier.input));
-    let output_rate = rate(model.output, tier.and_then(|tier| tier.output));
-    let cache_read_rate = rate(model.cache_read, tier.and_then(|tier| tier.cache_read));
-    let cache_write_rate = rate(model.cache_write, tier.and_then(|tier| tier.cache_write));
+    // Pi replaces the complete rate object with the matching tier; it does not
+    // mix individual tier fields with base rates. Catalog tiers are complete,
+    // so a missing field in a custom tier means a zero rate, not a base fallback.
+    let (input_rate, output_rate, cache_read_rate, cache_write_rate) = match tier {
+        Some(tier) => (
+            tier.input.unwrap_or_default(),
+            tier.output.unwrap_or_default(),
+            tier.cache_read.unwrap_or_default(),
+            tier.cache_write.unwrap_or_default(),
+        ),
+        None => (
+            model.input.unwrap_or_default(),
+            model.output.unwrap_or_default(),
+            model.cache_read.unwrap_or_default(),
+            model.cache_write.unwrap_or_default(),
+        ),
+    };
     let cache_write_1h_tokens = usage.cache_write_1h_tokens.unwrap_or_default();
     let short_cache_write_tokens = usage
         .cache_write_tokens
@@ -1349,6 +1386,112 @@ pub(crate) fn render_mid_convo_update(update: &request::MidConvoUpdate) -> Strin
         });
     }
     parts.join("\n\n")
+}
+
+/// Reconstruct the tool loadout declared at the start of the conversation from
+/// the current loadout and this turn's mid-conversation changes. pi-ai's
+/// transcript keeps every historical system message, while Vanora carries only
+/// the current turn's delta; tools first introduced by a delta are therefore
+/// not part of the initial loadout. A same-name addition/removal pair is a
+/// redefinition and keeps the current declaration because the old definition is
+/// no longer available in the request options.
+fn initial_tool_loadout(
+    tools: &[ToolSpec],
+    updates: Option<&[request::MidConvoUpdate]>,
+) -> Vec<ToolSpec> {
+    let Some(updates) = updates else {
+        return tools.to_vec();
+    };
+    let mut initial_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut removed_before_addition = std::collections::HashSet::new();
+    for update in updates {
+        let added_names = update
+            .tools_added
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect::<std::collections::HashSet<_>>();
+        for removed in &update.tools_removed {
+            if !added_names.contains(removed.as_str()) {
+                removed_before_addition.insert(removed.as_str());
+            }
+        }
+        let redefined_here = update
+            .tools_removed
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        for added in &added_names {
+            // A same-name addition/removal pair redefines an existing tool. Keep
+            // the current declaration as the initial one because the previous
+            // definition is no longer available in the request options.
+            if !removed_before_addition.contains(added) && !redefined_here.contains(added) {
+                initial_names.remove(*added);
+            }
+        }
+    }
+    tools
+        .iter()
+        .filter(|tool| initial_names.contains(&tool.name))
+        .cloned()
+        .collect()
+}
+
+/// Convert a Pi-style tool declaration carried by a mid-conversation update
+/// back into the adapter-side tool shape.
+pub(super) fn tool_spec_from_declaration(declaration: &Value) -> Result<ToolSpec> {
+    let name = declaration
+        .get("name")
+        .and_then(Value::as_str)
+        .context("tool declaration is missing a string name")?
+        .to_owned();
+    let description = declaration
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let input_schema = declaration
+        .get("parameters")
+        .cloned()
+        .with_context(|| format!("tool declaration {name:?} is missing parameters"))?;
+    let constrained_sampling = declaration
+        .get("constrainedSampling")
+        .and_then(Value::as_object)
+        .and_then(
+            |sampling| match sampling.get("type").and_then(Value::as_str) {
+                Some("json_schema") => {
+                    let strict = match sampling.get("strict").and_then(Value::as_str) {
+                        Some("require") => StrictSampling::Require,
+                        Some("prefer") | None => StrictSampling::Prefer,
+                        Some(_) => return None,
+                    };
+                    Some(ConstrainedSampling::JsonSchema { strict })
+                }
+                Some("grammar") => {
+                    let variants = sampling.get("variants").and_then(Value::as_object)?;
+                    Some(ConstrainedSampling::Grammar {
+                        openai_lark: variants
+                            .get("openai_lark")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        openai_regex: variants
+                            .get("openai_regex")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                }
+                _ => None,
+            },
+        );
+    Ok(ToolSpec {
+        name,
+        description,
+        input_schema,
+        constrained_sampling,
+        execution_mode: None,
+    })
 }
 
 /// Fold mid-conversation updates into the leading prompt for APIs that cannot
@@ -1476,7 +1619,16 @@ mod tests {
     }
 
     fn configured_client(api: ChatApi) -> (ProviderClient, Arc<CaptureTransport>) {
+        configured_client_with_compat(api, configured_model(api).compat.unwrap_or_default())
+    }
+
+    fn configured_client_with_compat(
+        api: ChatApi,
+        compat: Value,
+    ) -> (ProviderClient, Arc<CaptureTransport>) {
         let transport = Arc::new(CaptureTransport::default());
+        let mut model = configured_model(api);
+        model.compat = Some(compat);
         let kind = ProviderKind::with_runtime(
             None,
             ConfiguredProviderRuntime {
@@ -1487,7 +1639,7 @@ mod tests {
                 api: None,
                 headers: BTreeMap::new(),
                 auth_header: false,
-                models: vec![configured_model(api)],
+                models: vec![model],
             },
         );
         let client = ProviderClient::new(
@@ -1501,6 +1653,50 @@ mod tests {
         )
         .expect("configured provider client");
         (client, transport)
+    }
+
+    fn tool(name: &str, description: &str) -> crate::model::ToolSpec {
+        crate::model::ToolSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        }
+    }
+
+    async fn capture_request(
+        api: ChatApi,
+        compat: Value,
+        tools: &[crate::model::ToolSpec],
+        options: ProviderRequestOptions,
+    ) -> (Value, BTreeMap<String, String>) {
+        let (client, transport) = configured_client_with_compat(api, compat);
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..options
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                tools,
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured provider request");
+        let body = serde_json::from_slice(request.body.as_deref().expect("request body"))
+            .expect("request JSON");
+        (body, request.headers.clone())
     }
 
     fn image_message() -> Vec<Message> {
@@ -1589,5 +1785,229 @@ mod tests {
             matches!(item["role"].as_str(), Some("developer" | "system"))
                 && item["content"] == "late instruction"
         }));
+    }
+
+    fn all_chat_apis() -> [ChatApi; 10] {
+        [
+            ChatApi::OpenAiCompletions,
+            ChatApi::OpenAiResponses,
+            ChatApi::AzureOpenAiResponses,
+            ChatApi::OpenAiCodexResponses,
+            ChatApi::AnthropicMessages,
+            ChatApi::BedrockConverseStream,
+            ChatApi::GoogleGenerativeAi,
+            ChatApi::GoogleVertex,
+            ChatApi::MistralConversations,
+            ChatApi::PiMessages,
+        ]
+    }
+
+    #[test]
+    fn compaction_summary_and_provider_retry_options_are_accepted_by_every_api() {
+        let options = ProviderRequestOptions {
+            cache_retention: Some(CacheRetention::None),
+            session_id: Some("compaction-routing-id".to_owned()),
+            max_retries: Some(2),
+            max_retry_delay_ms: Some(5_000),
+            timeout_ms: Some(30_000),
+            ..Default::default()
+        };
+        for api in all_chat_apis() {
+            let (client, _) = configured_client(api);
+            client
+                .ensure_supported_request_options(&options)
+                .unwrap_or_else(|error| panic!("{api:?} rejected shared options: {error:#}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_id_reaches_completions_responses_anthropic_and_mistral() {
+        let session_id = "session-routing-id";
+        let compat = json!({
+            "promptCacheKeyMode": "enabled",
+            "supportsLongCacheRetention": true,
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai"
+        });
+
+        let (completions, completions_headers) = capture_request(
+            ChatApi::OpenAiCompletions,
+            compat.clone(),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(completions["prompt_cache_key"], session_id);
+        assert_eq!(completions_headers["x-client-request-id"], session_id);
+
+        let (responses, responses_headers) = capture_request(
+            ChatApi::OpenAiResponses,
+            compat.clone(),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(responses["prompt_cache_key"], session_id);
+        assert_eq!(responses_headers["session-id"], session_id);
+        assert_eq!(responses_headers["x-client-request-id"], session_id);
+
+        let (anthropic, anthropic_headers) = capture_request(
+            ChatApi::AnthropicMessages,
+            json!({
+                "sendSessionAffinityHeaders": true,
+                "sessionAffinityFormat": "openai"
+            }),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(anthropic.get("messages").is_some());
+        assert_eq!(anthropic_headers["x-session-affinity"], session_id);
+
+        let (mistral, mistral_headers) = capture_request(
+            ChatApi::MistralConversations,
+            json!({}),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(mistral["prompt_cache_key"], session_id);
+        assert_eq!(mistral_headers["x-affinity"], session_id);
+    }
+
+    #[tokio::test]
+    async fn responses_models_with_native_tool_changes_declare_initial_tools_in_place() {
+        let compat = json!({
+            "supportsMidConvoSystemMessages": true,
+            "supportsAdditionalTools": true,
+            "supportsStrictMode": true
+        });
+        let base = tool("base", "Base tool");
+        let added = tool("added", "Added later");
+        let update = MidConvoUpdate {
+            tools_added: vec![pi_tool_definition(&added)],
+            ..Default::default()
+        };
+        for api in [ChatApi::OpenAiResponses, ChatApi::AzureOpenAiResponses] {
+            let (body, _) = capture_request(
+                api,
+                compat.clone(),
+                &[base.clone(), added.clone()],
+                ProviderRequestOptions {
+                    mid_convo: Some(vec![update.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(body.get("tools").is_none(), "{api:?} sent top-level tools");
+            let input = body["input"].as_array().expect("input");
+            let initial = input
+                .iter()
+                .find(|item| item["type"] == "additional_tools")
+                .expect("initial additional_tools item");
+            assert_eq!(initial["role"], "developer");
+            let names = initial["tools"]
+                .as_array()
+                .expect("initial tools")
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["base"]);
+            assert!(input.iter().any(|item| {
+                item["type"] == "additional_tools"
+                    && item["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_tool_changes_fix_request_tools_and_convert_additions() {
+        let mut added = tool("added", "Added later");
+        added.constrained_sampling = Some(ConstrainedSampling::JsonSchema {
+            strict: StrictSampling::Prefer,
+        });
+        let base = tool("base", "Base tool");
+        let (body, _) = capture_request(
+            ChatApi::AnthropicMessages,
+            json!({
+                "supportsMidConvoSystemMessages": true,
+                "supportsMidConvoToolChanges": true,
+                "supportsStrictTools": true
+            }),
+            &[base, added.clone()],
+            ProviderRequestOptions {
+                mid_convo: Some(vec![MidConvoUpdate {
+                    tools_added: vec![pi_tool_definition(&added)],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+        let tools = body["tools"].as_array().expect("request tools");
+        assert_eq!(tools[0]["name"], "base");
+        assert_eq!(tools[1]["name"], "__pi_deferred_placeholder__");
+        let addition = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .flat_map(|message| {
+                message["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            })
+            .find(|block| block["type"] == "tool_addition")
+            .expect("inline tool addition");
+        let definition = &addition["tool"]["definition"];
+        assert_eq!(definition["name"], "added");
+        assert_eq!(definition["strict"], true);
+        assert_eq!(definition["input_schema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn cost_tiers_replace_the_complete_rate_object() {
+        let cost = ModelCost {
+            input: Some(1.0),
+            output: Some(2.0),
+            cache_read: Some(0.1),
+            cache_write: Some(3.0),
+            tiers: vec![crate::model_catalog::ModelCostTier {
+                input_tokens_above: 100,
+                input: Some(10.0),
+                output: Some(20.0),
+                cache_read: None,
+                cache_write: Some(30.0),
+            }],
+        };
+        let usage = ProviderUsage {
+            input_tokens: 200,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let calculated = calculate_usage_cost(&cost, &usage, 1.0);
+        assert_eq!(calculated.input, 10.0 * 200.0 / 1_000_000.0);
+        assert_eq!(calculated.output, 20.0);
+        assert_eq!(calculated.cache_read, 0.0);
+        assert_eq!(calculated.cache_write, 0.0);
     }
 }

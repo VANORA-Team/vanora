@@ -2555,7 +2555,10 @@ fn map_stop_reason(reason: Option<&StopReason>) -> Result<(&'static str, Option<
         Some("max_tokens" | "model_context_window_exceeded") => Ok(("length", None)),
         Some("tool_use") => Ok(("toolUse", None)),
         Some(other) => Ok(("error", Some(format!("Provider stopped with: {other}")))),
-        None => bail!("Bedrock stream ended without a stop reason"),
+        None => Ok((
+            "error",
+            Some("Bedrock stream ended without a stop reason".to_owned()),
+        )),
     }
 }
 
@@ -2769,5 +2772,20 @@ impl PartialToolCall {
             input,
             arguments_error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_stop_reason_maps_to_an_error_completion() {
+        let (reason, error) = map_stop_reason(None).expect("missing stop reason is normalized");
+        assert_eq!(reason, "error");
+        assert_eq!(
+            error.as_deref(),
+            Some("Bedrock stream ended without a stop reason")
+        );
     }
 }

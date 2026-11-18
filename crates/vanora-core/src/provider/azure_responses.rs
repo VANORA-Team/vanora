@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
-    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
+    resolve_grammar_tool_input_properties,
 };
 use crate::{
     AssistantStreamEvent, ClientAttribution, ClientIdentity, ProviderCallContext,
@@ -100,7 +100,30 @@ impl AzureOpenAiResponsesProvider {
         } else {
             "system"
         };
+        let supports_strict_mode = model_compat
+            .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
+            .unwrap_or(true);
+        let tool_support = super::openai::responses_tool_support(model_compat);
+        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
+        let request_tools = match tool_support {
+            super::openai::ResponsesToolSupport::Changes => &[][..],
+            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
+            super::openai::ResponsesToolSupport::None => tools,
+        };
         let mut input = Vec::with_capacity(replay_messages.len() + 1);
+        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
+        {
+            input.push(json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": super::openai::responses_tool_definitions(
+                    &initial_tools,
+                    supports_strict_mode,
+                    supports_openai_grammar_tools,
+                    json!(false),
+                )?
+            }));
+        }
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));
         }
@@ -180,43 +203,12 @@ impl AzureOpenAiResponsesProvider {
             }
         }
 
-        let supports_strict_mode = model_compat
-            .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
-            .unwrap_or(true);
-        let tool_definitions = tools
-            .iter()
-            .map(|tool| {
-                if let Some(grammar) =
-                    resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
-                {
-                    return Ok(json!({
-                        "type": "custom",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "format": {
-                            "type": "grammar",
-                            "syntax": grammar.syntax,
-                            "definition": grammar.definition
-                        }
-                    }));
-                }
-                let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
-                    tool,
-                    supports_strict_mode,
-                    json!(false),
-                )?;
-                let mut definition = json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": parameters
-                });
-                if let Some(strict) = strict {
-                    definition["strict"] = strict;
-                }
-                Ok(definition)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let tool_definitions = super::openai::responses_tool_definitions(
+            request_tools,
+            supports_strict_mode,
+            supports_openai_grammar_tools,
+            json!(false),
+        )?;
 
         let (base_url, api_version) = azure_request_config(self, options)?;
         let deployment = azure_request_deployment(self, options);
@@ -227,7 +219,12 @@ impl AzureOpenAiResponsesProvider {
                 &self.model,
                 model_compat,
                 updates,
-            );
+                super::openai::ResponsesToolOptions {
+                    supports_strict_mode,
+                    supports_openai_grammar_tools,
+                    default_strict_marker: json!(false),
+                },
+            )?;
         }
         let endpoint = responses_endpoint(&base_url, &api_version)?;
         let mut request_body = json!({

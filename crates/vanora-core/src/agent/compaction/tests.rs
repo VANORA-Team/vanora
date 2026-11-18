@@ -242,9 +242,23 @@ fn summary_request_options_match_pis_standalone_request_shape() {
 
     assert_eq!(summary.max_tokens, None);
     assert_eq!(summary.cache_retention, Some(crate::CacheRetention::None));
-    assert_eq!(summary.session_id, None);
+    assert_eq!(summary.session_id.as_deref(), Some("main-session"));
     assert_eq!(summary.deferred, None);
     assert_eq!(summary.tool_choice, None);
     // Other request settings are inherited except the ones Pi replaces.
     assert_eq!(summary.temperature, Some(0.7));
+}
+
+#[test]
+fn summary_request_options_generate_a_routing_id_without_a_session() {
+    let main_options = crate::ProviderRequestOptions::default();
+
+    let summary = summary_request_options(&main_options);
+
+    let session_id = summary.session_id.expect("fresh summary routing ID");
+    assert!(!session_id.is_empty());
+    assert_ne!(
+        summary_request_options(&main_options).session_id,
+        Some(session_id)
+    );
 }

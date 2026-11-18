@@ -263,37 +263,37 @@ impl OpenAiProvider {
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let tool_definitions = tools
-            .iter()
-            .map(|tool| {
-                if let Some(grammar) =
-                    resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
-                {
-                    return Ok(json!({
-                        "type": "custom",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "format": {
-                            "type": "grammar",
-                            "syntax": grammar.syntax,
-                            "definition": grammar.definition
-                        }
-                    }));
-                }
-                let (parameters, strict) =
-                    resolve_json_schema_tool_sampling(tool, supports_strict_mode, json!(false))?;
-                let mut definition = json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": parameters
-                });
-                if let Some(strict) = strict {
-                    definition["strict"] = strict;
-                }
-                Ok(definition)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let tool_support = responses_tool_support(self.compat.as_ref());
+        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
+        // Pi declares every tool in `additional_tools` items when the model accepts
+        // in-place tool changes, so the top-level list stays empty. Without native
+        // changes the initial loadout keeps its usual top-level position.
+        let request_tools = match tool_support {
+            ResponsesToolSupport::Changes => &[][..],
+            ResponsesToolSupport::Additions => initial_tools.as_slice(),
+            ResponsesToolSupport::None => tools,
+        };
+        let tool_definitions = responses_tool_definitions(
+            request_tools,
+            supports_strict_mode,
+            supports_openai_grammar_tools,
+            json!(false),
+        )?;
+        if tool_support == ResponsesToolSupport::Changes && !initial_tools.is_empty() {
+            input.insert(
+                0,
+                json!({
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": responses_tool_definitions(
+                        &initial_tools,
+                        supports_strict_mode,
+                        supports_openai_grammar_tools,
+                        json!(false),
+                    )?
+                }),
+            );
+        }
         if let Some(updates) = options.mid_convo.as_ref() {
             append_mid_convo_items(
                 &mut input,
@@ -301,7 +301,12 @@ impl OpenAiProvider {
                 &self.model,
                 self.compat.as_ref(),
                 updates,
-            );
+                ResponsesToolOptions {
+                    supports_strict_mode,
+                    supports_openai_grammar_tools,
+                    default_strict_marker: json!(false),
+                },
+            )?;
         }
         let mut request_body = json!({
             "model": self.model,
@@ -2131,13 +2136,21 @@ fn split_response_replay_tool_call_id<'a>(
 ///
 /// Tool additions ride `additional_tools` or a tool-search pair depending on model
 /// support (openai-responses-shared.ts:167-174, 236-296).
+#[derive(Clone)]
+pub(super) struct ResponsesToolOptions {
+    pub(super) supports_strict_mode: bool,
+    pub(super) supports_openai_grammar_tools: bool,
+    pub(super) default_strict_marker: Value,
+}
+
 pub(crate) fn append_mid_convo_items(
     input: &mut Vec<Value>,
     instruction_role: &str,
     model: &str,
     compat: Option<&Value>,
     updates: &[super::request::MidConvoUpdate],
-) {
+    tool_options: ResponsesToolOptions,
+) -> Result<()> {
     let tool_support = responses_tool_support(compat);
     let mut declared_additional_tools = false;
     let mut unavailable: Vec<String> = Vec::new();
@@ -2163,7 +2176,13 @@ pub(crate) fn append_mid_convo_items(
                     input.push(json!({
                         "type": "additional_tools",
                         "role": "developer",
-                        "tools": responses_tool_declarations(&update.tools_added, false)
+                        "tools": responses_tool_declarations(
+                            &update.tools_added,
+                            false,
+                            tool_options.supports_strict_mode,
+                            tool_options.supports_openai_grammar_tools,
+                            tool_options.default_strict_marker.clone(),
+                        )?
                     }));
                 }
                 ResponsesToolSupport::Additions => {
@@ -2184,7 +2203,13 @@ pub(crate) fn append_mid_convo_items(
                         "call_id": call_id,
                         "execution": "client",
                         "status": "completed",
-                        "tools": responses_tool_declarations(&update.tools_added, true)
+                        "tools": responses_tool_declarations(
+                            &update.tools_added,
+                            true,
+                            tool_options.supports_strict_mode,
+                            tool_options.supports_openai_grammar_tools,
+                            tool_options.default_strict_marker.clone(),
+                        )?
                     }));
                 }
                 ResponsesToolSupport::None => {}
@@ -2208,25 +2233,78 @@ pub(crate) fn append_mid_convo_items(
             input.push(json!({"role": instruction_role, "content": text}));
         }
     }
+    Ok(())
 }
 
 /// Convert neutral Pi tool declarations into the Responses tool shape.
-fn responses_tool_declarations(declarations: &[Value], defer_loading: bool) -> Vec<Value> {
-    declarations
+fn responses_tool_declarations(
+    declarations: &[Value],
+    defer_loading: bool,
+    supports_strict_mode: bool,
+    supports_openai_grammar_tools: bool,
+    default_strict_marker: Value,
+) -> Result<Vec<Value>> {
+    let tools = declarations
         .iter()
-        .map(|declaration| {
-            let mut tool = json!({
-                "type": "function",
-                "name": declaration.get("name").cloned().unwrap_or(Value::Null),
-                "description": declaration.get("description").cloned().unwrap_or(Value::Null),
-                "parameters": declaration.get("parameters").cloned().unwrap_or(Value::Null)
-            });
-            // Pi marks only the search results as deferred, so the model must load
-            // them through tool search before calling them (openai-responses-shared.ts:456-469).
-            if defer_loading {
-                tool["defer_loading"] = json!(true);
+        .map(super::tool_spec_from_declaration)
+        .collect::<Result<Vec<_>>>()?;
+    let mut definitions = responses_tool_definitions(
+        &tools,
+        supports_strict_mode,
+        supports_openai_grammar_tools,
+        default_strict_marker,
+    )?;
+    if defer_loading {
+        // Pi marks only the search results as deferred, so the model must load
+        // them through tool search before calling them (openai-responses-shared.ts:456-469).
+        for tool in &mut definitions {
+            tool["defer_loading"] = json!(true);
+        }
+    }
+    Ok(definitions)
+}
+
+/// Convert neutral tool specifications into the Responses tool shape. The
+/// default strict marker is provider-specific (`false` for OpenAI/Azure and
+/// `null` for Codex).
+pub(super) fn responses_tool_definitions(
+    tools: &[ToolSpec],
+    supports_strict_mode: bool,
+    supports_openai_grammar_tools: bool,
+    default_strict_marker: Value,
+) -> Result<Vec<Value>> {
+    tools
+        .iter()
+        .map(|tool| {
+            if let Some(grammar) =
+                resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
+            {
+                return Ok(json!({
+                    "type": "custom",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "format": {
+                        "type": "grammar",
+                        "syntax": grammar.syntax,
+                        "definition": grammar.definition
+                    }
+                }));
             }
-            tool
+            let (parameters, strict) = resolve_json_schema_tool_sampling(
+                tool,
+                supports_strict_mode,
+                default_strict_marker.clone(),
+            )?;
+            let mut definition = json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": parameters
+            });
+            if let Some(strict) = strict {
+                definition["strict"] = strict;
+            }
+            Ok(definition)
         })
         .collect()
 }
@@ -2234,13 +2312,13 @@ fn responses_tool_declarations(declarations: &[Value], defer_loading: bool) -> V
 /// How the target model accepts mid-conversation tool additions,
 /// mirroring `getResponsesToolSupport` (openai-responses-shared.ts:167-174).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ResponsesToolSupport {
+pub(super) enum ResponsesToolSupport {
     None,
     Additions,
     Changes,
 }
 
-fn responses_tool_support(compat: Option<&Value>) -> ResponsesToolSupport {
+pub(super) fn responses_tool_support(compat: Option<&Value>) -> ResponsesToolSupport {
     let flag = |name: &str| {
         compat
             .and_then(|compat| compat.get(name))

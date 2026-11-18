@@ -1175,13 +1175,21 @@ enum SummaryResult {
 
 /// Build the standalone summary request options. Pi gives summarization its own
 /// request shape: no tool selection, no output-token override, cache writes off,
-/// and no continuation/routing state from the main conversation request.
+/// and no continuation state from the main conversation request. A caller
+/// session ID is reused for routing; otherwise a fresh routing ID is generated,
+/// matching Pi's `sessionId ?? uuidv7()` fallback.
 fn summary_request_options(request_options: &ProviderRequestOptions) -> ProviderRequestOptions {
     let mut summary_options = request_options.clone();
     summary_options.tool_choice = None;
     summary_options.max_tokens = None;
     summary_options.cache_retention = Some(crate::CacheRetention::None);
-    summary_options.session_id = None;
+    summary_options.session_id = Some(
+        request_options
+            .session_id
+            .clone()
+            .filter(|session_id| !session_id.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    );
     summary_options.deferred = None;
     summary_options
 }

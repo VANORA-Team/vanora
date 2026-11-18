@@ -256,9 +256,19 @@ impl OpenAiCodexResponsesProvider {
                     .and_then(Value::as_bool)
             })
             .unwrap_or(false);
+        let instruction_role = if self.supports_reasoning
+            && model_compat
+                .and_then(|compat| compat.get("supportsDeveloperRole"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            "developer"
+        } else {
+            "system"
+        };
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let input = codex_input(
+        let mut input = codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
@@ -267,8 +277,47 @@ impl OpenAiCodexResponsesProvider {
         let supports_strict_mode = model_compat
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
-        let tool_definitions =
-            codex_tool_definitions(tools, supports_strict_mode, supports_openai_grammar_tools)?;
+        let tool_support = super::openai::responses_tool_support(model_compat);
+        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
+        let request_tools = match tool_support {
+            super::openai::ResponsesToolSupport::Changes => &[][..],
+            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
+            super::openai::ResponsesToolSupport::None => tools,
+        };
+        let tool_definitions = codex_tool_definitions(
+            request_tools,
+            supports_strict_mode,
+            supports_openai_grammar_tools,
+        )?;
+        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
+        {
+            input.insert(
+                0,
+                json!({
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": codex_tool_definitions(
+                        &initial_tools,
+                        supports_strict_mode,
+                        supports_openai_grammar_tools,
+                    )?
+                }),
+            );
+        }
+        if let Some(updates) = options.mid_convo.as_ref() {
+            super::openai::append_mid_convo_items(
+                &mut input,
+                instruction_role,
+                &self.model,
+                model_compat,
+                updates,
+                super::openai::ResponsesToolOptions {
+                    supports_strict_mode,
+                    supports_openai_grammar_tools,
+                    default_strict_marker: Value::Null,
+                },
+            )?;
+        }
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
         let prompt_cache_key = codex_prompt_cache_key(options);
@@ -412,6 +461,37 @@ impl OpenAiCodexResponsesProvider {
             &self.model,
             supports_images,
         )?;
+        let supports_strict_mode = model_compat
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tool_support = super::openai::responses_tool_support(model_compat);
+        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
+        let request_tools = match tool_support {
+            super::openai::ResponsesToolSupport::Changes => &[][..],
+            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
+            super::openai::ResponsesToolSupport::None => tools,
+        };
+        let tool_definitions = codex_tool_definitions(
+            request_tools,
+            supports_strict_mode,
+            supports_openai_grammar_tools,
+        )?;
+        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
+        {
+            input.insert(
+                0,
+                json!({
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": codex_tool_definitions(
+                        &initial_tools,
+                        supports_strict_mode,
+                        supports_openai_grammar_tools,
+                    )?
+                }),
+            );
+        }
         if let Some(updates) = options.mid_convo.as_ref() {
             super::openai::append_mid_convo_items(
                 &mut input,
@@ -419,18 +499,16 @@ impl OpenAiCodexResponsesProvider {
                 &self.model,
                 model_compat,
                 updates,
-            );
+                super::openai::ResponsesToolOptions {
+                    supports_strict_mode,
+                    supports_openai_grammar_tools,
+                    default_strict_marker: Value::Null,
+                },
+            )?;
         }
         // This control is sent only with the compaction request; it is not
         // persisted as part of the compacted transcript.
         input.push(json!({"type": "compaction_trigger"}));
-
-        let supports_strict_mode = model_compat
-            .and_then(|compat| compat.get("supportsStrictMode"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let tool_definitions =
-            codex_tool_definitions(tools, supports_strict_mode, supports_openai_grammar_tools)?;
         let prompt_cache_key = codex_prompt_cache_key(options);
         let mut request_body = json!({
             "model": self.model,
@@ -3541,4 +3619,178 @@ fn response_message_text(item: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        AssistantStreamEvent, ProviderHttpRequest, ProviderHttpResponse, ProviderResponse,
+        ProviderResponseBody, ProviderTransport,
+        model_catalog::{ModelCapabilities, ModelCost},
+    };
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ProviderTransport for CaptureTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn account_token() -> String {
+        let payload = json!({
+            JWT_AUTH_CLAIM: {"chatgpt_account_id": "account-1"}
+        });
+        format!(
+            "e30.{}.signature",
+            URL_SAFE_NO_PAD.encode(payload.to_string())
+        )
+    }
+
+    fn model_record() -> crate::model_catalog::ModelRecord {
+        crate::model_catalog::ModelRecord {
+            provider: "openai-codex".to_owned(),
+            id: "gpt-5-codex".to_owned(),
+            name: "Codex".to_owned(),
+            api: "openai-codex-responses".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            capabilities: ModelCapabilities {
+                input_modalities: vec!["text".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: ModelCost::default(),
+            thinking_level_map: None,
+            prompt_cache: None,
+            input_limits: None,
+            headers: BTreeMap::new(),
+            compat: Some(json!({
+                "supportsMidConvoSystemMessages": true,
+                "supportsAdditionalTools": true,
+                "supportsStrictMode": true
+            })),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn tool(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: name.to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_native_tool_changes_and_session_id_reach_the_request() {
+        let transport = Arc::new(CaptureTransport::default());
+        let provider = OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: "gpt-5-codex".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: true,
+            thinking_level_map: None,
+            model_record: Some(model_record()),
+        };
+        let base = tool("base");
+        let added = tool("added");
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            transport: Some(super::super::PreferredTransport::Sse),
+            session_id: Some("codex-session".to_owned()),
+            cache_retention: Some(CacheRetention::Short),
+            mid_convo: Some(vec![crate::provider::MidConvoUpdate {
+                tools_added: vec![crate::provider::pi_tool_definition(&added)],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = provider
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                &[base, added],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured Codex request");
+        assert_eq!(request.headers["session-id"], "codex-session");
+        assert_eq!(request.headers["x-client-request-id"], "codex-session");
+        let raw_body = request.body.as_deref().expect("request body");
+        let body_bytes = if request.headers.get("content-encoding").map(String::as_str)
+            == Some("zstd")
+        {
+            zstd::bulk::decompress(raw_body, 10 * 1024 * 1024).expect("decompress Codex request")
+        } else {
+            raw_body.to_vec()
+        };
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["prompt_cache_key"], "codex-session");
+        assert!(body.get("tools").is_none());
+        let input = body["input"].as_array().expect("input");
+        let initial = input
+            .iter()
+            .find(|item| item["type"] == "additional_tools")
+            .expect("initial additional_tools item");
+        let names = initial["tools"]
+            .as_array()
+            .expect("initial tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["base"]);
+        assert!(input.iter().any(|item| {
+            item["type"] == "additional_tools"
+                && item["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
+        }));
+    }
 }

@@ -49,6 +49,18 @@ const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-confi
 const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 const MESSAGE_THREADS_BETA: &str = "message-threads-2026-08-12";
+
+/// Stable deferred tool declared whenever native tool changes are in use. It
+/// keeps Anthropic's hidden mid-conversation tool scaffolding in the cached
+/// prefix and is never activated.
+fn deferred_tool_placeholder() -> Value {
+    json!({
+        "name": "__pi_deferred_placeholder__",
+        "description": "Reserved placeholder. Never available. Never call this.",
+        "input_schema": {"type": "object", "properties": {}, "required": []},
+        "defer_loading": true
+    })
+}
 const MAX_THREAD_STATE_ENTRIES: usize = 10_000;
 const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
     "message_start",
@@ -686,6 +698,16 @@ impl AnthropicProvider {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
         });
+        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
+        // Anthropic rejects a tool list where every tool is deferred, so native
+        // changes require an initially active tool to anchor the placeholder.
+        let native_tool_changes = supports_native_tool_changes && !initial_tools.is_empty();
+        let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
+        let supports_eager_tool_input_streaming =
+            anthropic_supports_eager_tool_input_streaming(self.compat.as_ref());
+        let disable_preferred_strict_tools =
+            has_exceeded_strict_tool_limits(options.session_id.as_deref());
+        let mut has_preferred_strict_tools = false;
         if let Some(updates) = options.mid_convo.as_ref() {
             for update in updates {
                 let mut blocks = Vec::new();
@@ -693,7 +715,7 @@ impl AnthropicProvider {
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
                 }
-                if supports_native_tool_changes {
+                if native_tool_changes {
                     let redefined = update
                         .tools_added
                         .iter()
@@ -715,12 +737,15 @@ impl AnthropicProvider {
                         }));
                     }
                     for declaration in &update.tools_added {
-                        // Pi's tool definition carries the schema under `input_schema`.
-                        let definition = json!({
-                            "name": declaration.get("name").cloned().unwrap_or(Value::Null),
-                            "description": declaration.get("description").cloned().unwrap_or(Value::Null),
-                            "input_schema": declaration.get("parameters").cloned().unwrap_or(Value::Null)
-                        });
+                        let tool = super::tool_spec_from_declaration(declaration)?;
+                        let (definition, can_fallback) = anthropic_tool_definition(
+                            &tool,
+                            is_oauth_token,
+                            supports_strict_tools,
+                            supports_eager_tool_input_streaming,
+                            disable_preferred_strict_tools,
+                        )?;
+                        has_preferred_strict_tools |= can_fallback;
                         blocks.push(json!({
                             "type": "tool_addition",
                             "tool": {"type": "tool_definition", "definition": definition}
@@ -732,18 +757,21 @@ impl AnthropicProvider {
                 }
             }
         }
-        let supports_strict_tools = anthropic_supports_strict_tools(self.compat.as_ref());
-        let supports_eager_tool_input_streaming =
-            anthropic_supports_eager_tool_input_streaming(self.compat.as_ref());
-        let disable_preferred_strict_tools =
-            has_exceeded_strict_tool_limits(options.session_id.as_deref());
-        let mut preferred_fallback_schemas = Vec::with_capacity(tools.len());
-        let mut has_preferred_strict_tools = false;
-        let mut tool_definitions = Vec::with_capacity(tools.len());
-        for tool in tools {
-            let (input_schema, strict, can_fallback) = anthropic_resolve_tool_schema(
+        // Native tool changes keep the request-level list fixed at the initial
+        // loadout so the cached prefix survives every later tool change.
+        let request_tools = if native_tool_changes {
+            initial_tools.as_slice()
+        } else {
+            tools
+        };
+        let mut preferred_fallback_schemas = Vec::with_capacity(request_tools.len());
+        let mut tool_definitions = Vec::with_capacity(request_tools.len());
+        for tool in request_tools {
+            let (definition, can_fallback) = anthropic_tool_definition(
                 tool,
+                is_oauth_token,
                 supports_strict_tools,
+                supports_eager_tool_input_streaming,
                 disable_preferred_strict_tools,
             )?;
             has_preferred_strict_tools |= can_fallback;
@@ -757,22 +785,6 @@ impl AnthropicProvider {
                     anthropic_tool_schema(&tool.input_schema),
                 )
             }));
-            let name = if is_oauth_token {
-                claude_code_tool_name(&tool.name)
-            } else {
-                tool.name.to_owned()
-            };
-            let mut definition = json!({
-                "name": name,
-                "description": tool.description,
-                "input_schema": input_schema
-            });
-            if strict {
-                definition["strict"] = json!(true);
-            }
-            if supports_eager_tool_input_streaming {
-                definition["eager_input_streaming"] = json!(true);
-            }
             tool_definitions.push(definition);
         }
         let supports_cache_control_on_tools = self
@@ -788,6 +800,9 @@ impl AnthropicProvider {
             &cache_control,
         ) {
             last_tool["cache_control"] = cache_control.clone();
+        }
+        if native_tool_changes {
+            tool_definitions.push(deferred_tool_placeholder());
         }
         let model_max_tokens = self.max_output_tokens.unwrap_or(UNKNOWN_MODEL_MAX_TOKENS);
         let mut request_body = json!({
@@ -963,7 +978,7 @@ impl AnthropicProvider {
             beta_features.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA.to_owned());
             beta_features.push(THINKING_BINDING_CONTROLS_BETA.to_owned());
         }
-        if supports_native_tool_changes && !tools.is_empty() {
+        if native_tool_changes {
             beta_features.push(INLINE_TOOLS_BETA.to_owned());
         }
         if thread_session_id.is_some() {
@@ -2176,6 +2191,36 @@ fn validate_anthropic_strict_schema(schema: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Build one Anthropic tool definition with the same strict-schema conversion used
+/// for the request-level tool list and for inline `tool_addition` definitions.
+fn anthropic_tool_definition(
+    tool: &ToolSpec,
+    is_oauth_token: bool,
+    supports_strict_tools: bool,
+    supports_eager_tool_input_streaming: bool,
+    disable_preferred_strict_tools: bool,
+) -> Result<(Value, bool)> {
+    let (input_schema, strict, can_fallback) =
+        anthropic_resolve_tool_schema(tool, supports_strict_tools, disable_preferred_strict_tools)?;
+    let name = if is_oauth_token {
+        claude_code_tool_name(&tool.name)
+    } else {
+        tool.name.clone()
+    };
+    let mut definition = json!({
+        "name": name,
+        "description": tool.description,
+        "input_schema": input_schema
+    });
+    if strict {
+        definition["strict"] = json!(true);
+    }
+    if supports_eager_tool_input_streaming {
+        definition["eager_input_streaming"] = json!(true);
+    }
+    Ok((definition, can_fallback))
 }
 
 /// Resolve Anthropic's provider-specific strict subset, returning the schema, whether strict

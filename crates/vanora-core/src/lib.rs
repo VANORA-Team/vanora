@@ -4048,6 +4048,25 @@ impl AgentSession {
         Ok(session)
     }
 
+    /// Refresh the provider routing ID used for cache keys, session affinity,
+    /// continuation state, and strict-tool session memory. Persisted sessions use
+    /// their durable ID; in-memory sessions keep the snapshot's generated ID.
+    fn refresh_request_session_id(&mut self) {
+        let session_id = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.id.to_string())
+            .unwrap_or_else(|| {
+                self.read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .id
+                    .to_string()
+            });
+        self.request_options.session_id = Some(session_id.clone());
+        self.subagent_config.request_options.session_id = Some(session_id);
+    }
+
     fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
         self.thinking_selection = selection;
         apply_thinking_selection(
@@ -5134,6 +5153,7 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        self.refresh_request_session_id();
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
@@ -5585,6 +5605,7 @@ impl AgentSession {
             .start(QueueRunState::Compaction, cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
         let system_prompt = self.system_prompt_with_skills();
+        self.refresh_request_session_id();
 
         sink(AgentEvent::CompactionStart {
             reason: CompactionReason::Manual,
@@ -5883,6 +5904,33 @@ mod session_initialization_tests {
             expected.auto_compaction_enabled
         );
         assert_eq!(snapshot.auto_retry_enabled, expected.auto_retry_enabled);
+    }
+
+    #[test]
+    fn in_memory_sessions_keep_a_stable_provider_routing_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+
+        session.refresh_request_session_id();
+        let first = session
+            .request_options
+            .session_id
+            .clone()
+            .expect("in-memory routing ID");
+        assert!(!first.is_empty());
+        session.refresh_request_session_id();
+        assert_eq!(
+            session.request_options.session_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            session
+                .subagent_config
+                .request_options
+                .session_id
+                .as_deref(),
+            Some(first.as_str())
+        );
     }
 
     #[test]
