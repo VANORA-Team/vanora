@@ -46,6 +46,7 @@ pub enum PermissionDecision {
 #[derive(Clone, Debug)]
 pub struct InteractionClient {
     sender: mpsc::Sender<PendingInteraction>,
+    withdrawn: mpsc::UnboundedSender<u64>,
     id_allocator: InteractionIdAllocator,
 }
 
@@ -96,6 +97,17 @@ impl Default for InteractionIdAllocator {
 /// The frontend-side end of an interaction channel.
 pub struct InteractionReceiver {
     receiver: mpsc::Receiver<PendingInteraction>,
+    withdrawn: mpsc::UnboundedReceiver<u64>,
+}
+
+/// One event delivered to a frontend interaction receiver.
+#[derive(Debug)]
+pub enum InteractionEvent {
+    /// A new request the frontend must resolve.
+    Request(InteractionRequest),
+    /// The agent stopped waiting for this request, for example because the
+    /// turn was cancelled. The frontend should remove the pending prompt.
+    Withdrawn(u64),
 }
 
 /// A pending request delivered to the frontend.
@@ -103,6 +115,16 @@ pub struct InteractionRequest {
     id: u64,
     kind: InteractionKind,
     responder: oneshot::Sender<InteractionResponse>,
+}
+
+impl std::fmt::Debug for InteractionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InteractionRequest")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 struct PendingInteraction {
@@ -122,12 +144,17 @@ impl InteractionClient {
         id_allocator: InteractionIdAllocator,
     ) -> (Self, InteractionReceiver) {
         let (sender, receiver) = mpsc::channel(32);
+        let (withdrawn, withdrawn_receiver) = mpsc::unbounded_channel();
         (
             Self {
                 sender,
+                withdrawn,
                 id_allocator,
             },
-            InteractionReceiver { receiver },
+            InteractionReceiver {
+                receiver,
+                withdrawn: withdrawn_receiver,
+            },
         )
     }
 
@@ -148,27 +175,66 @@ impl InteractionClient {
                 anyhow!("cannot deliver interaction request {id}: no receiver is available")
             })?;
 
+        // A cancelled tool call drops this future while the frontend may still
+        // show the prompt. Tell the frontend to withdraw it instead of leaving
+        // a prompt whose answer can no longer be used.
+        let mut withdraw = WithdrawOnDrop {
+            sender: self.withdrawn.clone(),
+            id,
+            armed: true,
+        };
         let response = response
             .await
             .map_err(|_| anyhow!("interaction request {id} was dropped without a response"))?;
+        withdraw.armed = false;
 
         ensure_response_matches(id, &expected_kind, &response)?;
         Ok(response)
     }
 }
 
+struct WithdrawOnDrop {
+    sender: mpsc::UnboundedSender<u64>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for WithdrawOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.sender.send(self.id);
+        }
+    }
+}
+
 impl InteractionReceiver {
-    /// Wait for the next interaction request. Returns `None` after all clients
-    /// have been dropped.
-    pub async fn recv(&mut self) -> Option<InteractionRequest> {
-        self.receiver
-            .recv()
-            .await
-            .map(|pending| InteractionRequest {
-                id: pending.id,
-                kind: pending.kind,
-                responder: pending.responder,
-            })
+    /// Wait for the next request or withdrawal. Returns `None` after all
+    /// clients have been dropped and every queued withdrawal was delivered.
+    pub async fn recv(&mut self) -> Option<InteractionEvent> {
+        let mut requests_open = true;
+        let mut withdrawals_open = true;
+        loop {
+            if !requests_open && !withdrawals_open {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                pending = self.receiver.recv(), if requests_open => match pending {
+                    Some(pending) => {
+                        return Some(InteractionEvent::Request(InteractionRequest {
+                            id: pending.id,
+                            kind: pending.kind,
+                            responder: pending.responder,
+                        }));
+                    }
+                    None => requests_open = false,
+                },
+                id = self.withdrawn.recv(), if withdrawals_open => match id {
+                    Some(id) => return Some(InteractionEvent::Withdrawn(id)),
+                    None => withdrawals_open = false,
+                },
+            }
+        }
     }
 }
 

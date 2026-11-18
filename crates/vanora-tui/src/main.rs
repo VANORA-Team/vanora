@@ -53,8 +53,8 @@ use vanora_core::{
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
     ToolPath,
     interaction::{
-        InteractionClient, InteractionKind, InteractionReceiver, InteractionRequest,
-        InteractionResponse, PermissionDecision,
+        InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
+        InteractionRequest, InteractionResponse, PermissionDecision,
     },
 };
 use vanora_protocol::{
@@ -466,6 +466,7 @@ enum UiEvent {
     QueueClearUncertain,
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
+    InteractionWithdrawn(u64),
     Interrupted,
     PromptFinished {
         error: Option<String>,
@@ -555,6 +556,13 @@ impl UiInteractionRequest {
         match self {
             Self::Local(_) => None,
             Self::Remote { id, .. } => Some(*id),
+        }
+    }
+
+    fn local_id(&self) -> Option<u64> {
+        match self {
+            Self::Local(request) => Some(request.id()),
+            Self::Remote { .. } => None,
         }
     }
 
@@ -5240,6 +5248,7 @@ impl App {
                 }
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
+            UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
             UiEvent::RemoteHistoryLoaded(history) => {
                 self.transcript.merge_history_after_header(history);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
@@ -5685,6 +5694,21 @@ impl App {
         else {
             return;
         };
+        self.remove_pending_interaction(index);
+    }
+
+    fn resolve_local_interaction(&mut self, id: u64) {
+        let Some(index) = self
+            .pending_interactions
+            .iter()
+            .position(|request| request.local_id() == Some(id))
+        else {
+            return;
+        };
+        self.remove_pending_interaction(index);
+    }
+
+    fn remove_pending_interaction(&mut self, index: usize) {
         self.pending_interactions.remove(index);
         if self.pending_interactions.is_empty() {
             if self.state == RunState::AwaitingInteraction {
@@ -8296,14 +8320,14 @@ async fn forward_interactions(
     mut receiver: InteractionReceiver,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    while let Some(request) = receiver.recv().await {
-        if event_tx
-            .send((
-                tab_id,
-                UiEvent::Interaction(UiInteractionRequest::Local(request)),
-            ))
-            .is_err()
-        {
+    while let Some(event) = receiver.recv().await {
+        let event = match event {
+            InteractionEvent::Request(request) => {
+                UiEvent::Interaction(UiInteractionRequest::Local(request))
+            }
+            InteractionEvent::Withdrawn(id) => UiEvent::InteractionWithdrawn(id),
+        };
+        if event_tx.send((tab_id, event)).is_err() {
             break;
         }
     }

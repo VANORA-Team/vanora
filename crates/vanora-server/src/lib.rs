@@ -66,8 +66,8 @@ use tokio::{
 use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
-    CancellationToken, EntryId, ImageContent, InteractionClient, InteractionIdAllocator,
-    InteractionKind, InteractionReceiver, InteractionRequest,
+    CancellationToken, EntryId, ImageContent, InteractionClient, InteractionEvent,
+    InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
     ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
     RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionNameHandle,
@@ -4279,9 +4279,27 @@ async fn forward_interactions(
     events: SessionEventHub,
     pending: PendingInteractions,
 ) {
-    while let Some(request) = receiver.recv().await {
-        emit_interaction(&events, &pending, request);
+    while let Some(event) = receiver.recv().await {
+        match event {
+            InteractionEvent::Request(request) => emit_interaction(&events, &pending, request),
+            InteractionEvent::Withdrawn(id) => withdraw_interaction(&events, &pending, id),
+        }
     }
+}
+
+/// Drop a pending request the agent no longer waits for and tell remote
+/// clients to remove its prompt.
+fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions, id: u64) {
+    let mut pending = mutex_lock(pending);
+    if pending.requests.remove(&id).is_none() {
+        return;
+    }
+    let _ = events.publish(RpcOutputRecord::InteractionResolved(
+        InteractionResolvedMessage {
+            message_type: InteractionResolvedType::Resolved,
+            id,
+        },
+    ));
 }
 
 fn close_pending_interactions(pending: &PendingInteractions, events: &SessionEventHub) {

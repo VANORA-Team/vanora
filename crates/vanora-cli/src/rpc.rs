@@ -12,11 +12,12 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    CancellationToken, InteractionIdAllocator, InteractionKind as CoreInteractionKind,
-    InteractionReceiver, InteractionRequest, InteractionResponse as CoreInteractionResponse,
-    ManualCompactionResult, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
-    SessionReadSnapshot, SessionTreeOrder, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    CancellationToken, InteractionEvent, InteractionIdAllocator,
+    InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
+    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
+    QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
+    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, ThinkingLevel,
+    ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -352,23 +353,41 @@ fn spawn_interaction_writer(
     pending: PendingInteractions,
 ) {
     tokio::spawn(async move {
-        while let Some(request) = receiver.recv().await {
-            let id = request.id();
-            let kind = to_protocol_interaction(request.kind());
-            let mut state = lock(&pending);
-            if state.closed {
-                continue;
-            }
-            state.requests.insert(id, request);
-            let record = RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
-                message_type: InteractionRequestType::Request,
-                id,
-                kind,
-            });
-            if let Err(error) = write_record(&output, &record) {
-                state.requests.remove(&id);
-                eprintln!("vanora: could not write RPC interaction: {error:#}");
-                return;
+        while let Some(event) = receiver.recv().await {
+            match event {
+                InteractionEvent::Request(request) => {
+                    let id = request.id();
+                    let kind = to_protocol_interaction(request.kind());
+                    let mut state = lock(&pending);
+                    if state.closed {
+                        continue;
+                    }
+                    state.requests.insert(id, request);
+                    let record = RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
+                        message_type: InteractionRequestType::Request,
+                        id,
+                        kind,
+                    });
+                    if let Err(error) = write_record(&output, &record) {
+                        state.requests.remove(&id);
+                        eprintln!("vanora: could not write RPC interaction: {error:#}");
+                        return;
+                    }
+                }
+                InteractionEvent::Withdrawn(id) => {
+                    let mut state = lock(&pending);
+                    if state.requests.remove(&id).is_none() {
+                        continue;
+                    }
+                    let record = RpcOutputRecord::InteractionResolved(InteractionResolvedMessage {
+                        message_type: InteractionResolvedType::Resolved,
+                        id,
+                    });
+                    if let Err(error) = write_record(&output, &record) {
+                        eprintln!("vanora: could not write RPC interaction withdrawal: {error:#}");
+                        return;
+                    }
+                }
             }
         }
     });
@@ -1972,7 +1991,9 @@ mod tests {
                 })
                 .await
         });
-        let request = receiver.recv().await.unwrap();
+        let InteractionEvent::Request(request) = receiver.recv().await.unwrap() else {
+            panic!("expected an interaction request");
+        };
         let id = request.id();
         let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
         lock(&pending).requests.insert(id, request);

@@ -22,11 +22,12 @@ use vanora_core::model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models,
 };
 use vanora_core::{
-    AgentEvent, AgentSession, InteractionClient, InteractionKind, InteractionReceiver,
-    InteractionResponse, ModelConfig, PermissionDecision, PermissionMode, PromptTemplates,
-    ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog, ThinkingLevel,
-    ThinkingSelection, ToolExecutionMode, VanoraSettings, fetch_radius_gateway_config,
-    load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
+    AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
+    InteractionReceiver, InteractionResponse, ModelConfig, PermissionDecision, PermissionMode,
+    PromptTemplates, ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore,
+    SkillCatalog, ThinkingLevel, ThinkingSelection, ToolExecutionMode, VanoraSettings,
+    fetch_radius_gateway_config, load_legacy_radius_gateway_config, radius_gateway_models,
+    radius_models_store_entry,
 };
 
 mod json_events;
@@ -1293,7 +1294,14 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
         };
         let stdin = io::stdin();
         let mut input = String::new();
-        while let Some(request) = runtime.block_on(receiver.recv()) {
+        while let Some(event) = runtime.block_on(receiver.recv()) {
+            let request = match event {
+                InteractionEvent::Request(request) => request,
+                // The blocking terminal prompt cannot be withdrawn while
+                // read_line is waiting; an answer send then reports that the
+                // request is gone.
+                InteractionEvent::Withdrawn(_) => continue,
+            };
             let response = match request.kind() {
                 InteractionKind::Question { question, choices } => {
                     eprintln!("\nQuestion: {}", sanitize_terminal_text(question));

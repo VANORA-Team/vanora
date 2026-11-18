@@ -62,8 +62,8 @@ pub use classifier::{
 pub use export_html::{export_saved_session_html, write_session_html};
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
-    InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
-    InteractionRequest, InteractionResponse, PermissionDecision,
+    InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
+    InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision,
 };
 pub use mcp::{McpConfig, McpServerConfig, McpToolExposure};
 pub use model::{ImageContent, RawImageContent};
