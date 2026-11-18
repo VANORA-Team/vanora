@@ -34,7 +34,6 @@ mod tool_sampling;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -58,7 +57,7 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
-pub use export_html::write_session_html;
+pub use export_html::{export_session_html, write_session_html};
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
@@ -2769,14 +2768,11 @@ impl SessionReadHandle {
     /// A relative output path is resolved from the session working directory.
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
         let snapshot = self.load_session_snapshot()?;
-        let path = resolve_session_export_path(&self.working_directory, snapshot.id, output_path)?;
-        let context = || format!("write HTML session export at {}", path.display());
-        let file = std::fs::File::create(&path).with_context(context)?;
-        let mut output = BufWriter::new(file);
-        write_session_html(&snapshot, &mut output)
-            .and_then(|()| output.flush())
-            .with_context(context)?;
-        Ok(path)
+        export_session_html(
+            &snapshot,
+            &self.working_directory,
+            output_path.map(Path::new),
+        )
     }
 
     /// Load a consistent snapshot, including the nested entry tree.
@@ -2990,46 +2986,6 @@ fn session_fork_messages<'a>(
         }
     }
     fork_messages
-}
-
-fn resolve_session_export_path(
-    working_directory: &Path,
-    session_id: SessionId,
-    output_path: Option<&str>,
-) -> Result<PathBuf> {
-    let mut path = match output_path {
-        Some(path) if path.trim().is_empty() => {
-            anyhow::bail!("HTML export output path cannot be empty")
-        }
-        Some("~") => {
-            home_directory().context("cannot expand `~` because the home directory is unknown")?
-        }
-        Some(path) if path.starts_with("~/") => home_directory()
-            .context("cannot expand `~` because the home directory is unknown")?
-            .join(&path[2..]),
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(format!("vanora-session-{session_id}.html")),
-    };
-    if !path.is_absolute() {
-        path = working_directory.join(path);
-    }
-
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("HTML export path must name a file"))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("HTML export path has no parent directory"))?;
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("resolve HTML export directory {}", parent.display()))?;
-    Ok(parent.join(file_name))
-}
-
-fn home_directory() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 fn build_session_tree(

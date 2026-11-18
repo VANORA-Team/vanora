@@ -6,10 +6,79 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
 use serde_json::Value;
-use vanora_session::{SessionEntry, SessionSnapshot};
+use vanora_session::{SessionEntry, SessionId, SessionSnapshot};
+
+/// Export a complete session snapshot as a standalone HTML file.
+///
+/// The default filename is `vanora-session-{id}.html`. Relative paths are
+/// resolved from `working_directory`. The destination's parent directory
+/// must exist and an existing file at the destination will be overwritten.
+pub fn export_session_html(
+    snapshot: &SessionSnapshot,
+    working_directory: &Path,
+    output_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let path = resolve_session_export_path(working_directory, snapshot.id, output_path)?;
+    let context = || format!("write HTML session export at {}", path.display());
+    let file = File::create(&path).with_context(context)?;
+    let mut output = BufWriter::new(file);
+    write_session_html(snapshot, &mut output)
+        .and_then(|()| output.flush())
+        .with_context(context)?;
+    Ok(path)
+}
+
+fn resolve_session_export_path(
+    working_directory: &Path,
+    session_id: SessionId,
+    output_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let mut path = match output_path.map(Path::as_os_str) {
+        Some(path) if path.to_str().is_some_and(|path| path.trim().is_empty()) => {
+            anyhow::bail!("HTML export output path cannot be empty")
+        }
+        Some(path) if path == "~" => {
+            home_directory().context("cannot expand `~` because the home directory is unknown")?
+        }
+        Some(path) if path.as_encoded_bytes().starts_with(b"~/") => {
+            let suffix = match path.to_str() {
+                Some(path) => Path::new(&path[2..]),
+                None => Path::new(path).strip_prefix("~")?,
+            };
+            home_directory()
+                .context("cannot expand `~` because the home directory is unknown")?
+                .join(suffix)
+        }
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!("vanora-session-{session_id}.html")),
+    };
+    if !path.is_absolute() {
+        path = working_directory.join(path);
+    }
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("HTML export path must name a file"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("HTML export path has no parent directory"))?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("resolve HTML export directory {}", parent.display()))?;
+    Ok(parent.join(file_name))
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
 
 /// Write a complete session tree as a standalone HTML document.
 ///
@@ -520,6 +589,34 @@ mod tests {
             kind: "message".to_owned(),
             data: json!({"type": "user", "payload": text}),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_to_a_non_unicode_path() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = Path::new(OsStr::from_bytes(b"history-\xff.html"));
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries: Vec::new(),
+            active_leaf: None,
+        };
+
+        let path = export_session_html(&snapshot, directory.path(), Some(destination)).unwrap();
+
+        assert_eq!(
+            path,
+            directory.path().canonicalize().unwrap().join(destination)
+        );
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .starts_with("<!doctype html>")
+        );
     }
 
     #[test]
