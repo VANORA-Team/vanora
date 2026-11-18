@@ -1366,7 +1366,11 @@ struct PendingModelSwitch {
 #[derive(Clone, Debug, Default)]
 struct PendingSwitchState {
     model: Option<PendingModelSwitch>,
+    model_cycle: Option<ModelCycleDirection>,
     thinking: Option<ThinkingSelection>,
+    cycle_thinking: bool,
+    auto_compaction: Option<bool>,
+    auto_retry: Option<bool>,
 }
 
 /// Cloneable slot used by RPC frontends to request a model or thinking switch
@@ -1390,23 +1394,66 @@ impl PendingSwitchHandle {
             .or_else(|| model_catalog::find_model(provider_id, model_id))
             .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
         let value = model.to_pi_model_value()?;
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .model = Some(PendingModelSwitch {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.model = Some(PendingModelSwitch {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
         });
+        state.model_cycle = None;
         Ok(value)
+    }
+
+    /// Remember a model-cycle request for the next turn. The configured model
+    /// snapshot is resolved when the switch is applied, so the cycled model
+    /// reflects the session's current scope and wrapping order.
+    pub fn request_model_cycle(&self, direction: ModelCycleDirection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.model = None;
+        state.model_cycle = Some(direction);
     }
 
     /// Remember a thinking selection for the next turn. Protocol decoding
     /// already restricts level names to the supported set.
     pub fn request_thinking(&self, selection: ThinkingSelection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.thinking = Some(selection);
+        state.cycle_thinking = false;
+    }
+
+    /// Remember a thinking-cycle request for the next turn. The next level is
+    /// resolved against the model active when the request is applied.
+    pub fn request_thinking_cycle(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.thinking = None;
+        state.cycle_thinking = true;
+    }
+
+    /// Remember an automatic-compaction toggle for the next turn.
+    pub fn request_auto_compaction(&self, enabled: bool) {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .thinking = Some(selection);
+            .auto_compaction = Some(enabled);
+    }
+
+    /// Remember an automatic-retry toggle for the next turn.
+    pub fn request_auto_retry(&self, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .auto_retry = Some(enabled);
     }
 
     fn has_pending(&self) -> bool {
@@ -1414,7 +1461,12 @@ impl PendingSwitchHandle {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.model.is_some() || state.thinking.is_some()
+        state.model.is_some()
+            || state.model_cycle.is_some()
+            || state.thinking.is_some()
+            || state.cycle_thinking
+            || state.auto_compaction.is_some()
+            || state.auto_retry.is_some()
     }
 
     fn take(&self) -> PendingSwitchState {
@@ -1474,6 +1526,27 @@ fn supported_thinking_levels(model: &ModelRecord) -> Vec<&'static str> {
         .collect()
 }
 
+/// Advance the active model's thinking level in Pi's supported-level order,
+/// wrapping after the last level. Returns `None` when the model does not
+/// advertise reasoning support.
+fn next_thinking_level(
+    model: Option<&ModelRecord>,
+    current: Option<ThinkingLevel>,
+) -> Option<&'static str> {
+    let model = model?;
+    if !model.capabilities.reasoning {
+        return None;
+    }
+    let levels = supported_thinking_levels(model);
+    if levels.is_empty() {
+        return None;
+    }
+    let current = current.map(thinking_level_name).unwrap_or("off");
+    let current_index = levels.iter().position(|level| *level == current);
+    let next_index = current_index.map_or(0, |index| (index + 1) % levels.len());
+    Some(levels[next_index])
+}
+
 fn scoped_model_cycle_index(
     scoped_models: &[ScopedModel],
     current_provider: &str,
@@ -1503,6 +1576,67 @@ fn model_cycle_index(
             ModelCycleDirection::Backward => model_count - 1,
         }),
     }
+}
+
+/// Resolve the next model in the session's configured cycle order.
+///
+/// A non-empty scope restricts cycling to its available entries and carries
+/// the entry's pinned thinking level. Otherwise the full authenticated model
+/// snapshot is used in provider/model order. Both directions wrap, and a
+/// current model outside the list enters at the forward or backward end.
+fn next_cycle_target(
+    providers: &[ConfiguredProviderModels],
+    scoped_models: &[ScopedModel],
+    current_provider: &str,
+    current_model: &str,
+    direction: ModelCycleDirection,
+) -> Option<(String, String, Option<ThinkingSelection>)> {
+    if !scoped_models.is_empty() {
+        let available_ids: HashSet<(&str, &str)> = providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .map(move |model| (provider.provider.id(), model.id.as_str()))
+            })
+            .collect();
+        let available_scoped: Vec<ScopedModel> = scoped_models
+            .iter()
+            .filter(|scoped| {
+                available_ids.contains(&(scoped.provider.as_str(), scoped.model_id.as_str()))
+            })
+            .cloned()
+            .collect();
+        let next_index = scoped_model_cycle_index(
+            &available_scoped,
+            current_provider,
+            current_model,
+            direction,
+        )?;
+        let next = &available_scoped[next_index];
+        return Some((
+            next.provider.clone(),
+            next.model_id.clone(),
+            next.thinking_level,
+        ));
+    }
+
+    let models: Vec<_> = providers
+        .iter()
+        .flat_map(|provider| {
+            provider
+                .models
+                .iter()
+                .map(move |model| (provider.provider.id(), model))
+        })
+        .collect();
+    let current_index = models
+        .iter()
+        .position(|(provider, model)| *provider == current_provider && model.id == current_model);
+    let next_index = model_cycle_index(models.len(), current_index, direction)?;
+    let (provider_id, next_model) = models[next_index];
+    Some((provider_id.to_owned(), next_model.id.clone(), None))
 }
 
 fn clamp_thinking_level<'a>(requested: &str, available: &'a [&'a str]) -> &'a str {
@@ -1841,8 +1975,134 @@ async fn prepare_model_switch(
     })
 }
 
-/// Apply model and thinking switches queued while a run owned the session.
-/// This runs at a turn boundary, before the next provider request is built.
+async fn configured_model_snapshot(
+    runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
+) -> Result<Vec<ConfiguredProviderModels>> {
+    let model_config = ModelConfig::load_default()?;
+    let mut providers =
+        configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+
+    for (provider_id, overrides) in runtime_provider_overrides {
+        if overrides.api_key.is_none() && overrides.base_url.is_none() {
+            continue;
+        }
+        let Some(provider) = model_config.provider_kind(provider_id)? else {
+            continue;
+        };
+        let configured = configured_chat_models_with_config(
+            Some(provider),
+            None,
+            overrides.api_key.clone(),
+            overrides.base_url.as_deref(),
+            Some(&model_config),
+        )
+        .await?;
+        let configured = configured
+            .into_iter()
+            .find(|configured| configured.provider.id() == provider_id);
+        if let Some(configured) = configured {
+            if let Some(existing) = providers
+                .iter_mut()
+                .find(|existing| existing.provider.id() == provider_id)
+            {
+                *existing = configured;
+            } else {
+                providers.push(configured);
+            }
+        } else {
+            providers.retain(|existing| existing.provider.id() != provider_id);
+        }
+    }
+
+    let provider_rank = |provider_id: &str| {
+        all_providers()
+            .iter()
+            .position(|spec| spec.id == provider_id)
+            .or_else(|| {
+                model_config
+                    .provider_ids()
+                    .position(|configured_id| configured_id == provider_id)
+                    .map(|index| all_providers().len() + index)
+            })
+            .unwrap_or(usize::MAX)
+    };
+    providers.sort_by_key(|configured| provider_rank(configured.provider.id()));
+    Ok(providers)
+}
+
+/// Switch the run's provider to a prepared model and apply the effective
+/// thinking selection. A scoped cycle's pinned level overrides the inherited
+/// selection; otherwise the current selection is clamped exactly like
+/// `set_model`.
+#[allow(clippy::too_many_arguments)]
+async fn apply_model_switch(
+    provider: &mut provider::ProviderClient,
+    subagent_config: &mut SubagentConfig,
+    request_options: &mut ProviderRequestOptions,
+    thinking_selection: &mut ThinkingSelection,
+    configured_reasoning: &mut Option<ThinkingLevel>,
+    runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    provider_id: &str,
+    model_id: &str,
+    thinking_override: Option<ThinkingSelection>,
+) -> Result<()> {
+    let mut switch = prepare_model_switch(
+        provider_id,
+        model_id,
+        request_options,
+        *thinking_selection,
+        runtime_provider_overrides,
+        subagent_config,
+    )
+    .await?;
+    let effective_selection = match thinking_override {
+        Some(selection) => normalized_thinking_selection(selection, Some(&switch.model)),
+        None => normalized_thinking_selection(*thinking_selection, Some(&switch.model)),
+    };
+    apply_thinking_selection(
+        &mut switch.request_options,
+        effective_selection,
+        switch.configured_reasoning,
+    );
+    switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
+    let identity = provider.history_identity();
+    let identity_changed = identity.0 != switch.provider.id()
+        || identity.1 != switch.api.as_str()
+        || identity.2 != switch.model_id;
+    if identity_changed {
+        append_session_entry(
+            persistence,
+            read_snapshot,
+            "model_change",
+            serde_json::json!({
+                "provider": switch.provider.id(),
+                "modelId": switch.model_id,
+            }),
+        )?;
+        *provider = switch.provider_client;
+        *subagent_config = switch.subagent_config;
+        *configured_reasoning = switch.configured_reasoning;
+        *request_options = switch.request_options;
+    }
+    if effective_selection != *thinking_selection {
+        if let Some(data) = thinking_selection_entry(effective_selection) {
+            append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
+        }
+        *thinking_selection = effective_selection;
+        if !identity_changed {
+            apply_thinking_selection(request_options, effective_selection, *configured_reasoning);
+            subagent_config.request_options.reasoning = request_options.reasoning;
+        }
+    }
+    Ok(())
+}
+
+/// Apply controls queued while a run owned the session. This runs at a turn
+/// boundary, before the next provider request is built. Model changes are
+/// resolved first, then a thinking cycle advances on the active model, then
+/// automatic compaction and retry toggles are persisted on the active branch.
 #[allow(clippy::too_many_arguments)]
 async fn apply_pending_switches(
     provider: &mut provider::ProviderClient,
@@ -1853,59 +2113,51 @@ async fn apply_pending_switches(
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    scoped_models: &[ScopedModel],
+    auto_compaction_enabled: &mut bool,
+    auto_retry_enabled: &mut bool,
     pending: &PendingSwitchHandle,
 ) -> Result<()> {
     let state = pending.take();
     if let Some(request) = state.model {
-        let mut switch = prepare_model_switch(
+        apply_model_switch(
+            provider,
+            subagent_config,
+            request_options,
+            thinking_selection,
+            configured_reasoning,
+            runtime_provider_overrides,
+            persistence,
+            read_snapshot,
             &request.provider_id,
             &request.model_id,
-            request_options,
-            *thinking_selection,
-            runtime_provider_overrides,
-            subagent_config,
+            None,
         )
         .await?;
-        let effective_selection =
-            normalized_thinking_selection(*thinking_selection, Some(&switch.model));
-        apply_thinking_selection(
-            &mut switch.request_options,
-            effective_selection,
-            switch.configured_reasoning,
-        );
-        switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
-        let identity = provider.history_identity();
-        let identity_changed = identity.0 != switch.provider.id()
-            || identity.1 != switch.api.as_str()
-            || identity.2 != switch.model_id;
-        if identity_changed {
-            append_session_entry(
+    } else if let Some(direction) = state.model_cycle {
+        let providers = configured_model_snapshot(runtime_provider_overrides).await?;
+        let (current_provider, _, current_model) = provider.history_identity();
+        if let Some((provider_id, model_id, pinned_thinking_level)) = next_cycle_target(
+            &providers,
+            scoped_models,
+            current_provider,
+            current_model,
+            direction,
+        ) {
+            apply_model_switch(
+                provider,
+                subagent_config,
+                request_options,
+                thinking_selection,
+                configured_reasoning,
+                runtime_provider_overrides,
                 persistence,
                 read_snapshot,
-                "model_change",
-                serde_json::json!({
-                    "provider": switch.provider.id(),
-                    "modelId": switch.model_id,
-                }),
-            )?;
-            *provider = switch.provider_client;
-            *subagent_config = switch.subagent_config;
-            *configured_reasoning = switch.configured_reasoning;
-            *request_options = switch.request_options;
-        }
-        if effective_selection != *thinking_selection {
-            if let Some(data) = thinking_selection_entry(effective_selection) {
-                append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
-            }
-            *thinking_selection = effective_selection;
-            if !identity_changed {
-                apply_thinking_selection(
-                    request_options,
-                    effective_selection,
-                    *configured_reasoning,
-                );
-                subagent_config.request_options.reasoning = request_options.reasoning;
-            }
+                &provider_id,
+                &model_id,
+                pinned_thinking_level,
+            )
+            .await?;
         }
     }
     if let Some(selection) = state.thinking {
@@ -1920,6 +2172,40 @@ async fn apply_pending_switches(
             apply_thinking_selection(request_options, selection, *configured_reasoning);
             subagent_config.request_options.reasoning = request_options.reasoning;
         }
+    } else if state.cycle_thinking {
+        let (provider_id, _, model_id) = provider.history_identity();
+        let model = model_record_for_identity(provider_id, model_id)?;
+        if let Some(next_level) = next_thinking_level(model.as_ref(), request_options.reasoning) {
+            let selection = thinking_selection_from_name(next_level);
+            if *thinking_selection != selection {
+                if let Some(data) = thinking_selection_entry(selection) {
+                    append_session_entry(
+                        persistence,
+                        read_snapshot,
+                        "thinking_level_change",
+                        data,
+                    )?;
+                }
+                *thinking_selection = selection;
+                apply_thinking_selection(request_options, selection, *configured_reasoning);
+                subagent_config.request_options.reasoning = request_options.reasoning;
+            }
+        }
+    }
+    let next_auto_compaction = state.auto_compaction.unwrap_or(*auto_compaction_enabled);
+    let next_auto_retry = state.auto_retry.unwrap_or(*auto_retry_enabled);
+    if next_auto_compaction != *auto_compaction_enabled || next_auto_retry != *auto_retry_enabled {
+        append_session_entry(
+            persistence,
+            read_snapshot,
+            "agent_settings_change",
+            agent_settings_value(AgentSettings {
+                auto_compaction_enabled: next_auto_compaction,
+                auto_retry_enabled: next_auto_retry,
+            }),
+        )?;
+        *auto_compaction_enabled = next_auto_compaction;
+        *auto_retry_enabled = next_auto_retry;
     }
     Ok(())
 }
@@ -3780,56 +4066,7 @@ impl AgentSession {
     }
 
     async fn configured_model_snapshot(&self) -> Result<Vec<ConfiguredProviderModels>> {
-        let model_config = ModelConfig::load_default()?;
-        let mut providers =
-            configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
-
-        for (provider_id, overrides) in &self.runtime_provider_overrides {
-            if overrides.api_key.is_none() && overrides.base_url.is_none() {
-                continue;
-            }
-            let Some(provider) = model_config.provider_kind(provider_id)? else {
-                continue;
-            };
-            let configured = configured_chat_models_with_config(
-                Some(provider),
-                None,
-                overrides.api_key.clone(),
-                overrides.base_url.as_deref(),
-                Some(&model_config),
-            )
-            .await?;
-            let configured = configured
-                .into_iter()
-                .find(|configured| configured.provider.id() == provider_id);
-            if let Some(configured) = configured {
-                if let Some(existing) = providers
-                    .iter_mut()
-                    .find(|existing| existing.provider.id() == provider_id)
-                {
-                    *existing = configured;
-                } else {
-                    providers.push(configured);
-                }
-            } else {
-                providers.retain(|existing| existing.provider.id() != provider_id);
-            }
-        }
-
-        let provider_rank = |provider_id: &str| {
-            all_providers()
-                .iter()
-                .position(|spec| spec.id == provider_id)
-                .or_else(|| {
-                    model_config
-                        .provider_ids()
-                        .position(|configured_id| configured_id == provider_id)
-                        .map(|index| all_providers().len() + index)
-                })
-                .unwrap_or(usize::MAX)
-        };
-        providers.sort_by_key(|configured| provider_rank(configured.provider.id()));
-        Ok(providers)
+        configured_model_snapshot(&self.runtime_provider_overrides).await
     }
 
     /// List the Pi-shaped chat models available to this session's credential
@@ -3936,56 +4173,14 @@ impl AgentSession {
         let providers = self.configured_model_snapshot().await?;
         let (current_provider, _, current_model) = self.provider.history_identity();
         let is_scoped = !self.scoped_models.is_empty();
-        let (provider_id, model_id, pinned_thinking_level) = if is_scoped {
-            let available_ids: HashSet<(&str, &str)> = providers
-                .iter()
-                .flat_map(|provider| {
-                    provider
-                        .models
-                        .iter()
-                        .map(move |model| (provider.provider.id(), model.id.as_str()))
-                })
-                .collect();
-            let available_scoped: Vec<ScopedModel> = self
-                .scoped_models
-                .iter()
-                .filter(|scoped| {
-                    available_ids.contains(&(scoped.provider.as_str(), scoped.model_id.as_str()))
-                })
-                .cloned()
-                .collect();
-            let Some(next_index) = scoped_model_cycle_index(
-                &available_scoped,
-                current_provider,
-                current_model,
-                direction,
-            ) else {
-                return Ok(None);
-            };
-            let next = &available_scoped[next_index];
-            (
-                next.provider.clone(),
-                next.model_id.clone(),
-                next.thinking_level,
-            )
-        } else {
-            let models: Vec<_> = providers
-                .iter()
-                .flat_map(|provider| {
-                    provider
-                        .models
-                        .iter()
-                        .map(move |model| (provider.provider.id(), model))
-                })
-                .collect();
-            let current_index = models.iter().position(|(provider, model)| {
-                *provider == current_provider && model.id == current_model
-            });
-            let Some(next_index) = model_cycle_index(models.len(), current_index, direction) else {
-                return Ok(None);
-            };
-            let (provider_id, next_model) = models[next_index];
-            (provider_id.to_owned(), next_model.id.clone(), None)
+        let Some((provider_id, model_id, pinned_thinking_level)) = next_cycle_target(
+            &providers,
+            &self.scoped_models,
+            current_provider,
+            current_model,
+            direction,
+        ) else {
+            return Ok(None);
         };
         let inherited_level = match self.thinking_selection {
             ThinkingSelection::Off => "off",
@@ -4031,34 +4226,12 @@ impl AgentSession {
     /// Advance the active model's thinking level in Pi's supported-level order.
     /// Returns `None` when the model does not advertise reasoning support.
     pub fn cycle_thinking_level(&mut self) -> Result<Option<String>> {
-        let Some(model) = self.current_model_record()? else {
+        let model = self.current_model_record()?;
+        let Some(next_level) = next_thinking_level(model.as_ref(), self.request_options.reasoning)
+        else {
             return Ok(None);
         };
-        if !model.capabilities.reasoning {
-            return Ok(None);
-        }
-        let levels = supported_thinking_levels(&model);
-        if levels.is_empty() {
-            return Ok(None);
-        }
-        let current = self
-            .request_options
-            .reasoning
-            .map(thinking_level_name)
-            .unwrap_or("off");
-        let current_index = levels.iter().position(|level| *level == current);
-        let next_index = current_index.map_or(0, |index| (index + 1) % levels.len());
-        let next_level = levels[next_index];
-        self.set_thinking_selection(match next_level {
-            "off" => ThinkingSelection::Off,
-            "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
-            "low" => ThinkingSelection::Level(ThinkingLevel::Low),
-            "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
-            "high" => ThinkingSelection::Level(ThinkingLevel::High),
-            "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
-            "max" => ThinkingSelection::Level(ThinkingLevel::Max),
-            _ => unreachable!("Pi thinking level helper returned a known level"),
-        })?;
+        self.set_thinking_selection(thinking_selection_from_name(next_level))?;
         Ok(Some(next_level.to_owned()))
     }
 
@@ -4802,8 +4975,6 @@ impl AgentSession {
         let queue = self.queue.clone();
         let system_prompt = self.system_prompt_with_skills();
         let retry_control = self.retry_control.clone();
-        let auto_compaction_enabled = self.auto_compaction_enabled;
-        let auto_retry_enabled = self.auto_retry_enabled;
         let retry_policy = self.retry_policy;
         let compaction_settings = self.compaction_settings;
         let sink_failed = AtomicBool::new(false);
@@ -4888,6 +5059,9 @@ impl AgentSession {
                 configured_reasoning,
                 thinking_selection,
                 runtime_provider_overrides,
+                scoped_models,
+                auto_compaction_enabled,
+                auto_retry_enabled,
                 pending_switch,
                 bash_control,
                 ..
@@ -4989,6 +5163,9 @@ impl AgentSession {
                         runtime_provider_overrides,
                         persistence,
                         read_snapshot,
+                        scoped_models,
+                        auto_compaction_enabled,
+                        auto_retry_enabled,
                         pending_switch,
                     )
                     .await?;
@@ -5020,10 +5197,10 @@ impl AgentSession {
                     &mut persist_codemode_store,
                     &queue,
                     request_options,
-                    auto_compaction_enabled,
+                    *auto_compaction_enabled,
                     compaction_settings,
                     compaction_active.as_ref(),
-                    auto_retry_enabled,
+                    *auto_retry_enabled,
                     retry_policy,
                     &retry_control,
                     retry_excluded_messages,
@@ -5479,6 +5656,37 @@ mod session_initialization_tests {
             mcp: Default::default(),
             scoped_models: Vec::new(),
         }
+    }
+
+    async fn apply_pending(session: &mut AgentSession, pending: &PendingSwitchHandle) {
+        apply_pending_switches(
+            &mut session.provider,
+            &mut session.subagent_config,
+            &mut session.request_options,
+            &mut session.thinking_selection,
+            &mut session.configured_reasoning,
+            &session.runtime_provider_overrides,
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            &session.scoped_models,
+            &mut session.auto_compaction_enabled,
+            &mut session.auto_retry_enabled,
+            pending,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn last_entry(snapshot: &vanora_session::SessionSnapshot, kind: &str) -> Value {
+        snapshot
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind} entry"))
+            .data
+            .clone()
     }
 
     fn assert_runtime_settings(session: &AgentSession, expected: SessionDefaults) {
@@ -5980,6 +6188,9 @@ mod session_initialization_tests {
             &session.runtime_provider_overrides,
             session.persistence.as_ref(),
             &session.read_snapshot,
+            &session.scoped_models,
+            &mut session.auto_compaction_enabled,
+            &mut session.auto_retry_enabled,
             &pending,
         )
         .await
@@ -5997,6 +6208,137 @@ mod session_initialization_tests {
             .find(|entry| entry.kind == "thinking_level_change")
             .unwrap();
         assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
+    }
+
+    #[tokio::test]
+    async fn pending_model_cycle_respects_scope_and_wraps_both_directions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-4o-mini".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.scoped_models = vec![
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-4o-mini".to_owned(),
+                thinking_level: None,
+            },
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-5.4".to_owned(),
+                thinking_level: None,
+            },
+        ];
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let pending = session.pending_switch_handle();
+
+        pending.request_model_cycle(ModelCycleDirection::Backward);
+        apply_pending(&mut session, &pending).await;
+        assert_eq!(session.model_info().unwrap()["id"], "gpt-5.4");
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        assert_eq!(
+            last_entry(&snapshot, "model_change"),
+            json!({"provider": "openai", "modelId": "gpt-5.4"})
+        );
+
+        pending.request_model_cycle(ModelCycleDirection::Forward);
+        apply_pending(&mut session, &pending).await;
+        assert_eq!(session.model_info().unwrap()["id"], "gpt-4o-mini");
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        assert_eq!(
+            last_entry(&snapshot, "model_change"),
+            json!({"provider": "openai", "modelId": "gpt-4o-mini"})
+        );
+        assert!(!pending.has_pending());
+    }
+
+    #[tokio::test]
+    async fn pending_thinking_cycle_wraps_and_persists_the_effective_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-6.1-sol".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Max);
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let pending = session.pending_switch_handle();
+
+        pending.request_thinking_cycle();
+        apply_pending(&mut session, &pending).await;
+
+        assert_eq!(
+            session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::Low)
+        );
+        assert_eq!(session.request_options.reasoning, Some(ThinkingLevel::Low));
+        assert!(!pending.has_pending());
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        assert_eq!(
+            last_entry(&snapshot, "thinking_level_change"),
+            json!({"thinkingLevel": "low"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_cycles_apply_in_order_before_auto_toggles() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-6.1-sol".to_owned();
+        config.api_key_override = Some("test-key".to_owned());
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Max);
+        config.scoped_models = vec![
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-6.1-sol".to_owned(),
+                thinking_level: None,
+            },
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-6-astra".to_owned(),
+                thinking_level: None,
+            },
+        ];
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        let pending = session.pending_switch_handle();
+
+        pending.request_model_cycle(ModelCycleDirection::Forward);
+        pending.request_thinking_cycle();
+        pending.request_auto_compaction(false);
+        pending.request_auto_retry(false);
+        apply_pending(&mut session, &pending).await;
+
+        assert_eq!(session.model_info().unwrap()["id"], "gpt-6-astra");
+        assert_eq!(
+            session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::Low)
+        );
+        assert!(!session.auto_compaction_enabled());
+        assert!(!session.auto_retry_enabled());
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        let kinds: Vec<_> = snapshot
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.kind.as_str())
+            .collect();
+        let tail = &kinds[kinds.len().saturating_sub(3)..];
+        assert_eq!(
+            tail,
+            [
+                "model_change",
+                "thinking_level_change",
+                "agent_settings_change"
+            ]
+        );
+        assert_eq!(
+            last_entry(&snapshot, "agent_settings_change"),
+            json!({"autoCompactionEnabled": false, "autoRetryEnabled": false})
+        );
+        let settings = persisted_session_settings(&snapshot).unwrap();
+        assert!(!settings.auto_compaction_enabled);
+        assert!(!settings.auto_retry_enabled);
+        assert!(!pending.has_pending());
     }
 
     #[test]

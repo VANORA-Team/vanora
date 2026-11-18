@@ -5891,17 +5891,19 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         }
         RpcCommand::SetThinkingLevel { id, level } => {
             pending_switch.request_thinking(core_thinking_selection(level));
+            emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
             send_response(
                 response,
                 RpcResponse::success(id, "set_thinking_level", None),
             );
         }
-        RpcCommand::CycleThinkingLevel { id } => send_failure(
-            response,
-            id,
-            "cycle_thinking_level",
-            "cannot cycle thinking level while the session is running; retry after it settles",
-        ),
+        RpcCommand::CycleThinkingLevel { id } => {
+            pending_switch.request_thinking_cycle();
+            send_response(
+                response,
+                RpcResponse::success(id, "cycle_thinking_level", None),
+            );
+        }
         RpcCommand::SetModel {
             id,
             provider,
@@ -5913,29 +5915,28 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             ),
             Err(error) => send_failure(response, id, "set_model", format!("{error:#}")),
         },
-        RpcCommand::CycleModel { id, .. } => send_failure(
-            response,
-            id,
-            "cycle_model",
-            "cannot cycle model while the session is running; retry after it settles",
-        ),
+        RpcCommand::CycleModel { id, direction } => {
+            pending_switch.request_model_cycle(core_cycle_direction(direction));
+            send_response(response, RpcResponse::success(id, "cycle_model", None));
+        }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
             response,
             model_read_response(&command, model_snapshot).expect("matched model read command"),
         ),
-        RpcCommand::SetAutoCompaction { id, .. } => send_failure(
-            response,
-            id,
-            "set_auto_compaction",
-            "cannot set auto compaction while the session is running; retry after it settles",
-        ),
-        RpcCommand::SetAutoRetry { id, .. } => send_failure(
-            response,
-            id,
-            "set_auto_retry",
-            "cannot set auto retry while the session is running; retry after it settles",
-        ),
+        RpcCommand::SetAutoCompaction { id, enabled } => {
+            pending_switch.request_auto_compaction(enabled);
+            events.publish_setting(SessionSettingChange::AutoCompactionEnabled(enabled));
+            send_response(
+                response,
+                RpcResponse::success(id, "set_auto_compaction", None),
+            );
+        }
+        RpcCommand::SetAutoRetry { id, enabled } => {
+            pending_switch.request_auto_retry(enabled);
+            events.publish_setting(SessionSettingChange::AutoRetryEnabled(enabled));
+            send_response(response, RpcResponse::success(id, "set_auto_retry", None));
+        }
         RpcCommand::Bash { id, .. } => send_failure(
             response,
             id,

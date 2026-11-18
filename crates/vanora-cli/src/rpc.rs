@@ -1907,12 +1907,13 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             )?;
             write_response(output, RpcResponse::success(id, "set_thinking_level", None))
         }
-        RpcCommand::CycleThinkingLevel { id } => write_failure(
-            output,
-            id,
-            "cycle_thinking_level",
-            "cannot cycle thinking level while the session is running; retry after it settles",
-        ),
+        RpcCommand::CycleThinkingLevel { id } => {
+            pending_switch.request_thinking_cycle();
+            write_response(
+                output,
+                RpcResponse::success(id, "cycle_thinking_level", None),
+            )
+        }
         RpcCommand::SetModel {
             id,
             provider,
@@ -1921,29 +1922,26 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             Ok(model) => write_response(output, RpcResponse::success(id, "set_model", Some(model))),
             Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
         },
-        RpcCommand::CycleModel { id, .. } => write_failure(
-            output,
-            id,
-            "cycle_model",
-            "cannot cycle model while the session is running; retry after it settles",
-        ),
+        RpcCommand::CycleModel { id, direction } => {
+            pending_switch.request_model_cycle(core_cycle_direction(direction));
+            write_response(output, RpcResponse::success(id, "cycle_model", None))
+        }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
             output,
             model_read_response(&command, model_snapshot).expect("matched model read command"),
         ),
-        RpcCommand::SetAutoCompaction { id, .. } => write_failure(
-            output,
-            id,
-            "set_auto_compaction",
-            "cannot set auto compaction while the session is running; retry after it settles",
-        ),
-        RpcCommand::SetAutoRetry { id, .. } => write_failure(
-            output,
-            id,
-            "set_auto_retry",
-            "cannot set auto retry while the session is running; retry after it settles",
-        ),
+        RpcCommand::SetAutoCompaction { id, enabled } => {
+            pending_switch.request_auto_compaction(enabled);
+            write_response(
+                output,
+                RpcResponse::success(id, "set_auto_compaction", None),
+            )
+        }
+        RpcCommand::SetAutoRetry { id, enabled } => {
+            pending_switch.request_auto_retry(enabled);
+            write_response(output, RpcResponse::success(id, "set_auto_retry", None))
+        }
         RpcCommand::Compact {
             id,
             custom_instructions,

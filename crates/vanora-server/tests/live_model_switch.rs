@@ -19,14 +19,20 @@ use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
-use vanora_core::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
-use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse};
+use vanora_core::{
+    ProviderApi, RunConfig, ScopedModel, SessionStore, ThinkingLevel, ThinkingSelection,
+};
+use vanora_protocol::{
+    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcResponse,
+};
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "vanora-live-model-switch-test-owner-token";
 const PROVIDER: &str = "openrouter";
 const FIRST_MODEL: &str = "openai/gpt-4o-mini";
 const SECOND_MODEL: &str = "openai/gpt-4o";
+const CYCLE_FIRST_MODEL: &str = "openai/gpt-6.1-sol";
+const CYCLE_SECOND_MODEL: &str = "openai/gpt-6-astra";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
@@ -124,6 +130,202 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
 
     writer.close().await.expect("close session connection");
     server.stop().await;
+}
+
+#[tokio::test]
+async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let model = ModelStub::start([completion("First answer."), completion("Second answer.")]).await;
+    let (first_request, release_first) = model.pause_reply(0);
+    let server =
+        TestServer::start(directory.path(), cycle_config(directory.path(), &model.url)).await;
+    let client = server.client();
+    let session = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session)
+        .await
+        .expect("connect session")
+        .into_parts();
+
+    let run_id = prompt(&mut writer, &mut reader, "first-turn", "First turn").await;
+    timeout(WAIT, first_request)
+        .await
+        .expect("first provider request timeout")
+        .expect("first provider request reached the stub");
+
+    let follow_up = send_command(
+        &mut writer,
+        &mut reader,
+        "follow-up",
+        RpcCommand::FollowUp {
+            id: Some("follow-up".to_owned()),
+            message: "Second turn".to_owned(),
+            images: Vec::new(),
+        },
+    )
+    .await;
+    assert!(follow_up.success, "{:?}", follow_up.error);
+
+    let cycled = send_command(
+        &mut writer,
+        &mut reader,
+        "cycle-model",
+        RpcCommand::CycleModel {
+            id: Some("cycle-model".to_owned()),
+            direction: RpcCycleDirection::Backward,
+        },
+    )
+    .await;
+    assert!(cycled.success, "{:?}", cycled.error);
+    assert!(cycled.data.is_none(), "deferred cycle has no model yet");
+
+    let thinking = send_command(
+        &mut writer,
+        &mut reader,
+        "cycle-thinking",
+        RpcCommand::CycleThinkingLevel {
+            id: Some("cycle-thinking".to_owned()),
+        },
+    )
+    .await;
+    assert!(thinking.success, "{:?}", thinking.error);
+    assert!(thinking.data.is_none(), "deferred cycle has no level yet");
+
+    let (retry, retry_setting) = send_command_with_setting(
+        &mut writer,
+        &mut reader,
+        "auto-retry",
+        RpcCommand::SetAutoRetry {
+            id: Some("auto-retry".to_owned()),
+            enabled: false,
+        },
+    )
+    .await;
+    assert!(retry.success, "{:?}", retry.error);
+    assert_eq!(
+        retry_setting.event,
+        json!({
+            "type": "session_settings_changed",
+            "setting": "autoRetryEnabled",
+            "value": false,
+        })
+    );
+
+    release_first
+        .send(())
+        .expect("release first provider request");
+    let settled = next_session_event(&mut reader, "session_settled").await;
+    assert_eq!(settled.event["promptId"], "first-turn");
+    assert_eq!(settled.event["runId"], run_id);
+    assert_eq!(settled.event["success"], true, "{}", settled.event);
+
+    let requests = model.take_requests();
+    assert_eq!(requests.len(), 2, "expected one provider request per turn");
+    assert_eq!(requests[0]["model"], CYCLE_FIRST_MODEL);
+    assert_eq!(requests[0]["reasoning"]["effort"], "max");
+    assert_eq!(requests[1]["model"], CYCLE_SECOND_MODEL);
+    assert_eq!(requests[1]["reasoning"]["effort"], "low");
+
+    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    assert_eq!(
+        snapshot
+            .state
+            .model
+            .as_ref()
+            .and_then(|model| model["id"].as_str()),
+        Some(CYCLE_SECOND_MODEL)
+    );
+    assert!(!snapshot.state.auto_retry_enabled);
+    assert!(snapshot.state.auto_compaction_enabled);
+    let last = |kind: &str| {
+        snapshot
+            .entries
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} entry"))
+    };
+    assert_eq!(
+        last("model_change")["data"],
+        json!({"provider": PROVIDER, "modelId": CYCLE_SECOND_MODEL})
+    );
+    assert_eq!(
+        last("thinking_level_change")["data"],
+        json!({"thinkingLevel": "low"})
+    );
+    assert_eq!(
+        last("agent_settings_change")["data"],
+        json!({"autoCompactionEnabled": true, "autoRetryEnabled": false})
+    );
+
+    writer.close().await.expect("close session connection");
+    server.stop().await;
+}
+
+fn cycle_config(directory: &Path, url: &str) -> RunConfig {
+    let mut config = test_config(
+        directory,
+        CYCLE_FIRST_MODEL,
+        ThinkingSelection::Level(ThinkingLevel::Max),
+    );
+    config.provider = PROVIDER.parse().expect("OpenRouter provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(url.to_owned());
+    config.base_url_override = Some(url.to_owned());
+    config.scoped_models = vec![
+        ScopedModel {
+            provider: PROVIDER.to_owned(),
+            model_id: CYCLE_FIRST_MODEL.to_owned(),
+            thinking_level: None,
+        },
+        ScopedModel {
+            provider: PROVIDER.to_owned(),
+            model_id: CYCLE_SECOND_MODEL.to_owned(),
+            thinking_level: None,
+        },
+    ];
+    config
+}
+
+async fn send_command_with_setting(
+    writer: &mut RemoteSessionWriter,
+    reader: &mut RemoteSessionReader,
+    id: &str,
+    command: RpcCommand,
+) -> (RpcResponse, vanora_protocol::SessionEventEnvelope) {
+    writer
+        .send_record(RpcInputRecord::Command(command))
+        .await
+        .expect("send command");
+    let mut response = None;
+    let mut setting = None;
+    timeout(WAIT, async {
+        while response.is_none() || setting.is_none() {
+            let record = reader
+                .receive_record()
+                .await
+                .expect("read WebSocket record")
+                .expect("server closed WebSocket");
+            match record {
+                RpcOutputRecord::Response(found) if found.id.as_deref() == Some(id) => {
+                    response = Some(found);
+                }
+                RpcOutputRecord::SessionEvent(envelope)
+                    if envelope.event["type"] == "session_settings_changed" =>
+                {
+                    setting = Some(envelope);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for response and settings event");
+    (
+        response.expect("command response"),
+        setting.expect("settings change event"),
+    )
 }
 
 async fn prompt(
