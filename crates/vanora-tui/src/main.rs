@@ -1201,6 +1201,7 @@ impl Transcript {
         &self,
         expanded_details: &HashSet<u64>,
         focused_detail: Option<u64>,
+        width: usize,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
@@ -1269,6 +1270,7 @@ impl Transcript {
                                 detail,
                                 expanded_details.contains(&detail_id),
                                 focused_detail == Some(detail_id),
+                                width,
                             ));
                         } else {
                             rendered.push_str("[tool details unavailable]");
@@ -2775,7 +2777,7 @@ fn tool_call_summary(detail: &ToolCallDetails) -> String {
             .input
             .get("command")
             .and_then(Value::as_str)
-            .map(|command| format!("bash: {}", compact_tool_summary(command)))
+            .map(|command| format!("$ {}", compact_tool_summary(command)))
             .unwrap_or_else(|| sanitize_single_line(&detail.name)),
         "read" => {
             let path = detail
@@ -2827,6 +2829,46 @@ fn collapsed_todo_list_preview(output: &str) -> Option<(Vec<&str>, usize)> {
         }
     }
     Some((preview, omitted_items))
+}
+
+fn collapsed_bash_preview(output: &str, width: usize) -> (Vec<String>, Option<String>) {
+    const MAX_VISUAL_LINES: usize = 5;
+
+    if output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let sanitized = output
+        .lines()
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let visual_lines = wrap_text(&sanitized, width);
+    let omitted_lines = visual_lines.len().saturating_sub(MAX_VISUAL_LINES);
+    let preview = visual_lines
+        .into_iter()
+        .skip(omitted_lines)
+        .collect::<Vec<_>>();
+    let notice =
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} earlier lines · Ctrl+T to expand"));
+    (preview, notice)
+}
+
+fn collapsed_read_preview(output: &str, is_error: bool) -> (Vec<String>, Option<String>) {
+    const MAX_ERROR_LINES: usize = 10;
+
+    if !is_error || output.is_empty() {
+        return (Vec::new(), None);
+    }
+    let output_lines = output.lines().collect::<Vec<_>>();
+    let preview = output_lines
+        .iter()
+        .take(MAX_ERROR_LINES)
+        .map(|line| sanitize_terminal_text(line))
+        .collect::<Vec<_>>();
+    let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
+    let notice =
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+T to expand"));
+    (preview, notice)
 }
 
 fn trim_tool_output_tail(output: &mut String) -> bool {
@@ -2900,7 +2942,12 @@ fn parse_render_number(value: &Value) -> Option<f64> {
     }
 }
 
-fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focused: bool) -> String {
+fn render_tool_call_details(
+    detail: &ToolCallDetails,
+    show_details: bool,
+    focused: bool,
+    width: usize,
+) -> String {
     let (status, status_color, background) = match (detail.finished, detail.is_error) {
         (false, _) => ("running", "warning", "toolPendingBg"),
         (true, true) => ("failed", "error", "toolErrorBg"),
@@ -2914,36 +2961,37 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
         let output_preview = detail.output.as_deref().unwrap_or_default();
         let output_lines = output_preview.lines().collect::<Vec<_>>();
         let remaining_lines = output_lines.len().saturating_sub(3);
-        let generic_preview_lines = if detail.name == "bash" {
-            output_lines
-                .iter()
-                .skip(remaining_lines)
-                .copied()
-                .collect::<Vec<_>>()
-        } else {
-            output_lines.iter().take(3).copied().collect::<Vec<_>>()
-        };
+        let generic_preview_lines = output_lines
+            .iter()
+            .take(3)
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>();
         let is_todo_list = detail.name == "todo"
             && detail.input.get("action").and_then(Value::as_str) == Some("list");
-        let (preview_lines, more_notice) = if is_todo_list {
+        let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
             if let Some((preview, omitted_items)) = collapsed_todo_list_preview(output_preview) {
                 let more_notice =
                     (omitted_items > 0).then(|| format!("… {omitted_items} more TODO item(s)"));
-                (preview, more_notice)
+                (
+                    None,
+                    preview.into_iter().map(str::to_owned).collect(),
+                    more_notice,
+                )
             } else {
                 let more_notice =
                     (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
-                (generic_preview_lines, more_notice)
+                (None, generic_preview_lines, more_notice)
             }
+        } else if detail.name == "bash" {
+            let (preview, omitted_notice) = collapsed_bash_preview(output_preview, width);
+            (omitted_notice, preview, None)
+        } else if detail.name == "read" {
+            let (preview, omitted_notice) = collapsed_read_preview(output_preview, detail.is_error);
+            (None, preview, omitted_notice)
         } else {
-            let more_notice = (remaining_lines > 0).then(|| {
-                if detail.name == "bash" {
-                    format!("… {remaining_lines} earlier lines")
-                } else {
-                    format!("+{remaining_lines} more lines")
-                }
-            });
-            (generic_preview_lines, more_notice)
+            let more_notice =
+                (remaining_lines > 0).then(|| format!("+{remaining_lines} more lines"));
+            (None, generic_preview_lines, more_notice)
         };
         let title = format!(
             "{}{}",
@@ -2959,6 +3007,10 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
                 &format!(" · {status}{duration} · + Show details")
             )
         );
+        if let Some(preview_start_notice) = preview_start_notice {
+            collapsed.push('\n');
+            collapsed.push_str(&theme::foreground("muted", &preview_start_notice));
+        }
         if !preview_lines.is_empty() {
             collapsed.push('\n');
             collapsed.push_str(
@@ -13953,8 +14005,11 @@ fn draw(
         if let Some(panel) = &app.access_panel {
             (render_access_panel(panel), None, Vec::new())
         } else {
-            app.transcript
-                .render(&app.expanded_tool_details, app.focused_tool_detail_id())
+            app.transcript.render(
+                &app.expanded_tool_details,
+                app.focused_tool_detail_id(),
+                safe_width,
+            )
         };
     if app.access_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
@@ -16188,4 +16243,73 @@ fn validate_provider_api(provider: &ProviderKind, api: Option<ProviderApi>) -> R
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bash_detail(command: &str) -> ToolCallDetails {
+        ToolCallDetails {
+            name: "bash".to_owned(),
+            input: json!({ "command": command }),
+            output: None,
+            preview_details: None,
+            result_details: None,
+            finished: true,
+            output_truncated: false,
+            image_previews: Vec::new(),
+            is_error: false,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn bash_call_summary_uses_dollar_prompt() {
+        let detail = bash_detail("printf 'hello'");
+
+        assert_eq!(tool_call_summary(&detail), "$ printf 'hello'");
+    }
+
+    #[test]
+    fn collapsed_bash_preview_keeps_last_five_logical_lines() {
+        let (preview, notice) = collapsed_bash_preview("1\n2\n3\n4\n5\n6\n7", 80);
+
+        assert_eq!(preview, ["3", "4", "5", "6", "7"]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 2 earlier lines · Ctrl+T to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_bash_preview_counts_wrapped_visual_lines() {
+        let (preview, notice) = collapsed_bash_preview("abcdefghi\n2\n3\n4\n5\n6", 4);
+
+        assert_eq!(preview, ["2", "3", "4", "5", "6"]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("… 3 earlier lines · Ctrl+T to expand")
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_hides_success_output() {
+        let (preview, notice) = collapsed_read_preview("line 1\nline 2", false);
+
+        assert!(preview.is_empty());
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn collapsed_read_preview_limits_errors_to_ten_lines() {
+        let output = (1..=12)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, notice) = collapsed_read_preview(&output, true);
+
+        assert_eq!(preview, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+        assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+T to expand"));
+    }
 }
