@@ -1584,6 +1584,7 @@ impl Transcript {
         }
     }
 
+    #[cfg(test)]
     fn render(
         &self,
         expanded_details: &HashSet<u64>,
@@ -1623,7 +1624,6 @@ impl Transcript {
     /// Renders (or reuses) the block cache and hands the wrapped lines to `f`.
     ///
     /// `draw` keeps the transcript behind `&App`, so the cache lives behind a `RefCell`.
-    #[allow(dead_code)] // Wired into the draw layer by the screen-diff change that follows.
     pub(crate) fn with_rendered<R>(
         &self,
         request: &TranscriptRenderRequest<'_>,
@@ -2072,7 +2072,6 @@ pub(crate) struct TranscriptRenderRequest<'a> {
 }
 
 /// Borrowed view over the cached, already wrapped transcript lines.
-#[allow(dead_code)] // Wired into the draw layer by the screen-diff change that follows.
 pub(crate) struct RenderedTranscript<'a> {
     blocks: &'a [CachedBlock],
     line_starts: &'a [usize],
@@ -2080,7 +2079,6 @@ pub(crate) struct RenderedTranscript<'a> {
     focused_line: Option<usize>,
 }
 
-#[allow(dead_code)] // Wired into the draw layer by the screen-diff change that follows.
 impl RenderedTranscript<'_> {
     pub(crate) fn line_count(&self) -> usize {
         self.line_starts.last().copied().unwrap_or(0).max(1)
@@ -20088,6 +20086,107 @@ fn paint_row(frame: &mut Frame, row: usize, text: &str) {
     );
 }
 
+/// Wrapped transcript rows for the chat area: cached transcript lines plus the text appended after
+/// them (streamed tool calls, interaction prompts, pickers, the login panel).
+struct TranscriptLines<'a> {
+    cached: Option<&'a RenderedTranscript<'a>>,
+    extra: Vec<String>,
+}
+
+impl<'a> TranscriptLines<'a> {
+    fn from_text(lines: Vec<String>) -> Self {
+        Self {
+            cached: None,
+            extra: lines,
+        }
+    }
+
+    fn with_cached(cached: &'a RenderedTranscript<'a>, extra: Vec<String>) -> Self {
+        Self {
+            cached: Some(cached),
+            extra,
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.cached.map_or(0, RenderedTranscript::line_count) + self.extra.len()
+    }
+
+    fn line(&self, index: usize) -> &str {
+        let cached_lines = self.cached.map_or(0, RenderedTranscript::line_count);
+        if let Some(cached) = self.cached
+            && index < cached_lines
+        {
+            return cached.line(index);
+        }
+        self.extra
+            .get(index.saturating_sub(cached_lines))
+            .map_or("", String::as_str)
+    }
+}
+
+/// Wraps the text appended after the transcript body so it joins the cached lines exactly as
+/// wrapping the concatenation would.
+///
+/// The cached transcript already ends on the line boundary where the overlay starts (including the
+/// phantom trailing line when it ends with a newline), so the separator newline is dropped and the
+/// rest wraps on its own. Overlay headers are styled spans, so their ANSI prefix sits before the
+/// separator; that prefix must be zero-width for this to be equivalent, which every producer
+/// satisfies today.
+fn transcript_overlay_lines(overlay: &str, width: usize) -> Vec<String> {
+    if overlay.is_empty() {
+        return Vec::new();
+    }
+    let text = match overlay.split_once('\n') {
+        Some((prefix, rest)) if display_width(prefix) == 0 => format!("{prefix}{rest}"),
+        _ => overlay.to_owned(),
+    };
+    wrap_text(&text, width)
+}
+
+/// Paints the visible transcript window and reports the screen row of every visible tool block.
+fn draw_transcript_lines(
+    frame: &mut Frame,
+    app: &App,
+    lines: &TranscriptLines<'_>,
+    rendered: Option<&RenderedTranscript<'_>>,
+    transcript_start: usize,
+    output_rows: usize,
+) -> Vec<(u64, u16)> {
+    let total = lines.line_count();
+    let scroll_from_bottom = if app.show_todos && app.durable_panel.is_none() {
+        app.todos_scroll_from_bottom
+            .min(total.saturating_sub(output_rows))
+    } else {
+        app.scroll_from_bottom
+    };
+    let mut end = total.saturating_sub(scroll_from_bottom);
+    let mut start = end.saturating_sub(output_rows);
+    if app.reveal_focused_tool_detail
+        && let Some(focused_line) = rendered.and_then(|rendered| rendered.focused_line())
+        && (focused_line < start || focused_line >= end)
+    {
+        start = focused_line;
+        end = (start + output_rows).min(total);
+    }
+    let mut tool_detail_rows = Vec::new();
+    if let Some(rendered) = rendered {
+        for (detail_id, line) in rendered.tool_detail_lines() {
+            if *line >= start && *line < end {
+                let row = transcript_start.saturating_add(line.saturating_sub(start));
+                tool_detail_rows.push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
+            }
+        }
+    }
+    for row in 0..end.saturating_sub(start) {
+        if row >= output_rows {
+            break;
+        }
+        paint_row(frame, transcript_start + row, lines.line(start + row));
+    }
+    tool_detail_rows
+}
+
 fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnRows {
     let area = frame.area();
     let (width, height) = (area.width, area.height);
@@ -20230,27 +20329,17 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     }
     let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
 
-    let (mut display_text, mut focused_detail_offset, mut tool_detail_offsets) =
-        if let Some(panel) = &app.durable_panel {
-            (render_durable_panel(panel), None, Vec::new())
-        } else if let Some(panel) = &app.access_panel {
-            (render_access_panel(panel), None, Vec::new())
-        } else {
-            let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
-            app.transcript.render(
-                &app.expanded_tool_details,
-                app.focused_tool_detail_id(),
-                safe_width,
-                app.workspace_root.as_deref(),
-                !app.show_thinking_blocks,
-                &tool_details_key,
-            )
-        };
+    let base_text = if let Some(panel) = &app.durable_panel {
+        Some(render_durable_panel(panel))
+    } else {
+        app.access_panel.as_ref().map(render_access_panel)
+    };
+    let mut overlay = String::new();
     if app.access_panel.is_none() && app.durable_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
             if app.show_streaming_tool_details {
                 let arguments = streaming_arguments_preview(&call.arguments);
-                display_text.push_str(&format!(
+                overlay.push_str(&format!(
                     "\n{}\n{}\n",
                     theme::styled(
                         Some("toolTitle"),
@@ -20268,7 +20357,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                     )
                 ));
             } else {
-                display_text.push_str(&format!(
+                overlay.push_str(&format!(
                     "\n{}\n",
                     theme::styled(
                         Some("toolTitle"),
@@ -20287,30 +20376,30 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         && app.durable_panel.is_none()
         && let Some(request) = app.current_interaction()
     {
-        display_text.push_str("\n── Agent interaction ──\n");
+        overlay.push_str("\n── Agent interaction ──\n");
         match request.kind() {
             InteractionKind::Question { question, choices } => {
-                display_text.push_str(&sanitize_terminal_text(question));
-                display_text.push('\n');
+                overlay.push_str(&sanitize_terminal_text(question));
+                overlay.push('\n');
                 for (index, choice) in choices.iter().enumerate() {
                     let marker = if index == app.interaction_choice {
                         "›"
                     } else {
                         " "
                     };
-                    display_text.push_str(&format!(
+                    overlay.push_str(&format!(
                         " {marker} {}. {}\n",
                         index + 1,
                         sanitize_terminal_text(choice)
                     ));
                 }
-                display_text.push_str(
+                overlay.push_str(
                     "Type a custom answer · Shift+Enter for a new line · Enter to answer.\n",
                 );
             }
             InteractionKind::Permission { tool_name, input } => {
                 let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
-                display_text.push_str(&format!(
+                overlay.push_str(&format!(
                     "Allow tool {} with input:\n{}\n",
                     sanitize_terminal_text(tool_name),
                     sanitize_terminal_text(&input)
@@ -20321,14 +20410,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                     } else {
                         " "
                     };
-                    display_text.push_str(&format!(" {marker} {}\n", choice));
+                    overlay.push_str(&format!(" {marker} {}\n", choice));
                 }
-                display_text.push_str("Press a/s/d or ↑/↓ and Enter.\n");
+                overlay.push_str("Press a/s/d or ↑/↓ and Enter.\n");
             }
         }
     }
     if let Some(picker) = &app.thinking_picker {
-        display_text.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
+        overlay.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
         let current = match app.thinking_selection {
             ThinkingSelection::Unspecified => None,
             selection => Some(thinking_selection_label(selection)),
@@ -20344,18 +20433,18 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             if index == picker.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &line),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &line));
+                overlay.push_str(&theme::foreground("muted", &line));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
     }
     if let Some(picker) = &app.theme_picker {
-        display_text.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
+        overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
         for (index, setting) in picker.items.iter().enumerate() {
             let marker = if index == picker.selected { "›" } else { " " };
             let current = if setting == &theme::active_setting() {
@@ -20373,18 +20462,18 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                     "{item}{}",
                     " ".repeat(safe_width.saturating_sub(item_width))
                 );
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &item),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &item));
+                overlay.push_str(&theme::foreground("muted", &item));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
     }
     if let Some(picker) = &app.session_picker {
-        display_text.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
+        overlay.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
         if let Some(rename) = &picker.rename {
             let cursor = rename.cursor.min(rename.name.graphemes(true).count());
             let (before, after) = rename
@@ -20394,11 +20483,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 .map_or((rename.name.as_str(), ""), |(byte, _)| {
                     (&rename.name[..byte], &rename.name[byte..])
                 });
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 "  Rename session · Enter save · Esc cancel · Ctrl+U clear\n",
             ));
-            display_text.push_str(&format!(
+            overlay.push_str(&format!(
                 "  {}{}{}\n",
                 sanitize_single_line(before),
                 theme::foreground("accent", "▏"),
@@ -20427,21 +20516,21 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             if index == picker.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &line),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &line));
+                overlay.push_str(&theme::foreground("muted", &line));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
         if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
             ));
-            display_text.push('\n');
+            overlay.push('\n');
         }
     }
     if let Some(picker) = &app.branch_picker {
@@ -20462,7 +20551,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 format!("Session tree{suffix}")
             }
         };
-        display_text.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
+        overlay.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
         if let Some(editor) = &app.tree_label_edit {
             let cursor = editor.cursor.min(editor.text.graphemes(true).count());
             let (before, after) = editor
@@ -20472,11 +20561,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 .map_or((editor.text.as_str(), ""), |(byte, _)| {
                     (&editor.text[..byte], &editor.text[byte..])
                 });
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 "  Edit label · Enter save · empty clears · Esc cancel\n",
             ));
-            display_text.push_str(&format!(
+            overlay.push_str(&format!(
                 "  [{}{}{}]\n",
                 sanitize_single_line(before),
                 theme::foreground("accent", "▏"),
@@ -20486,7 +20575,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         if let Some(tree) = &picker.tree
             && !tree.search_query.is_empty()
         {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!(
                     "  search: {}{}\n",
@@ -20496,7 +20585,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             ));
         }
         if picker.items.is_empty() {
-            display_text.push_str(&theme::foreground("muted", "  No matching entries\n"));
+            overlay.push_str(&theme::foreground("muted", "  No matching entries\n"));
         }
         const VISIBLE_PICKER_ITEMS: usize = 10;
         let start = picker
@@ -20524,21 +20613,21 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             if index == picker.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &line),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &line));
+                overlay.push_str(&theme::foreground("muted", &line));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
         if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
             ));
-            display_text.push('\n');
+            overlay.push('\n');
         }
     }
     if let Some(picker) = &app.settings_picker
@@ -20546,7 +20635,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         && app.theme_picker.is_none()
         && app.thinking_picker.is_none()
     {
-        display_text.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
+        overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
         const VISIBLE_PICKER_ITEMS: usize = 10;
         let start = picker
             .selected
@@ -20577,38 +20666,38 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             if index == picker.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &line),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &line));
+                overlay.push_str(&theme::foreground("muted", &line));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
         if let Some(row) = picker.items.get(picker.selected) {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("  {}\n", row.description()),
             ));
         }
         if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
             ));
-            display_text.push('\n');
+            overlay.push('\n');
         }
     }
     if let Some(picker) = &app.model_picker {
-        display_text.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
-        display_text.push_str(&theme::foreground(
+        overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
+        overlay.push_str(&theme::foreground(
             "muted",
             &format!("  filter: {}\n", sanitize_single_line(&picker.query)),
         ));
         let filtered = filtered_model_picker_items(&picker.items, &picker.query);
         if filtered.is_empty() {
-            display_text.push_str(&theme::foreground("muted", "  No matching models\n"));
+            overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
         } else {
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker
@@ -20636,27 +20725,27 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 if index == picker.selected {
                     let padding = safe_width.saturating_sub(display_width(&line));
                     let line = format!("{line}{}", " ".repeat(padding));
-                    display_text.push_str(&theme::foreground(
+                    overlay.push_str(&theme::foreground(
                         "text",
                         &theme::background("selectedBg", &line),
                     ));
                 } else {
-                    display_text.push_str(&theme::foreground("muted", &line));
+                    overlay.push_str(&theme::foreground("muted", &line));
                 }
-                display_text.push('\n');
+                overlay.push('\n');
             }
             if filtered.len() > VISIBLE_PICKER_ITEMS {
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "muted",
                     &format!("  ({}/{})", picker.selected + 1, filtered.len()),
                 ));
-                display_text.push('\n');
+                overlay.push('\n');
             }
         }
     }
     if let Some(editor) = &app.scoped_models_editor {
-        display_text.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
-        display_text.push_str(&theme::foreground(
+        overlay.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
+        overlay.push_str(&theme::foreground(
             "muted",
             "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close\n",
         ));
@@ -20691,22 +20780,22 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             if index == editor.selected {
                 let padding = safe_width.saturating_sub(display_width(&line));
                 let line = format!("{line}{}", " ".repeat(padding));
-                display_text.push_str(&theme::foreground(
+                overlay.push_str(&theme::foreground(
                     "text",
                     &theme::background("selectedBg", &line),
                 ));
             } else {
-                display_text.push_str(&theme::foreground("muted", &line));
+                overlay.push_str(&theme::foreground("muted", &line));
             }
-            display_text.push('\n');
+            overlay.push('\n');
         }
         if editor.items.len() > VISIBLE_MODELS {
-            display_text.push_str(&theme::foreground(
+            overlay.push_str(&theme::foreground(
                 "muted",
                 &format!("  ({}/{})\n", editor.selected + 1, editor.items.len()),
             ));
         }
-        display_text.push_str(&theme::foreground(
+        overlay.push_str(&theme::foreground(
             "muted",
             &format!(
                 "  {}\n",
@@ -20715,57 +20804,43 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         ));
     }
     if let Some(panel) = login::render_panel(app) {
-        display_text.push_str(&panel);
+        overlay.push_str(&panel);
     }
-    if app.show_todos && app.durable_panel.is_none() {
-        display_text = render_todos_panel(app);
-        focused_detail_offset = None;
-        tool_detail_offsets.clear();
-    }
-    let lines = wrap_text(&display_text, safe_width);
-    let scroll_from_bottom = if app.show_todos && app.durable_panel.is_none() {
-        app.todos_scroll_from_bottom
-            .min(lines.len().saturating_sub(output_rows))
+    // An open access or durable panel takes precedence over the TODO panel; input handling keeps
+    // both combinations unreachable today.
+    let todos_body = app.show_todos && app.durable_panel.is_none();
+    let tool_detail_rows = if let Some(base_text) = base_text {
+        let lines =
+            TranscriptLines::from_text(wrap_text(&format!("{base_text}{overlay}"), safe_width));
+        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
+    } else if todos_body {
+        let lines = TranscriptLines::from_text(wrap_text(&render_todos_panel(app), safe_width));
+        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else {
-        app.scroll_from_bottom
+        let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
+        let request = TranscriptRenderRequest {
+            expanded: &app.expanded_tool_details,
+            focused: app.focused_tool_detail_id(),
+            width: safe_width,
+            workspace_root: app.workspace_root.as_deref(),
+            hide_thinking: !app.show_thinking_blocks,
+            tool_details_key: &tool_details_key,
+        };
+        let mut rows = Vec::new();
+        app.transcript.with_rendered(&request, |rendered| {
+            let overlay_lines = transcript_overlay_lines(&overlay, safe_width);
+            let lines = TranscriptLines::with_cached(rendered, overlay_lines);
+            rows = draw_transcript_lines(
+                frame,
+                app,
+                &lines,
+                Some(rendered),
+                transcript_start,
+                output_rows,
+            );
+        });
+        rows
     };
-    let mut end = lines.len().saturating_sub(scroll_from_bottom);
-    let mut start = end.saturating_sub(output_rows);
-    if app.reveal_focused_tool_detail
-        && let Some(focused_offset) = focused_detail_offset
-    {
-        let focused_line = wrap_text(&display_text[..focused_offset], safe_width)
-            .len()
-            .saturating_sub(1);
-        if focused_line < start || focused_line >= end {
-            start = focused_line;
-            end = (start + output_rows).min(lines.len());
-        }
-    }
-    let mut tool_detail_rows = Vec::new();
-    let mut segment_start = 0;
-    let mut header_line = 0usize;
-    for (detail_id, offset) in tool_detail_offsets {
-        if offset < segment_start
-            || offset > display_text.len()
-            || !display_text.is_char_boundary(offset)
-        {
-            continue;
-        }
-        let segment = wrap_text(&display_text[segment_start..offset], safe_width);
-        header_line = header_line.saturating_add(segment.len().saturating_sub(1));
-        if header_line >= start && header_line < end {
-            let row = transcript_start.saturating_add(header_line.saturating_sub(start));
-            tool_detail_rows.push((detail_id, row.min(usize::from(u16::MAX)) as u16));
-        }
-        segment_start = offset;
-    }
-    for (row, line) in lines[start..end].iter().enumerate() {
-        if row >= output_rows {
-            break;
-        }
-        paint_row(frame, transcript_start + row, line);
-    }
     if chat_bottom_row > transcript_start {
         paint_row(
             frame,
@@ -25790,6 +25865,74 @@ mod tests {
 
         transcript.push_str("");
         render_cache_assert_matches_legacy(&transcript, &expanded, None, 40, false);
+    }
+
+    /// Visible text of each row: the overlay merge may move a zero-width ANSI prefix between two
+    /// adjacent rows, so layout equivalence is compared on what the terminal shows.
+    fn strip_ansi_lines(lines: &[String]) -> Vec<String> {
+        lines.iter().map(|line| strip_ansi(line)).collect()
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut visible = String::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(length) = terminal_escape_sequence_len(rest) {
+                rest = &rest[length..];
+                continue;
+            }
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("non-empty text has a grapheme");
+            visible.push_str(grapheme);
+            rest = &rest[grapheme.len()..];
+        }
+        visible
+    }
+
+    #[test]
+    fn transcript_view_lines_match_wrapping_the_concatenated_body() {
+        init_test_theme();
+        let overlays = [
+            String::new(),
+            "\n── Agent interaction ──\nWhat now?\n".to_owned(),
+            "\n── Login ──\n› ChatGPT · current\n".to_owned(),
+            theme::foreground("accent", "\n── Thinking level ──\n"),
+        ];
+        for (label, transcript) in render_cache_fixtures() {
+            for width in [40usize, 80, 120] {
+                let expanded = HashSet::new();
+                let (rendered, _, _) =
+                    transcript.render(&expanded, None, width, None, false, "Ctrl+O");
+                let request = TranscriptRenderRequest {
+                    expanded: &expanded,
+                    focused: None,
+                    width,
+                    workspace_root: None,
+                    hide_thinking: false,
+                    tool_details_key: "Ctrl+O",
+                };
+                for overlay in &overlays {
+                    let expected =
+                        strip_ansi_lines(&wrap_text(&format!("{rendered}{overlay}"), width));
+                    let actual = transcript.with_rendered(&request, |cached| {
+                        let view = TranscriptLines::with_cached(
+                            cached,
+                            transcript_overlay_lines(overlay, width),
+                        );
+                        let lines = (0..view.line_count())
+                            .map(|index| view.line(index).to_owned())
+                            .collect::<Vec<_>>();
+                        strip_ansi_lines(&lines)
+                    });
+                    assert_eq!(
+                        actual, expected,
+                        "fixture {label} width {width} overlay {overlay:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
