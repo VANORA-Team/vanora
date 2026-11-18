@@ -292,6 +292,17 @@ pub struct AgentQueueSnapshot {
     pub follow_up_mode: QueueMode,
 }
 
+/// Current queue counts, modes, and running state for an agent session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgentQueueStatus {
+    /// Whether the session owns an active prompt or manual compaction.
+    pub running: bool,
+    pub steering_count: usize,
+    pub follow_up_count: usize,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+}
+
 /// Messages removed from both pending queues.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ClearedQueue {
@@ -401,9 +412,20 @@ fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
-    AgentQueueSnapshot {
+fn queue_status(state: &PendingQueue) -> AgentQueueStatus {
+    AgentQueueStatus {
         running: state.run != QueueRunState::Idle,
+        steering_count: state.steering.len(),
+        follow_up_count: state.follow_up.len(),
+        steering_mode: state.steering_mode,
+        follow_up_mode: state.follow_up_mode,
+    }
+}
+
+fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
+    let status = queue_status(state);
+    AgentQueueSnapshot {
+        running: status.running,
         streaming: matches!(
             state.run,
             QueueRunState::Prompt | QueueRunState::SettlingPrompt
@@ -418,8 +440,8 @@ fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
             .iter()
             .map(|input| input.text().to_owned())
             .collect(),
-        steering_mode: state.steering_mode,
-        follow_up_mode: state.follow_up_mode,
+        steering_mode: status.steering_mode,
+        follow_up_mode: status.follow_up_mode,
     }
 }
 
@@ -682,6 +704,11 @@ impl AgentQueueHandle {
         state.steering_mode = defaults.steering_mode;
         state.follow_up_mode = defaults.follow_up_mode;
         self.publish(&state);
+    }
+
+    /// Read running state, pending counts, and modes under one queue lock.
+    pub fn status(&self) -> AgentQueueStatus {
+        queue_status(&queue_lock(&self.0.state))
     }
 
     /// Read current running state, queue contents, and queue modes.
