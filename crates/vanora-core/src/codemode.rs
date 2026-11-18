@@ -487,6 +487,7 @@ struct CodeModeModelRuntime {
     active_api_key: Option<String>,
     active_base_url: Option<String>,
     request_options: ProviderRequestOptions,
+    provider_overrides: HashMap<String, (Option<String>, Option<String>)>,
 }
 
 struct ModelCallOutcome {
@@ -668,6 +669,7 @@ impl CodeModeModelRuntime {
             active_api_key,
             active_base_url,
             request_options: subagent_config.request_options.clone(),
+            provider_overrides: subagent_config.provider_overrides_map(),
         }
     }
 
@@ -677,9 +679,19 @@ impl CodeModeModelRuntime {
         kind: ProviderKind,
     ) -> Result<crate::provider::ResolvedProviderAuth, String> {
         let active = provider == self.active_provider;
-        let explicit_key = active.then(|| self.active_api_key.clone()).flatten();
-        let base_url = active.then_some(self.active_base_url.as_deref()).flatten();
-        let mut auth = resolve_provider_auth(kind, explicit_key, base_url, active)
+        let provider_override = self.provider_overrides.get(provider);
+        let explicit_key = if active {
+            self.active_api_key.clone()
+        } else {
+            provider_override.and_then(|(api_key, _)| api_key.clone())
+        };
+        let base_url = if active {
+            self.active_base_url.as_deref()
+        } else {
+            provider_override.and_then(|(_, base_url)| base_url.as_deref())
+        };
+        let allow_generic_api_key = active || provider_override.is_some();
+        let mut auth = resolve_provider_auth(kind, explicit_key, base_url, allow_generic_api_key)
             .await
             .map_err(|error| format!("{error:#}"))?;
         if let Some(env) = &self.request_options.env {

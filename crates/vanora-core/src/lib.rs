@@ -1617,6 +1617,7 @@ pub(crate) struct SubagentConfig {
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
     pub request_options: ProviderRequestOptions,
+    pub provider_overrides: HashMap<String, RuntimeProviderOverrides>,
     pub tool_execution_mode: ToolExecutionMode,
     pub system_prompt: String,
 }
@@ -1636,9 +1637,24 @@ impl SubagentConfig {
             agent_user_dir: config.agent_user_dir.clone(),
             agent_project_dir: config.agent_project_dir.clone(),
             request_options: config.request_options.clone(),
+            provider_overrides: HashMap::new(),
             tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::SYSTEM_PROMPT.to_owned(),
         }
+    }
+
+    pub(crate) fn provider_overrides_map(
+        &self,
+    ) -> HashMap<String, (Option<String>, Option<String>)> {
+        self.provider_overrides
+            .iter()
+            .map(|(provider, overrides)| {
+                (
+                    provider.clone(),
+                    (overrides.api_key.clone(), overrides.base_url.clone()),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn provider_client(
@@ -3122,6 +3138,7 @@ impl AgentSession {
                 google_cloud_location: config.google_cloud_location.clone(),
             },
         )]);
+        subagent_config.provider_overrides = runtime_provider_overrides.clone();
         let mcp = mcp::McpClientManager::new(config.mcp, tool_dir.clone());
         let session = Self {
             provider,
@@ -3558,6 +3575,7 @@ impl AgentSession {
         subagent_config.google_cloud_project = google_cloud_project;
         subagent_config.google_cloud_location = google_cloud_location;
         subagent_config.request_options = request_options.clone();
+        subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
 
         self.provider = provider_client;
         self.subagent_config = subagent_config;
@@ -4125,6 +4143,8 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        self.subagent_config.request_options = self.request_options.clone();
+        self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
         let system_prompt = self.system_prompt_with_skills();
         let retry_control = self.retry_control.clone();
