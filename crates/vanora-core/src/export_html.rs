@@ -4,32 +4,34 @@
 //! into static markup, images use validated inline raster data URLs, and the
 //! page has no external scripts, stylesheets, or runtime dependencies.
 
-use std::fmt::Write as FmtWrite;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{self, Write};
 
 use serde_json::Value;
 use vanora_session::{SessionEntry, SessionSnapshot};
 
-/// Render a complete session tree as a standalone HTML document.
+/// Write a complete session tree as a standalone HTML document.
 ///
 /// Every persisted entry is included in append order. The sidebar links to
 /// each entry and indents it under its parent; entries on the selected branch
 /// and the active leaf are marked explicitly.
-pub(crate) fn render(snapshot: &SessionSnapshot) -> String {
-    let active_path: std::collections::HashSet<_> = snapshot
-        .active_leaf
-        .and_then(|leaf| snapshot.branch_to(leaf).ok())
+///
+/// Sections are written incrementally. The caller owns output flushing.
+pub fn write_session_html(snapshot: &SessionSnapshot, output: &mut impl Write) -> io::Result<()> {
+    let active_path: HashSet<_> = snapshot
+        .active_branch()
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
         .map(|entry| entry.id)
         .collect();
-    let depths = entry_depths(snapshot);
     let title = snapshot
         .display_name()
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Session {}", snapshot.id));
 
-    let mut html = String::with_capacity(4096 + snapshot.entries.len() * 512);
+    let mut html = String::with_capacity(4096);
     html.push_str(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n<title>",
     );
@@ -58,13 +60,22 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
 @media(max-width:760px){#layout{grid-template-columns:1fr}aside{position:relative;height:auto;max-height:32vh;border-right:0;border-bottom:1px solid #353944}main{padding:18px 12px}}
 </style>\n</head>\n<body>\n<div id=\"layout\">\n<aside><h2>Session tree</h2><ol>",
     );
+    output.write_all(html.as_bytes())?;
+    html.clear();
 
-    for (index, entry) in snapshot.entries.iter().enumerate() {
+    // Persisted parents precede their children, so each depth is available in
+    // one pass. Only the capped display depth is needed for navigation.
+    let mut depths = HashMap::<_, usize>::with_capacity(snapshot.entries.len());
+    for entry in &snapshot.entries {
+        let depth = entry
+            .parent_id
+            .and_then(|parent| depths.get(&parent))
+            .map_or(0, |parent_depth| (parent_depth + 1).min(12));
+        depths.insert(entry.id, depth);
         let id = entry.id.to_string();
         let active = active_path.contains(&entry.id);
         let is_leaf = snapshot.active_leaf == Some(entry.id);
         let preview = entry_preview(entry);
-        let depth = depths.get(index).copied().unwrap_or_default().min(12);
         let _ = write!(
             html,
             "<li class=\"nav-entry{}{}\" style=\"margin-left:{}px\"><a href=\"#entry-{}\"><span class=\"nav-kind\">",
@@ -80,7 +91,10 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
             html.push_str(" <span class=\"badge current\">active leaf</span>");
         }
         html.push_str("</a></li>");
+        output.write_all(html.as_bytes())?;
+        html.clear();
     }
+    drop(depths);
 
     html.push_str("</ol></aside><main><header><h1>");
     push_escaped(&mut html, &title);
@@ -102,46 +116,19 @@ details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;f
     if snapshot.entries.is_empty() {
         html.push_str("<p class=\"empty\">This session has no entries.</p>");
     }
+    output.write_all(html.as_bytes())?;
     for entry in &snapshot.entries {
+        html.clear();
         render_entry(
             &mut html,
             entry,
             active_path.contains(&entry.id),
             snapshot.active_leaf,
         );
+        output.write_all(html.as_bytes())?;
     }
 
-    html.push_str("</main></div></body></html>\n");
-    html
-}
-
-fn entry_depths(snapshot: &SessionSnapshot) -> Vec<usize> {
-    let positions: std::collections::HashMap<_, _> = snapshot
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.id, index))
-        .collect();
-    snapshot
-        .entries
-        .iter()
-        .map(|entry| {
-            let mut depth = 0usize;
-            let mut parent = entry.parent_id;
-            let mut seen = std::collections::HashSet::new();
-            while let Some(parent_id) = parent {
-                if !seen.insert(parent_id) {
-                    break;
-                }
-                let Some(parent_index) = positions.get(&parent_id).copied() else {
-                    break;
-                };
-                depth = depth.saturating_add(1);
-                parent = snapshot.entries[parent_index].parent_id;
-            }
-            depth
-        })
-        .collect()
+    output.write_all(b"</main></div></body></html>\n")
 }
 
 fn entry_preview(entry: &SessionEntry) -> String {
@@ -517,4 +504,56 @@ fn escape_attr(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     push_escaped(&mut escaped, value);
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vanora_session::{EntryId, SessionId, SessionMetadata};
+
+    fn user_entry(parent_id: Option<EntryId>, text: &str) -> SessionEntry {
+        SessionEntry {
+            id: EntryId::new(),
+            parent_id,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({"type": "user", "payload": text}),
+        }
+    }
+
+    #[test]
+    fn writes_capped_navigation_for_a_deep_forked_tree() {
+        let mut entries = Vec::new();
+        let mut parent = None;
+        for _ in 0..16 {
+            let entry = user_entry(parent, "main branch");
+            parent = Some(entry.id);
+            entries.push(entry);
+        }
+        let deep_entry = entries.last().unwrap().id;
+        let fork = user_entry(Some(entries[1].id), "<fork>");
+        let active_leaf = fork.id;
+        entries.push(fork);
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries,
+            active_leaf: Some(active_leaf),
+        };
+
+        let mut output = Vec::new();
+        write_session_html(&snapshot, &mut output).unwrap();
+        let html = String::from_utf8(output).unwrap();
+
+        assert!(html.contains(&format!(
+            "<li class=\"nav-entry\" style=\"margin-left:144px\"><a href=\"#entry-{deep_entry}\">"
+        )));
+        assert!(html.contains(&format!(
+            "<li class=\"nav-entry active leaf\" style=\"margin-left:24px\"><a href=\"#entry-{active_leaf}\">"
+        )));
+        assert!(html.contains("<p>&lt;fork&gt;</p>"));
+        assert!(html.ends_with("</body></html>\n"));
+    }
 }

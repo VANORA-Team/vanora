@@ -33,6 +33,7 @@ mod tool_sampling;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -55,6 +56,7 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
+pub use export_html::write_session_html;
 pub use goal::{Goal, GoalState, GoalStatus};
 pub use interaction::{
     InteractionClient, InteractionIdAllocator, InteractionKind, InteractionReceiver,
@@ -2738,8 +2740,12 @@ impl SessionReadHandle {
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
         let snapshot = self.load_session_snapshot()?;
         let path = resolve_session_export_path(&self.working_directory, snapshot.id, output_path)?;
-        std::fs::write(&path, export_html::render(&snapshot))
-            .with_context(|| format!("write HTML session export at {}", path.display()))?;
+        let context = || format!("write HTML session export at {}", path.display());
+        let file = std::fs::File::create(&path).with_context(context)?;
+        let mut output = BufWriter::new(file);
+        write_session_html(&snapshot, &mut output)
+            .and_then(|()| output.flush())
+            .with_context(context)?;
         Ok(path)
     }
 
