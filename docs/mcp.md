@@ -1,7 +1,10 @@
 # MCP servers
 
 Vanora loads user-level MCP servers from `~/.vanora/mcp.json`. A missing file
-disables MCP. Each server can use stdio or Streamable HTTP:
+disables MCP. A project may add or override servers in
+`<working-directory>/.vanora/mcp.json`; the overlay is applied only after the
+normal permission gate (or with `--permission-mode allow`). Each server can use
+stdio or Streamable HTTP:
 
 ```json
 {
@@ -19,6 +22,11 @@ disables MCP. Each server can use stdio or Streamable HTTP:
         "Authorization": "Bearer ${INTERNAL_MCP_TOKEN}"
       },
       "timeout": 45
+    },
+    "logged-in": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "auth": {"provider": "anthropic"}
     }
   }
 }
@@ -29,26 +37,75 @@ HTTP URLs must use `http` or `https`. Header values expand `${NAME}` from the
 Vanora process environment. Header values are not included in diagnostics.
 HTTP redirects are rejected; configure the final endpoint URL so configured
 credentials are never forwarded to another origin. `timeout` is a positive
-number of seconds per request and defaults to 30.
+number of seconds per request and defaults to 60.
+
+HTTP servers can authenticate with static headers, including values expanded
+from environment variables, or with `auth.provider`. `auth.provider` reads the
+same provider credential store as model requests, so an API key or an OAuth
+access token from the provider login is used as a bearer token (or as the
+provider-specific headers). The provider entry must resolve at least one
+credential. `auth.provider` is accepted only for HTTPS URLs, or HTTP URLs on
+`localhost`, `127.0.0.1`, or `[::1]`. An `oauth` configuration object is still
+rejected; interactive OAuth discovery and login are not implemented.
 
 On first use, Vanora posts `initialize`, adopts the server's supported protocol
 version and optional `Mcp-Session-Id`, then posts
-`notifications/initialized`. Subsequent POST requests carry the negotiated
-`MCP-Protocol-Version` and session ID. Vanora follows `tools/list` cursors and
-exposes tools as `mcp__<server>__<tool>`. Calls use `tools/call`.
+`notifications/initialized`. The client advertises `roots` support. Subsequent
+POST requests carry the negotiated `MCP-Protocol-Version` and session ID.
+Vanora follows `tools/list` cursors and exposes tools as
+`mcp__<server>__<tool>`. Calls use `tools/call`.
 
 Streamable HTTP POST responses may use `application/json` or
 `text/event-stream`. For SSE, Vanora parses events until it receives the
-matching JSON-RPC response. JSON responses are capped at 4 MiB; SSE responses
-are capped at 16 MiB and individual events at 4 MiB. Non-success HTTP status
-codes and JSON-RPC errors become tool or startup errors. A 401 is reported as
-an authentication failure; OAuth client flows and Pi's provider-token
-`auth.provider` entries are not implemented, so provide static headers such as
-a bearer token when that is how the server authenticates.
+matching JSON-RPC response. HTTP response bodies are capped at 16 MiB and
+individual SSE events at 16 MiB. Non-success HTTP status codes and JSON-RPC
+errors become tool or startup errors.
+
+A 401 or 403 sets the server's `needs-auth` state. The error keeps the server's
+`WWW-Authenticate` challenge and an excerpt of the response, and its message
+names the supported credential sources: static `headers` (for example
+`headers.Authorization`), a provider credential through `auth.provider`, or a
+header value expanded from an environment variable such as
+`${INTERNAL_MCP_TOKEN}`. With `auth.provider`, Vanora re-resolves the provider
+credential once and retries the POST; re-resolution refreshes an expired OAuth
+access token in the provider store and writes the rotated credential back.
+Static-header servers are not retried because Vanora has no refresh hook for
+them. Interactive OAuth login is not implemented.
+
 In-flight requests have a per-server timeout. Cancelling the Rust future drops
 the active HTTP request; timeout, cancellation, and connection failure do not
 poison later HTTP requests to the same server. A timed-out or cancelled stdio
 request does poison its connection because its byte stream may be incomplete.
+
+## Server-initiated messages and reconnects
+
+After initialization, HTTP servers may expose a separate GET
+`text/event-stream` connection. Vanora opens it and keeps it for server
+notifications and server-initiated requests. The stream records SSE event IDs
+and `retry` hints. If it drops, Vanora reconnects with `Last-Event-ID` and
+exponential backoff, without invalidating the POST session or its
+`Mcp-Session-Id`. A GET that returns 405 means the server does not support the
+stream and is not retried. A GET that returns 401 or 403 uses the same
+provider-token refresh and retry path as POST requests. DELETE is sent
+best-effort when the client closes an HTTP session.
+
+Both transports answer these server-initiated JSON-RPC requests:
+
+- `ping` returns `{}`.
+- `roots/list` returns `{"roots":[]}`. Vanora does not expose configured
+  filesystem roots.
+- Any other method returns JSON-RPC error `-32601` (method not found), so a
+  server never waits forever for an unsupported request.
+
+Server notifications are dispatched without being mistaken for responses:
+
+- `notifications/message` is recorded in the server log and surfaced in MCP
+  diagnostics.
+- `notifications/tools/list_changed` refreshes `tools/list` and rebuilds the
+  exposed tool routes.
+- `notifications/resources/list_changed` and
+  `notifications/prompts/list_changed` are recorded. Resource listings are
+  fetched on demand when the resource tools run; MCP prompts are not exposed.
 
 Stdio commands are launched directly without a shell. `args` are passed
 separately, relative `cwd` values resolve against the session working
@@ -139,22 +196,24 @@ once after HTTP 408, 429, or 5xx responses; MCP tool calls are not retried.
 
 Current boundaries:
 
-- Only user-level configuration is loaded; project MCP files and trust
-  management are not implemented.
-- OAuth discovery, login, token refresh, and protected-resource recovery are
-  not implemented. An `oauth` config entry and Pi's provider-token
-  `auth.provider` entry are explicitly rejected instead of being ignored.
-- The client does not open the separate GET event stream, answer
-  server-initiated JSON-RPC requests, or send DELETE to end an HTTP session.
-  It supports JSON and SSE responses to its own POST requests.
+- Interactive OAuth discovery and login are not implemented. An `oauth`
+  configuration entry is explicitly rejected instead of being ignored.
+  Provider-token `auth.provider` entries are supported, including refreshing
+  expired OAuth credentials through the provider credential store.
+- Project MCP overlays are supported behind the permission gate described
+  above.
 - A 404 for a POST that carried `Mcp-Session-Id` clears the old session,
   negotiates a fresh session and protocol version without the old headers,
   sends `notifications/initialized`, then retries the original POST once. A
   404 without a session header is not retried; a failed recovery or retry is
   returned as an error. Session IDs must be non-empty visible ASCII.
-- There is no reconnect or server-status command.
+- There is no server-status command. The HTTP GET stream reconnects
+  automatically as described above; stdio connections are reconnected only
+  when a later tool call finds the connection unusable.
 - MCP servers are not inherited by subagents. A remote TUI does not load its
   local MCP config; the Vanora server loads config for sessions it hosts.
 - A server with invalid configuration, failed initialization, or malformed
   tool definitions is skipped with a structured warning; other servers
-  continue. A startup failure is not retried during that session.
+  continue. Startup connection failures are retried for transient network,
+  408, 429, and 5xx errors; a failure after startup is not retried during that
+  session.

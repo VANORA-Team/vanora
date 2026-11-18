@@ -8,6 +8,7 @@ use std::{
     env, fmt,
     future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::{
         Arc,
@@ -789,9 +790,10 @@ impl McpClientManager {
         }
     }
 
-    /// Apply `tools/list_changed`, surface server log notifications, and keep
-    /// authentication state visible. HTTP notifications arrive on the GET
-    /// stream; this runs at each prompt boundary.
+    /// Refresh `tools/list` after `tools/list_changed`, surface server log and
+    /// resource/prompt list-change notifications, and keep authentication
+    /// state visible. HTTP notifications arrive on the GET stream; this runs
+    /// at each prompt boundary.
     async fn sync_http_notifications(&mut self) {
         let mut changed = false;
         for index in 0..self.clients.len() {
@@ -802,13 +804,25 @@ impl McpClientManager {
                 (
                     client.concurrent_http(),
                     client.cached_http_tools(),
-                    client.take_tools_changed(),
+                    client.take_list_changes(),
                     client.take_logs(),
                     client.http_needs_auth(),
                 )
             };
-            let (http, cached, tools_changed, logs, needs_auth) = snapshot;
+            let (http, cached, list_changes, logs, needs_auth) = snapshot;
             self.diagnostics.extend(logs);
+            if list_changes.resources {
+                self.diagnostics.push(format!(
+                    "MCP server {:?} reported notifications/resources/list_changed; resource listings are fetched on demand",
+                    self.client_configs[index].0
+                ));
+            }
+            if list_changes.prompts {
+                self.diagnostics.push(format!(
+                    "MCP server {:?} reported notifications/prompts/list_changed; Vanora does not expose MCP prompts",
+                    self.client_configs[index].0
+                ));
+            }
             if needs_auth {
                 self.server_states.insert(
                     self.client_configs[index].0.clone(),
@@ -824,7 +838,7 @@ impl McpClientManager {
                 self.server_tools[index] = cached;
                 changed = true;
             }
-            if tools_changed || cached_changed {
+            if list_changes.tools || cached_changed {
                 let mut http = http;
                 let Some(http) = http.as_mut() else {
                     continue;
@@ -835,7 +849,7 @@ impl McpClientManager {
                             self.server_tools[index] = tools;
                             changed = true;
                         }
-                        http.take_tools_changed();
+                        http.take_list_changes();
                     }
                     Err(error) => self.diagnostics.push(format!(
                         "MCP tools from server {:?} could not be refreshed: {error:#}",
@@ -974,7 +988,7 @@ impl McpClientManager {
                     McpServerState::NeedsAuth,
                 );
                 self.diagnostics.push(format!(
-                    "MCP server {:?} needs authentication; run the provider login or configure static HTTP headers",
+                    "MCP server {:?} needs authentication; provide static `headers` (for example `headers.Authorization`), configure `auth.provider` for a logged-in provider, or expand a header value from an environment variable such as `${{MCP_TOKEN}}`",
                     self.client_configs[index].0
                 ));
             } else if client.is_poisoned() {
@@ -1483,6 +1497,17 @@ struct McpServerCapabilities {
     resources: bool,
 }
 
+/// Which MCP collections the server reported as changed. Tool changes are
+/// refreshed eagerly; resource and prompt changes are surfaced as diagnostics.
+/// Resource listings are fetched on demand, and Vanora does not expose MCP
+/// prompts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct McpListChanges {
+    tools: bool,
+    resources: bool,
+    prompts: bool,
+}
+
 /// Configured exposure that may put at least one tool directly into the
 /// first model request.
 fn server_may_expose_direct(config: &McpServerConfig) -> bool {
@@ -1628,18 +1653,14 @@ impl McpClient {
     fn take_logs(&self) -> Vec<String> {
         match self {
             Self::Http(client) => client.take_logs(),
-            Self::Stdio(client) => client
-                .logs
-                .lock()
-                .map(|mut logs| std::mem::take(&mut *logs))
-                .unwrap_or_default(),
+            Self::Stdio(client) => client.take_logs(),
         }
     }
 
-    fn take_tools_changed(&self) -> bool {
+    fn take_list_changes(&self) -> McpListChanges {
         match self {
-            Self::Http(client) => client.take_tools_changed(),
-            Self::Stdio(client) => client.tools_changed.swap(false, Ordering::AcqRel),
+            Self::Http(client) => client.take_list_changes(),
+            Self::Stdio(client) => client.take_list_changes(),
         }
     }
 
@@ -1731,7 +1752,9 @@ fn validate_initialize_result(result: &Value) -> Result<&str> {
 fn initialize_params() -> Value {
     json!({
         "protocolVersion": LATEST_PROTOCOL_VERSION,
-        "capabilities": {},
+        // Advertise roots support so servers may ask for the (currently empty)
+        // root list. Vanora returns an empty list rather than inventing roots.
+        "capabilities": {"roots": {}},
         "clientInfo": {"name":"vanora","version":env!("CARGO_PKG_VERSION")}
     })
 }
@@ -1807,6 +1830,8 @@ struct McpStdioClient {
     poisoned: Arc<AtomicBool>,
     server_name: Arc<str>,
     tools_changed: Arc<AtomicBool>,
+    resources_changed: Arc<AtomicBool>,
+    prompts_changed: Arc<AtomicBool>,
     logs: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -1870,9 +1895,26 @@ impl McpStdioClient {
             poisoned: Arc::new(AtomicBool::new(false)),
             server_name: Arc::from(server_name),
             tools_changed: Arc::new(AtomicBool::new(false)),
+            resources_changed: Arc::new(AtomicBool::new(false)),
+            prompts_changed: Arc::new(AtomicBool::new(false)),
             logs: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         Ok(client)
+    }
+
+    fn take_list_changes(&self) -> McpListChanges {
+        McpListChanges {
+            tools: self.tools_changed.swap(false, Ordering::AcqRel),
+            resources: self.resources_changed.swap(false, Ordering::AcqRel),
+            prompts: self.prompts_changed.swap(false, Ordering::AcqRel),
+        }
+    }
+
+    fn take_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|mut logs| std::mem::take(&mut *logs))
+            .unwrap_or_default()
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -2090,49 +2132,64 @@ impl McpStdioClient {
             if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                 bail!("MCP server sent a message without jsonrpc=\"2.0\"");
             }
-            let Some(id) = message.get("id").and_then(Value::as_u64) else {
-                if let Some(method) = message.get("method").and_then(Value::as_str) {
-                    let params = message.get("params").cloned().unwrap_or(Value::Null);
-                    match method {
-                        "notifications/progress" => {
-                            if let Some(progress) = progress {
-                                progress.mark(&params);
-                            }
-                        }
-                        "notifications/message" => {
-                            let level = params
-                                .get("level")
-                                .and_then(Value::as_str)
-                                .unwrap_or("info");
-                            let logger = params.get("logger").and_then(Value::as_str);
-                            let data = params.get("data").unwrap_or(&Value::Null);
-                            let text = match data {
-                                Value::String(text) => text.clone(),
-                                other => other.to_string(),
-                            };
-                            let line = match logger.filter(|logger| !logger.is_empty()) {
-                                Some(logger) => format!(
-                                    "MCP server {:?} log [{level}] {logger}: {text}",
-                                    self.server_name.as_ref()
-                                ),
-                                None => format!(
-                                    "MCP server {:?} log [{level}]: {text}",
-                                    self.server_name.as_ref()
-                                ),
-                            };
-                            if let Ok(mut logs) = self.logs.lock() {
-                                if logs.len() >= 50 {
-                                    logs.remove(0);
-                                }
-                                logs.push(line);
-                            }
-                        }
-                        "notifications/tools/list_changed" => {
-                            self.tools_changed.store(true, Ordering::Release);
-                        }
-                        _ => {}
-                    }
+            if let Some(method) = message.get("method").and_then(Value::as_str) {
+                // A message with both `method` and `id` is a server-to-client
+                // request and must be answered, even while waiting for our own
+                // response. Unknown methods get JSON-RPC method-not-found so a
+                // server never waits forever for a reply.
+                if let Some(reply) = server_request_reply(&message) {
+                    self.write_message(&reply).await?;
+                    continue;
                 }
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                match method {
+                    "notifications/progress" => {
+                        if let Some(progress) = progress {
+                            progress.mark(&params);
+                        }
+                    }
+                    "notifications/message" => {
+                        let level = params
+                            .get("level")
+                            .and_then(Value::as_str)
+                            .unwrap_or("info");
+                        let logger = params.get("logger").and_then(Value::as_str);
+                        let data = params.get("data").unwrap_or(&Value::Null);
+                        let text = match data {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        };
+                        let line = match logger.filter(|logger| !logger.is_empty()) {
+                            Some(logger) => format!(
+                                "MCP server {:?} log [{level}] {logger}: {text}",
+                                self.server_name.as_ref()
+                            ),
+                            None => format!(
+                                "MCP server {:?} log [{level}]: {text}",
+                                self.server_name.as_ref()
+                            ),
+                        };
+                        if let Ok(mut logs) = self.logs.lock() {
+                            if logs.len() >= 50 {
+                                logs.remove(0);
+                            }
+                            logs.push(line);
+                        }
+                    }
+                    "notifications/tools/list_changed" => {
+                        self.tools_changed.store(true, Ordering::Release);
+                    }
+                    "notifications/resources/list_changed" => {
+                        self.resources_changed.store(true, Ordering::Release);
+                    }
+                    "notifications/prompts/list_changed" => {
+                        self.prompts_changed.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let Some(id) = message.get("id").and_then(Value::as_u64) else {
                 continue;
             };
             if id != expected_id {
@@ -2171,6 +2228,8 @@ struct HttpTransportState {
     transport_failed: AtomicBool,
     needs_auth: AtomicBool,
     tools_changed: AtomicBool,
+    resources_changed: AtomicBool,
+    prompts_changed: AtomicBool,
     logs: std::sync::Mutex<Vec<String>>,
     last_event_id: std::sync::Mutex<Option<String>>,
     retry_ms: AtomicU64,
@@ -2227,6 +2286,41 @@ async fn wait_with_progress<T>(
     }
 }
 
+/// Resolves provider credentials for an HTTP MCP server. The production
+/// resolver re-reads Vanora's credential store, which refreshes an expired
+/// OAuth access token before returning it. Tests can inject a resolver to
+/// exercise the 401/403 retry hook without real provider credentials.
+type McpAuthResolver = Arc<
+    dyn Fn(
+            String,
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<(header::HeaderMap, Option<String>)>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+struct McpProviderAuth {
+    provider: String,
+    resolver: McpAuthResolver,
+}
+
+impl McpProviderAuth {
+    fn new(provider: String) -> Self {
+        Self {
+            provider,
+            resolver: Arc::new(|server, provider| {
+                Box::pin(async move { resolve_mcp_provider_auth(&server, &provider).await })
+            }),
+        }
+    }
+
+    async fn resolve(&self, server: &str) -> Result<(header::HeaderMap, Option<String>)> {
+        (self.resolver)(server.to_owned(), self.provider.clone()).await
+    }
+}
+
 /// One Streamable HTTP endpoint. The session and pending-request id live in
 /// shared state so independent JSON-RPC requests can be in flight at the same
 /// time; a background GET stream receives server notifications.
@@ -2242,7 +2336,7 @@ struct McpHttpClient {
     next_request_id: Arc<AtomicU64>,
     session: Arc<std::sync::Mutex<HttpSession>>,
     reinitialize: Arc<Mutex<()>>,
-    auth_provider: Option<String>,
+    auth_provider: Option<McpProviderAuth>,
     state: Arc<HttpTransportState>,
     tools: Arc<std::sync::Mutex<Vec<Value>>>,
     stream_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -2271,9 +2365,9 @@ impl McpHttpClient {
         let auth_provider = config
             .auth
             .as_ref()
-            .map(|auth| auth.provider.trim().to_owned());
-        let (provider_headers, token) = match auth_provider.as_deref() {
-            Some(provider) => resolve_mcp_provider_auth(server_name, provider).await?,
+            .map(|auth| McpProviderAuth::new(auth.provider.trim().to_owned()));
+        let (provider_headers, token) = match &auth_provider {
+            Some(provider) => provider.resolve(server_name).await?,
             None => (header::HeaderMap::new(), None),
         };
         // Do not forward configured credentials to a different origin through a redirect.
@@ -2333,8 +2427,12 @@ impl McpHttpClient {
             .unwrap_or_default()
     }
 
-    fn take_tools_changed(&self) -> bool {
-        self.state.tools_changed.swap(false, Ordering::AcqRel)
+    fn take_list_changes(&self) -> McpListChanges {
+        McpListChanges {
+            tools: self.state.tools_changed.swap(false, Ordering::AcqRel),
+            resources: self.state.resources_changed.swap(false, Ordering::AcqRel),
+            prompts: self.state.prompts_changed.swap(false, Ordering::AcqRel),
+        }
     }
 
     fn take_logs(&self) -> Vec<String> {
@@ -2537,14 +2635,16 @@ impl McpHttpClient {
                 self.reinitialize_session().await?;
                 self.post(message, Some(id), progress).await
             }
-            Err(error)
+            Err(mut error)
                 if error.downcast_ref::<McpAuthRequiredError>().is_some()
                     && self.auth_provider.is_some() =>
             {
-                if self.refresh_provider_auth().await.is_ok() {
-                    self.post(message, Some(id), progress).await
-                } else {
-                    Err(error)
+                match self.refresh_provider_auth().await {
+                    Ok(()) => self.post(message, Some(id), progress).await,
+                    Err(refresh_error) => {
+                        self.attach_refresh_error(&mut error, &refresh_error);
+                        Err(error)
+                    }
                 }
             }
             result => result,
@@ -2552,10 +2652,10 @@ impl McpHttpClient {
     }
 
     async fn refresh_provider_auth(&self) -> Result<()> {
-        let Some(provider) = self.auth_provider.as_deref() else {
+        let Some(provider) = self.auth_provider.as_ref() else {
             return Ok(());
         };
-        let (headers, token) = resolve_mcp_provider_auth(&self.server_name, provider).await?;
+        let (headers, token) = provider.resolve(&self.server_name).await?;
         if let Ok(mut current) = self.provider_headers.lock() {
             *current = headers;
         }
@@ -2735,6 +2835,7 @@ impl McpHttpClient {
                     status,
                     detail,
                     www_authenticate: challenge,
+                    refresh_error: None,
                 }
                 .into());
             }
@@ -2759,7 +2860,7 @@ impl McpHttpClient {
         match content_type.as_str() {
             "application/json" => read_json_response(&mut response, expected_id).await,
             "text/event-stream" => {
-                read_sse_response(&mut response, expected_id, &self.state, progress).await
+                read_sse_response(&mut response, expected_id, &self.state, progress, self).await
             }
             _ => bail!(
                 "unsupported MCP HTTP response content type {:?}",
@@ -2770,6 +2871,64 @@ impl McpHttpClient {
                 }
             ),
         }
+    }
+
+    /// Send a JSON-RPC reply to a server-initiated request. This deliberately
+    /// does not go through `post`, whose SSE response handling can itself
+    /// receive server requests; keeping the reply path separate avoids a
+    /// recursive future that is not `Send`.
+    async fn send_server_reply(&self, reply: &Value) -> Result<()> {
+        let body = serde_json::to_vec(reply).context("encode MCP HTTP JSON-RPC reply")?;
+        if body.len() > MAX_MESSAGE_BYTES {
+            bail!("MCP HTTP reply exceeds {MAX_MESSAGE_BYTES} bytes");
+        }
+        let mut extra = header::HeaderMap::new();
+        extra.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        extra.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let headers = self.request_headers(Some(&extra));
+        let mut response = self
+            .client
+            .post(self.url.clone())
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "send MCP server-request reply failed: {}",
+                    error.without_url()
+                )
+            })?;
+        if response.status().is_success() {
+            self.capture_session(&response)?;
+            return Ok(());
+        }
+        let status = response.status();
+        let challenge = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response_excerpt(&mut response, MAX_ERROR_BODY_BYTES).await;
+        let detail = describe_http_error(status, &body);
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            self.state.needs_auth.store(true, Ordering::Release);
+            return Err(McpAuthRequiredError {
+                server: self.server_name.to_string(),
+                status,
+                detail,
+                www_authenticate: challenge,
+                refresh_error: None,
+            }
+            .into());
+        }
+        Err(McpHttpStatusError { status, detail }.into())
     }
 
     fn start_event_stream(&self) {
@@ -2793,6 +2952,7 @@ impl McpHttpClient {
 
     async fn run_event_stream(&self) {
         let mut attempt = 0usize;
+        let mut auth_refreshed = false;
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return;
@@ -2807,6 +2967,8 @@ impl McpHttpClient {
             match self.open_event_stream(last_event_id.as_deref()).await {
                 Ok(None) => return,
                 Ok(Some(mut response)) => {
+                    // A later stream failure may need a fresh provider token again.
+                    auth_refreshed = false;
                     let mut cursor = SseCursor {
                         last_event_id: last_event_id.clone(),
                         retry_ms: None,
@@ -2816,20 +2978,26 @@ impl McpHttpClient {
                         &mut cursor,
                         Some((&self.state.stream_notify, &self.state.stream_closed)),
                         |message| {
-                            let response = dispatch_jsonrpc_message(
+                            let dispatch = dispatch_jsonrpc_message(
                                 &message,
                                 None,
                                 Some(&self.state),
                                 None,
                                 Some(self.server_name.as_ref()),
                             )?;
+                            if let Some(reply) = dispatch.reply {
+                                let responder = self.clone();
+                                tokio::spawn(async move {
+                                    let _ = responder.send_server_reply(&reply).await;
+                                });
+                            }
                             if self.state.tools_changed.load(Ordering::Acquire) {
                                 let refreshed = self.clone();
                                 tokio::spawn(async move {
                                     let _ = refreshed.refresh_tools().await;
                                 });
                             }
-                            Ok(response.is_some())
+                            Ok(dispatch.response.is_some())
                         },
                     )
                     .await;
@@ -2852,8 +3020,20 @@ impl McpHttpClient {
                         attempt = 0;
                     }
                 }
-                Err(error) if error.downcast_ref::<McpAuthRequiredError>().is_some() => {
+                Err(mut error) if error.downcast_ref::<McpAuthRequiredError>().is_some() => {
                     self.state.needs_auth.store(true, Ordering::Release);
+                    if self.auth_provider.is_some() && !auth_refreshed {
+                        auth_refreshed = true;
+                        match self.refresh_provider_auth().await {
+                            Ok(()) => {
+                                attempt = 0;
+                                continue;
+                            }
+                            Err(refresh_error) => {
+                                self.attach_refresh_error(&mut error, &refresh_error);
+                            }
+                        }
+                    }
                     self.push_stream_error(&error);
                     return;
                 }
@@ -2889,15 +3069,29 @@ impl McpHttpClient {
     }
 
     fn push_stream_error(&self, error: &anyhow::Error) {
+        self.push_log(format!(
+            "MCP server {:?} server-to-client stream: {error:#}",
+            self.server_name.as_ref()
+        ));
+    }
+
+    fn push_log(&self, line: String) {
         if let Ok(mut logs) = self.state.logs.lock() {
             if logs.len() >= 50 {
                 logs.remove(0);
             }
-            logs.push(format!(
-                "MCP server {:?} server-to-client stream: {error:#}",
-                self.server_name.as_ref()
-            ));
+            logs.push(line);
         }
+    }
+
+    fn attach_refresh_error(&self, error: &mut anyhow::Error, refresh_error: &anyhow::Error) {
+        if let Some(auth_error) = error.downcast_mut::<McpAuthRequiredError>() {
+            auth_error.refresh_error = Some(format!("{refresh_error:#}"));
+        }
+        self.push_log(format!(
+            "MCP server {:?} provider credential refresh failed: {refresh_error:#}",
+            self.server_name.as_ref()
+        ));
     }
 
     async fn open_event_stream(&self, last_event_id: Option<&str>) -> Result<Option<Response>> {
@@ -2945,6 +3139,7 @@ impl McpHttpClient {
                     status,
                     detail,
                     www_authenticate: challenge,
+                    refresh_error: None,
                 }
                 .into());
             }
@@ -3074,6 +3269,7 @@ async fn resolve_mcp_provider_auth(
                 "MCP server {server_name:?} requires authentication, but provider {provider:?} has no credential; run the provider login for {provider:?} or configure static HTTP headers"
             ),
             www_authenticate: None,
+            refresh_error: None,
         }
         .into());
     };
@@ -3105,6 +3301,7 @@ async fn resolve_mcp_provider_auth(
                 "MCP server {server_name:?} requires authentication, but provider {provider:?} resolved no bearer token; run the provider login for {provider:?} or configure static HTTP headers"
             ),
             www_authenticate: None,
+            refresh_error: None,
         }
         .into());
     }
@@ -3156,6 +3353,7 @@ async fn read_sse_response(
     expected_id: u64,
     state: &HttpTransportState,
     progress: Option<Arc<ProgressState>>,
+    responder: &McpHttpClient,
 ) -> Result<Option<Value>> {
     let mut cursor = SseCursor {
         last_event_id: state.last_event_id.lock().ok().and_then(|id| id.clone()),
@@ -3163,13 +3361,20 @@ async fn read_sse_response(
     };
     let mut found = None;
     consume_sse(response, &mut cursor, None, |message| {
-        if let Some(result) = dispatch_jsonrpc_message(
+        let dispatch = dispatch_jsonrpc_message(
             &message,
             Some(expected_id),
             Some(state),
             progress.as_deref(),
-            None,
-        )? {
+            Some(responder.server_name.as_ref()),
+        )?;
+        if let Some(reply) = dispatch.reply {
+            let responder = responder.clone();
+            tokio::spawn(async move {
+                let _ = responder.send_server_reply(&reply).await;
+            });
+        }
+        if let Some(result) = dispatch.response {
             found = Some(result);
             return Ok(true);
         }
@@ -3324,16 +3529,46 @@ fn event_message(event: &mut SseEventBuilder) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
+/// A server-to-client request and the JSON-RPC reply it requires. `None` means
+/// the message is a notification (or otherwise needs no reply).
+fn server_request_reply(message: &Value) -> Option<Value> {
+    let id = message.get("id").filter(|id| !id.is_null())?;
+    let method = message.get("method").and_then(Value::as_str)?;
+    Some(match method {
+        "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+        // Vanora does not configure filesystem roots; an empty list is the
+        // valid minimal response for a client that advertises roots support.
+        "roots/list" => json!({"jsonrpc":"2.0","id":id,"result":{"roots":[]}}),
+        _ => json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "error":{
+                "code":-32601,
+                "message":format!("Method not found: {method}")
+            }
+        }),
+    })
+}
+
+#[derive(Default)]
+struct JsonRpcDispatch {
+    /// Result of a response to one of our requests.
+    response: Option<Value>,
+    /// Reply that must be sent back for a server-initiated request.
+    reply: Option<Value>,
+}
+
 /// Handle a JSON-RPC message from a POST SSE body or the server-to-client GET
-/// stream. Notifications update progress, logging, and tool-list state; the
-/// matching response is returned.
+/// stream. Notifications update progress, logging, and list-change state;
+/// server requests produce a reply; a response to one of our requests is
+/// returned in `response`.
 fn dispatch_jsonrpc_message(
     message: &Value,
     expected_id: Option<u64>,
     state: Option<&HttpTransportState>,
     progress: Option<&ProgressState>,
     server: Option<&str>,
-) -> Result<Option<Value>> {
+) -> Result<JsonRpcDispatch> {
     if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         bail!("MCP server returned a message without jsonrpc=\"2.0\"");
     }
@@ -3378,18 +3613,34 @@ fn dispatch_jsonrpc_message(
                     state.tools_changed.store(true, Ordering::Release);
                 }
             }
+            "notifications/resources/list_changed" => {
+                if let Some(state) = state {
+                    state.resources_changed.store(true, Ordering::Release);
+                }
+            }
+            "notifications/prompts/list_changed" => {
+                if let Some(state) = state {
+                    state.prompts_changed.store(true, Ordering::Release);
+                }
+            }
             _ => {}
         }
-        return Ok(None);
+        return Ok(JsonRpcDispatch {
+            response: None,
+            reply: server_request_reply(message),
+        });
     }
     let Some(expected_id) = expected_id else {
-        return Ok(None);
+        return Ok(JsonRpcDispatch::default());
     };
     if message.get("id").and_then(Value::as_u64) != Some(expected_id) {
-        return Ok(None);
+        return Ok(JsonRpcDispatch::default());
     }
     match (message.get("result"), message.get("error")) {
-        (Some(result), None) => Ok(Some(result.clone())),
+        (Some(result), None) => Ok(JsonRpcDispatch {
+            response: Some(result.clone()),
+            reply: None,
+        }),
         (None, Some(error)) => Err(anyhow::Error::new(McpRemoteError {
             code: error
                 .get("code")
@@ -3406,7 +3657,7 @@ fn dispatch_jsonrpc_message(
 }
 
 fn parse_jsonrpc_response(message: &Value, expected_id: u64) -> Result<Option<Value>> {
-    dispatch_jsonrpc_message(message, Some(expected_id), None, None, None)
+    Ok(dispatch_jsonrpc_message(message, Some(expected_id), None, None, None)?.response)
 }
 
 async fn read_response_body(response: &mut Response, max_bytes: usize) -> Result<Vec<u8>> {
@@ -3476,6 +3727,7 @@ struct McpAuthRequiredError {
     status: reqwest::StatusCode,
     detail: String,
     www_authenticate: Option<String>,
+    refresh_error: Option<String>,
 }
 
 impl fmt::Display for McpAuthRequiredError {
@@ -3488,8 +3740,15 @@ impl fmt::Display for McpAuthRequiredError {
         if let Some(challenge) = &self.www_authenticate {
             write!(formatter, "; WWW-Authenticate: {challenge}")?;
         }
-        formatter
-            .write_str("; configure credentials with the provider login or static HTTP headers")
+        if let Some(refresh_error) = &self.refresh_error {
+            write!(
+                formatter,
+                "; provider credential refresh failed: {refresh_error}"
+            )?;
+        }
+        formatter.write_str(
+            "; supported credential sources: static `headers` (for example `headers.Authorization`), a provider credential through `auth.provider` (a logged-in provider token, refreshed when the OAuth credential is expired), or a header value expanded from an environment variable such as `${MCP_TOKEN}`; interactive OAuth login is not implemented",
+        )
     }
 }
 
@@ -4290,7 +4549,13 @@ pub(crate) fn mcp_is_text_mime_type(mime_type: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{collections::BTreeMap, fs};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
 
     use super::*;
 
@@ -4635,5 +4900,840 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), notified)
             .await
             .expect("progress must reset the request timeout");
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockHttpRequest {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl MockHttpRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).expect("mock request body is JSON")
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockStreamEvent {
+        id: Option<String>,
+        value: Value,
+    }
+
+    impl MockStreamEvent {
+        fn new(id: Option<&str>, value: Value) -> Self {
+            Self {
+                id: id.map(str::to_owned),
+                value,
+            }
+        }
+    }
+
+    struct MockHttpState {
+        requests: std::sync::Mutex<Vec<MockHttpRequest>>,
+        tools: std::sync::Mutex<Vec<Value>>,
+        unauthorized_initialize: AtomicBool,
+        forbidden_initialize: AtomicBool,
+        challenge_tools_once: AtomicBool,
+        required_bearer: std::sync::Mutex<Option<String>>,
+        initial_stream_events: std::sync::Mutex<Vec<MockStreamEvent>>,
+        resume_stream_events: std::sync::Mutex<Vec<MockStreamEvent>>,
+        drop_first_stream: AtomicBool,
+        stream_connections: AtomicU64,
+        stream_tx: tokio::sync::broadcast::Sender<MockStreamEvent>,
+    }
+
+    struct MockHttpServer {
+        url: String,
+        state: Arc<MockHttpState>,
+        _task: JoinHandle<()>,
+    }
+
+    impl MockHttpServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock HTTP server");
+            let address = listener.local_addr().expect("read mock server address");
+            let (stream_tx, _) = tokio::sync::broadcast::channel(64);
+            let state = Arc::new(MockHttpState {
+                requests: std::sync::Mutex::new(Vec::new()),
+                tools: std::sync::Mutex::new(Vec::new()),
+                unauthorized_initialize: AtomicBool::new(false),
+                forbidden_initialize: AtomicBool::new(false),
+                challenge_tools_once: AtomicBool::new(false),
+                required_bearer: std::sync::Mutex::new(None),
+                initial_stream_events: std::sync::Mutex::new(Vec::new()),
+                resume_stream_events: std::sync::Mutex::new(Vec::new()),
+                drop_first_stream: AtomicBool::new(false),
+                stream_connections: AtomicU64::new(0),
+                stream_tx,
+            });
+            let task_state = state.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let state = task_state.clone();
+                    tokio::spawn(async move {
+                        handle_mock_http(stream, state).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://{address}/mcp"),
+                state,
+                _task: task,
+            }
+        }
+
+        fn set_tools(&self, tools: Vec<Value>) {
+            *self.state.tools.lock().expect("mock tools lock") = tools;
+        }
+
+        fn challenge_tools_once(&self) {
+            self.state
+                .challenge_tools_once
+                .store(true, Ordering::Release);
+        }
+
+        fn require_bearer(&self, token: &str) {
+            *self.state.required_bearer.lock().expect("bearer lock") = Some(token.to_owned());
+        }
+
+        fn set_unauthorized_initialize(&self) {
+            self.state
+                .unauthorized_initialize
+                .store(true, Ordering::Release);
+        }
+
+        fn set_forbidden_initialize(&self) {
+            self.state
+                .forbidden_initialize
+                .store(true, Ordering::Release);
+        }
+
+        fn set_initial_stream_events(&self, events: Vec<MockStreamEvent>) {
+            *self
+                .state
+                .initial_stream_events
+                .lock()
+                .expect("initial events lock") = events;
+        }
+
+        fn set_drop_first_stream(&self) {
+            self.state.drop_first_stream.store(true, Ordering::Release);
+        }
+
+        fn send_stream_event(&self, event: MockStreamEvent) {
+            let _ = self.state.stream_tx.send(event);
+        }
+
+        async fn wait_for_request<F>(&self, mut predicate: F) -> MockHttpRequest
+        where
+            F: FnMut(&MockHttpRequest) -> bool,
+        {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let found = self
+                        .state
+                        .requests
+                        .lock()
+                        .expect("requests lock")
+                        .iter()
+                        .find(|request| predicate(request))
+                        .cloned();
+                    if let Some(request) = found {
+                        return request;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for mock request")
+        }
+
+        fn requests(&self) -> Vec<MockHttpRequest> {
+            self.state.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
+        let Some(request) = read_mock_request(&mut stream).await else {
+            return;
+        };
+        if request.method == "GET" {
+            let receiver = state.stream_tx.subscribe();
+            state.requests.lock().expect("requests lock").push(request);
+            handle_mock_stream(&mut stream, &state, receiver).await;
+            return;
+        }
+        let method = request.method.clone();
+        state
+            .requests
+            .lock()
+            .expect("requests lock")
+            .push(request.clone());
+        if method == "DELETE" {
+            write_mock_response(&mut stream, 204, Vec::new(), b"").await;
+            return;
+        }
+        let message = if request.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&request.body).unwrap_or(Value::Null)
+        };
+        match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => {
+                if state.unauthorized_initialize.load(Ordering::Acquire) {
+                    write_mock_unauthorized(
+                        &mut stream,
+                        if state.forbidden_initialize.load(Ordering::Acquire) {
+                            403
+                        } else {
+                            401
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                write_mock_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mock", "version": "1.0"}
+                        }
+                    }),
+                    Some(("mcp-session-id", "mock-session")),
+                )
+                .await;
+            }
+            Some("notifications/initialized") => {
+                write_mock_response(&mut stream, 202, Vec::new(), b"").await;
+            }
+            Some("tools/list") => {
+                if state.challenge_tools_once.swap(false, Ordering::AcqRel) {
+                    write_mock_unauthorized(&mut stream, 401).await;
+                    return;
+                }
+                let required = state.required_bearer.lock().expect("bearer lock").clone();
+                if let Some(required) = required {
+                    let expected = format!("Bearer {required}");
+                    if request.header("authorization") != Some(expected.as_str()) {
+                        write_mock_unauthorized(&mut stream, 401).await;
+                        return;
+                    }
+                }
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let tools = state.tools.lock().expect("mock tools lock").clone();
+                write_mock_json(
+                    &mut stream,
+                    200,
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}),
+                    None,
+                )
+                .await;
+            }
+            Some(method) if message.get("id").is_some() => {
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                write_mock_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32601, "message": format!("Method not found: {method}")}
+                    }),
+                    None,
+                )
+                .await;
+            }
+            _ => {
+                // A client response to a server request, or another notification.
+                write_mock_response(&mut stream, 202, Vec::new(), b"").await;
+            }
+        }
+    }
+
+    async fn handle_mock_stream(
+        stream: &mut TcpStream,
+        state: &MockHttpState,
+        mut receiver: tokio::sync::broadcast::Receiver<MockStreamEvent>,
+    ) {
+        let connection = state.stream_connections.fetch_add(1, Ordering::AcqRel);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write mock SSE headers");
+        stream.flush().await.expect("flush mock SSE headers");
+        let events = if connection == 0 {
+            state
+                .initial_stream_events
+                .lock()
+                .expect("initial events lock")
+                .clone()
+        } else {
+            state
+                .resume_stream_events
+                .lock()
+                .expect("resume events lock")
+                .clone()
+        };
+        for event in events {
+            if write_mock_sse(stream, &event).await.is_err() {
+                return;
+            }
+        }
+        if connection == 0 && state.drop_first_stream.load(Ordering::Acquire) {
+            let _ = stream.shutdown().await;
+            return;
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(event) => {
+                    if write_mock_sse(stream, &event).await.is_err() {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
+    async fn read_mock_request(stream: &mut TcpStream) -> Option<MockHttpRequest> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        };
+        let header_text = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().expect("request line");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().expect("request method").to_owned();
+        let path = parts.next().expect("request path").to_owned();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+        Some(MockHttpRequest {
+            method,
+            path,
+            headers,
+            body: buffer[body_start..body_start + content_length].to_vec(),
+        })
+    }
+
+    async fn write_mock_response(
+        stream: &mut TcpStream,
+        status: u16,
+        headers: Vec<(&str, String)>,
+        body: &[u8],
+    ) {
+        let reason = match status {
+            200 => "OK",
+            202 => "Accepted",
+            204 => "No Content",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            500 => "Internal Server Error",
+            _ => "Test Status",
+        };
+        let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        ));
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("write mock response headers");
+        stream
+            .write_all(body)
+            .await
+            .expect("write mock response body");
+        stream.flush().await.expect("flush mock response");
+    }
+
+    async fn write_mock_json(
+        stream: &mut TcpStream,
+        status: u16,
+        value: &Value,
+        extra: Option<(&str, &str)>,
+    ) {
+        let mut headers = vec![("content-type", "application/json".to_owned())];
+        if let Some((name, value)) = extra {
+            headers.push((name, value.to_owned()));
+        }
+        let body = serde_json::to_vec(value).expect("serialize mock JSON");
+        write_mock_response(stream, status, headers, &body).await;
+    }
+
+    async fn write_mock_unauthorized(stream: &mut TcpStream, status: u16) {
+        write_mock_response(
+            stream,
+            status,
+            vec![
+                ("content-type", "application/json".to_owned()),
+                (
+                    "www-authenticate",
+                    "Bearer realm=\"mcp\", error=\"invalid_token\"".to_owned(),
+                ),
+            ],
+            br#"{"error":"invalid_token"}"#,
+        )
+        .await;
+    }
+
+    async fn write_mock_sse(
+        stream: &mut TcpStream,
+        event: &MockStreamEvent,
+    ) -> std::io::Result<()> {
+        let data = serde_json::to_string(&event.value).expect("serialize mock SSE");
+        let mut frame = String::new();
+        if let Some(id) = &event.id {
+            frame.push_str(&format!("id: {id}\n"));
+        }
+        frame.push_str(&format!("data: {data}\n\n"));
+        stream.write_all(frame.as_bytes()).await?;
+        stream.flush().await
+    }
+
+    fn http_server_config(url: &str) -> McpServerConfig {
+        serde_json::from_value(json!({
+            "type": "http",
+            "url": url,
+            "timeout": 5.0
+        }))
+        .expect("HTTP server config")
+    }
+
+    fn mock_tool(name: &str) -> Value {
+        json!({
+            "name": name,
+            "description": format!("{name} tool"),
+            "inputSchema": {"type": "object", "properties": {}}
+        })
+    }
+
+    async fn wait_for_cached_tools(client: &McpClient, expected: &[Value]) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if client.cached_http_tools().as_deref() == Some(expected) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for cached tools");
+    }
+
+    async fn wait_for_log(client: &McpClient, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if client.take_logs().iter().any(|line| line.contains(needle)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for mock server log");
+    }
+
+    async fn wait_for_list_changes(client: &McpClient) -> McpListChanges {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = McpListChanges::default();
+            loop {
+                let changes = client.take_list_changes();
+                seen.tools |= changes.tools;
+                seen.resources |= changes.resources;
+                seen.prompts |= changes.prompts;
+                if seen.resources && seen.prompts {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for list-change notifications")
+    }
+
+    #[tokio::test]
+    async fn http_auth_error_preserves_challenge_and_names_supported_sources() {
+        let server = MockHttpServer::start().await;
+        server.set_unauthorized_initialize();
+        let error =
+            match McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
+                .await
+            {
+                Ok(_) => panic!("initialize must fail with 401"),
+                Err(error) => error,
+            };
+        let auth = error
+            .downcast_ref::<McpAuthRequiredError>()
+            .expect("401 must be an auth-required error");
+        assert_eq!(auth.status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            auth.www_authenticate.as_deref(),
+            Some("Bearer realm=\"mcp\", error=\"invalid_token\"")
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("WWW-Authenticate"), "{message}");
+        assert!(message.contains("headers.Authorization"), "{message}");
+        assert!(message.contains("auth.provider"), "{message}");
+        assert!(message.contains("environment variable"), "{message}");
+        assert!(message.contains("${MCP_TOKEN}"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn http_403_preserves_challenge_and_sets_needs_auth() {
+        let server = MockHttpServer::start().await;
+        server.set_unauthorized_initialize();
+        server.set_forbidden_initialize();
+        let client = McpHttpClient::connect("remote", &http_server_config(&server.url))
+            .await
+            .unwrap();
+        let error = client
+            .request("initialize", initialize_params())
+            .await
+            .expect_err("initialize must fail with 403");
+        let auth = error
+            .downcast_ref::<McpAuthRequiredError>()
+            .expect("403 must be an auth-required error");
+        assert_eq!(auth.status, reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(
+            auth.www_authenticate.as_deref(),
+            Some("Bearer realm=\"mcp\", error=\"invalid_token\"")
+        );
+        assert!(client.needs_auth());
+        assert!(format!("{error:#}").contains("WWW-Authenticate"));
+    }
+
+    #[tokio::test]
+    async fn manager_reports_needs_auth_with_actionable_diagnostic() {
+        let server = MockHttpServer::start().await;
+        server.set_unauthorized_initialize();
+        let config = McpConfig::from_value(json!({
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": server.url,
+                    "exposure": "direct",
+                    "timeout": 5.0
+                }
+            }
+        }))
+        .expect("MCP config");
+        let mut manager = McpClientManager::new(config, PathBuf::from("."));
+        manager.connect(PermissionMode::Allow, None).await.unwrap();
+        assert_eq!(
+            manager.server_states.get("remote"),
+            Some(&McpServerState::NeedsAuth)
+        );
+        let diagnostics = manager.take_diagnostics().join("\n");
+        assert!(
+            diagnostics.contains("needs authentication"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains("WWW-Authenticate"), "{diagnostics}");
+        assert!(diagnostics.contains("auth.provider"), "{diagnostics}");
+        assert!(
+            diagnostics.contains("headers.Authorization"),
+            "{diagnostics}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_401_refreshes_provider_token_and_retries_once() {
+        let server = MockHttpServer::start().await;
+        server.set_tools(vec![mock_tool("alpha")]);
+        server.challenge_tools_once();
+        server.require_bearer("fresh-token");
+        let mut client = McpHttpClient::connect("remote", &http_server_config(&server.url))
+            .await
+            .unwrap();
+        let refreshes = Arc::new(AtomicU64::new(0));
+        let resolver_refreshes = refreshes.clone();
+        client.auth_provider = Some(McpProviderAuth {
+            provider: "test".to_owned(),
+            resolver: Arc::new(move |_server, _provider| {
+                let refreshes = resolver_refreshes.clone();
+                Box::pin(async move {
+                    refreshes.fetch_add(1, Ordering::AcqRel);
+                    Ok((header::HeaderMap::new(), Some("fresh-token".to_owned())))
+                })
+            }),
+        });
+        client
+            .last_token
+            .lock()
+            .expect("token lock")
+            .replace("stale-token".to_owned());
+
+        let tools = client.list_tools().await.expect("retry after refresh");
+        assert_eq!(tools, vec![mock_tool("alpha")]);
+        assert_eq!(refreshes.load(Ordering::Acquire), 1);
+        assert!(!client.needs_auth());
+        let tool_requests = server
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request
+                    .json()
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| method == "tools/list")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tool_requests.len(), 2, "one challenge and one retry");
+        assert_eq!(
+            tool_requests[0].header("authorization"),
+            Some("Bearer stale-token")
+        );
+        assert_eq!(
+            tool_requests[1].header("authorization"),
+            Some("Bearer fresh-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_stream_answers_server_requests_and_dispatches_notifications() {
+        let server = MockHttpServer::start().await;
+        server.set_tools(vec![mock_tool("alpha")]);
+        server.set_initial_stream_events(vec![
+            MockStreamEvent::new(
+                Some("event-1"),
+                json!({"jsonrpc":"2.0","id":"server-ping","method":"ping"}),
+            ),
+            MockStreamEvent::new(
+                Some("event-2"),
+                json!({"jsonrpc":"2.0","id":"server-roots","method":"roots/list"}),
+            ),
+            MockStreamEvent::new(
+                Some("event-3"),
+                json!({"jsonrpc":"2.0","id":"server-unknown","method":"sampling/createMessage","params":{}}),
+            ),
+            MockStreamEvent::new(
+                Some("event-4"),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {"level": "warning", "logger": "mock", "data": "hello"}
+                }),
+            ),
+            MockStreamEvent::new(
+                Some("event-5"),
+                json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}),
+            ),
+            MockStreamEvent::new(
+                Some("event-6"),
+                json!({"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}),
+            ),
+            MockStreamEvent::new(
+                Some("event-7"),
+                json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+            ),
+        ]);
+        let (client, _, _) =
+            McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
+                .await
+                .unwrap();
+
+        let ping = server
+            .wait_for_request(|request| {
+                request.method == "POST" && request.json().get("id") == Some(&json!("server-ping"))
+            })
+            .await;
+        assert_eq!(ping.json()["result"], json!({}));
+        let roots = server
+            .wait_for_request(|request| {
+                request.method == "POST" && request.json().get("id") == Some(&json!("server-roots"))
+            })
+            .await;
+        assert_eq!(roots.json()["result"], json!({"roots": []}));
+        let unknown = server
+            .wait_for_request(|request| {
+                request.method == "POST"
+                    && request.json().get("id") == Some(&json!("server-unknown"))
+            })
+            .await;
+        assert_eq!(unknown.json()["error"]["code"], json!(-32601));
+
+        wait_for_log(&client, "hello").await;
+        let changes = wait_for_list_changes(&client).await;
+        assert!(changes.resources);
+        assert!(changes.prompts);
+        wait_for_cached_tools(&client, &[mock_tool("alpha")]).await;
+
+        server.set_tools(vec![mock_tool("beta")]);
+        server.send_stream_event(MockStreamEvent::new(
+            Some("event-8"),
+            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+        ));
+        wait_for_cached_tools(&client, &[mock_tool("beta")]).await;
+    }
+
+    #[tokio::test]
+    async fn http_event_stream_resumes_with_last_event_id_without_poisoning_session() {
+        let server = MockHttpServer::start().await;
+        server.set_tools(vec![mock_tool("alpha")]);
+        server.set_drop_first_stream();
+        server.set_initial_stream_events(vec![MockStreamEvent::new(
+            Some("event-1"),
+            json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}),
+        )]);
+        let (mut client, _, _) =
+            McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
+                .await
+                .unwrap();
+        server
+            .wait_for_request(|request| request.method == "GET")
+            .await;
+        let resumed = server
+            .wait_for_request(|request| {
+                request.method == "GET" && request.header("last-event-id") == Some("event-1")
+            })
+            .await;
+        assert_eq!(resumed.path, "/mcp");
+
+        server.send_stream_event(MockStreamEvent::new(
+            Some("event-2"),
+            json!({"jsonrpc":"2.0","id":"resume-ping","method":"ping"}),
+        ));
+        let reply = server
+            .wait_for_request(|request| {
+                request.method == "POST" && request.json().get("id") == Some(&json!("resume-ping"))
+            })
+            .await;
+        assert_eq!(reply.json()["result"], json!({}));
+        assert_eq!(
+            client.list_tools().await.expect("session still usable"),
+            vec![mock_tool("alpha")]
+        );
+        assert!(!client.is_poisoned());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_answers_server_requests_and_dispatches_notifications() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("mock-mcp.sh");
+        let log = directory.path().join("replies.log");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1.0"}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"srv-ping","method":"ping"}'
+      IFS= read -r reply && printf '%s\n' "$reply" >> "$MOCK_LOG"
+      printf '%s\n' '{"jsonrpc":"2.0","id":"srv-roots","method":"roots/list"}'
+      IFS= read -r reply && printf '%s\n' "$reply" >> "$MOCK_LOG"
+      printf '%s\n' '{"jsonrpc":"2.0","id":"srv-unknown","method":"sampling/createMessage","params":{}}'
+      IFS= read -r reply && printf '%s\n' "$reply" >> "$MOCK_LOG"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"mock","data":"hello from stdio"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"echo tool","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "command": "/bin/sh",
+            "args": [script.to_str().unwrap()],
+            "env": {"MOCK_LOG": log.to_str().unwrap()},
+            "timeout": 5.0
+        }))
+        .unwrap();
+        let mut client = McpStdioClient::connect("mock", &config, directory.path())
+            .await
+            .unwrap();
+        let result = client
+            .request("tools/list", json!({}))
+            .await
+            .expect("stdio tools/list");
+        assert_eq!(result["tools"][0]["name"], json!("echo"));
+
+        let replies = fs::read_to_string(&log).expect("mock server wrote replies");
+        let replies = replies
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("reply is JSON"))
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], json!("srv-ping"));
+        assert_eq!(replies[0]["result"], json!({}));
+        assert_eq!(replies[1]["id"], json!("srv-roots"));
+        assert_eq!(replies[1]["result"], json!({"roots": []}));
+        assert_eq!(replies[2]["id"], json!("srv-unknown"));
+        assert_eq!(replies[2]["error"]["code"], json!(-32601));
+
+        let changes = client.take_list_changes();
+        assert!(changes.tools);
+        assert!(changes.resources);
+        assert!(changes.prompts);
+        assert!(
+            client
+                .take_logs()
+                .iter()
+                .any(|line| line.contains("hello from stdio"))
+        );
     }
 }
