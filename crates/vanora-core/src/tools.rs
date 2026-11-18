@@ -20,15 +20,16 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    AgentEvent, AgentScope, BashExecutionResult, CancellationToken, ConstrainedSampling, GoalState,
-    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
-    StrictSampling, SubagentConfig, TodoState,
+    AgentEvent, AgentQueueHandle, AgentScope, BashExecutionResult, CancellationToken,
+    ConstrainedSampling, GoalState, InteractionClient, InteractionKind, InteractionResponse,
+    PermissionDecision, PermissionMode, PromptBehavior, StrictSampling, SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
-        BackgroundSubagentManager, BackgroundSubagentResult, BackgroundSubagentSnapshot,
-        BackgroundSubagentStart, BackgroundSubagentStatus, execute_subagent_invocation,
+        BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
+        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus,
+        execute_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agents},
@@ -446,13 +447,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".to_owned(),
-            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"type":"string","enum":["list","workspaces","start","status","wait","cancel","result"]},
+                    "action":{"type":"string","enum":["list","workspaces","start","status","wait","cancel","result","message"]},
                     "taskId":{"type":"string","minLength":1},
                     "timeoutMs":{"type":"integer","minimum":0,"maximum":30000},
+                    "message":{"type":"string","minLength":1},
+                    "mode":{"type":"string","enum":["steer","follow_up"]},
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
                     "cwd":{"type":"string"},
@@ -468,6 +471,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
                     {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"message"},"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["action","taskId","message"],"additionalProperties":false},
                     {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
                     {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
                     {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
@@ -1446,6 +1450,22 @@ async fn run_subagents(
             };
             return Ok((content, false));
         }
+        Some("message") => {
+            validate_background_control_input(input, "message")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let task_id = background_task_id(input)?;
+            let message = input
+                .get("message")
+                .and_then(Value::as_str)
+                .context("subagent message action requires a non-empty message")?;
+            let behavior = background_message_behavior(input)?;
+            let outcome = manager.message(task_id, message, behavior)?;
+            return Ok((
+                format_background_message_outcome(task_id, behavior, outcome),
+                false,
+            ));
+        }
         Some("wait") => {
             validate_background_control_input(input, "wait")?;
             let manager = background_subagents
@@ -1565,7 +1585,8 @@ async fn run_subagents(
         let root = root.to_path_buf();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(command_executor);
-        let task_id = manager.start(start, move |task_cancellation| async move {
+        let task_id = manager.start(start, move |context| async move {
+            let (task_cancellation, inbox) = context.into_parts();
             let (output, is_error) = execute_subagent_work(
                 invocation,
                 definitions,
@@ -1576,6 +1597,7 @@ async fn run_subagents(
                 permission_mode,
                 None,
                 task_cancellation,
+                Some(&inbox),
             )
             .await?;
             Ok(BackgroundSubagentResult {
@@ -1601,6 +1623,7 @@ async fn run_subagents(
         permission_mode,
         interaction.cloned(),
         cancellation.clone(),
+        None,
     )
     .await?;
     Ok((output, any_error))
@@ -1610,10 +1633,10 @@ fn validate_background_control_input(input: &Value, action: &str) -> Result<()> 
     let object = input
         .as_object()
         .context("subagent lifecycle input must be a JSON object")?;
-    let allowed_fields: &[&str] = if action == "wait" {
-        &["action", "taskId", "timeoutMs"]
-    } else {
-        &["action", "taskId"]
+    let allowed_fields: &[&str] = match action {
+        "wait" => &["action", "taskId", "timeoutMs"],
+        "message" => &["action", "taskId", "message", "mode"],
+        _ => &["action", "taskId"],
     };
     if let Some(field) = object
         .keys()
@@ -1633,7 +1656,53 @@ fn validate_background_control_input(input: &Value, action: &str) -> Result<()> 
     {
         bail!("subagent wait timeoutMs must be an integer from 0 to 30000");
     }
+    if action == "message" {
+        if object
+            .get("message")
+            .and_then(Value::as_str)
+            .is_none_or(|message| message.trim().is_empty())
+        {
+            bail!("subagent message action requires a non-empty message");
+        }
+        background_message_behavior(input)?;
+    }
     Ok(())
+}
+
+fn background_message_behavior(input: &Value) -> Result<PromptBehavior> {
+    match input.get("mode") {
+        None => Ok(PromptBehavior::Steer),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "steer" => Ok(PromptBehavior::Steer),
+            "follow_up" => Ok(PromptBehavior::FollowUp),
+            _ => bail!("subagent message mode must be `steer` or `follow_up`"),
+        },
+        Some(_) => bail!("subagent message mode must be a string"),
+    }
+}
+
+fn format_background_message_outcome(
+    task_id: &str,
+    behavior: PromptBehavior,
+    outcome: BackgroundSubagentMessageOutcome,
+) -> String {
+    match outcome {
+        BackgroundSubagentMessageOutcome::Accepted => match behavior {
+            PromptBehavior::Steer => format!(
+                "Message accepted for background subagent task {task_id}; it will be delivered after the current assistant/tool turn and before the next model request."
+            ),
+            PromptBehavior::FollowUp => format!(
+                "Follow-up accepted for background subagent task {task_id}; it will be delivered when the task would otherwise stop, starting another turn."
+            ),
+        },
+        BackgroundSubagentMessageOutcome::Interrupted => format!(
+            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart."
+        ),
+        BackgroundSubagentMessageOutcome::NotRunning(status) => format!(
+            "Background subagent task {task_id} is {} and cannot receive messages.",
+            status.as_str()
+        ),
+    }
 }
 
 fn background_task_id(input: &Value) -> Result<&str> {
@@ -1674,6 +1743,7 @@ async fn execute_subagent_work(
     permission_mode: PermissionMode,
     interaction: Option<InteractionClient>,
     cancellation: CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
 ) -> Result<(String, bool)> {
     let managed_root = config
         .agent_user_dir
@@ -1724,6 +1794,7 @@ async fn execute_subagent_work(
                             permission_mode,
                             interaction.as_ref(),
                             &cancellation,
+                            inbox,
                         )
                         .await;
                         let delivery = match isolated.finish().await {
@@ -1773,6 +1844,7 @@ async fn execute_subagent_work(
                         permission_mode,
                         interaction.as_ref(),
                         &cancellation,
+                        inbox,
                     )
                     .await
                 }
@@ -1793,6 +1865,7 @@ async fn execute_subagent_work(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_isolated_subagent_task(
     task: SubagentTask,
     definition: SubagentDefinition,
@@ -1801,6 +1874,7 @@ async fn run_isolated_subagent_task(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
 ) -> Result<String> {
     let (child_root, child_workspace) = isolated.task_workspace(task.cwd.as_deref()).await?;
     run_one_subagent(
@@ -1814,6 +1888,7 @@ async fn run_isolated_subagent_task(
         permission_mode,
         interaction,
         cancellation,
+        inbox,
     )
     .await
 }
@@ -2005,6 +2080,7 @@ async fn run_one_subagent(
     permission_mode: PermissionMode,
     interaction: Option<&InteractionClient>,
     cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
 ) -> Result<String> {
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
@@ -2067,6 +2143,7 @@ async fn run_one_subagent(
         &mut child_mid_convo,
         task.task,
         cancellation,
+        inbox,
         &system_prompt,
         Some(&allowed_tools),
         &mut no_persist_message,
@@ -6577,6 +6654,63 @@ mod tool_alignment_tests {
         assert!(
             error.to_string().contains("requires permission"),
             "authorization error was {error:?}"
+        );
+    }
+
+    #[test]
+    fn subagent_message_input_is_validated() {
+        validate_background_control_input(
+            &json!({"action":"message","taskId":"task-1","message":"keep going"}),
+            "message",
+        )
+        .unwrap();
+        assert_eq!(
+            background_message_behavior(&json!({"mode":"follow_up"})).unwrap(),
+            PromptBehavior::FollowUp
+        );
+        assert_eq!(
+            background_message_behavior(&json!({})).unwrap(),
+            PromptBehavior::Steer
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"   "}),
+                "message",
+            )
+            .is_err(),
+            "whitespace-only messages must be rejected"
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"hi","unknown":true}),
+                "message",
+            )
+            .is_err(),
+            "unknown message fields must be rejected"
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"hi","mode":"later"}),
+                "message",
+            )
+            .is_err(),
+            "unsupported modes must be rejected"
+        );
+        assert!(
+            format_background_message_outcome(
+                "task-1",
+                PromptBehavior::FollowUp,
+                BackgroundSubagentMessageOutcome::Accepted,
+            )
+            .contains("otherwise stop")
+        );
+        assert!(
+            format_background_message_outcome(
+                "task-1",
+                PromptBehavior::Steer,
+                BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelled),
+            )
+            .contains("cancelled")
         );
     }
 

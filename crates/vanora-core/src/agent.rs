@@ -789,6 +789,7 @@ pub(crate) async fn run_prompt<F>(
     mid_convo_state: &mut MidConvoState,
     prompt: String,
     cancellation: &CancellationToken,
+    queue: Option<&AgentQueueHandle>,
     system_prompt: &str,
     allowed_tools: Option<&HashSet<String>>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -831,7 +832,7 @@ where
         persist_todos,
         &mut codemode_store,
         &mut persist_codemode_store,
-        None,
+        queue,
         request_options,
         true,
         CompactionSettings {

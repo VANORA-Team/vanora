@@ -542,6 +542,15 @@ fn queue_has_prefix(pending: &VecDeque<Arc<QueuedInput>>, selected: &[Arc<Queued
 }
 
 impl AgentQueueHandle {
+    /// Create an idle queue that is not attached to an [`AgentSession`].
+    ///
+    /// Background subagent tasks use this as their in-memory inbox so queued
+    /// steering and follow-up input is drained at the child run's turn
+    /// boundaries with the same semantics as a session queue.
+    pub(crate) fn new_detached() -> Self {
+        Self::new(SessionDefaults::default())
+    }
+
     fn new(defaults: SessionDefaults) -> Self {
         let state = PendingQueue {
             steering_mode: defaults.steering_mode,

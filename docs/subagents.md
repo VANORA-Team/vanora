@@ -8,9 +8,32 @@ workspaces, run work synchronously, or start a background invocation.
 
 Use `{"action":"start", ...}` to run a single, parallel, or chained invocation
 in the background. The returned `taskId` is used with `status`, `wait`,
-`cancel`, and `result`. At most eight background invocations run at once, and
-up to 64 task records are retained. The task continues when `wait` times out;
-cancelling a wait only stops waiting.
+`cancel`, `result`, and `message`. At most eight background invocations run at
+once, and up to 64 task records are retained. The task continues when `wait`
+times out; cancelling a wait only stops waiting.
+
+## Sending messages to a running task
+
+Use `{"action":"message","taskId":"...","message":"..."}` to add input to a
+running background task. The optional `mode` is `steer` (the default) or
+`follow_up`:
+
+- `steer` input is queued and drained at the child run's next turn boundary,
+after the current assistant/tool turn and before the next model request. It
+does not abort an in-flight provider request.
+- `follow_up` input is queued and drained when the child would otherwise stop,
+so it starts another turn instead of completing the task.
+
+Delivery uses the same queue semantics as a session's `AgentQueueHandle`. The
+input joins the child agent's conversation, so it stays inside the task's
+isolated worktree and permission context and cannot change the child's tool
+allowlist. Messages are in-memory only: they are not written to the task store
+and do not survive a restart. A task that is cancelling, already finished, or
+restored as `interrupted` returns `interrupted`/`not-running` instead of
+accepting the message; an unknown `taskId` is an error. Cancelling a task
+discards its pending messages. Parallel invocations share one task inbox, so
+whichever child run reaches a boundary first consumes the queued input;
+chained invocations deliver it to the currently running child.
 
 Each background task record includes its ID, invocation kind (`single`,
 `parallel`, or `chain`), status, requested agents and prompts, optional working

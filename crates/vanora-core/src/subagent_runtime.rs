@@ -30,7 +30,7 @@ use tokio::{
 };
 
 use crate::{
-    CancellationToken,
+    AgentQueueHandle, CancellationToken, PromptBehavior,
     subagent_request::{SubagentInvocation, SubagentTask},
 };
 
@@ -473,9 +473,41 @@ pub(crate) struct BackgroundSubagentResult {
     pub is_error: bool,
 }
 
+/// Handles supplied to the spawned job that executes a background task.
+///
+/// The inbox is an in-memory queue shared with the task registry. The job must
+/// pass it to the child agent run so input submitted through
+/// [`BackgroundSubagentManager::message`] is drained at the child's turn
+/// boundaries.
+pub(crate) struct BackgroundSubagentContext {
+    cancellation: CancellationToken,
+    inbox: AgentQueueHandle,
+}
+
+impl BackgroundSubagentContext {
+    pub(crate) fn into_parts(self) -> (CancellationToken, AgentQueueHandle) {
+        (self.cancellation, self.inbox)
+    }
+}
+
+/// Result of submitting input to a background task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundSubagentMessageOutcome {
+    /// The input was queued for delivery at the child run's next boundary.
+    Accepted,
+    /// The task was restored from persistence after a restart and is not
+    /// executing, so there is no live inbox to receive the input.
+    Interrupted,
+    /// The task is cancelling or already finished.
+    NotRunning(BackgroundSubagentStatus),
+}
+
 struct BackgroundSubagentTask {
     cancellation: CancellationToken,
     state: watch::Sender<BackgroundSubagentSnapshot>,
+    /// Live inbox for a task started by this process. Restored and settled
+    /// tasks have no inbox, so queued input is dropped with the task.
+    inbox: Option<AgentQueueHandle>,
 }
 
 /// Session-local task registry. Spawned tasks own only their cancellation and
@@ -520,6 +552,7 @@ impl BackgroundSubagentManager {
                     BackgroundSubagentTask {
                         cancellation: CancellationToken::new(),
                         state,
+                        inbox: None,
                     },
                 );
             }
@@ -544,7 +577,7 @@ impl BackgroundSubagentManager {
     /// be safe to transfer to that worker.
     pub(crate) fn start<F, Fut>(&self, start: BackgroundSubagentStart, job: F) -> Result<String>
     where
-        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
     {
         let runtime = self
@@ -555,6 +588,7 @@ impl BackgroundSubagentManager {
         let number = self.next_id.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("subagent-{}-{number:08}", self.namespace);
         let cancellation = CancellationToken::new();
+        let inbox = AgentQueueHandle::new_detached();
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
             status: BackgroundSubagentStatus::Running,
@@ -580,7 +614,11 @@ impl BackgroundSubagentManager {
                     .find(|(_, task)| task.state.borrow().status.is_terminal())
                     .map(|(id, _)| id.clone());
                 if let Some(id) = removable {
-                    tasks.remove(&id);
+                    if let Some(removed) = tasks.remove(&id)
+                        && let Some(inbox) = removed.inbox
+                    {
+                        inbox.clear_queue();
+                    }
                 } else {
                     bail!(
                         "this session already retains {MAX_BACKGROUND_SUBAGENT_TASKS} active background subagent tasks"
@@ -592,6 +630,7 @@ impl BackgroundSubagentManager {
                 BackgroundSubagentTask {
                     cancellation: cancellation.clone(),
                     state: state.clone(),
+                    inbox: Some(inbox.clone()),
                 },
             );
         }
@@ -609,10 +648,14 @@ impl BackgroundSubagentManager {
         let task_id_for_task = task_id.clone();
         let task_id_for_persistence = task_id.clone();
         let task_persistence = self.persistence.clone();
+        let task_registry = self.tasks.clone();
         let task_runtime = runtime.clone();
+        let context = BackgroundSubagentContext {
+            cancellation: cancellation.clone(),
+            inbox: inbox.clone(),
+        };
         drop(runtime.spawn_blocking(move || {
-            let execution =
-                task_runtime.block_on(AssertUnwindSafe(job(task_cancel.clone())).catch_unwind());
+            let execution = task_runtime.block_on(AssertUnwindSafe(job(context)).catch_unwind());
             let snapshot = match execution {
                 Ok(Ok(result)) if task_cancel.is_cancelled() => BackgroundSubagentSnapshot {
                     task_id: task_id_for_task,
@@ -660,6 +703,17 @@ impl BackgroundSubagentManager {
             if let Some(persistence) = &task_persistence {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
             }
+            // Drop the live inbox before publishing the terminal snapshot.
+            // A message submitted after the task settles sees a terminal
+            // status under the same registry lock and is rejected.
+            {
+                let mut tasks = lock(&task_registry);
+                if let Some(task) = tasks.get_mut(&task_id_for_persistence)
+                    && let Some(inbox) = task.inbox.take()
+                {
+                    inbox.clear_queue();
+                }
+            }
             task_state.send_replace(snapshot);
         }));
 
@@ -681,6 +735,43 @@ impl BackgroundSubagentManager {
             .count()
     }
 
+    /// Submit steering or follow-up input to a running background task.
+    ///
+    /// Delivery happens in the child agent run: steering input is drained at
+    /// the run's next turn boundary, and follow-up input is drained when the
+    /// run would otherwise stop. Input is never persisted, and a task that is
+    /// already cancelling, finished, or restored after a restart has no inbox.
+    pub(crate) fn message(
+        &self,
+        task_id: &str,
+        message: impl Into<String>,
+        behavior: PromptBehavior,
+    ) -> Result<BackgroundSubagentMessageOutcome> {
+        let tasks = lock(&self.tasks);
+        let task = tasks
+            .get(task_id)
+            .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
+        let status = task.state.borrow().status;
+        if status == BackgroundSubagentStatus::Interrupted {
+            return Ok(BackgroundSubagentMessageOutcome::Interrupted);
+        }
+        if status != BackgroundSubagentStatus::Running {
+            return Ok(BackgroundSubagentMessageOutcome::NotRunning(status));
+        }
+        let Some(inbox) = task.inbox.as_ref() else {
+            return Ok(BackgroundSubagentMessageOutcome::NotRunning(status));
+        };
+        match behavior {
+            PromptBehavior::Steer => {
+                inbox.steer(message);
+            }
+            PromptBehavior::FollowUp => {
+                inbox.follow_up(message);
+            }
+        }
+        Ok(BackgroundSubagentMessageOutcome::Accepted)
+    }
+
     pub(crate) fn cancel(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
         let tasks = lock(&self.tasks);
         let task = tasks
@@ -695,7 +786,13 @@ impl BackgroundSubagentManager {
                 true
             }
         });
-        Ok(task.state.borrow().clone())
+        let snapshot = task.state.borrow().clone();
+        if snapshot.status == BackgroundSubagentStatus::Cancelling
+            && let Some(inbox) = task.inbox.as_ref()
+        {
+            inbox.clear_queue();
+        }
+        Ok(snapshot)
     }
 
     pub(crate) async fn wait(
@@ -742,7 +839,7 @@ impl BackgroundSubagentManager {
     /// allowed to observe cancellation and run before each job settles.
     pub(crate) fn cancel_all(&self) {
         let mut tasks = lock(&self.tasks);
-        for task in tasks.values() {
+        for task in tasks.values_mut() {
             task.cancellation.cancel();
             task.state.send_if_modified(|snapshot| {
                 if snapshot.status.is_terminal() {
@@ -752,6 +849,9 @@ impl BackgroundSubagentManager {
                     true
                 }
             });
+            if let Some(inbox) = task.inbox.take() {
+                inbox.clear_queue();
+            }
         }
         tasks.clear();
     }
@@ -1007,6 +1107,12 @@ mod background_persistence_tests {
                 .unwrap_or_default()
                 .contains("execution was not resumed")
         );
+        assert_eq!(
+            restored
+                .message(&task_id, "late input", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::Interrupted
+        );
 
         let store = read_store(&path);
         let records = store["tasks"].as_array().unwrap();
@@ -1066,6 +1172,164 @@ mod background_persistence_tests {
         assert_eq!(snapshot.status, BackgroundSubagentStatus::Completed);
         assert_eq!(snapshot.output.as_deref(), Some("persisted result"));
         assert_eq!(snapshot.error, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn messages_are_delivered_at_child_turn_boundaries() {
+        let manager = BackgroundSubagentManager::new();
+        let ready = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (inbox_tx, inbox_rx) = tokio::sync::oneshot::channel();
+        let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
+        let job_ready = Arc::clone(&ready);
+        let job_release = Arc::clone(&release);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, None),
+                move |context| async move {
+                    let (cancellation, inbox) = context.into_parts();
+                    let _ = inbox_tx.send(inbox.clone());
+                    job_ready.notify_one();
+                    job_release.notified().await;
+
+                    let steering = inbox
+                        .take_inputs_for_turn(false, None, &cancellation)
+                        .await?
+                        .into_iter()
+                        .map(|input| input.text)
+                        .collect::<Vec<_>>();
+                    let follow_up = inbox
+                        .take_inputs_for_turn(true, None, &cancellation)
+                        .await?
+                        .into_iter()
+                        .map(|input| input.text)
+                        .collect::<Vec<_>>();
+                    let _ = delivered_tx.send((steering, follow_up));
+                    Ok(BackgroundSubagentResult {
+                        output: "delivered at boundaries".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+
+        let inbox = inbox_rx.await.unwrap();
+        ready.notified().await;
+        assert_eq!(
+            manager
+                .message(&task_id, "steer text", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::Accepted
+        );
+        assert_eq!(
+            manager
+                .message(&task_id, "follow-up text", PromptBehavior::FollowUp)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::Accepted
+        );
+        // Both messages are queued but neither is delivered before the child
+        // reaches a turn boundary.
+        let pending = inbox.snapshot();
+        assert_eq!(pending.steering, vec!["steer text"]);
+        assert_eq!(pending.follow_up, vec!["follow-up text"]);
+
+        release.notify_one();
+        let (steering, follow_up) = delivered_rx.await.unwrap();
+        assert_eq!(steering, vec!["steer text"]);
+        assert_eq!(follow_up, vec!["follow-up text"]);
+
+        let terminal = manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap()
+            .expect("task should settle");
+        assert_eq!(terminal.status, BackgroundSubagentStatus::Completed);
+        assert_eq!(
+            manager
+                .message(&task_id, "too late", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Completed)
+        );
+        let tasks = lock(&manager.tasks);
+        assert!(
+            tasks.get(&task_id).unwrap().inbox.is_none(),
+            "a settled task must drop its inbox"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_drops_the_inbox_and_rejects_messages() {
+        let manager = BackgroundSubagentManager::new();
+        let ready = Arc::new(Notify::new());
+        let (inbox_tx, inbox_rx) = tokio::sync::oneshot::channel();
+        let job_ready = Arc::clone(&ready);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, None),
+                move |context| async move {
+                    let (cancellation, inbox) = context.into_parts();
+                    let _ = inbox_tx.send(inbox);
+                    job_ready.notify_one();
+                    cancellation.cancelled().await;
+                    Ok(BackgroundSubagentResult {
+                        output: "stopped".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+
+        let inbox = inbox_rx.await.unwrap();
+        ready.notified().await;
+        assert_eq!(
+            manager
+                .message(&task_id, "discard me", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::Accepted
+        );
+        assert_eq!(inbox.snapshot().steering, vec!["discard me"]);
+
+        let cancelling = manager.cancel(&task_id).unwrap();
+        assert_eq!(cancelling.status, BackgroundSubagentStatus::Cancelling);
+        assert!(
+            inbox.snapshot().steering.is_empty(),
+            "cancelling must drop queued inbox input"
+        );
+        assert_eq!(
+            manager
+                .message(&task_id, "after cancel", PromptBehavior::Steer)
+                .unwrap(),
+            BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelling)
+        );
+
+        let terminal = manager
+            .wait(
+                &task_id,
+                &CancellationToken::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap()
+            .expect("task should settle");
+        assert_eq!(terminal.status, BackgroundSubagentStatus::Cancelled);
+        let tasks = lock(&manager.tasks);
+        assert!(
+            tasks.get(&task_id).unwrap().inbox.is_none(),
+            "a cancelled task must drop its inbox"
+        );
+    }
+
+    #[test]
+    fn unknown_message_target_is_reported() {
+        let manager = BackgroundSubagentManager::new();
+        let error = manager
+            .message("missing", "hello", PromptBehavior::Steer)
+            .unwrap_err();
+        assert!(error.to_string().contains("was not found"), "{error:#}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
