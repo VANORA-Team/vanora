@@ -102,6 +102,8 @@ const COMMAND_CAPACITY: usize = 128;
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
+const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_ERROR_CODE_HEADER: &str = "x-vanora-error-code";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -3331,6 +3333,7 @@ enum SocketOutput {
         session_id: SessionId,
         acknowledged: oneshot::Sender<()>,
     },
+    Ping,
     Flush,
     Close,
 }
@@ -3454,6 +3457,36 @@ fn websocket_output_message(record: &RpcOutputRecord) -> Option<Message> {
         serde_json::to_string(record).ok()?
     };
     Some(Message::Text(json.into()))
+}
+
+async fn wait_for_websocket_idle(
+    mut activity: watch::Receiver<tokio::time::Instant>,
+    outbound: &mpsc::Sender<SocketOutput>,
+) {
+    let mut last_frame = *activity.borrow_and_update();
+    let mut ping_sent = false;
+    loop {
+        tokio::select! {
+            biased;
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                last_frame = *activity.borrow_and_update();
+                ping_sent = false;
+            }
+            () = tokio::time::sleep_until(last_frame + WEBSOCKET_IDLE_TIMEOUT) => return,
+            sent = async {
+                tokio::time::sleep_until(last_frame + WEBSOCKET_PING_AFTER).await;
+                outbound.send(SocketOutput::Ping).await
+            }, if !ping_sent => {
+                if sent.is_err() {
+                    return;
+                }
+                ping_sent = true;
+            }
+        }
+    }
 }
 
 async fn websocket_connection(
@@ -3592,6 +3625,7 @@ async fn websocket_connection(
                     let _ = acknowledged.send(());
                     continue;
                 }
+                SocketOutput::Ping => Message::Ping(Default::default()),
                 SocketOutput::Flush => {
                     if socket_sender.flush().await.is_err() {
                         break;
@@ -3622,6 +3656,7 @@ async fn websocket_connection(
         tokio::time::interval_at(grant_recheck_at, std::time::Duration::from_secs(1));
     grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let (received_frame, frame_activity) = watch::channel(tokio::time::Instant::now());
     let read_socket = async {
         loop {
             tokio::select! {
@@ -3666,6 +3701,7 @@ async fn websocket_connection(
                     let Some(Ok(message)) = result else {
                         break;
                     };
+                    received_frame.send_replace(tokio::time::Instant::now());
                     match message {
                         Message::Text(text) => match serde_json::from_str::<RpcWebSocketInput>(text.as_str()) {
                             Ok(input) => {
@@ -3758,6 +3794,8 @@ async fn websocket_connection(
             let _ = outbound.try_send(SocketOutput::Close);
         }
         () = read_socket => {}
+        // This deadline also cancels reads stalled on an output or command queue.
+        () = wait_for_websocket_idle(frame_activity, &outbound) => {}
     }
 
     let revoked = connection_revoked.load(Ordering::SeqCst);
@@ -6016,6 +6054,59 @@ fn session_read_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_activity_restarts_the_probe_and_timeout() {
+        let started = tokio::time::Instant::now();
+        let (received, activity) = watch::channel(started);
+        let (outbound, mut messages) = mpsc::channel(1);
+        let watchdog =
+            tokio::spawn(async move { wait_for_websocket_idle(activity, &outbound).await });
+        let ping_timeout = WEBSOCKET_PING_AFTER + Duration::from_secs(1);
+
+        let first = tokio::time::timeout(ping_timeout, messages.recv())
+            .await
+            .expect("first probe deadline");
+        assert!(matches!(first, Some(SocketOutput::Ping)));
+        assert!(started.elapsed() >= WEBSOCKET_PING_AFTER);
+
+        let received_at = tokio::time::Instant::now();
+        received.send_replace(received_at);
+        let second = tokio::time::timeout(ping_timeout, messages.recv())
+            .await
+            .expect("rearmed probe deadline");
+        assert!(matches!(second, Some(SocketOutput::Ping)));
+        assert!(received_at.elapsed() >= WEBSOCKET_PING_AFTER);
+
+        tokio::time::timeout(
+            WEBSOCKET_IDLE_TIMEOUT - WEBSOCKET_PING_AFTER + Duration::from_secs(1),
+            watchdog,
+        )
+        .await
+        .expect("idle close deadline")
+        .expect("watchdog task");
+        assert!(received_at.elapsed() >= WEBSOCKET_IDLE_TIMEOUT);
+        assert!(
+            messages.recv().await.is_none(),
+            "only one probe per idle period"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_idle_deadline_does_not_wait_for_outbound_capacity() {
+        let started = tokio::time::Instant::now();
+        let (_received, activity) = watch::channel(started);
+        let (outbound, _messages) = mpsc::channel(1);
+        assert!(outbound.try_send(SocketOutput::Flush).is_ok());
+
+        tokio::time::timeout(
+            WEBSOCKET_IDLE_TIMEOUT + Duration::from_secs(1),
+            wait_for_websocket_idle(activity, &outbound),
+        )
+        .await
+        .expect("idle close with a full writer queue");
+        assert!(started.elapsed() >= WEBSOCKET_IDLE_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn session_access_errors_are_structured_and_retryable() {

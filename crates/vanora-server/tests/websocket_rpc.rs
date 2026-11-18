@@ -112,6 +112,59 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
     }
 }
 
+#[tokio::test]
+async fn silent_websocket_closes_and_session_events_remain_replayable() {
+    let server = TestServer::start().await;
+    let client = server.client(OWNER_TOKEN);
+    let session_id = client.create_session().await.expect("create session");
+    let (_idle_writer, mut idle_reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("connect idle client")
+        .into_parts();
+    let RpcOutputRecord::SessionEvent(ready) = next_record(&mut idle_reader).await else {
+        panic!("expected the stream ready event");
+    };
+    assert_eq!(ready.event["type"], "server_event_stream_ready");
+
+    // Leave both halves attached without polling reads, so the peer sends no Pong.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let closed = timeout(RESPONSE_TIMEOUT, idle_reader.receive_record())
+        .await
+        .expect("silent connection must close");
+    assert!(!matches!(closed, Ok(Some(_))), "idle socket stayed open");
+
+    let (mut writer, mut reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("attach another client to the same session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetSessionName {
+            id: Some("rename".to_owned()),
+            name: "after-idle-timeout".to_owned(),
+        }))
+        .await
+        .expect("rename after the idle socket closed");
+    let live = next_name_event(&mut reader, "after-idle-timeout").await;
+    assert_eq!(live.cursor, ready.cursor + 1);
+
+    let (mut resumed_writer, mut resumed_reader) = client
+        .connect_session_after(&session_id, Some(ready.cursor))
+        .await
+        .expect("resume from the idle socket's cursor")
+        .into_parts();
+    let replay = next_name_event(&mut resumed_reader, "after-idle-timeout").await;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, live.cursor);
+
+    resumed_writer.close().await.expect("close resumed client");
+    writer.close().await.expect("close second client");
+    server.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending() {
