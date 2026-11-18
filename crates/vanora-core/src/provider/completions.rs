@@ -34,6 +34,7 @@ pub(crate) struct OpenAiCompletionsProvider {
     pub api_key: String,
     pub model_headers: reqwest::header::HeaderMap,
     pub compat: Option<Value>,
+    pub model_record: Option<crate::model_catalog::ModelRecord>,
 }
 
 impl OpenAiCompletionsProvider {
@@ -94,11 +95,9 @@ impl OpenAiCompletionsProvider {
                 grammar_tools.insert(tool.name.to_owned(), grammar);
             }
         }
-        let model_record = crate::model_catalog::find_model(&self.provider, &self.model);
-        let supports_reasoning = model_record
-            .as_ref()
-            .is_some_and(|record| record.capabilities.reasoning);
-        let supports_images = model_record.as_ref().is_some_and(|record| {
+        let model_record = self.model_record.as_ref();
+        let supports_reasoning = model_record.is_some_and(|record| record.capabilities.reasoning);
+        let supports_images = model_record.is_some_and(|record| {
             record
                 .capabilities
                 .input_modalities
@@ -669,13 +668,11 @@ impl OpenAiCompletionsProvider {
             request_body["priority"] = priority.clone();
         }
 
-        let thinking_level_map = model_record
-            .as_ref()
-            .and_then(|record| record.thinking_level_map.as_ref());
+        let thinking_level_map = model_record.and_then(|record| record.thinking_level_map.as_ref());
         let reasoning_level = options.reasoning.and_then(|requested| {
             clamp_completions_reasoning(requested, supports_reasoning, thinking_level_map)
         });
-        let max_output_tokens = model_record.as_ref().map(|record| record.max_output_tokens);
+        let max_output_tokens = model_record.map(|record| record.max_output_tokens);
         apply_completions_reasoning_options(ApplyCompletionsReasoningOptionsParams {
             request_body: &mut request_body,
             provider: &self.provider,
@@ -2269,6 +2266,9 @@ fn completions_headers(params: CompletionsHeadersParams<'_>) -> Result<HeaderMap
     insert_completions_header(&mut headers, ACCEPT.as_str(), "text/event-stream")?;
     insert_completions_header(&mut headers, CONTENT_TYPE.as_str(), "application/json")?;
     if !api_key.is_empty() {
+        // Azure Chat Completions is dispatched through Pi's OpenAI-compatible
+        // adapter, whose OpenAI client sends Bearer auth. Pi reserves Azure's
+        // `api-key` header for the Azure Responses adapter.
         insert_completions_header(
             &mut headers,
             AUTHORIZATION.as_str(),

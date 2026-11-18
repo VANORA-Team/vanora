@@ -49,6 +49,7 @@ pub(crate) struct AzureOpenAiResponsesProvider {
     pub supports_reasoning: bool,
     pub supports_prompt_cache_key: bool,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    pub model_record: Option<crate::model_catalog::ModelRecord>,
 }
 
 impl AzureOpenAiResponsesProvider {
@@ -65,8 +66,10 @@ impl AzureOpenAiResponsesProvider {
         F: FnMut(&str) -> Result<()>,
         E: FnMut(AssistantStreamEvent) -> Result<()>,
     {
-        let supports_openai_grammar_tools = crate::model_catalog::find_model("azure", &self.model)
-            .and_then(|record| record.compat)
+        let supports_openai_grammar_tools = self
+            .model_record
+            .as_ref()
+            .and_then(|record| record.compat.as_ref())
             .and_then(|compat| {
                 compat
                     .get("supportsOpenAIGrammarTools")
@@ -77,11 +80,9 @@ impl AzureOpenAiResponsesProvider {
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let replay_messages = prepare_azure_responses_messages(messages);
         let grammar_call_ids = grammar_call_ids(&replay_messages, &grammar_tool_input_properties);
-        let model_record = crate::model_catalog::find_model("azure", &self.model);
-        let model_compat = model_record
-            .as_ref()
-            .and_then(|record| record.compat.clone());
-        let supports_images = model_record.as_ref().is_none_or(|record| {
+        let model_record = self.model_record.as_ref();
+        let model_compat = model_record.and_then(|record| record.compat.as_ref());
+        let supports_images = model_record.is_none_or(|record| {
             record
                 .capabilities
                 .input_modalities
@@ -180,7 +181,6 @@ impl AzureOpenAiResponsesProvider {
         }
 
         let supports_strict_mode = model_compat
-            .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
         let tool_definitions = tools
@@ -225,7 +225,7 @@ impl AzureOpenAiResponsesProvider {
                 &mut input,
                 instruction_role,
                 &self.model,
-                model_compat.as_ref(),
+                model_compat,
                 updates,
             );
         }

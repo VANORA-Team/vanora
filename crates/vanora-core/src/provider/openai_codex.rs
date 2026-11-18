@@ -153,6 +153,7 @@ pub(crate) struct OpenAiCodexResponsesProvider {
     pub model_headers: HeaderMap,
     pub supports_reasoning: bool,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    pub model_record: Option<crate::model_catalog::ModelRecord>,
 }
 
 struct CompleteWebsocketOrSseParams<'a> {
@@ -239,11 +240,9 @@ impl OpenAiCodexResponsesProvider {
         // The per-call credential must still identify a ChatGPT account. A
         // generic OpenAI API key is not valid for the Codex backend.
         let account_id = extract_account_id(api_key)?;
-        let model_record = crate::model_catalog::find_model("openai-codex", &self.model);
-        let model_compat = model_record
-            .as_ref()
-            .and_then(|record| record.compat.clone());
-        let supports_images = model_record.as_ref().is_some_and(|record| {
+        let model_record = self.model_record.as_ref();
+        let model_compat = model_record.and_then(|record| record.compat.as_ref());
+        let supports_images = model_record.is_some_and(|record| {
             record
                 .capabilities
                 .input_modalities
@@ -251,7 +250,6 @@ impl OpenAiCodexResponsesProvider {
                 .any(|modality| modality == "image")
         });
         let supports_openai_grammar_tools = model_compat
-            .as_ref()
             .and_then(|compat| {
                 compat
                     .get("supportsOpenAIGrammarTools")
@@ -267,7 +265,6 @@ impl OpenAiCodexResponsesProvider {
             supports_images,
         )?;
         let supports_strict_mode = model_compat
-            .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
         let tool_definitions =
@@ -384,11 +381,9 @@ impl OpenAiCodexResponsesProvider {
             bail!("No API key for provider: openai-codex");
         }
         let account_id = extract_account_id(api_key)?;
-        let model_record = crate::model_catalog::find_model("openai-codex", &self.model);
-        let model_compat = model_record
-            .as_ref()
-            .and_then(|record| record.compat.as_ref());
-        let supports_images = model_record.as_ref().is_some_and(|record| {
+        let model_record = self.model_record.as_ref();
+        let model_compat = model_record.and_then(|record| record.compat.as_ref());
+        let supports_images = model_record.is_some_and(|record| {
             record
                 .capabilities
                 .input_modalities

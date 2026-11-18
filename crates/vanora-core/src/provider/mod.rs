@@ -197,6 +197,8 @@ pub(crate) struct ProviderClient {
     model_context_window: u64,
     /// Catalog output ceiling of the request model; 0 means unknown.
     model_max_output_tokens: u64,
+    /// Whether the resolved model accepts mid-conversation system messages.
+    supports_mid_convo_system_messages: bool,
     provider_id: String,
     api: ChatApi,
     model: String,
@@ -346,6 +348,12 @@ impl ProviderClient {
             .as_ref()
             .map(|record| record.max_output_tokens)
             .unwrap_or_default();
+        let supports_mid_convo_system_messages = model_record
+            .as_ref()
+            .and_then(|record| record.compat.as_ref())
+            .and_then(|compat| compat.get("supportsMidConvoSystemMessages"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let provider: ProviderAdapter = match api {
             ChatApi::OpenAiResponses => {
                 let compat = model_record
@@ -372,6 +380,7 @@ impl ProviderClient {
                     thinking_level_map: model_record
                         .as_ref()
                         .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
                     supports_reasoning: model_record
                         .as_ref()
                         .is_some_and(|record| record.capabilities.reasoning),
@@ -394,6 +403,7 @@ impl ProviderClient {
                     compat: model_record
                         .as_ref()
                         .and_then(|record| record.compat.clone()),
+                    model_record: model_record.clone(),
                 })
             }
             ChatApi::OpenAiCodexResponses => {
@@ -409,6 +419,7 @@ impl ProviderClient {
                     thinking_level_map: model_record
                         .as_ref()
                         .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
                 })
             }
             ChatApi::AzureOpenAiResponses => {
@@ -431,6 +442,7 @@ impl ProviderClient {
                     thinking_level_map: model_record
                         .as_ref()
                         .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
                 })
             }
             ChatApi::BedrockConverseStream => ProviderAdapter::Bedrock(BedrockProvider::new(
@@ -461,7 +473,10 @@ impl ProviderClient {
                     thinking_level_map: model_record
                         .as_ref()
                         .and_then(|record| record.thinking_level_map.clone()),
-                    compat: model_record.and_then(|record| record.compat),
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                    model_record,
                 })
             }
             ChatApi::GoogleGenerativeAi => {
@@ -536,6 +551,7 @@ impl ProviderClient {
             model_sampling_params_by_thinking_level,
             model_context_window,
             model_max_output_tokens,
+            supports_mid_convo_system_messages,
             provider_id: kind.id().to_owned(),
             api,
             model: model.to_owned(),
@@ -741,14 +757,7 @@ impl ProviderClient {
                 | ChatApi::AzureOpenAiResponses
                 | ChatApi::OpenAiCodexResponses
                 | ChatApi::PiMessages
-        ) && crate::model_catalog::find_model(&self.provider_id, &self.model)
-            .and_then(|record| record.compat)
-            .and_then(|compat| {
-                compat
-                    .get("supportsMidConvoSystemMessages")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
+        ) && self.supports_mid_convo_system_messages;
         let folded_system;
         let system = if !keeps_mid_convo
             && effective_options
@@ -1387,4 +1396,198 @@ fn normalize_base_url(base_url: Option<String>, api: ChatApi) -> Result<String> 
         bail!("base URL must use http or https");
     }
     Ok(value.trim_end_matches('/').to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        AssistantStreamEvent, ImageContent, ProviderHttpRequest, ProviderHttpResponse,
+        ProviderResponse, ProviderResponseBody, ProviderTransport, ThinkingLevel,
+        model::Message,
+        model_catalog::{ModelCapabilities, ModelCost, ModelRecord},
+    };
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ProviderTransport for CaptureTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn configured_model(api: ChatApi) -> ModelRecord {
+        let mut thinking_level_map = BTreeMap::new();
+        thinking_level_map.insert("high".to_owned(), Some("custom-high".to_owned()));
+        ModelRecord {
+            provider: "custom".to_owned(),
+            id: "custom-model".to_owned(),
+            name: "Custom Model".to_owned(),
+            api: api.as_str().to_owned(),
+            base_url: Some("https://example.test/v1".to_owned()),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            capabilities: ModelCapabilities {
+                input_modalities: vec!["text".to_owned(), "image".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: ModelCost::default(),
+            thinking_level_map: Some(thinking_level_map),
+            prompt_cache: None,
+            input_limits: None,
+            headers: BTreeMap::new(),
+            compat: Some(json!({
+                "supportsReasoningEffort": true,
+                "thinkingFormat": "openai",
+                "supportsMidConvoSystemMessages": true
+            })),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn configured_client(api: ChatApi) -> (ProviderClient, Arc<CaptureTransport>) {
+        let transport = Arc::new(CaptureTransport::default());
+        let kind = ProviderKind::with_runtime(
+            None,
+            ConfiguredProviderRuntime {
+                id: "custom".to_owned(),
+                name: Some("Custom".to_owned()),
+                base_url: Some("https://example.test/v1".to_owned()),
+                api_key: None,
+                api: None,
+                headers: BTreeMap::new(),
+                auth_header: false,
+                models: vec![configured_model(api)],
+            },
+        );
+        let client = ProviderClient::new(
+            kind,
+            None,
+            "custom-model",
+            "test-key".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .expect("configured provider client");
+        (client, transport)
+    }
+
+    fn image_message() -> Vec<Message> {
+        vec![Message::UserWithImages {
+            text: "inspect this".to_owned(),
+            images: vec![ImageContent {
+                kind: "image".to_owned(),
+                data: "aGVsbG8=".to_owned(),
+                mime_type: "image/png".to_owned(),
+            }],
+            timestamp: 0,
+        }]
+    }
+
+    async fn captured_body(api: ChatApi) -> Value {
+        let (client, transport) = configured_client(api);
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            reasoning: Some(ThinkingLevel::High),
+            mid_convo: Some(vec![MidConvoUpdate {
+                text: "late instruction".to_owned(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &image_message(),
+                "base system",
+                &[],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured provider request");
+        serde_json::from_slice(request.body.as_deref().expect("request body"))
+            .expect("request JSON")
+    }
+
+    #[tokio::test]
+    async fn configured_model_capabilities_reach_completions_request() {
+        let body = captured_body(ChatApi::OpenAiCompletions).await;
+        assert_eq!(body["reasoning_effort"], "custom-high");
+
+        let messages = body["messages"].as_array().expect("messages");
+        let user = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        let parts = user["content"].as_array().expect("user content parts");
+        assert!(parts.iter().any(|part| {
+            part["type"] == "image_url"
+                && part["image_url"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+        }));
+        assert_eq!(messages[0]["content"], "base system");
+        assert!(messages.iter().skip(1).any(|message| {
+            matches!(message["role"].as_str(), Some("developer" | "system"))
+                && message["content"] == "late instruction"
+        }));
+    }
+
+    #[tokio::test]
+    async fn configured_model_capabilities_reach_responses_request() {
+        let body = captured_body(ChatApi::OpenAiResponses).await;
+        assert_eq!(body["reasoning"]["effort"], "custom-high");
+
+        let input = body["input"].as_array().expect("input");
+        assert!(input.iter().any(|item| {
+            item["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["type"] == "input_image"
+                        && part["image_url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+                })
+            })
+        }));
+        assert_eq!(input[0]["content"], "base system");
+        assert!(input.iter().skip(1).any(|item| {
+            matches!(item["role"].as_str(), Some("developer" | "system"))
+                && item["content"] == "late instruction"
+        }));
+    }
 }

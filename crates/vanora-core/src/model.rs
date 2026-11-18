@@ -868,7 +868,7 @@ impl ToolCallArgumentsStream {
         }
     }
 
-    pub(crate) fn finish(self) -> (Value, Option<String>) {
+    pub(crate) fn finish(&self) -> (Value, Option<String>) {
         parse_tool_call_arguments(&self.text)
     }
 }

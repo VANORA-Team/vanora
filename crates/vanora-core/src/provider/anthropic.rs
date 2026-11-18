@@ -69,6 +69,7 @@ pub(crate) struct AnthropicProvider {
     pub max_output_tokens: Option<u64>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub compat: Option<Value>,
+    pub model_record: Option<crate::model_catalog::ModelRecord>,
 }
 
 struct AnthropicFederationConfig {
@@ -645,15 +646,13 @@ impl AnthropicProvider {
             .and_then(|compat| compat.get("allowEmptySignature"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let supports_images = crate::model_catalog::find_model(&self.provider, &self.model)
-            .as_ref()
-            .is_none_or(|model| {
-                model
-                    .capabilities
-                    .input_modalities
-                    .iter()
-                    .any(|modality| modality == "image")
-            });
+        let supports_images = self.model_record.as_ref().is_none_or(|model| {
+            model
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
         let supports_mid_conversation_effort = self
             .compat
             .as_ref()
@@ -800,12 +799,13 @@ impl AnthropicProvider {
                 .unwrap_or(model_max_tokens),
             "stream": true
         });
-        let model_supports_reasoning =
-            crate::model_catalog::find_model(&self.provider, &self.model)
-                .map(|model| model.capabilities.reasoning)
-                // Custom, unlisted models have no capability metadata. Preserve the
-                // existing explicit-reasoning behavior for those model IDs.
-                .unwrap_or(true);
+        let model_supports_reasoning = self
+            .model_record
+            .as_ref()
+            .map(|model| model.capabilities.reasoning)
+            // Custom, unlisted models have no capability metadata. Preserve the
+            // existing explicit-reasoning behavior for those model IDs.
+            .unwrap_or(true);
         let allowed_fallbacks = self
             .compat
             .as_ref()
@@ -831,7 +831,9 @@ impl AnthropicProvider {
         // estimate the base options were already fitted with. A window of 0 means the
         // catalog has no record for the model, where Pi's `model.contextWindow <= 0`
         // branch makes the clamp a no-op.
-        let model_context_window = crate::model_catalog::find_model(&self.provider, &self.model)
+        let model_context_window = self
+            .model_record
+            .as_ref()
             .map_or(0, |model| model.context_window);
         let context_tokens = if model_context_window > 0 {
             estimate::estimate_context_tokens(messages, system, tools)
@@ -1340,6 +1342,11 @@ impl AnthropicProvider {
                                     .get("name")
                                     .and_then(Value::as_str)
                                     .context("Anthropic tool use is missing its name")?;
+                                let initial_arguments = block
+                                    .get("input")
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
                                 let call_index = calls.len();
                                 calls.push(PartialToolCall {
                                     id: id.to_owned(),
@@ -1349,24 +1356,30 @@ impl AnthropicProvider {
                                         name.to_owned()
                                     },
                                     arguments: ToolCallArgumentsStream::default(),
+                                    initial_arguments: initial_arguments.clone(),
                                     complete: false,
                                 });
                                 let content_index = content.len();
                                 content.push(PiAssistantContent::ToolCall(PiToolCall {
                                     id: id.to_owned(),
                                     name: calls[call_index].name.clone(),
-                                    arguments: serde_json::Map::new(),
+                                    arguments: initial_arguments.clone(),
                                     thought_signature: None,
                                     namespace: None,
                                     arguments_error: None,
                                 }));
                                 tool_content_indices.push(content_index);
                                 open_blocks.insert(index, OpenBlock::Tool(call_index));
+                                let start_arguments = if initial_arguments.is_empty() {
+                                    String::new()
+                                } else {
+                                    Value::Object(initial_arguments).to_string()
+                                };
                                 on_stream_event(AssistantStreamEvent::ToolCallStart {
                                     content_index: index,
                                     id: calls[call_index].id.clone(),
                                     name: calls[call_index].name.clone(),
-                                    arguments: String::new(),
+                                    arguments: start_arguments,
                                 })?;
                                 saw_output_content = true;
                             }
@@ -1506,6 +1519,17 @@ impl AnthropicProvider {
                                 .and_then(Value::as_str)
                                 .context("Anthropic tool delta is missing partial_json")?;
                             partial.arguments.append(fragment);
+                            let arguments = merge_tool_arguments(
+                                &partial.initial_arguments,
+                                partial.arguments.partial(),
+                            );
+                            if let Some(content_index) = tool_content_indices.get(*call_index)
+                                && let Some(PiAssistantContent::ToolCall(block)) =
+                                    content.get_mut(*content_index)
+                            {
+                                block.arguments = arguments;
+                                block.arguments_error = None;
+                            }
                             on_stream_event(AssistantStreamEvent::ToolCallDelta {
                                 content_index: index,
                                 delta: fragment.to_owned(),
@@ -1544,13 +1568,21 @@ impl AnthropicProvider {
                         Some(OpenBlock::Tool(call_index)) => {
                             if let Some(call) = calls.get_mut(call_index) {
                                 call.complete = true;
-                                let arguments = call.arguments.partial();
+                                let (arguments, arguments_error) = call.finalized_arguments();
+                                if let Some(content_index) = tool_content_indices.get(call_index)
+                                    && let Some(PiAssistantContent::ToolCall(block)) =
+                                        content.get_mut(*content_index)
+                                {
+                                    block.arguments =
+                                        arguments.as_object().cloned().unwrap_or_default();
+                                    block.arguments_error = arguments_error.clone();
+                                }
                                 on_stream_event(AssistantStreamEvent::ToolCallEnd {
                                     content_index: index,
                                     id: call.id.clone(),
                                     name: call.name.clone(),
                                     arguments,
-                                    arguments_error: None,
+                                    arguments_error,
                                 })?;
                             }
                         }
@@ -3376,19 +3408,33 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: ToolCallArgumentsStream,
+    /// Input supplied on `content_block_start`, before any JSON deltas.
+    initial_arguments: serde_json::Map<String, Value>,
     complete: bool,
 }
 
 impl PartialToolCall {
-    fn finish(self) -> Result<ToolCall> {
-        if self.id.is_empty() || self.name.is_empty() {
-            bail!("Anthropic returned a tool use without an ID or name");
-        }
-        let (input, arguments_error) = if self.complete {
+    /// Resolve the arguments currently represented by this call. A completed
+    /// call reparses the full JSON text, while an interrupted call keeps the
+    /// useful parsed prefix. Initial block input is always retained underneath
+    /// the streamed deltas.
+    fn finalized_arguments(&self) -> (Value, Option<String>) {
+        let (value, arguments_error) = if self.complete {
             self.arguments.finish()
         } else {
             (self.arguments.partial(), None)
         };
+        (
+            Value::Object(merge_tool_arguments(&self.initial_arguments, value)),
+            arguments_error,
+        )
+    }
+
+    fn finish(self) -> Result<ToolCall> {
+        if self.id.is_empty() || self.name.is_empty() {
+            bail!("Anthropic returned a tool use without an ID or name");
+        }
+        let (input, arguments_error) = self.finalized_arguments();
         Ok(ToolCall {
             id: self.id,
             name: self.name,
@@ -3396,6 +3442,19 @@ impl PartialToolCall {
             arguments_error,
         })
     }
+}
+
+/// Overlay streamed argument fields on the initial input from
+/// `content_block_start`, so neither source is discarded.
+fn merge_tool_arguments(
+    initial: &serde_json::Map<String, Value>,
+    streamed: Value,
+) -> serde_json::Map<String, Value> {
+    let mut arguments = initial.clone();
+    if let Value::Object(streamed) = streamed {
+        arguments.extend(streamed);
+    }
+    arguments
 }
 
 /// Pi uses the same malformed-string repair for complete SSE event payloads
@@ -3479,4 +3538,229 @@ fn repair_json_strings(raw: &str) -> String {
         index += 1;
     }
     repaired
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::Future, pin::Pin, sync::Arc};
+
+    use super::*;
+    use crate::{
+        ProviderHttpRequest, ProviderHttpResponse, ProviderResponse, ProviderResponseBody,
+        ProviderTransport,
+    };
+
+    struct SseTransport {
+        body: String,
+    }
+
+    impl ProviderTransport for SseTransport {
+        fn send<'a>(
+            &'a self,
+            _request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            let payload = self.body.clone().into_bytes();
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let _ = sender.send(Ok(payload)).await;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: Default::default(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn sse(event: &str, data: Value) -> String {
+        format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    fn provider() -> AnthropicProvider {
+        AnthropicProvider {
+            client: Client::new(),
+            provider: "anthropic".to_owned(),
+            model: "claude-test".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            api_key: "test-key".to_owned(),
+            model_headers: HeaderMap::new(),
+            max_output_tokens: Some(4096),
+            thinking_level_map: None,
+            compat: None,
+            model_record: None,
+        }
+    }
+
+    async fn complete(
+        transport: Arc<dyn ProviderTransport>,
+    ) -> Result<(Completion, Vec<AssistantStreamEvent>)> {
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let completion = provider()
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok((completion, events))
+    }
+
+    #[tokio::test]
+    async fn tool_call_merges_initial_input_and_streamed_arguments() {
+        let body = [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"id": "msg_1", "usage": {"input_tokens": 1, "output_tokens": 0}}
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "write",
+                        "input": {"path": "/tmp/a"}
+                    }
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"limit\":"}
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "5}"}
+                }),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use"},
+                    "usage": {"output_tokens": 5}
+                }),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport { body });
+        let (completion, events) = complete(transport).await.expect("Anthropic completion");
+
+        let expected = json!({"path": "/tmp/a", "limit": 5});
+        assert_eq!(completion.stop_reason.as_deref(), Some("toolUse"));
+        assert_eq!(completion.tool_calls[0].input, expected);
+        let content_call = completion
+            .content
+            .iter()
+            .find_map(|block| match block {
+                PiAssistantContent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("tool call content");
+        assert_eq!(Value::Object(content_call.arguments.clone()), expected);
+        let end_arguments = events
+            .iter()
+            .find_map(|event| match event {
+                AssistantStreamEvent::ToolCallEnd { arguments, .. } => Some(arguments.clone()),
+                _ => None,
+            })
+            .expect("tool call end event");
+        assert_eq!(end_arguments, expected);
+    }
+
+    #[tokio::test]
+    async fn tool_call_keeps_partial_arguments_when_stream_errors() {
+        let body = [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"id": "msg_2", "usage": {"input_tokens": 1, "output_tokens": 0}}
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_2",
+                        "name": "write",
+                        "input": {"path": "/tmp/b"}
+                    }
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"limit\":"}
+                }),
+            ),
+            sse(
+                "error",
+                json!({"type": "error", "error": {"message": "connection dropped"}}),
+            ),
+        ]
+        .concat();
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport { body });
+        let (completion, _) = complete(transport).await.expect("Anthropic completion");
+
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(
+            completion
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("connection dropped")
+        );
+        let content_call = completion
+            .content
+            .iter()
+            .find_map(|block| match block {
+                PiAssistantContent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("tool call content");
+        assert_eq!(
+            content_call.arguments.get("path"),
+            Some(&Value::String("/tmp/b".to_owned()))
+        );
+        assert_eq!(
+            completion.tool_calls[0].input.get("path"),
+            Some(&Value::String("/tmp/b".to_owned()))
+        );
+    }
 }

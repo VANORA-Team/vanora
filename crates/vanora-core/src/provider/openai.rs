@@ -57,6 +57,7 @@ pub(crate) struct OpenAiProvider {
     pub model_headers: HeaderMap,
     pub compat: Option<Value>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
+    pub model_record: Option<crate::model_catalog::ModelRecord>,
     pub supports_reasoning: bool,
     pub supports_max_output_tokens: bool,
 }
@@ -125,14 +126,13 @@ impl OpenAiProvider {
             is_chatgpt_sign_in,
         );
         let replay_messages = prepare_responses_messages(messages);
-        let supports_images = crate::model_catalog::find_model(&self.provider, &self.model)
-            .is_some_and(|record| {
-                record
-                    .capabilities
-                    .input_modalities
-                    .iter()
-                    .any(|modality| modality == "image")
-            });
+        let supports_images = self.model_record.as_ref().is_some_and(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
         let grammar_call_ids = grammar_call_ids(
             &self.provider,
             &replay_messages,
