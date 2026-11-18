@@ -78,6 +78,10 @@ pub struct VanoraSettings {
     /// Additional prompt template files or directories from Pi's `prompts`
     /// settings array.
     pub prompts: Option<Vec<String>>,
+    /// Additional plugin directories from the `plugins` settings array.
+    pub plugins: Option<Vec<String>>,
+    /// Project plugin trust hashes keyed by plugin name.
+    pub trusted_plugins: BTreeMap<String, String>,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
     /// When to report a settled task through the desktop notification adapter.
@@ -275,6 +279,36 @@ impl VanoraSettings {
             read_string_array,
         ) {
             self.prompts = Some(paths);
+        }
+        if let Some(paths) = read_setting(
+            path,
+            "plugins",
+            fields.get("plugins"),
+            "an array of strings",
+            read_string_array,
+        ) {
+            self.plugins = Some(paths);
+        }
+        if let Some(trusted) = fields.get("trustedPlugins") {
+            match trusted.as_object() {
+                Some(trusted) => {
+                    for (name, hash) in trusted {
+                        match hash.as_str() {
+                            Some(hash) => {
+                                self.trusted_plugins.insert(name.clone(), hash.to_owned());
+                            }
+                            None => eprintln!(
+                                "vanora: invalid setting trustedPlugins[{name}] in {}. Expected a string.",
+                                path.display()
+                            ),
+                        }
+                    }
+                }
+                None => eprintln!(
+                    "vanora: invalid setting trustedPlugins in {}. Expected an object keyed by plugin name.",
+                    path.display()
+                ),
+            }
         }
         if let Some(mode) = read_queue_mode(path, &fields, "steeringMode") {
             self.session_defaults.steering_mode = mode;

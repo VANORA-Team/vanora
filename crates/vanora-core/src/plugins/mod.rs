@@ -1,0 +1,587 @@
+//! Plugin host contracts.
+//!
+//! This is the S0 foundation: manifest/runtime/permission types, the empty
+//! manager used when plugins are disabled, and the types the tool execution
+//! seam needs. The QuickJS backend and discovery/trust land in later slices.
+
+#![allow(dead_code)]
+
+use std::{
+    error::Error as StdError,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+mod discovery;
+mod quickjs;
+mod trust;
+
+/// Stable plugin identifier.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PluginId(pub String);
+
+impl fmt::Display for PluginId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl From<&str> for PluginId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for PluginId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+/// Parsed `plugin.json`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub api_version: u32,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<PluginRuntime>,
+    #[serde(default)]
+    pub resources: PluginResources,
+    #[serde(default)]
+    pub permissions: PluginPermissions,
+}
+
+/// Runtime entry declared by a plugin.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PluginRuntime {
+    /// In-process QuickJS backend (v1).
+    #[serde(rename = "inprocess-quickjs")]
+    InProcessQuickJs { entry: PathBuf },
+    // T1 variants are intentionally not accepted by the v1 loader.
+}
+
+/// Resource paths declared by a plugin manifest.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginResources {
+    #[serde(default)]
+    pub skills: Vec<PathBuf>,
+    #[serde(default)]
+    pub prompts: Vec<PathBuf>,
+    #[serde(default)]
+    pub mcp: Option<PathBuf>,
+}
+
+/// Capability gates a plugin requests.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPermissions {
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub session: SessionAccess,
+    #[serde(default)]
+    pub fs: bool,
+    #[serde(default)]
+    pub exec: bool,
+}
+
+/// Session data access allowed to a plugin.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionAccess {
+    #[default]
+    None,
+    Read,
+}
+
+/// A tool registered by a plugin.
+#[derive(Clone, Debug)]
+pub struct PluginToolSpec {
+    pub plugin: PluginId,
+    pub name: String,
+    pub label: Option<String>,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub execution_mode: crate::ToolExecutionMode,
+}
+
+/// A command registered by a plugin.
+#[derive(Clone, Debug)]
+pub struct PluginCommandSpec {
+    pub plugin: PluginId,
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+}
+
+/// Result of running a plugin command.
+#[derive(Clone, Debug, Default)]
+pub struct CommandOutcome {
+    /// Prepared user prompt to enqueue, when the command returns one.
+    pub prompt: Option<String>,
+}
+
+/// Events a plugin can subscribe to in v1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PluginEventName {
+    SessionStart,
+    SessionShutdown,
+    Input,
+    BeforeAgentStart,
+    ToolCall,
+    ToolResult,
+    AgentStart,
+    AgentEnd,
+    AgentSettled,
+    TurnStart,
+    TurnEnd,
+}
+
+/// Error codes exposed by the plugin host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginErrorCode {
+    InvalidManifest,
+    UnsupportedRuntime,
+    TrustRequired,
+    PermissionDenied,
+    Timeout,
+    Cancelled,
+    InvalidState,
+    ResourceLimit,
+    Unsupported,
+    Runtime,
+    Io,
+}
+
+/// A plugin host error.
+#[derive(Debug)]
+pub struct PluginError {
+    pub code: PluginErrorCode,
+    pub plugin: Option<PluginId>,
+    pub message: String,
+    pub source: Option<Box<dyn StdError + Send + Sync>>,
+}
+
+impl PluginError {
+    pub fn new(code: PluginErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            plugin: None,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub fn for_plugin(
+        code: PluginErrorCode,
+        plugin: impl Into<PluginId>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            plugin: Some(plugin.into()),
+            message: message.into(),
+            source: None,
+        }
+    }
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(plugin) = &self.plugin {
+            write!(formatter, "plugin {}: {}", plugin, self.message)
+        } else {
+            formatter.write_str(&self.message)
+        }
+    }
+}
+
+impl StdError for PluginError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn StdError + 'static))
+    }
+}
+
+pub type PluginResult<T> = Result<T, PluginError>;
+
+/// Inputs for process-wide plugin discovery and loading.
+pub struct PluginLoadConfig<'a> {
+    pub workspace: &'a Path,
+    pub user_config_dir: &'a Path,
+    pub settings: &'a crate::settings::VanoraSettings,
+    pub cli_plugins: &'a [PathBuf],
+    pub trust_project: bool,
+}
+
+/// Discover and load every trusted plugin into `manager`.
+///
+/// Returns non-fatal load/trust diagnostics; successfully loaded plugins remain
+/// in `manager`.
+pub async fn load_plugins(
+    manager: &mut PluginManager,
+    config: &PluginLoadConfig<'_>,
+) -> Vec<PluginError> {
+    let discovery = discovery::DiscoveryConfig {
+        workspace: config.workspace,
+        user_config_dir: config.user_config_dir,
+        settings: config.settings,
+        cli_plugins: config.cli_plugins,
+        trust_project: config.trust_project,
+    };
+    discovery::load_plugins(manager, &discovery).await
+}
+
+/// Process-wide plugin manager.
+///
+/// S0 only had the empty form. S1 adds loading one or more in-process QuickJS
+/// plugins and routing tool/command/event calls to them. Discovery, trust, and
+/// session action bridges are added by later slices.
+#[derive(Default)]
+pub struct PluginManager {
+    plugins: Vec<LoadedPlugin>,
+}
+
+struct LoadedPlugin {
+    manifest: PluginManifest,
+    root: PathBuf,
+    host: quickjs::QuickJsHost,
+}
+
+impl PluginManager {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &PluginToolSpec> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| plugin.host.tools().iter())
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = &PluginCommandSpec> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| plugin.host.commands().iter())
+    }
+
+    /// Load one plugin package. Fails if the plugin id, a tool name, or a
+    /// command name collides with an already loaded plugin.
+    pub async fn load_plugin(
+        &mut self,
+        manifest: PluginManifest,
+        root: PathBuf,
+    ) -> PluginResult<()> {
+        if self
+            .plugins
+            .iter()
+            .any(|plugin| plugin.manifest.name == manifest.name)
+        {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                "duplicate plugin name",
+            ));
+        }
+
+        let host = quickjs::QuickJsHost::load(&manifest, &root).await?;
+        for tool in host.tools() {
+            if self.tools().any(|existing| existing.name == tool.name) {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    manifest.name.clone(),
+                    format!("duplicate tool {}", tool.name),
+                ));
+            }
+        }
+        for command in host.commands() {
+            if self
+                .commands()
+                .any(|existing| existing.name == command.name)
+            {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    manifest.name.clone(),
+                    format!("duplicate command {}", command.name),
+                ));
+            }
+        }
+
+        self.plugins.push(LoadedPlugin {
+            manifest,
+            root,
+            host,
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<crate::tools::ToolResult> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.host.tools().iter().any(|tool| tool.name == name))
+            .ok_or_else(|| {
+                PluginError::new(
+                    PluginErrorCode::Unsupported,
+                    format!("no plugin owns tool {name:?}"),
+                )
+            })?;
+        plugin.host.execute_tool(name, args, cwd, session_id).await
+    }
+
+    pub(crate) async fn execute_command(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<CommandOutcome> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| {
+                plugin
+                    .host
+                    .commands()
+                    .iter()
+                    .any(|command| command.name == name)
+            })
+            .ok_or_else(|| {
+                PluginError::new(
+                    PluginErrorCode::Unsupported,
+                    format!("no plugin owns command {name:?}"),
+                )
+            })?;
+        plugin
+            .host
+            .execute_command(name, args, cwd, session_id)
+            .await
+    }
+
+    /// Dispatch a notification/gate event to every subscribed plugin.
+    ///
+    /// S1 returns the first non-empty response in load order. Full handler
+    /// composition (`block`/transform chaining across plugins) lands with the
+    /// HookBus slice.
+    pub(crate) async fn dispatch(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> PluginResult<Value> {
+        for plugin in &self.plugins {
+            if !plugin.host.events().contains(&event) {
+                continue;
+            }
+            let response = plugin
+                .host
+                .dispatch(event, payload.clone(), cwd, session_id)
+                .await?;
+            if response
+                .as_object()
+                .is_some_and(|object| !object.is_empty())
+            {
+                return Ok(response);
+            }
+        }
+        Ok(Value::Object(Default::default()))
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        for plugin in &mut self.plugins {
+            plugin.host.shutdown().await;
+        }
+        self.plugins.clear();
+    }
+
+    pub(crate) fn root_of(&self, name: &str) -> Option<&std::path::Path> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.manifest.name == name)
+            .map(|plugin| plugin.root.as_path())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_manager_has_no_registrations() {
+        let manager = PluginManager::empty();
+        assert!(manager.is_empty());
+        assert_eq!(manager.tools().count(), 0);
+        assert_eq!(manager.commands().count(), 0);
+    }
+
+    #[test]
+    fn manifest_parses_v1_fields() {
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "name": "grill-me",
+                "version": "0.1.0",
+                "description": "test",
+                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+                "resources": { "skills": ["skills"], "prompts": ["prompts"], "mcp": "mcp.json" },
+                "permissions": {
+                    "tools": ["read"],
+                    "session": "read",
+                    "fs": true,
+                    "exec": false
+                }
+            }"#,
+        )
+        .expect("manifest should parse");
+
+        assert_eq!(manifest.api_version, 1);
+        assert_eq!(manifest.name, "grill-me");
+        assert_eq!(manifest.permissions.session, SessionAccess::Read);
+        assert!(manifest.permissions.fs);
+        assert!(!manifest.permissions.exec);
+        assert_eq!(manifest.resources.skills, vec![PathBuf::from("skills")]);
+        match manifest.runtime {
+            Some(PluginRuntime::InProcessQuickJs { entry }) => {
+                assert_eq!(entry, PathBuf::from("index.js"));
+            }
+            other => panic!("unexpected runtime: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_runtime_kind_is_rejected() {
+        let error = serde_json::from_str::<PluginManifest>(
+            r#"{
+                "apiVersion": 1,
+                "name": "remote",
+                "version": "0.1.0",
+                "runtime": { "kind": "process-node", "command": ["node", "index.js"] }
+            }"#,
+        )
+        .expect_err("v1 must reject process runtimes");
+        assert!(
+            error.to_string().contains("process-node")
+                || error.to_string().contains("unknown variant")
+        );
+    }
+
+    #[test]
+    fn plugin_error_keeps_code_and_name() {
+        let error = PluginError::for_plugin(
+            PluginErrorCode::PermissionDenied,
+            "grill-me",
+            "fs access denied",
+        );
+        assert_eq!(error.code, PluginErrorCode::PermissionDenied);
+        assert!(error.to_string().contains("grill-me"));
+        assert!(error.to_string().contains("fs access denied"));
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn manager_routes_tools_commands_and_events() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.on("tool_call", (event) => {
+    if (event.toolName === "bash") {
+      return { block: true, reason: "manager-test" };
+    }
+  });
+  vanora.registerTool({
+    name: "hello",
+    description: "Say hello",
+    parameters: { type: "object", properties: { name: { type: "string" } } },
+    async execute(args, ctx) {
+      return { content: "Hello, " + args.name, details: { session: ctx.sessionId } };
+    }
+  });
+  vanora.registerCommand("greet", {
+    description: "Greet",
+    handler(args, ctx) { return { prompt: "Greet " + args }; }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1,
+            "name": "manager-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .expect("manifest");
+
+        let mut manager = PluginManager::empty();
+        assert!(manager.is_empty());
+        manager
+            .load_plugin(manifest, root.to_path_buf())
+            .await
+            .expect("load plugin");
+        assert_eq!(manager.len(), 1);
+        assert_eq!(manager.tools().count(), 1);
+        assert_eq!(manager.commands().count(), 1);
+        assert_eq!(manager.root_of("manager-plugin"), Some(root));
+
+        let result = manager
+            .execute_tool("hello", serde_json::json!({ "name": "Ada" }), root, "s1")
+            .await
+            .expect("tool");
+        assert_eq!(result.content, "Hello, Ada");
+
+        let command = manager
+            .execute_command("greet", "Ada", root, "s1")
+            .await
+            .expect("command");
+        assert_eq!(command.prompt.as_deref(), Some("Greet Ada"));
+
+        let event = manager
+            .dispatch(
+                PluginEventName::ToolCall,
+                serde_json::json!({ "toolName": "bash", "input": {} }),
+                root,
+                "s1",
+            )
+            .await
+            .expect("event");
+        assert_eq!(event.get("block"), Some(&serde_json::json!(true)));
+
+        manager.shutdown().await;
+        assert!(manager.is_empty());
+    }
+}

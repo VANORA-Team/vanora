@@ -1,0 +1,16 @@
+{
+  "apiVersion": 1,
+  "name": "grill-me",
+  "version": "0.1.0",
+  "description": "Chat-driven design interview with a Markdown result.",
+  "runtime": {
+    "kind": "inprocess-quickjs",
+    "entry": "index.js"
+  },
+  "permissions": {
+    "tools": [],
+    "session": "read",
+    "fs": true,
+    "exec": false
+  }
+}

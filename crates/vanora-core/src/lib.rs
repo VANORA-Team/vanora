@@ -24,6 +24,7 @@ mod model_scope;
 pub mod notification;
 pub mod permissions;
 pub mod pi_events;
+pub mod plugins;
 mod prompt_templates;
 mod provider;
 mod sandbox;

@@ -1,0 +1,1033 @@
+//! In-process QuickJS backend.
+//!
+//! S1 loads one plugin, collects its registrations, and executes tools,
+//! commands, and event handlers. Session action bridges (`ctx.tools`,
+//! `ctx.session`, `ctx.fs`, ...) are added by later slices.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+use rquickjs::{AsyncContext, AsyncRuntime, Function};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::{
+    CommandOutcome, PluginCommandSpec, PluginError, PluginErrorCode, PluginEventName, PluginId,
+    PluginManifest, PluginResult, PluginRuntime, PluginToolSpec,
+};
+use crate::tools::ToolResult;
+
+const PRELUDE: &str = include_str!("prelude.js");
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const STACK_LIMIT_BYTES: usize = 512 * 1024;
+
+/// A loaded in-process QuickJS plugin.
+pub(crate) struct QuickJsHost {
+    plugin: PluginId,
+    sender: mpsc::Sender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+    tools: Vec<PluginToolSpec>,
+    commands: Vec<PluginCommandSpec>,
+    events: Vec<PluginEventName>,
+}
+
+impl QuickJsHost {
+    /// Load a plugin from its manifest and root directory.
+    pub(crate) async fn load(manifest: &PluginManifest, root: &Path) -> PluginResult<Self> {
+        if manifest.api_version != 1 {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                format!("unsupported apiVersion {}", manifest.api_version),
+            ));
+        }
+        let entry = match &manifest.runtime {
+            Some(PluginRuntime::InProcessQuickJs { entry }) => entry,
+            None => {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::UnsupportedRuntime,
+                    manifest.name.clone(),
+                    "runtime is required for a code plugin",
+                ));
+            }
+        };
+        validate_entry(entry, &manifest.name)?;
+        let entry_path = root.join(entry);
+        let source = fs::read_to_string(&entry_path).map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot read {}: {error}", entry_path.display()),
+            )
+        })?;
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::ResourceLimit,
+                manifest.name.clone(),
+                format!("entry source exceeds {MAX_SOURCE_BYTES} bytes"),
+            ));
+        }
+
+        let plugin = PluginId::from(manifest.name.clone());
+        let (sender, receiver) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name(format!("vanora-plugin-{}", manifest.name))
+            .spawn(move || worker_loop(receiver))
+            .map_err(|error| {
+                PluginError::for_plugin(
+                    PluginErrorCode::Runtime,
+                    manifest.name.clone(),
+                    format!("cannot spawn plugin worker: {error}"),
+                )
+            })?;
+
+        let (reply, response) = oneshot::channel();
+        sender
+            .send(Command::Load {
+                manifest: manifest.clone(),
+                root: root.to_path_buf(),
+                source,
+                reply,
+            })
+            .map_err(|_| {
+                PluginError::for_plugin(
+                    PluginErrorCode::Runtime,
+                    manifest.name.clone(),
+                    "plugin worker exited during load",
+                )
+            })?;
+        let registrations = response.await.map_err(|_| {
+            PluginError::for_plugin(
+                PluginErrorCode::Runtime,
+                manifest.name.clone(),
+                "plugin worker exited during load",
+            )
+        })??;
+
+        Ok(Self {
+            plugin,
+            sender,
+            thread: Some(thread),
+            tools: registrations.tools,
+            commands: registrations.commands,
+            events: registrations.events,
+        })
+    }
+
+    pub(crate) fn plugin(&self) -> &PluginId {
+        &self.plugin
+    }
+
+    pub(crate) fn tools(&self) -> &[PluginToolSpec] {
+        &self.tools
+    }
+
+    pub(crate) fn commands(&self) -> &[PluginCommandSpec] {
+        &self.commands
+    }
+
+    pub(crate) fn events(&self) -> &[PluginEventName] {
+        &self.events
+    }
+
+    pub(crate) async fn execute_tool(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<ToolResult> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Command::ExecuteTool {
+                name: name.to_owned(),
+                args,
+                cwd: cwd.to_path_buf(),
+                session_id: session_id.to_owned(),
+                reply,
+            })
+            .map_err(|_| self.worker_gone())?;
+        response.await.map_err(|_| self.worker_gone())?
+    }
+
+    pub(crate) async fn execute_command(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<CommandOutcome> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Command::ExecuteCommand {
+                name: name.to_owned(),
+                args: args.to_owned(),
+                cwd: cwd.to_path_buf(),
+                session_id: session_id.to_owned(),
+                reply,
+            })
+            .map_err(|_| self.worker_gone())?;
+        response.await.map_err(|_| self.worker_gone())?
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &Path,
+        session_id: &str,
+    ) -> PluginResult<Value> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Command::Dispatch {
+                event: event_name(event).to_owned(),
+                payload,
+                cwd: cwd.to_path_buf(),
+                session_id: session_id.to_owned(),
+                reply,
+            })
+            .map_err(|_| self.worker_gone())?;
+        response.await.map_err(|_| self.worker_gone())?
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        let (reply, response) = oneshot::channel();
+        if self.sender.send(Command::Shutdown { reply }).is_ok() {
+            let _ = response.await;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn worker_gone(&self) -> PluginError {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            self.plugin.clone(),
+            "plugin worker is not available",
+        )
+    }
+}
+
+impl Drop for QuickJsHost {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let (reply, _response) = oneshot::channel();
+            let _ = self.sender.send(Command::Shutdown { reply });
+        }
+    }
+}
+
+fn validate_entry(entry: &Path, plugin: &str) -> PluginResult<()> {
+    if entry.is_absolute()
+        || entry
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(PluginError::for_plugin(
+            PluginErrorCode::InvalidManifest,
+            plugin,
+            "runtime.entry must be a relative path inside the plugin root",
+        ));
+    }
+    Ok(())
+}
+
+fn event_name(event: PluginEventName) -> &'static str {
+    match event {
+        PluginEventName::SessionStart => "session_start",
+        PluginEventName::SessionShutdown => "session_shutdown",
+        PluginEventName::Input => "input",
+        PluginEventName::BeforeAgentStart => "before_agent_start",
+        PluginEventName::ToolCall => "tool_call",
+        PluginEventName::ToolResult => "tool_result",
+        PluginEventName::AgentStart => "agent_start",
+        PluginEventName::AgentEnd => "agent_end",
+        PluginEventName::AgentSettled => "agent_settled",
+        PluginEventName::TurnStart => "turn_start",
+        PluginEventName::TurnEnd => "turn_end",
+    }
+}
+
+fn event_from_str(name: &str) -> Option<PluginEventName> {
+    Some(match name {
+        "session_start" => PluginEventName::SessionStart,
+        "session_shutdown" => PluginEventName::SessionShutdown,
+        "input" => PluginEventName::Input,
+        "before_agent_start" => PluginEventName::BeforeAgentStart,
+        "tool_call" => PluginEventName::ToolCall,
+        "tool_result" => PluginEventName::ToolResult,
+        "agent_start" => PluginEventName::AgentStart,
+        "agent_end" => PluginEventName::AgentEnd,
+        "agent_settled" => PluginEventName::AgentSettled,
+        "turn_start" => PluginEventName::TurnStart,
+        "turn_end" => PluginEventName::TurnEnd,
+        _ => return None,
+    })
+}
+
+enum Command {
+    Load {
+        manifest: PluginManifest,
+        root: PathBuf,
+        source: String,
+        reply: oneshot::Sender<PluginResult<Registrations>>,
+    },
+    ExecuteTool {
+        name: String,
+        args: Value,
+        cwd: PathBuf,
+        session_id: String,
+        reply: oneshot::Sender<PluginResult<ToolResult>>,
+    },
+    ExecuteCommand {
+        name: String,
+        args: String,
+        cwd: PathBuf,
+        session_id: String,
+        reply: oneshot::Sender<PluginResult<CommandOutcome>>,
+    },
+    Dispatch {
+        event: String,
+        payload: Value,
+        cwd: PathBuf,
+        session_id: String,
+        reply: oneshot::Sender<PluginResult<Value>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+struct Registrations {
+    tools: Vec<PluginToolSpec>,
+    commands: Vec<PluginCommandSpec>,
+    events: Vec<PluginEventName>,
+}
+
+struct WorkerState {
+    context: AsyncContext,
+    _runtime: AsyncRuntime,
+    plugin: PluginId,
+}
+
+fn worker_loop(receiver: mpsc::Receiver<Command>) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return,
+    };
+    let mut state: Option<WorkerState> = None;
+    while let Ok(command) = receiver.recv() {
+        if matches!(command, Command::Shutdown { .. }) {
+            if let Command::Shutdown { reply } = command {
+                let _ = reply.send(());
+            }
+            return;
+        }
+        runtime.block_on(handle_command(command, &mut state));
+    }
+}
+
+async fn handle_command(command: Command, state: &mut Option<WorkerState>) {
+    match command {
+        Command::Load {
+            manifest,
+            root,
+            source,
+            reply,
+        } => {
+            let result = load_state(&manifest, &root, &source).await;
+            match result {
+                Ok(loaded) => {
+                    let registrations = Registrations {
+                        tools: loaded.tools.clone(),
+                        commands: loaded.commands.clone(),
+                        events: loaded.events.clone(),
+                    };
+                    *state = Some(loaded.state);
+                    let _ = reply.send(Ok(registrations));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
+        Command::ExecuteTool {
+            name,
+            args,
+            cwd,
+            session_id,
+            reply,
+        } => {
+            let result = match state.as_ref() {
+                Some(state) => execute_tool(state, &name, args, &cwd, &session_id).await,
+                None => Err(PluginError::new(
+                    PluginErrorCode::InvalidState,
+                    "plugin is not loaded",
+                )),
+            };
+            let _ = reply.send(result);
+        }
+        Command::ExecuteCommand {
+            name,
+            args,
+            cwd,
+            session_id,
+            reply,
+        } => {
+            let result = match state.as_ref() {
+                Some(state) => execute_command(state, &name, &args, &cwd, &session_id).await,
+                None => Err(PluginError::new(
+                    PluginErrorCode::InvalidState,
+                    "plugin is not loaded",
+                )),
+            };
+            let _ = reply.send(result);
+        }
+        Command::Dispatch {
+            event,
+            payload,
+            cwd,
+            session_id,
+            reply,
+        } => {
+            let result = match state.as_ref() {
+                Some(state) => dispatch(state, &event, payload, &cwd, &session_id).await,
+                None => Err(PluginError::new(
+                    PluginErrorCode::InvalidState,
+                    "plugin is not loaded",
+                )),
+            };
+            let _ = reply.send(result);
+        }
+        Command::Shutdown { .. } => {}
+    }
+}
+
+struct Loaded {
+    state: WorkerState,
+    tools: Vec<PluginToolSpec>,
+    commands: Vec<PluginCommandSpec>,
+    events: Vec<PluginEventName>,
+}
+
+async fn load_state(manifest: &PluginManifest, root: &Path, source: &str) -> PluginResult<Loaded> {
+    let plugin = PluginId::from(manifest.name.clone());
+    let runtime = AsyncRuntime::new().map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            manifest.name.clone(),
+            format!("create QuickJS runtime: {error}"),
+        )
+    })?;
+    runtime.set_memory_limit(MEMORY_LIMIT_BYTES).await;
+    runtime.set_max_stack_size(STACK_LIMIT_BYTES).await;
+    let context = AsyncContext::full(&runtime).await.map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            manifest.name.clone(),
+            format!("create QuickJS context: {error}"),
+        )
+    })?;
+
+    let meta = json!({
+        "name": manifest.name,
+        "version": manifest.version,
+        "root": root.to_string_lossy(),
+    });
+    let meta_source = format!("globalThis.__vanoraPluginMeta = {meta};");
+    let wrapped = wrapped_entry(source);
+    let plugin_name = manifest.name.clone();
+    context
+        .async_with(async move |ctx| {
+            let log = Function::new(ctx.clone(), move |level: String, message: String| {
+                eprintln!("vanora plugin {plugin_name}: [{level}] {message}");
+            })
+            .map_err(|error| format!("create log bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraLog", log)
+                .map_err(|error| format!("install log bridge: {error}"))?;
+            let fs_write =
+                Function::new(ctx.clone(), |path: String, content: String, cwd: String| {
+                    write_plugin_file(&path, &content, &cwd)
+                })
+                .map_err(|error| format!("create fs bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraFsWrite", fs_write)
+                .map_err(|error| format!("install fs bridge: {error}"))?;
+            ctx.eval::<(), _>(meta_source)
+                .map_err(|error| format!("install plugin metadata: {error}"))?;
+            ctx.eval::<(), _>(PRELUDE)
+                .map_err(|error| format!("install plugin prelude: {error}"))?;
+            ctx.eval::<(), _>(wrapped)
+                .map_err(|error| format!("install plugin entry: {error}"))?;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                format!("initialize plugin: {error}"),
+            )
+        })?;
+
+    let raw = eval_string(&context, "__vanoraRun()").await?;
+    let parsed: RawRegistrations = serde_json::from_str(&raw).map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::InvalidManifest,
+            manifest.name.clone(),
+            format!("invalid registrations: {error}"),
+        )
+    })?;
+    let tools = convert_tools(parsed.tools, &plugin)?;
+    let commands = convert_commands(parsed.commands, &plugin)?;
+    let events = convert_events(parsed.events, &plugin)?;
+
+    Ok(Loaded {
+        state: WorkerState {
+            context,
+            _runtime: runtime,
+            plugin,
+        },
+        tools,
+        commands,
+        events,
+    })
+}
+
+fn write_plugin_file(path: &str, content: &str, cwd: &str) -> String {
+    let result = (|| -> Result<String, String> {
+        if content.len() > 16 * 1024 * 1024 {
+            return Err("file exceeds the 16 MiB plugin limit".to_owned());
+        }
+        if path.is_empty() {
+            return Err("path must not be empty".to_owned());
+        }
+        let path = PathBuf::from(path);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err("path must be relative to the session working directory".to_owned());
+        }
+        let cwd = PathBuf::from(cwd)
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve session cwd: {error}"))?;
+        let target = cwd.join(path);
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| "target has no parent".to_owned())?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve target parent: {error}"))?;
+        if !parent.starts_with(&cwd) {
+            return Err("path escapes the session working directory".to_owned());
+        }
+        fs::write(&target, content)
+            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        Ok(target.to_string_lossy().into_owned())
+    })();
+    match result {
+        Ok(path) => json!({ "ok": true, "path": path }).to_string(),
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn wrapped_entry(source: &str) -> String {
+    format!(
+        "globalThis.__vanoraFactory = (function() {{\n\
+         const module = {{ exports: {{}} }};\n\
+         (function(module, exports) {{\n{source}\n}})(module, module.exports);\n\
+         return module.exports;\n\
+         }})();"
+    )
+}
+
+async fn eval_string(context: &AsyncContext, source: &str) -> PluginResult<String> {
+    let source = source.to_owned();
+    context
+        .async_with(async move |ctx| -> Result<String, String> {
+            let promise = ctx
+                .eval_promise(source)
+                .map_err(|error| error.to_string())?;
+            let outer = promise
+                .into_future::<rquickjs::Value>()
+                .await
+                .map_err(|error| error.to_string())?;
+            let wrapped = outer.as_object().and_then(|object| {
+                object
+                    .get::<_, Option<rquickjs::Value>>("value")
+                    .ok()
+                    .flatten()
+            });
+            let value = wrapped.unwrap_or(outer);
+            let value = if value.is_promise() {
+                let promise = value
+                    .into_promise()
+                    .ok_or_else(|| "plugin result promise disappeared".to_owned())?;
+                promise
+                    .into_future::<rquickjs::Value>()
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                value
+            };
+            value.get::<String>().map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| PluginError::new(PluginErrorCode::Runtime, error))
+}
+
+async fn execute_tool(
+    state: &WorkerState,
+    name: &str,
+    args: Value,
+    cwd: &Path,
+    session_id: &str,
+) -> PluginResult<ToolResult> {
+    let ctx_json = context_json(cwd, session_id);
+    let args_json = args.to_string();
+    let source = format!(
+        "__vanoraExecuteTool({}, {}, {})",
+        json_literal(name),
+        json_literal(&args_json),
+        json_literal(&ctx_json),
+    );
+    let raw = eval_string(&state.context, &source).await?;
+    let parsed: RawToolResult = serde_json::from_str(&raw).map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            state.plugin.clone(),
+            format!("invalid tool result: {error}"),
+        )
+    })?;
+    Ok(ToolResult {
+        content: content_string(parsed.content),
+        is_error: parsed.is_error.unwrap_or(false),
+        content_blocks: Vec::new(),
+        details: parsed.details,
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    })
+}
+
+async fn execute_command(
+    state: &WorkerState,
+    name: &str,
+    args: &str,
+    cwd: &Path,
+    session_id: &str,
+) -> PluginResult<CommandOutcome> {
+    let ctx_json = context_json(cwd, session_id);
+    let source = format!(
+        "__vanoraExecuteCommand({}, {}, {})",
+        json_literal(name),
+        json_literal(args),
+        json_literal(&ctx_json),
+    );
+    let raw = eval_string(&state.context, &source).await?;
+    let parsed: RawCommandResult = serde_json::from_str(&raw).map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            state.plugin.clone(),
+            format!("invalid command result: {error}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        prompt: parsed.prompt,
+    })
+}
+
+async fn dispatch(
+    state: &WorkerState,
+    event: &str,
+    payload: Value,
+    cwd: &Path,
+    session_id: &str,
+) -> PluginResult<Value> {
+    let ctx_json = context_json(cwd, session_id);
+    let payload_json = payload.to_string();
+    let source = format!(
+        "__vanoraDispatch({}, {}, {})",
+        json_literal(event),
+        json_literal(&payload_json),
+        json_literal(&ctx_json),
+    );
+    let raw = eval_string(&state.context, &source).await?;
+    serde_json::from_str(&raw).map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Runtime,
+            state.plugin.clone(),
+            format!("invalid event result: {error}"),
+        )
+    })
+}
+
+fn context_json(cwd: &Path, session_id: &str) -> String {
+    json!({
+        "cwd": cwd.to_string_lossy(),
+        "sessionId": session_id,
+    })
+    .to_string()
+}
+
+fn json_literal(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn content_string(content: Value) -> String {
+    match content {
+        Value::String(text) => text,
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(""),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRegistrations {
+    #[serde(default)]
+    tools: Vec<RawTool>,
+    #[serde(default)]
+    commands: Vec<RawCommand>,
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTool {
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_parameters")]
+    parameters: Value,
+    #[serde(default)]
+    execution_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommand {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    argument_hint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawToolResult {
+    #[serde(default)]
+    content: Value,
+    #[serde(default)]
+    details: Option<Value>,
+    #[serde(default)]
+    is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawCommandResult {
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+fn default_parameters() -> Value {
+    json!({ "type": "object" })
+}
+
+fn convert_tools(raw: Vec<RawTool>, plugin: &PluginId) -> PluginResult<Vec<PluginToolSpec>> {
+    let mut names = HashSet::new();
+    raw.into_iter()
+        .map(|tool| {
+            if tool.name.is_empty() {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    plugin.clone(),
+                    "tool name must not be empty",
+                ));
+            }
+            if !names.insert(tool.name.clone()) {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    plugin.clone(),
+                    format!("duplicate tool {}", tool.name),
+                ));
+            }
+            let execution_mode = match tool.execution_mode.as_deref() {
+                None | Some("sequential") => crate::ToolExecutionMode::Sequential,
+                Some("parallel") => crate::ToolExecutionMode::Parallel,
+                Some(other) => {
+                    return Err(PluginError::for_plugin(
+                        PluginErrorCode::InvalidManifest,
+                        plugin.clone(),
+                        format!("invalid executionMode {other:?} for tool {}", tool.name),
+                    ));
+                }
+            };
+            Ok(PluginToolSpec {
+                plugin: plugin.clone(),
+                name: tool.name,
+                label: tool.label,
+                description: tool.description,
+                parameters: tool.parameters,
+                execution_mode,
+            })
+        })
+        .collect()
+}
+
+fn convert_commands(
+    raw: Vec<RawCommand>,
+    plugin: &PluginId,
+) -> PluginResult<Vec<PluginCommandSpec>> {
+    let mut names = HashSet::new();
+    raw.into_iter()
+        .map(|command| {
+            if command.name.is_empty() {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    plugin.clone(),
+                    "command name must not be empty",
+                ));
+            }
+            if !names.insert(command.name.clone()) {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidManifest,
+                    plugin.clone(),
+                    format!("duplicate command {}", command.name),
+                ));
+            }
+            Ok(PluginCommandSpec {
+                plugin: plugin.clone(),
+                name: command.name,
+                description: command.description,
+                argument_hint: command.argument_hint,
+            })
+        })
+        .collect()
+}
+
+fn convert_events(raw: Vec<String>, plugin: &PluginId) -> PluginResult<Vec<PluginEventName>> {
+    let mut events = Vec::new();
+    for name in raw {
+        let event = event_from_str(&name).ok_or_else(|| {
+            PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                plugin.clone(),
+                format!("unsupported event {name:?}"),
+            )
+        })?;
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn loads_and_executes_plugin() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.on("tool_call", (event) => {
+    if (event.toolName === "bash" && String(event.input.command).includes("rm -rf")) {
+      return { block: true, reason: "blocked by test plugin" };
+    }
+    return undefined;
+  });
+  vanora.on("session_start", () => undefined);
+
+  vanora.registerTool({
+    name: "hello",
+    label: "Hello",
+    description: "Say hello",
+    parameters: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+      additionalProperties: false
+    },
+    async execute(args, ctx) {
+      return {
+        content: "Hello, " + args.name + "!",
+        details: { session: ctx.sessionId }
+      };
+    }
+  });
+
+  vanora.registerCommand("greet", {
+    description: "Greet a name",
+    argumentHint: "<name>",
+    async handler(args, ctx) {
+      return { prompt: "Greet " + args + " from " + ctx.sessionId };
+    }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "hello-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+            "permissions": { "tools": [], "session": "read", "fs": false, "exec": false }
+        }))
+        .expect("manifest");
+
+        let mut host = QuickJsHost::load(&manifest, root)
+            .await
+            .expect("load plugin");
+        assert_eq!(host.plugin().to_string(), "hello-plugin");
+        assert_eq!(host.tools().len(), 1);
+        assert_eq!(host.tools()[0].name, "hello");
+        assert_eq!(host.commands().len(), 1);
+        assert_eq!(host.commands()[0].name, "greet");
+        assert!(host.events().contains(&PluginEventName::ToolCall));
+        assert!(host.events().contains(&PluginEventName::SessionStart));
+
+        let result = host
+            .execute_tool("hello", json!({ "name": "Ada" }), root, "session-1")
+            .await
+            .expect("execute tool");
+        assert_eq!(result.content, "Hello, Ada!");
+        assert!(!result.is_error);
+        assert_eq!(
+            result
+                .details
+                .as_ref()
+                .and_then(|details| details.get("session")),
+            Some(&json!("session-1"))
+        );
+
+        let blocked = host
+            .dispatch(
+                PluginEventName::ToolCall,
+                json!({ "toolName": "bash", "input": { "command": "rm -rf build" } }),
+                root,
+                "session-1",
+            )
+            .await
+            .expect("dispatch tool_call");
+        assert_eq!(blocked.get("block"), Some(&json!(true)));
+        assert_eq!(
+            blocked.get("reason"),
+            Some(&json!("blocked by test plugin"))
+        );
+
+        let command = host
+            .execute_command("greet", "Ada", root, "session-1")
+            .await
+            .expect("execute command");
+        assert_eq!(command.prompt.as_deref(), Some("Greet Ada from session-1"));
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn grill_me_example_runs_command_tools_and_file_write() {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/grill-me");
+        let manifest: PluginManifest = serde_json::from_str(
+            &fs::read_to_string(root.join("plugin.json")).expect("read example manifest"),
+        )
+        .expect("parse example manifest");
+        let workdir = tempdir().expect("tempdir");
+        let cwd = workdir.path();
+
+        let mut host = QuickJsHost::load(&manifest, &root)
+            .await
+            .expect("load grill-me");
+        let command = host
+            .execute_command("grill-me", "add offline sync", cwd, "grill-session")
+            .await
+            .expect("grill-me command");
+        assert!(
+            command
+                .prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("add offline sync"))
+        );
+
+        let recorded = host
+            .execute_tool(
+                "grill_record_turns",
+                json!({
+                    "turns": [{
+                        "question": "Which side wins conflicts?",
+                        "recommendedAnswer": "Server",
+                        "userAnswer": "Server",
+                        "decisionStatus": "resolved"
+                    }]
+                }),
+                cwd,
+                "grill-session",
+            )
+            .await
+            .expect("record turns");
+        assert!(!recorded.is_error);
+
+        let saved = host
+            .execute_tool(
+                "grill_save_results",
+                json!({
+                    "summary": "Server authority.",
+                    "agreedDecisions": ["Server wins"],
+                    "openRisks": ["Conflict UI"],
+                    "nextDecisionNeeded": "Retry limit"
+                }),
+                cwd,
+                "grill-session",
+            )
+            .await
+            .expect("save results");
+        assert!(!saved.is_error);
+
+        let content = fs::read_to_string(cwd.join("GRILL-ME.md")).expect("saved markdown");
+        assert!(content.contains("# Grill Me Results"));
+        assert!(content.contains("Which side wins conflicts?"));
+        assert!(content.contains("## Agreed Decisions"));
+        assert!(content.contains("## Open Risks"));
+
+        host.shutdown().await;
+    }
+}
