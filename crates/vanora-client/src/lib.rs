@@ -40,8 +40,8 @@ pub use coordinator::{
 };
 pub use durable::{
     RemoteDurableAbortResult, RemoteDurableEntry, RemoteDurableSignalDelivery,
-    RemoteDurableSignalResult, RemoteDurableTask, RemoteDurableTaskKind,
-    RemoteDurableTaskSubmission,
+    RemoteDurableSignalResult, RemoteDurableSubmission, RemoteDurableTask,
+    RemoteDurableTaskAdmission, RemoteDurableTaskKind, RemoteDurableTaskSubmission,
 };
 
 /// An HTTP error returned by a Vanora API request or WebSocket handshake.

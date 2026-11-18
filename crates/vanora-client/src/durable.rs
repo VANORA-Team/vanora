@@ -36,29 +36,70 @@ impl RemoteServerClient {
         Ok(response.task_kinds)
     }
 
-    /// Submit a server-registered Durable task. Reusing `request_id` with the
-    /// same task parameters returns the original task; a mismatch remains an
-    /// HTTP 409 error from the server. The owner bearer token is required.
+    /// Submit a server-registered Durable task.
+    ///
+    /// A kind that maps directly to a persisted task returns that task. A
+    /// workflow kind such as `vanora.agent` is admitted as a conversation
+    /// submission and returns the task it scheduled together with the placed
+    /// transcript entry. Reusing `request_id` with the same content replays the
+    /// original admission; a mismatch remains an HTTP 409 error from the
+    /// server. The owner bearer token is required.
     pub async fn submit_durable_task(
         &self,
         submission: &RemoteDurableTaskSubmission,
-    ) -> Result<RemoteDurableTask> {
+    ) -> Result<RemoteDurableTaskAdmission> {
         let url = self.endpoint(&["v2", "durable", "tasks"])?;
-        let response: DurableTaskResponse = self
+        let response: DurableTaskAdmissionResponse = self
             .get_json(self.http.post(url).json(submission))
             .await
             .context("submit Vanora Durable task")?;
         check_protocol_version(response.protocol_version)?;
-        validate_task(&response.task)?;
-        if response.task.kind != submission.kind
-            || response.task.input != submission.input
-            || response.task.request_id != submission.request_id
-            || response.task.background != submission.background
-            || response.task.abandon_on_restart.unwrap_or(false) != submission.abandon_on_restart
-        {
-            bail!("Vanora server returned a Durable task that does not match the submission");
+        let admission = RemoteDurableTaskAdmission {
+            task: response.task,
+            submission: response.submission,
+            entry: response.entry,
+        };
+        validate_task(&admission.task)?;
+        if let Some(record) = admission.submission.as_ref() {
+            validate_submission(record, admission.task.conversation_id)?;
         }
-        Ok(response.task)
+        if let Some(entry) = admission.entry.as_ref() {
+            validate_entry(entry, admission.task.conversation_id)?;
+        }
+        if admission.task.kind == submission.kind {
+            if admission.task.input != submission.input
+                || admission.task.request_id != submission.request_id
+                || admission.task.background != submission.background
+                || admission.task.abandon_on_restart.unwrap_or(false)
+                    != submission.abandon_on_restart
+            {
+                bail!("Vanora server returned a Durable task that does not match the submission");
+            }
+        } else {
+            let record = admission.submission.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Vanora server scheduled Durable task {:?} without a submission record",
+                    admission.task.kind
+                )
+            })?;
+            if record.request_id != submission.request_id
+                || record.payload.as_ref() != Some(&submission.input)
+                || record.task_id != Some(admission.task.id)
+            {
+                bail!(
+                    "Vanora server returned a Durable admission that does not match the submission"
+                );
+            }
+        }
+        if let Some(record) = admission.submission.as_ref()
+            && let Some(entry_id) = record.entry
+        {
+            match admission.entry.as_ref() {
+                Some(placed) if placed.id == entry_id => {}
+                _ => bail!("Vanora server returned a Durable admission without its placed entry"),
+            }
+        }
+        Ok(admission)
     }
 
     /// List persisted Durable tasks. The owner bearer token is required.
@@ -217,6 +258,49 @@ impl RemoteDurableTaskSubmission {
     }
 }
 
+/// One Durable submission admitted by the server's task entry point.
+///
+/// `payload` and `detail` remain JSON values because the client does not link
+/// the Durable runtime or assume a workflow's input schema.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDurableSubmission {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+}
+
+/// Admission returned by the Durable task entry point.
+///
+/// A direct task kind fills only `task`. A workflow kind such as `vanora.agent`
+/// also returns the submission that admitted it and the user transcript entry
+/// it placed, which is how a caller observes the durable record behind the
+/// scheduled task.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDurableTaskAdmission {
+    pub task: RemoteDurableTask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<RemoteDurableSubmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<RemoteDurableEntry>,
+}
+
 /// Persisted task summary and runtime state returned by the server.
 ///
 /// `input` and `state` remain JSON values because the client does not link the
@@ -330,6 +414,17 @@ struct DurableTaskResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DurableTaskAdmissionResponse {
+    protocol_version: u32,
+    task: RemoteDurableTask,
+    #[serde(default)]
+    submission: Option<RemoteDurableSubmission>,
+    #[serde(default)]
+    entry: Option<RemoteDurableEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DurableTaskAbortResponse {
     protocol_version: u32,
     task_id: i64,
@@ -386,6 +481,20 @@ fn validate_task(task: &RemoteDurableTask) -> Result<()> {
             .is_none_or(str::is_empty)
     {
         bail!("Vanora server returned a Durable task with invalid state shape");
+    }
+    Ok(())
+}
+
+fn validate_submission(submission: &RemoteDurableSubmission, conversation_id: i64) -> Result<()> {
+    if submission.id <= 0
+        || submission.conversation_id != conversation_id
+        || submission.kind.trim().is_empty()
+        || submission.status.trim().is_empty()
+        || submission.entry.is_some_and(|entry| entry <= 0)
+        || submission.answer.is_some_and(|entry| entry <= 0)
+        || submission.task_id.is_some_and(|task| task <= 0)
+    {
+        bail!("Vanora server returned a Durable submission with invalid identity");
     }
     Ok(())
 }
