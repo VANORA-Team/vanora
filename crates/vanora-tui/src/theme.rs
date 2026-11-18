@@ -393,6 +393,16 @@ pub fn reload_if_changed() -> Option<String> {
     }
 }
 
+/// Every Pi theme color token understood by the TUI. Pi's schema currently
+/// defines 56 tokens: 51 required plus 5 with defaults.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn color_tokens() -> impl Iterator<Item = &'static str> {
+    REQUIRED_TOKENS
+        .iter()
+        .chain(OPTIONAL_TOKENS.iter())
+        .copied()
+}
+
 pub fn foreground_parameters(token: &str) -> Option<String> {
     active_color(token).foreground_parameters()
 }
@@ -1024,6 +1034,31 @@ mod tests {
         assert!(message.contains("accent"), "{message}");
         assert!(message.contains("ASCII hexadecimal"), "{message}");
     }
+    #[test]
+    fn pi_schema_theme_with_all_56_color_tokens_loads_and_every_token_resolves() {
+        let mut colors = serde_json::Map::new();
+        for token in color_tokens() {
+            colors.insert(token.to_owned(), json!("#123456"));
+        }
+        assert_eq!(colors.len(), 56);
+        let document = json!({
+            "$schema": "https://pi.dev/schemas/theme.schema.json",
+            "name": "all-tokens",
+            "appearance": "dark",
+            "colors": colors,
+        });
+        let theme = parse_theme(&document.to_string(), "all-tokens test", None)
+            .expect("Pi-schema theme with every color token should load");
+        assert_eq!(theme.colors.len(), 56);
+        for token in color_tokens() {
+            assert_eq!(
+                theme.colors.get(token),
+                Some(&TerminalColor::Rgb(0x12, 0x34, 0x56)),
+                "token {token:?} should resolve from the theme file"
+            );
+        }
+    }
+
     #[test]
     fn replacing_settings_file_overwrites_an_existing_destination() {
         // On Windows this exercises the remove-then-rename fallback because

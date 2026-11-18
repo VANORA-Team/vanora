@@ -17,7 +17,7 @@ use std::{
     io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -458,6 +458,21 @@ enum UiEvent {
         uncertain: bool,
         changed: bool,
     },
+    EntryLabelFinished {
+        target: EntryId,
+        label: Option<String>,
+        label_timestamp: Option<String>,
+        error: Option<String>,
+    },
+    RemoteTreeLoaded {
+        tree: Vec<Value>,
+        leaf_id: Option<String>,
+        error: Option<String>,
+    },
+    ContextReloadFinished {
+        changed: bool,
+        error: Option<String>,
+    },
     ModelInfo(serde_json::Value),
     ModelSwitchFinished {
         command: String,
@@ -541,6 +556,7 @@ enum UiEvent {
         text: String,
         truncated: bool,
         system_error: Option<String>,
+        source: ClipboardCopySource,
     },
     RemoteHistoryFailed(String),
     RemotePassEnded,
@@ -905,6 +921,12 @@ enum SessionSettingRequest {
         exclude_from_context: bool,
     },
     Name(SessionNameRequest),
+    EntryLabel {
+        target: EntryId,
+        label: Option<String>,
+    },
+    LoadTree,
+    ReloadContext,
     SessionInfo(SessionInfoRequest),
     Thinking(ThinkingLevelRequest),
     CycleThinkingLevel,
@@ -991,6 +1013,13 @@ struct ThinkingPicker {
 struct SessionPicker {
     items: Vec<SessionPickerItem>,
     selected: usize,
+    rename: Option<SessionRenameEditor>,
+}
+
+struct SessionRenameEditor {
+    session_id: SessionId,
+    name: String,
+    cursor: usize,
 }
 
 struct SessionPickerItem {
@@ -1028,14 +1057,16 @@ struct BranchPickerItem {
     folded: bool,
 }
 
+#[derive(Clone)]
 struct SessionTreeNode {
-    id: EntryId,
     parent_id: Option<EntryId>,
     children: Vec<EntryId>,
     text: String,
     label: Option<String>,
+    label_timestamp: Option<String>,
 }
 
+#[derive(Clone)]
 struct SessionTreeState {
     nodes: HashMap<EntryId, SessionTreeNode>,
     roots: Vec<EntryId>,
@@ -1044,6 +1075,13 @@ struct SessionTreeState {
     leaf: Option<EntryId>,
     filter: SessionTreeFilter,
     search_query: String,
+    show_label_timestamps: bool,
+}
+
+struct TreeLabelEditor {
+    target: EntryId,
+    text: String,
+    cursor: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1944,8 +1982,15 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
             if items.is_empty() {
                 app.status = "No saved sessions found".to_owned();
             } else {
-                app.session_picker = Some(SessionPicker { items, selected: 0 });
-                app.status = "Resume session · ↑/↓ select · Enter open · Esc cancel".to_owned();
+                let rename_hint = app.keymap.current().display_keys(keymap::SESSION_RENAME);
+                app.session_picker = Some(SessionPicker {
+                    items,
+                    selected: 0,
+                    rename: None,
+                });
+                app.status = format!(
+                    "Resume session · ↑/↓ select · Enter open · {rename_hint} rename · Esc cancel"
+                );
             }
         }
         Err(error) => {
@@ -2213,6 +2258,38 @@ fn session_tree_node_is_visible(tree: &SessionTreeState, node: &SessionTreeNode)
         && session_tree_node_matches_search(node, &tree.search_query)
 }
 
+/// Pi renders a label timestamp as a short clock, adding the date when the
+/// label was not created today. Vanora timestamps are UTC ISO-8601.
+fn format_label_timestamp(timestamp: &str) -> Option<String> {
+    let date = timestamp.get(0..10)?;
+    let time = timestamp.get(11..16)?;
+    if !time
+        .as_bytes()
+        .get(2)
+        .is_some_and(|separator| *separator == b':')
+    {
+        return None;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()?;
+    let now = vanora_core::pi_iso_timestamp(now_ms)?;
+    let now_date = now.get(0..10)?;
+    if date == now_date {
+        return Some(time.to_owned());
+    }
+    let year = date.get(0..4)?;
+    let month = date.get(5..7)?.parse::<u32>().ok()?;
+    let day = date.get(8..10)?.parse::<u32>().ok()?;
+    if year == now.get(0..4)? {
+        return Some(format!("{month}/{day} {time}"));
+    }
+    Some(format!("{}/{}/{} {time}", year.get(2..4)?, month, day))
+}
+
 fn session_tree_sort_active_first(ids: &mut [EntryId], active_path: &HashSet<EntryId>) {
     if let Some(position) = ids.iter().position(|id| active_path.contains(id)) {
         ids[..=position].rotate_right(1);
@@ -2277,10 +2354,19 @@ fn flatten_session_tree_node(
         .as_ref()
         .map(|label| format!("[{label}] "))
         .unwrap_or_default();
+    let timestamp_hint = if tree.show_label_timestamps {
+        node.label_timestamp
+            .as_deref()
+            .and_then(format_label_timestamp)
+            .map(|timestamp| format!("{timestamp} "))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     items.push(BranchPickerItem {
         point: BranchPoint::At(Some(id)),
         label: format!(
-            "{prefix}{connector}{fold_marker}{path_marker}{label_hint}{}",
+            "{prefix}{connector}{fold_marker}{path_marker}{label_hint}{timestamp_hint}{}",
             node.text
         ),
         prompt: None,
@@ -2323,6 +2409,205 @@ fn flatten_session_tree(tree: &SessionTreeState) -> Vec<BranchPickerItem> {
         );
     }
     items
+}
+
+fn session_tree_content_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Some(blocks) = value.as_array() {
+        let mut parts = Vec::new();
+        let mut had_image = false;
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        parts.push(text.to_owned());
+                    }
+                }
+                Some("image") => had_image = true,
+                _ => {}
+            }
+        }
+        if parts.is_empty() && had_image {
+            return "(image message)".to_owned();
+        }
+        return parts.join("\n");
+    }
+    session_tree_payload_text(value)
+}
+
+fn session_tree_remote_entry_text(entry: &Value, tool_names: &HashMap<String, String>) -> String {
+    if let (Some(kind), Some(data)) = (entry.get("kind").and_then(Value::as_str), entry.get("data"))
+    {
+        let (text, _) = session_tree_entry_text(kind, data, tool_names);
+        return text;
+    }
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("entry");
+    if kind == "message" {
+        let message = entry.get("message").unwrap_or(&Value::Null);
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        let preview = session_tree_content_text(message.get("content").unwrap_or(&Value::Null));
+        return match role {
+            "user" => {
+                if preview.is_empty() {
+                    "user: (image message)".to_owned()
+                } else {
+                    format!("user: {}", sanitize_single_line(&preview))
+                }
+            }
+            "assistant" => {
+                if preview.trim().is_empty() {
+                    "assistant: (no text)".to_owned()
+                } else {
+                    format!("assistant: {}", sanitize_single_line(&preview))
+                }
+            }
+            "toolResult" | "tool_result" => {
+                format!("tool_result: {}", sanitize_single_line(&preview))
+            }
+            other => format!("{other}: {}", sanitize_single_line(&preview)),
+        };
+    }
+    let (text, _) = session_tree_entry_text(kind, entry, tool_names);
+    text
+}
+
+fn session_tree_remote_parent_id(entry: &Value) -> Option<EntryId> {
+    entry
+        .get("parent_id")
+        .or_else(|| entry.get("parentId"))
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok())
+}
+
+fn collect_remote_tree_tool_names(nodes: &[Value], tool_names: &mut HashMap<String, String>) {
+    for node in nodes {
+        let entry = node.get("entry").unwrap_or(node);
+        if entry.get("kind").and_then(Value::as_str) == Some("message")
+            && entry.pointer("/data/type").and_then(Value::as_str) == Some("assistant")
+            && let Some(calls) = entry
+                .pointer("/data/payload/tool_calls")
+                .and_then(Value::as_array)
+        {
+            for call in calls {
+                if let (Some(id), Some(name)) = (
+                    call.get("id").and_then(Value::as_str),
+                    call.get("name").and_then(Value::as_str),
+                ) {
+                    tool_names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        if let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("toolCall")
+                    && let (Some(id), Some(name)) = (
+                        block.get("id").and_then(Value::as_str),
+                        block.get("name").and_then(Value::as_str),
+                    )
+                {
+                    tool_names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            collect_remote_tree_tool_names(children, tool_names);
+        }
+    }
+}
+
+fn insert_remote_session_tree_node(
+    node: &Value,
+    inherited_parent: Option<EntryId>,
+    tool_names: &HashMap<String, String>,
+    nodes: &mut HashMap<EntryId, SessionTreeNode>,
+) -> Option<EntryId> {
+    let entry = node.get("entry").unwrap_or(node);
+    let id = entry
+        .get("id")
+        .and_then(Value::as_str)?
+        .parse::<EntryId>()
+        .ok()?;
+    let parent_id = session_tree_remote_parent_id(entry).or(inherited_parent);
+    let mut children = Vec::new();
+    if let Some(child_nodes) = node.get("children").and_then(Value::as_array) {
+        for child in child_nodes {
+            if let Some(child_id) =
+                insert_remote_session_tree_node(child, Some(id), tool_names, nodes)
+            {
+                children.push(child_id);
+            }
+        }
+    }
+    let label = node
+        .get("label")
+        .or_else(|| entry.get("label"))
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+        .map(sanitize_single_line);
+    let label_timestamp = node
+        .get("labelTimestamp")
+        .or_else(|| entry.get("labelTimestamp"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    nodes.insert(
+        id,
+        SessionTreeNode {
+            parent_id,
+            children,
+            text: session_tree_remote_entry_text(entry, tool_names),
+            label,
+            label_timestamp,
+        },
+    );
+    Some(id)
+}
+
+fn session_tree_state_from_values(
+    tree: &[Value],
+    leaf_id: Option<&str>,
+) -> Result<SessionTreeState, String> {
+    let mut tool_names = HashMap::new();
+    collect_remote_tree_tool_names(tree, &mut tool_names);
+    let mut nodes = HashMap::new();
+    let mut roots = Vec::new();
+    for node in tree {
+        if let Some(id) = insert_remote_session_tree_node(node, None, &tool_names, &mut nodes) {
+            roots.push(id);
+        }
+    }
+    if nodes.is_empty() {
+        return Err("server returned an empty session tree".to_owned());
+    }
+    let leaf = leaf_id
+        .and_then(|id| id.parse::<EntryId>().ok())
+        .filter(|id| nodes.contains_key(id));
+    let mut active_path = HashSet::new();
+    let mut cursor = leaf;
+    while let Some(id) = cursor {
+        if !active_path.insert(id) {
+            break;
+        }
+        cursor = nodes.get(&id).and_then(|node| node.parent_id);
+    }
+    for node in nodes.values_mut() {
+        session_tree_sort_active_first(&mut node.children, &active_path);
+    }
+    session_tree_sort_active_first(&mut roots, &active_path);
+    Ok(SessionTreeState {
+        nodes,
+        roots,
+        active_path,
+        folded: HashSet::new(),
+        leaf,
+        filter: SessionTreeFilter::Default,
+        search_query: String::new(),
+        show_label_timestamps: false,
+    })
 }
 
 fn refresh_branch_picker_tree(picker: &mut BranchPicker) {
@@ -2418,91 +2703,33 @@ fn session_tree_unfold_or_down(picker: &mut BranchPicker) {
     }
 }
 
-fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Option<SessionId>) {
-    let (Some(store), Some(session_id)) = (store, session_id) else {
+fn open_branch_tree(
+    app: &mut App,
+    reader: Option<&SessionReadHandle>,
+    session_id: Option<SessionId>,
+) {
+    let (Some(reader), Some(session_id)) = (reader, session_id) else {
         app.status = "Session tree is available for local tabs".to_owned();
         return;
     };
-    let snapshot = match store.load(session_id) {
+    let snapshot = match reader.load() {
         Ok(snapshot) => snapshot,
         Err(error) => {
             app.status = format!("Could not load session: {error:#}");
             return;
         }
     };
-    let mut tool_names = HashMap::new();
-    for entry in &snapshot.entries {
-        if entry.kind != "message"
-            || entry.data.get("type").and_then(Value::as_str) != Some("assistant")
-        {
-            continue;
-        }
-        let Some(calls) = entry
-            .data
-            .get("payload")
-            .and_then(|payload| payload.get("tool_calls"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for call in calls {
-            if let (Some(id), Some(name)) = (
-                call.get("id").and_then(Value::as_str),
-                call.get("name").and_then(Value::as_str),
-            ) {
-                tool_names.insert(id.to_owned(), name.to_owned());
-            }
-        }
+    if snapshot.tree.is_empty() {
+        app.status = "No session entries to show".to_owned();
+        return;
     }
-    let ids = snapshot
-        .entries
-        .iter()
-        .map(|entry| entry.id)
-        .collect::<HashSet<_>>();
-    let mut children_by_parent = HashMap::<EntryId, Vec<EntryId>>::new();
-    let mut roots = Vec::new();
-    let mut nodes = HashMap::new();
-    for entry in &snapshot.entries {
-        let (text, label) = session_tree_entry_text(&entry.kind, &entry.data, &tool_names);
-        nodes.insert(
-            entry.id,
-            SessionTreeNode {
-                id: entry.id,
-                parent_id: entry.parent_id,
-                children: Vec::new(),
-                text,
-                label,
-            },
-        );
-        if let Some(parent) = entry.parent_id.filter(|parent| ids.contains(parent)) {
-            children_by_parent.entry(parent).or_default().push(entry.id);
-        } else {
-            roots.push(entry.id);
+    let tree = match session_tree_state_from_values(&snapshot.tree, snapshot.active_leaf.as_deref())
+    {
+        Ok(tree) => tree,
+        Err(error) => {
+            app.status = format!("Could not read session tree: {error}");
+            return;
         }
-    }
-    let mut active_path = HashSet::new();
-    let mut cursor = snapshot.active_leaf;
-    while let Some(id) = cursor {
-        if !active_path.insert(id) {
-            break;
-        }
-        cursor = nodes.get(&id).and_then(|node| node.parent_id);
-    }
-    for node in nodes.values_mut() {
-        if let Some(mut children) = children_by_parent.remove(&node.id) {
-            session_tree_sort_active_first(&mut children, &active_path);
-            node.children = children;
-        }
-    }
-    session_tree_sort_active_first(&mut roots, &active_path);
-    let tree = SessionTreeState {
-        nodes,
-        roots,
-        active_path,
-        folded: HashSet::new(),
-        leaf: snapshot.active_leaf,
-        filter: SessionTreeFilter::Default,
-        search_query: String::new(),
     };
     let items = flatten_session_tree(&tree);
     if items.is_empty() {
@@ -2520,14 +2747,16 @@ fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Opt
         selected,
         tree: Some(tree),
     });
-    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
+    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
         .to_owned();
 }
 
 fn handle_tui_tree_command(
     app: &mut App,
-    store: Option<&SessionStore>,
+    reader: Option<&SessionReadHandle>,
     session_id: Option<SessionId>,
+    remote: bool,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -2537,9 +2766,23 @@ fn handle_tui_tree_command(
     if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
         return false;
     }
-    open_branch_tree(app, store, session_id);
+    if remote {
+        if setting_tx.send(SessionSettingRequest::LoadTree).is_ok() {
+            app.status = "Loading remote session tree…".to_owned();
+        } else {
+            app.status = "Remote session unavailable · tree was not requested".to_owned();
+        }
+    } else {
+        open_branch_tree(app, reader, session_id);
+    }
     clear_submitted_command(app, prompt);
     true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardCopySource {
+    AssistantMessage,
+    PromptInput,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2740,6 +2983,7 @@ fn spawn_clipboard_copy(
     tab_id: usize,
     text: String,
     truncated: bool,
+    source: ClipboardCopySource,
 ) {
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
@@ -2754,6 +2998,7 @@ fn spawn_clipboard_copy(
                 text,
                 truncated,
                 system_error,
+                source,
             },
         ));
     });
@@ -2845,9 +3090,47 @@ fn handle_tui_copy_command(
     };
     let text = text.to_owned();
     app.status = "Copying last assistant message…".to_owned();
-    spawn_clipboard_copy(event_tx, tab_id, text, truncated);
+    spawn_clipboard_copy(
+        event_tx,
+        tab_id,
+        text,
+        truncated,
+        ClipboardCopySource::AssistantMessage,
+    );
     clear_submitted_command(app, prompt);
     true
+}
+
+fn handle_prompt_input_copy(
+    app: &mut App,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let text = app.expanded_prompt();
+    if text.is_empty() {
+        app.status =
+            "Prompt input is empty · nothing to copy · selection copy is unavailable in this TUI"
+                .to_owned();
+        return;
+    }
+    const MAX_COPY_BYTES: usize = 100_000;
+    let (text, truncated) = if text.len() > MAX_COPY_BYTES {
+        let mut end = MAX_COPY_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    } else {
+        (text.as_str(), false)
+    };
+    app.status = "Copying the whole prompt input (selection copy is unavailable)…".to_owned();
+    spawn_clipboard_copy(
+        event_tx,
+        tab_id,
+        text.to_owned(),
+        truncated,
+        ClipboardCopySource::PromptInput,
+    );
 }
 
 fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
@@ -2877,6 +3160,14 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
         keys(keymap::MESSAGE_COPY)
     ));
     app.transcript.push_str(&format!(
+        "- {} copy whole prompt input · selection copy is unavailable (no editor selection model)\n",
+        keys(keymap::INPUT_COPY)
+    ));
+    app.transcript.push_str(&format!(
+        "- {} rename session · while the session picker is open, renames the selected saved session\n",
+        keys(keymap::SESSION_RENAME)
+    ));
+    app.transcript.push_str(&format!(
         "- {} new tab · {} switch · {} close\n",
         keys(keymap::TAB_NEW),
         keys(keymap::TAB_NEXT),
@@ -2885,6 +3176,11 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript.push_str(
         "- `Esc` twice opens the session tree · `↑/↓` move · `PgUp/PgDn` page · `Ctrl/Alt+←/→` fold/unfold\n",
     );
+    app.transcript.push_str(&format!(
+        "- Tree: {} edit label · {} toggle label timestamps · remote trees are read-only (no label edit RPC)\n",
+        keys(keymap::TREE_EDIT_LABEL),
+        keys(keymap::TREE_TOGGLE_LABEL_TIMESTAMP)
+    ));
     app.transcript.push_str(&format!(
         "- {} tool details · `F4` browse tools · {} goal/TODO · {} thinking blocks\n",
         keys(keymap::TOOLS_EXPAND),
@@ -2911,7 +3207,7 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
         "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
     );
     app.transcript.push_str(
-        "- `/tree` · `/fork` · `/resume` · `/clone` · `/reload` (themes, prompt templates, skills)\n",
+        "- `/tree` · `/fork` · `/resume` · `/clone` · `/reload` (themes, keybindings, prompt templates, skills, local context/instruction files)\n",
     );
     app.transcript.push_str(
         "- `/scoped-models` · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close\n",
@@ -3764,6 +4060,11 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 .setting_tx
                 .send(SessionSettingRequest::ReloadResources { templates, skills })
                 .is_ok();
+            let context_updated = session_updated
+                && tab
+                    .setting_tx
+                    .send(SessionSettingRequest::ReloadContext)
+                    .is_ok();
             let theme_summary = match theme_result {
                 Ok(reload) => {
                     warnings.extend(reload.warnings.iter().cloned());
@@ -3790,10 +4091,17 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
             } else {
                 "session unavailable; autocomplete refreshed only"
             };
-            app.status = format!(
-                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · settings and context/instruction files require a new session{}",
+            let context_summary = if context_updated {
+                "reloading context/instruction files"
+            } else {
+                "context/instruction files were not reloaded"
+            };
+            let summary = format!(
+                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · {context_summary} · settings changes require a new session{}",
                 reload_warning_summary(&warnings)
             );
+            app.reload_status_pending = Some(summary.clone());
+            app.status = summary;
         }
         SessionMode::Remote(_) => {
             match tab
@@ -3802,7 +4110,7 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
             {
                 Ok(()) => {
                     app.status = format!(
-                        "Refreshing remote slash commands… · {keymap_summary}{} · context/instruction files require a new session",
+                        "Refreshing remote slash commands… · {keymap_summary}{} · remote context/instruction files and settings were not reloaded",
                         reload_warning_summary(&warnings)
                     );
                 }
@@ -3939,6 +4247,7 @@ fn handle_tui_session_name_command(
     }
     match setting_tx.send(SessionSettingRequest::Name(request.clone())) {
         Ok(()) => {
+            app.rename_prefill = false;
             app.session_name_pending = true;
             app.status = if request.name.is_some() {
                 "Setting session name…".to_owned()
@@ -4290,12 +4599,14 @@ fn thinking_save_status(app: &App) -> String {
 fn default_status_hint(keymap: &keymap::Keymap) -> String {
     let keys = |action| keymap.display_keys(action);
     format!(
-        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
+        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
         keys(keymap::THINKING_CYCLE),
         keys(keymap::MODEL_CYCLE_FORWARD),
         keys(keymap::MODEL_CYCLE_BACKWARD),
         keys(keymap::MODEL_SELECT),
         keys(keymap::CLIPBOARD_PASTE_IMAGE),
+        keys(keymap::INPUT_COPY),
+        keys(keymap::SESSION_RENAME),
         keys(keymap::THINKING_TOGGLE),
         keys(keymap::MESSAGE_FOLLOW_UP),
         keys(keymap::MESSAGE_DEQUEUE),
@@ -5643,7 +5954,10 @@ struct App {
     durable_panel: Option<DurablePanel>,
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
+    tree_label_edit: Option<TreeLabelEditor>,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
+    rename_prefill: bool,
+    reload_status_pending: Option<String>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     queue_modes_initialized: bool,
@@ -6207,7 +6521,10 @@ impl App {
             durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
+            tree_label_edit: None,
             pending_branch: None,
+            rename_prefill: false,
+            reload_status_pending: None,
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             queue_modes_initialized: false,
@@ -6397,6 +6714,7 @@ impl App {
     }
 
     fn set_prompt(&mut self, prompt: String) {
+        self.rename_prefill = false;
         self.cancel_prompt_autocomplete();
         self.prompt_pastes.clear();
         self.prompt_paste_counter = 0;
@@ -6441,6 +6759,7 @@ impl App {
     /// Pi clears the prompt editor on Ctrl+C. Text and pastes stay undoable;
     /// pending image attachments are part of the draft and are dropped too.
     fn clear_prompt_draft(&mut self) -> bool {
+        self.rename_prefill = false;
         let had_text = !self.prompt.is_empty() || !self.prompt_pastes.is_empty();
         let had_draft = had_text || !self.pending_images.is_empty();
         if had_text {
@@ -7227,6 +7546,94 @@ impl App {
                     );
                 }
             }
+            UiEvent::EntryLabelFinished {
+                target,
+                label,
+                label_timestamp,
+                error,
+            } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not save tree label: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    if let Some(picker) = self.branch_picker.as_mut()
+                        && let Some(tree) = picker.tree.as_mut()
+                        && let Some(node) = tree.nodes.get_mut(&target)
+                    {
+                        node.label = label.clone();
+                        node.label_timestamp = label_timestamp;
+                        refresh_branch_picker_tree(picker);
+                    }
+                    self.status = if let Some(label) = label {
+                        format!("Tree label set: {}", sanitize_single_line(&label))
+                    } else {
+                        "Tree label cleared".to_owned()
+                    };
+                }
+            }
+            UiEvent::RemoteTreeLoaded {
+                tree,
+                leaf_id,
+                error,
+            } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not load remote session tree: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    match session_tree_state_from_values(&tree, leaf_id.as_deref()) {
+                        Ok(tree) => {
+                            let items = flatten_session_tree(&tree);
+                            if items.is_empty() {
+                                self.status = "No session entries to show".to_owned();
+                            } else {
+                                let selected = tree
+                                    .leaf
+                                    .and_then(|leaf| {
+                                        items.iter().position(|item| item.entry_id == Some(leaf))
+                                    })
+                                    .unwrap_or(0);
+                                self.branch_picker = Some(BranchPicker {
+                                    session_id: SessionId::new(),
+                                    kind: BranchPickerKind::Tree,
+                                    items,
+                                    selected,
+                                    tree: Some(tree),
+                                });
+                                self.status = "Session tree (remote, read-only) · ↑/↓ move · PgUp/PgDn page · Shift+T label time · type to search · Ctrl+T/U/A filter · Esc cancel".to_owned();
+                            }
+                        }
+                        Err(error) => {
+                            self.status = format!(
+                                "Could not read remote session tree: {}",
+                                sanitize_terminal_text(&error)
+                            );
+                        }
+                    }
+                }
+            }
+            UiEvent::ContextReloadFinished { changed, error } => {
+                let prefix = self.reload_status_pending.take().unwrap_or_default();
+                let context = match error {
+                    Some(error) => format!(
+                        "context/instruction files were not reloaded: {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                    None if changed => {
+                        "context/instruction files reloaded (next turn uses the new prompt)"
+                            .to_owned()
+                    }
+                    None => "context/instruction files unchanged".to_owned(),
+                };
+                self.status = if prefix.is_empty() {
+                    context
+                } else {
+                    format!("{prefix} · {context}")
+                };
+            }
             UiEvent::ModelInfo(model_info) => {
                 self.update_model_info(&model_info);
                 if self.model_switch_uncertain {
@@ -7822,28 +8229,30 @@ impl App {
                 text,
                 truncated,
                 system_error,
+                source,
             } => {
+                let (subject, selection_note) = match source {
+                    ClipboardCopySource::AssistantMessage => ("last assistant message", ""),
+                    ClipboardCopySource::PromptInput => (
+                        "whole prompt input",
+                        " · selection copy is unavailable in this TUI",
+                    ),
+                };
+                let truncation = if truncated {
+                    " (truncated to 100 KB)"
+                } else {
+                    ""
+                };
                 self.status = match system_error {
-                    None => {
-                        if truncated {
-                            "Copied last assistant message to the system clipboard (truncated to 100 KB)"
-                                .to_owned()
-                        } else {
-                            "Copied last assistant message to the system clipboard".to_owned()
-                        }
-                    }
+                    None => format!(
+                        "Copied {subject} to the system clipboard{truncation}{selection_note}"
+                    ),
                     Some(system_error) => match write_osc52_clipboard(&text) {
-                        Ok(()) => {
-                            if truncated {
-                                "Copied last assistant message to the terminal clipboard (OSC 52) (truncated to 100 KB)"
-                                    .to_owned()
-                            } else {
-                                "Copied last assistant message to the terminal clipboard (OSC 52)"
-                                    .to_owned()
-                            }
-                        }
+                        Ok(()) => format!(
+                            "Copied {subject} to the terminal clipboard (OSC 52){truncation}{selection_note}"
+                        ),
                         Err(osc_error) => format!(
-                            "Could not copy the last assistant message: system clipboard unavailable ({system_error}); {osc_error}"
+                            "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}{selection_note}"
                         ),
                     },
                 };
@@ -10101,15 +10510,17 @@ pub async fn run() -> Result<()> {
                                     session_id,
                                     &prompt,
                                 )
-                                || handle_tui_tree_command(
-                                    &mut tabs[active_tab].app,
-                                    match &mode {
-                                        SessionMode::Local(local) => Some(&local.settings.store),
-                                        SessionMode::Remote(_) => None,
-                                    },
-                                    session_id,
-                                    &prompt,
-                                )
+                                || {
+                                    let reader = tabs[active_tab].session_reader.clone();
+                                    handle_tui_tree_command(
+                                        &mut tabs[active_tab].app,
+                                        reader.as_ref(),
+                                        session_id,
+                                        matches!(&mode, SessionMode::Remote(_)),
+                                        &setting_tx,
+                                        &prompt,
+                                    )
+                                }
                                 || handle_tui_settings_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_scoped_models_command(
                                     &mut tabs[active_tab].app,
@@ -10432,16 +10843,98 @@ pub async fn run() -> Result<()> {
                                 &event_tx,
                             );
                         }
+                        Action::CopyPromptInput => {
+                            let tab_id = tabs[active_tab].id;
+                            handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
+                        }
+                        Action::RenameSession { session_id, name } => {
+                            if tabs[active_tab].session_id == Some(session_id) {
+                                let command = format!("/name {name}");
+                                let setting_tx = tabs[active_tab].setting_tx.clone();
+                                handle_tui_session_name_command(
+                                    &mut tabs[active_tab].app,
+                                    &setting_tx,
+                                    &command,
+                                );
+                            } else {
+                                match &mode {
+                                    SessionMode::Local(local) => {
+                                        match local
+                                            .settings
+                                            .store
+                                            .set_display_name(session_id, name.clone())
+                                        {
+                                            Ok(()) => {
+                                                if let Some(picker) =
+                                                    tabs[active_tab].app.session_picker.as_mut()
+                                                    && let Some(item) = picker
+                                                        .items
+                                                        .iter_mut()
+                                                        .find(|item| item.id == session_id)
+                                                {
+                                                    item.name = name.clone();
+                                                }
+                                                tabs[active_tab].app.status = format!(
+                                                    "Renamed session {} to {}",
+                                                    session_id,
+                                                    sanitize_terminal_text(&name)
+                                                );
+                                            }
+                                            Err(error) => {
+                                                tabs[active_tab].app.status = format!(
+                                                    "Could not rename session: {}",
+                                                    sanitize_terminal_text(&format!("{error:#}"))
+                                                );
+                                            }
+                                        }
+                                    }
+                                    SessionMode::Remote(_) => {
+                                        tabs[active_tab].app.status =
+                                            "Session rename is unavailable for remote tabs"
+                                                .to_owned();
+                                    }
+                                }
+                            }
+                        }
+                        Action::SetTreeLabel { target, label } => {
+                            if matches!(mode, SessionMode::Remote(_)) {
+                                tabs[active_tab].app.status =
+                                    "Label editing is unsupported for remote sessions".to_owned();
+                            } else if tabs[active_tab]
+                                .setting_tx
+                                .send(SessionSettingRequest::EntryLabel { target, label })
+                                .is_err()
+                            {
+                                tabs[active_tab].app.status =
+                                    "Session unavailable · label change was not sent".to_owned();
+                            }
+                        }
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
-                            open_branch_tree(
-                                &mut tabs[active_tab].app,
-                                match &mode {
-                                    SessionMode::Local(local) => Some(&local.settings.store),
-                                    SessionMode::Remote(_) => None,
-                                },
-                                session_id,
-                            );
+                            match &mode {
+                                SessionMode::Local(_) => {
+                                    let reader = tabs[active_tab].session_reader.clone();
+                                    open_branch_tree(
+                                        &mut tabs[active_tab].app,
+                                        reader.as_ref(),
+                                        session_id,
+                                    );
+                                }
+                                SessionMode::Remote(_) => {
+                                    if tabs[active_tab]
+                                        .setting_tx
+                                        .send(SessionSettingRequest::LoadTree)
+                                        .is_ok()
+                                    {
+                                        tabs[active_tab].app.status =
+                                            "Loading remote session tree…".to_owned();
+                                    } else {
+                                        tabs[active_tab].app.status =
+                                            "Remote session unavailable · tree was not requested"
+                                                .to_owned();
+                                    }
+                                }
+                            }
                         }
                         Action::OpenFork => {
                             let session_id = tabs[active_tab].session_id;
@@ -12074,6 +12567,36 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 },
                             ));
                         }
+                        SessionSettingRequest::EntryLabel { target, .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::EntryLabelFinished {
+                                target,
+                                label: None,
+                                label_timestamp: None,
+                                error: Some(
+                                    "connection was lost while saving the label; reopen the tree and retry"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
+                        SessionSettingRequest::LoadTree => {
+                            let _ = event_tx.send((tab_id, UiEvent::RemoteTreeLoaded {
+                                tree: Vec::new(),
+                                leaf_id: None,
+                                error: Some(
+                                    "connection was lost while loading the session tree; retry after reconnect"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
+                        SessionSettingRequest::ReloadContext => {
+                            let _ = event_tx.send((tab_id, UiEvent::ContextReloadFinished {
+                                changed: false,
+                                error: Some(
+                                    "connection was lost while reloading context/instruction files"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
                         SessionSettingRequest::ReloadResources { .. }
                         | SessionSettingRequest::PromptCommandsRefresh
                         | SessionSettingRequest::ScopedModels(_) => {}
@@ -12494,6 +13017,35 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             writer
                                 .send_record(RpcInputRecord::Command(command))
                                 .await?;
+                        }
+                        SessionSettingRequest::EntryLabel { target, .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::EntryLabelFinished {
+                                target,
+                                label: None,
+                                label_timestamp: None,
+                                error: Some(
+                                    "Label editing is not supported for remote sessions".to_owned(),
+                                ),
+                            }));
+                        }
+                        SessionSettingRequest::LoadTree => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::LoadTree);
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetTree {
+                                    id: Some(id),
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::ReloadContext => {
+                            let _ = event_tx.send((tab_id, UiEvent::QueueModesInfo {
+                                steering: None,
+                                follow_up: None,
+                                error: Some(
+                                    "local context reload is not available for remote tabs".to_owned(),
+                                ),
+                                announce: true,
+                            }));
                         }
                         SessionSettingRequest::SessionInfo(request) => {
                             pending_settings.insert(
@@ -13530,6 +14082,63 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if response.command == "get_tree" =>
+                    {
+                        let requested = response.id.as_deref().is_some_and(|id| {
+                            matches!(
+                                pending_settings.remove(id),
+                                Some(SessionSettingRequest::LoadTree)
+                            )
+                        });
+                        if requested {
+                            let (tree, leaf_id, error) = if response.success {
+                                match response.data {
+                                    Some(data) => {
+                                        let tree = data
+                                            .get("tree")
+                                            .and_then(serde_json::Value::as_array)
+                                            .cloned();
+                                        let leaf_id = data
+                                            .get("leafId")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned);
+                                        match tree {
+                                            Some(tree) => (tree, leaf_id, None),
+                                            None => (
+                                                Vec::new(),
+                                                None,
+                                                Some(
+                                                    "server returned an unsupported get_tree response"
+                                                        .to_owned(),
+                                                ),
+                                            ),
+                                        }
+                                    }
+                                    None => (
+                                        Vec::new(),
+                                        None,
+                                        Some("server returned an empty session tree".to_owned()),
+                                    ),
+                                }
+                            } else {
+                                (
+                                    Vec::new(),
+                                    None,
+                                    Some(response.error.unwrap_or_else(|| {
+                                        "server could not read the session tree".to_owned()
+                                    })),
+                                )
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::RemoteTreeLoaded {
+                                    tree,
+                                    leaf_id,
+                                    error,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == "get_session_stats" =>
                     {
                         let info_request = response.id.as_deref().and_then(|id| {
@@ -14424,6 +15033,45 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::EntryLabel { target, label } => {
+                            let result = session.set_entry_label(target, label.clone());
+                            let (stored_label, label_timestamp, error) = match result {
+                                Ok(()) => {
+                                    let labels = session
+                                        .session_read_handle()
+                                        .and_then(|reader| reader.load().ok())
+                                        .map(|snapshot| snapshot.labels)
+                                        .unwrap_or_default();
+                                    let stored = labels.get(&target.to_string());
+                                    (
+                                        stored.map(|label| label.label.clone()).or(label),
+                                        stored.and_then(|label| {
+                                            vanora_core::pi_iso_timestamp(label.timestamp_ms)
+                                        }),
+                                        None,
+                                    )
+                                }
+                                Err(error) => (None, None, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::EntryLabelFinished {
+                                    target,
+                                    label: stored_label,
+                                    label_timestamp,
+                                    error,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::LoadTree => {}
+                        SessionSettingRequest::ReloadContext => {
+                            let (changed, error) = match session.reload_context_files() {
+                                Ok(changed) => (changed, None),
+                                Err(error) => (false, Some(format!("{error:#}"))),
+                            };
+                            event_tx
+                                .send((tab_id, UiEvent::ContextReloadFinished { changed, error }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::SessionInfo(_request) => {
                             let result = session
                                 .session_read_handle()
@@ -15133,7 +15781,16 @@ enum Action {
     OpenTree,
     OpenFork,
     OpenResume,
+    RenameSession {
+        session_id: SessionId,
+        name: String,
+    },
     CopyLastMessage,
+    CopyPromptInput,
+    SetTreeLabel {
+        target: EntryId,
+        label: Option<String>,
+    },
     Suspend,
     CloseTab,
     NextTab,
@@ -15307,6 +15964,7 @@ fn prompt_editor_active(app: &App) -> bool {
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.branch_picker.is_some()
+        || app.tree_label_edit.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
     {
@@ -16328,6 +16986,9 @@ fn submit_prompt_action(app: &mut App) -> Action {
         return Action::None;
     }
     let prompt = app.expanded_prompt().trim().to_owned();
+    if !prompt.starts_with("/name") {
+        app.rename_prefill = false;
+    }
     if app.state == RunState::Editing
         && let Some(bash) = parse_bash_prompt(&prompt)
     {
@@ -16392,6 +17053,83 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             KeyCode::End => app.todos_scroll_from_bottom = 0,
             _ => {}
         }
+        return Action::None;
+    }
+
+    if let Some(mut editor) = app.tree_label_edit.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Esc => {
+                app.status = "Tree label edit cancelled".to_owned();
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let label = editor.text.trim().to_owned();
+                app.status = if label.is_empty() {
+                    "Clearing tree label…".to_owned()
+                } else {
+                    "Saving tree label…".to_owned()
+                };
+                return Action::SetTreeLabel {
+                    target: editor.target,
+                    label: (!label.is_empty()).then_some(label),
+                };
+            }
+            KeyCode::Backspace => {
+                if editor.cursor > 0 {
+                    let byte_start = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor - 1)
+                        .map_or(0, |(byte, _)| byte);
+                    let byte_end = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor)
+                        .map_or(editor.text.len(), |(byte, _)| byte);
+                    editor.text.replace_range(byte_start..byte_end, "");
+                    editor.cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let byte_start = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                let byte_end = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor + 1)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.replace_range(byte_start..byte_end, "");
+            }
+            KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                editor.cursor = (editor.cursor + 1).min(editor.text.graphemes(true).count());
+            }
+            KeyCode::Home => editor.cursor = 0,
+            KeyCode::End => editor.cursor = editor.text.graphemes(true).count(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.text.clear();
+                editor.cursor = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let byte = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.insert(byte, character);
+                editor.cursor += 1;
+            }
+            _ => {}
+        }
+        app.tree_label_edit = Some(editor);
         return Action::None;
     }
 
@@ -16810,6 +17548,104 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
 
     if let Some(mut picker) = app.session_picker.take() {
         let key = remap_selection_key(&keymap, &key);
+        if let Some(mut rename) = picker.rename.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    app.status = "Session rename cancelled".to_owned();
+                    app.session_picker = Some(picker);
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    let name = rename.name.trim().to_owned();
+                    if name.is_empty() {
+                        picker.rename = Some(rename);
+                        app.session_picker = Some(picker);
+                        app.status = "Session name cannot be empty · Esc cancels".to_owned();
+                        return Action::None;
+                    }
+                    app.status = "Saving session name…".to_owned();
+                    return Action::RenameSession {
+                        session_id: rename.session_id,
+                        name,
+                    };
+                }
+                KeyCode::Backspace => {
+                    if rename.cursor > 0 {
+                        let byte_start = rename
+                            .name
+                            .grapheme_indices(true)
+                            .nth(rename.cursor - 1)
+                            .map_or(0, |(byte, _)| byte);
+                        let byte_end = rename
+                            .name
+                            .grapheme_indices(true)
+                            .nth(rename.cursor)
+                            .map_or(rename.name.len(), |(byte, _)| byte);
+                        rename.name.replace_range(byte_start..byte_end, "");
+                        rename.cursor -= 1;
+                    }
+                }
+                KeyCode::Delete => {
+                    let byte_start = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    let byte_end = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor + 1)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    rename.name.replace_range(byte_start..byte_end, "");
+                }
+                KeyCode::Left => rename.cursor = rename.cursor.saturating_sub(1),
+                KeyCode::Right => {
+                    rename.cursor = (rename.cursor + 1).min(rename.name.graphemes(true).count());
+                }
+                KeyCode::Home => rename.cursor = 0,
+                KeyCode::End => rename.cursor = rename.name.graphemes(true).count(),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    rename.name.clear();
+                    rename.cursor = 0;
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    let byte = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    rename.name.insert(byte, character);
+                    rename.cursor += 1;
+                }
+                _ => {}
+            }
+            picker.rename = Some(rename);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if keymap.matches(&key, keymap::SESSION_RENAME) {
+            if let Some(item) = picker.items.get(picker.selected) {
+                let current_name = if item.name == "(unnamed)" {
+                    String::new()
+                } else {
+                    item.name.clone()
+                };
+                picker.rename = Some(SessionRenameEditor {
+                    session_id: item.id,
+                    cursor: current_name.graphemes(true).count(),
+                    name: current_name,
+                });
+                app.status = "Rename session · Enter save · Esc cancel · Ctrl+U clear".to_owned();
+            } else {
+                app.status = "No session selected to rename".to_owned();
+            }
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 picker.selected = picker.selected.saturating_sub(1);
@@ -16841,6 +17677,48 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if let Some(mut picker) = app.branch_picker.take() {
         let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
         if is_tree {
+            if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
+                if app.remote_access.is_some() {
+                    app.status = "Label editing is unsupported for remote sessions".to_owned();
+                    app.branch_picker = Some(picker);
+                    return Action::None;
+                }
+                if let Some(id) = picker
+                    .items
+                    .get(picker.selected)
+                    .and_then(|item| item.entry_id)
+                {
+                    let current_label = picker
+                        .tree
+                        .as_ref()
+                        .and_then(|tree| tree.nodes.get(&id))
+                        .and_then(|node| node.label.clone())
+                        .unwrap_or_default();
+                    app.tree_label_edit = Some(TreeLabelEditor {
+                        target: id,
+                        cursor: current_label.graphemes(true).count(),
+                        text: current_label,
+                    });
+                    app.status =
+                        "Edit tree label · Enter save · empty clears · Esc cancel".to_owned();
+                }
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_TOGGLE_LABEL_TIMESTAMP) {
+                let mut enabled = false;
+                if let Some(tree) = picker.tree.as_mut() {
+                    enabled = !tree.show_label_timestamps;
+                    tree.show_label_timestamps = enabled;
+                }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = format!(
+                    "Session tree · label timestamps {}",
+                    if enabled { "on" } else { "off" }
+                );
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
             let filter = if keymap.matches(&key, keymap::TREE_FILTER_DEFAULT) {
                 Some(SessionTreeFilter::Default)
             } else if keymap.matches(&key, keymap::TREE_FILTER_NO_TOOLS) {
@@ -16969,6 +17847,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     app.branch_picker = Some(picker);
                     return Action::None;
                 }
+                if is_tree && app.remote_access.is_some() {
+                    app.status =
+                        "Remote session tree is read-only · branching and label edits are unavailable"
+                            .to_owned();
+                    app.branch_picker = Some(picker);
+                    return Action::None;
+                }
                 app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
                 app.status = "Opening branch…".to_owned();
                 return Action::None;
@@ -17063,6 +17948,9 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         if keymap.matches(&key, keymap::MESSAGE_COPY) {
             return Action::CopyLastMessage;
         }
+        if keymap.matches(&key, keymap::INPUT_COPY) {
+            return Action::CopyPromptInput;
+        }
         if keymap.matches(&key, keymap::THINKING_SAVE) {
             return Action::SaveThinkingLevel;
         }
@@ -17101,6 +17989,13 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         }
         if keymap.matches(&key, keymap::SESSION_RESUME) {
             return Action::OpenResume;
+        }
+        if keymap.matches(&key, keymap::SESSION_RENAME) {
+            app.set_prompt("/name ".to_owned());
+            app.rename_prefill = true;
+            app.status =
+                "Rename session · type a name after /name · Enter save · Esc cancel".to_owned();
+            return Action::None;
         }
     }
 
@@ -17458,6 +18353,12 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 }
                 KeyCode::Esc => {
                     if app.state == RunState::Running || app.bash_running {
+                        return Action::None;
+                    }
+                    if app.rename_prefill && app.prompt.trim_start().starts_with("/name") {
+                        app.rename_prefill = false;
+                        app.clear_prompt_draft();
+                        app.status = "Session rename cancelled".to_owned();
                         return Action::None;
                     }
                     if app.prompt.is_empty() && app.pending_images.is_empty() {
@@ -18565,6 +19466,26 @@ fn draw(
     }
     if let Some(picker) = &app.session_picker {
         display_text.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
+        if let Some(rename) = &picker.rename {
+            let cursor = rename.cursor.min(rename.name.graphemes(true).count());
+            let (before, after) = rename
+                .name
+                .grapheme_indices(true)
+                .nth(cursor)
+                .map_or((rename.name.as_str(), ""), |(byte, _)| {
+                    (&rename.name[..byte], &rename.name[byte..])
+                });
+            display_text.push_str(&theme::foreground(
+                "muted",
+                "  Rename session · Enter save · Esc cancel · Ctrl+U clear\n",
+            ));
+            display_text.push_str(&format!(
+                "  {}{}{}\n",
+                sanitize_single_line(before),
+                theme::foreground("accent", "▏"),
+                sanitize_single_line(after)
+            ));
+        }
         const VISIBLE_PICKER_ITEMS: usize = 10;
         let start = picker
             .selected
@@ -18609,12 +19530,40 @@ fn draw(
             BranchPickerKind::Fork => "Fork session".to_owned(),
             BranchPickerKind::Tree => {
                 let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
-                    format!(" · filter: {}", tree.filter.label())
+                    format!(
+                        " · filter: {}{}",
+                        tree.filter.label(),
+                        if tree.show_label_timestamps {
+                            " · label times"
+                        } else {
+                            ""
+                        }
+                    )
                 });
                 format!("Session tree{suffix}")
             }
         };
         display_text.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
+        if let Some(editor) = &app.tree_label_edit {
+            let cursor = editor.cursor.min(editor.text.graphemes(true).count());
+            let (before, after) = editor
+                .text
+                .grapheme_indices(true)
+                .nth(cursor)
+                .map_or((editor.text.as_str(), ""), |(byte, _)| {
+                    (&editor.text[..byte], &editor.text[byte..])
+                });
+            display_text.push_str(&theme::foreground(
+                "muted",
+                "  Edit label · Enter save · empty clears · Esc cancel\n",
+            ));
+            display_text.push_str(&format!(
+                "  [{}{}{}]\n",
+                sanitize_single_line(before),
+                theme::foreground("accent", "▏"),
+                sanitize_single_line(after)
+            ));
+        }
         if let Some(tree) = &picker.tree
             && !tree.search_query.is_empty()
         {
@@ -20962,22 +21911,85 @@ const INLINE_LINK_URL: u16 = 1 << 7;
 const INLINE_TEXT: u16 = 1 << 8;
 const INLINE_UNDERLINE: u16 = 1 << 9;
 
-fn terminal_supports_hyperlinks() -> bool {
-    match env::var("PI_HYPERLINKS").ok().as_deref() {
+fn tmux_termfeatures_list_hyperlinks(output: &str) -> bool {
+    output
+        .split(',')
+        .map(str::trim)
+        .any(|feature| feature == "hyperlinks")
+}
+
+fn probe_tmux_hyperlinks() -> bool {
+    use std::process::{Command, Stdio};
+
+    let mut child = match Command::new("tmux")
+        .args(["display-message", "-p", "#{client_termfeatures}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut output = String::new();
+    if stdout.read_to_string(&mut output).is_err() {
+        return false;
+    }
+    tmux_termfeatures_list_hyperlinks(&output)
+}
+
+fn hyperlink_capability(
+    pi_hyperlinks: Option<&str>,
+    term_program: &str,
+    terminal_emulator: &str,
+    term: &str,
+    in_tmux: bool,
+    tmux_probe: impl FnOnce() -> bool,
+) -> bool {
+    match pi_hyperlinks {
         Some("1") => return true,
         Some("0") => return false,
         _ => {}
     }
-    let term_program = env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let terminal_emulator = env::var("TERMINAL_EMULATOR")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
-    if env::var_os("TMUX").is_some() || term.starts_with("tmux") || term.starts_with("screen") {
+    let term_program = term_program.to_ascii_lowercase();
+    let terminal_emulator = terminal_emulator.to_ascii_lowercase();
+    let term = term.to_ascii_lowercase();
+    if in_tmux || term.starts_with("tmux") {
+        return tmux_probe();
+    }
+    if term.starts_with("screen") {
         return false;
     }
+    terminal_hyperlink_capability_from_names(&term_program, &terminal_emulator, &term)
+}
+
+fn terminal_hyperlink_capability_from_names(
+    term_program: &str,
+    terminal_emulator: &str,
+    term: &str,
+) -> bool {
     if term_program == "herdr"
         || term_program == "rex"
         || term_program == "kitty"
@@ -21005,6 +22017,20 @@ fn terminal_supports_hyperlinks() -> bool {
     term.starts_with("alacritty")
         || term.starts_with("ghostty")
         || terminal_emulator == "jetbrains-jediterm"
+}
+
+fn terminal_supports_hyperlinks() -> bool {
+    static HYPERLINKS: OnceLock<bool> = OnceLock::new();
+    *HYPERLINKS.get_or_init(|| {
+        hyperlink_capability(
+            env::var("PI_HYPERLINKS").ok().as_deref(),
+            &env::var("TERM_PROGRAM").unwrap_or_default(),
+            &env::var("TERMINAL_EMULATOR").unwrap_or_default(),
+            &env::var("TERM").unwrap_or_default(),
+            env::var_os("TMUX").is_some(),
+            probe_tmux_hyperlinks,
+        )
+    })
 }
 
 fn render_inline_markdown_with_context(
@@ -23935,6 +24961,7 @@ mod tests {
         app.session_picker = Some(SessionPicker {
             items: Vec::new(),
             selected: 0,
+            rename: None,
         });
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
@@ -24181,6 +25208,7 @@ mod tests {
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
             search_query: String::new(),
+            show_label_timestamps: false,
         };
         let items = flatten_session_tree(&tree);
         assert_eq!(items.len(), 2);
@@ -24228,13 +25256,13 @@ mod tests {
         App::new("test-provider", None, "test-model", String::new(), None)
     }
 
-    fn tree_node(id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
+    fn tree_node(_id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
         SessionTreeNode {
-            id,
             parent_id,
             children: Vec::new(),
             text: text.to_owned(),
             label: None,
+            label_timestamp: None,
         }
     }
 
@@ -24261,6 +25289,7 @@ mod tests {
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
             search_query: String::new(),
+            show_label_timestamps: false,
         };
         (tree, root, assistant, sibling)
     }
@@ -24491,6 +25520,305 @@ mod tests {
 
         std::fs::remove_dir_all(&base).unwrap();
     }
+    #[test]
+    fn tree_labels_and_timestamps_render_and_toggle() {
+        let root = EntryId::new();
+        let mut node = tree_node(root, None, "user: hello");
+        node.label = Some("checkpoint".to_owned());
+        node.label_timestamp = Some("2024-07-15T12:34:00.000Z".to_owned());
+        let mut tree = SessionTreeState {
+            nodes: HashMap::from([(root, node)]),
+            roots: vec![root],
+            active_path: HashSet::new(),
+            folded: HashSet::new(),
+            leaf: Some(root),
+            filter: SessionTreeFilter::Default,
+            search_query: String::new(),
+            show_label_timestamps: false,
+        };
+        let items = flatten_session_tree(&tree);
+        assert!(items[0].label.contains("[checkpoint] "));
+        assert!(!items[0].label.contains("12:34"));
+
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items,
+            selected: 0,
+            tree: Some(tree.clone()),
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT),
+                80
+            ),
+            Action::None
+        ));
+        let toggled = &app.branch_picker.as_ref().unwrap().items[0];
+        assert!(toggled.label.contains("[checkpoint] "));
+        assert!(
+            toggled.label.contains("12:34"),
+            "timestamp should render when enabled: {}",
+            toggled.label
+        );
+        assert!(app.status.contains("label timestamps on"));
+
+        tree.show_label_timestamps = false;
+        let items = flatten_session_tree(&tree);
+        assert!(!items[0].label.contains("12:34"));
+    }
+
+    #[test]
+    fn tree_label_edit_key_opens_editor_and_dispatches_request() {
+        let (tree, _root, assistant, _sibling) = sample_session_tree();
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: 1,
+            tree: Some(tree),
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.tree_label_edit.is_some());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::SetTreeLabel {
+                target,
+                label: Some(label),
+            } => {
+                assert_eq!(target, assistant);
+                assert_eq!(label, "c");
+            }
+            _ => panic!("label edit should dispatch a SetTreeLabel action"),
+        }
+
+        app.tree_label_edit = Some(TreeLabelEditor {
+            target: assistant,
+            text: "stale".to_owned(),
+            cursor: 5,
+        });
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::SetTreeLabel {
+                target,
+                label: None
+            } if target == assistant
+        ));
+    }
+
+    #[test]
+    fn remote_tree_labels_and_timestamps_are_parsed_from_get_tree_fields() {
+        let target = EntryId::new().to_string();
+        let tree = json!([{
+            "entry": {
+                "id": target,
+                "parent_id": null,
+                "kind": "message",
+                "data": { "type": "user", "payload": "hello" }
+            },
+            "children": [],
+            "label": "remote checkpoint",
+            "labelTimestamp": "2024-07-15T12:34:00.000Z"
+        }]);
+        let mut state =
+            session_tree_state_from_values(tree.as_array().unwrap(), Some(&target)).unwrap();
+        let items = flatten_session_tree(&state);
+        assert!(items[0].label.contains("[remote checkpoint] "));
+        assert!(!items[0].label.contains("12:34"));
+        state.show_label_timestamps = true;
+        let items = flatten_session_tree(&state);
+        assert!(items[0].label.contains("12:34"), "{}", items[0].label);
+    }
+
+    #[test]
+    fn markdown_images_render_as_plain_text_without_network_access() {
+        let rendered = render_markdown_text(
+            "before ![alt text](https://example.com/image.png) after\n",
+            18,
+        );
+        let plain = plain_lines(&rendered).join("");
+        assert!(
+            plain.contains("![alt text](https://example.com/image.png)"),
+            "{plain}"
+        );
+        assert!(
+            !plain.contains("\x1b]8;;"),
+            "image syntax must not become a hyperlink"
+        );
+    }
+
+    #[test]
+    fn tui_referenced_theme_tokens_are_a_subset_of_pi_tokens() {
+        const TUI_THEME_TOKENS: &[&str] = &[
+            "accent",
+            "border",
+            "borderMuted",
+            "success",
+            "error",
+            "warning",
+            "muted",
+            "dim",
+            "text",
+            "thinkingText",
+            "selectedBg",
+            "userMessageBg",
+            "userMessageText",
+            "toolPendingBg",
+            "toolSuccessBg",
+            "toolErrorBg",
+            "toolTitle",
+            "toolOutput",
+            "mdHeading",
+            "mdLink",
+            "mdLinkUrl",
+            "mdCode",
+            "mdCodeBlock",
+            "mdCodeBlockBorder",
+            "mdQuote",
+            "mdQuoteBorder",
+            "mdHr",
+            "mdListBullet",
+            "toolDiffAdded",
+            "toolDiffRemoved",
+            "toolDiffContext",
+            "syntaxComment",
+            "syntaxKeyword",
+            "syntaxFunction",
+            "syntaxVariable",
+            "syntaxString",
+            "syntaxNumber",
+            "syntaxType",
+            "syntaxOperator",
+            "syntaxPunctuation",
+            "thinkingOff",
+            "thinkingMinimal",
+            "thinkingLow",
+            "thinkingMedium",
+            "thinkingHigh",
+            "thinkingXhigh",
+            "thinkingMax",
+        ];
+        let pi_tokens = theme::color_tokens().collect::<HashSet<_>>();
+        for token in TUI_THEME_TOKENS {
+            assert!(
+                pi_tokens.contains(token),
+                "TUI theme token {token:?} is not in Pi's schema"
+            );
+        }
+    }
+
+    #[test]
+    fn tmux_hyperlink_probe_is_injectable_and_fails_closed() {
+        assert!(tmux_termfeatures_list_hyperlinks("truecolor,hyperlinks"));
+        assert!(tmux_termfeatures_list_hyperlinks(" hyperlinks , rgb"));
+        assert!(!tmux_termfeatures_list_hyperlinks("truecolor"));
+        assert!(!tmux_termfeatures_list_hyperlinks(""));
+
+        assert!(hyperlink_capability(
+            None,
+            "xterm",
+            "",
+            "tmux-256color",
+            true,
+            || true
+        ));
+        assert!(!hyperlink_capability(
+            None,
+            "xterm",
+            "",
+            "tmux-256color",
+            true,
+            || false
+        ));
+        assert!(!hyperlink_capability(
+            None,
+            "screen",
+            "",
+            "screen-256color",
+            false,
+            || panic!("screen must not probe tmux")
+        ));
+        let probed = std::cell::Cell::new(false);
+        let _ = hyperlink_capability(None, "xterm", "", "xterm", false, || {
+            probed.set(true);
+            false
+        });
+        assert!(!probed.get(), "non-tmux terminals must not probe tmux");
+    }
+
+    #[test]
+    fn prompt_input_copy_status_mentions_missing_selection_support() {
+        let mut app = test_app();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        handle_prompt_input_copy(&mut app, 1, &event_tx);
+        assert!(app.status.contains("selection copy is unavailable"));
+
+        app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+            text: "prompt".to_owned(),
+            truncated: false,
+            system_error: None,
+            source: ClipboardCopySource::PromptInput,
+        });
+        assert!(app.status.contains("whole prompt input"));
+        assert!(app.status.contains("selection copy is unavailable"));
+    }
+
+    #[test]
+    fn session_rename_shortcut_prefills_name_and_esc_cancels() {
+        let mut app = test_app();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(app.prompt, "/name ");
+        assert!(app.rename_prefill);
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.prompt.is_empty());
+        assert!(!app.rename_prefill);
+        assert!(app.status.contains("cancelled"));
+    }
+
     fn filtered_tree_fixture() -> (SessionTreeState, EntryId, EntryId, EntryId, EntryId) {
         let root = EntryId::new();
         let model = EntryId::new();
@@ -24516,6 +25844,7 @@ mod tests {
             leaf: Some(assistant),
             filter: SessionTreeFilter::Default,
             search_query: String::new(),
+            show_label_timestamps: false,
         };
         (tree, root, model, assistant, tool)
     }
@@ -24710,6 +26039,94 @@ mod tests {
 
         app.model_autocomplete_items.truncate(1);
         assert_eq!(footer_model_right(&app, 10, 80), "gpt-5 • thinking off");
+    }
+
+    #[test]
+    fn context_reload_status_reports_changed_unchanged_and_failure() {
+        let mut app = test_app();
+        app.reload_status_pending = Some("Reloaded resources".to_owned());
+        app.handle_worker_event(UiEvent::ContextReloadFinished {
+            changed: true,
+            error: None,
+        });
+        assert!(app.status.contains("Reloaded resources"));
+        assert!(app.status.contains("context/instruction files reloaded"));
+
+        app.reload_status_pending = Some("Reloaded resources".to_owned());
+        app.handle_worker_event(UiEvent::ContextReloadFinished {
+            changed: false,
+            error: None,
+        });
+        assert!(app.status.contains("context/instruction files unchanged"));
+
+        app.reload_status_pending = Some("Reloaded resources".to_owned());
+        app.handle_worker_event(UiEvent::ContextReloadFinished {
+            changed: false,
+            error: Some("permission denied".to_owned()),
+        });
+        assert!(app.status.contains("were not reloaded"));
+    }
+
+    #[test]
+    fn session_picker_rename_dispatches_for_the_selected_session() {
+        let mut app = test_app();
+        let id = SessionId::new();
+        app.session_picker = Some(SessionPicker {
+            items: vec![SessionPickerItem {
+                id,
+                name: "old".to_owned(),
+                entries: 1,
+            }],
+            selected: 0,
+            rename: None,
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.session_picker.as_ref().unwrap().rename.is_some());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::RenameSession { session_id, name } => {
+                assert_eq!(session_id, id);
+                assert_eq!(name, "oldx");
+            }
+            _ => panic!("session picker rename should dispatch RenameSession"),
+        }
+    }
+
+    #[test]
+    fn remote_tree_command_requests_get_tree_through_the_session_task() {
+        let mut app = test_app();
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        assert!(handle_tui_tree_command(
+            &mut app,
+            None,
+            None,
+            true,
+            &setting_tx,
+            "/tree"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::LoadTree)
+        ));
+        assert!(app.status.contains("Loading remote session tree"));
     }
 
     #[test]

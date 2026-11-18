@@ -24,6 +24,7 @@ pub(crate) const SESSION_NEW: &str = "app.session.new";
 pub(crate) const SESSION_TREE: &str = "app.session.tree";
 pub(crate) const SESSION_FORK: &str = "app.session.fork";
 pub(crate) const SESSION_RESUME: &str = "app.session.resume";
+pub(crate) const SESSION_RENAME: &str = "app.session.rename";
 pub(crate) const TREE_FOLD_OR_UP: &str = "app.tree.foldOrUp";
 pub(crate) const TREE_UNFOLD_OR_DOWN: &str = "app.tree.unfoldOrDown";
 pub(crate) const TREE_FILTER_DEFAULT: &str = "app.tree.filter.default";
@@ -33,6 +34,8 @@ pub(crate) const TREE_FILTER_LABELED_ONLY: &str = "app.tree.filter.labeledOnly";
 pub(crate) const TREE_FILTER_ALL: &str = "app.tree.filter.all";
 pub(crate) const TREE_FILTER_CYCLE_FORWARD: &str = "app.tree.filter.cycleForward";
 pub(crate) const TREE_FILTER_CYCLE_BACKWARD: &str = "app.tree.filter.cycleBackward";
+pub(crate) const TREE_EDIT_LABEL: &str = "app.tree.editLabel";
+pub(crate) const TREE_TOGGLE_LABEL_TIMESTAMP: &str = "app.tree.toggleLabelTimestamp";
 pub(crate) const EDITOR_CURSOR_UP: &str = "tui.editor.cursorUp";
 pub(crate) const EDITOR_CURSOR_DOWN: &str = "tui.editor.cursorDown";
 pub(crate) const EDITOR_HISTORY_PREVIOUS: &str = "tui.editor.historyPrevious";
@@ -62,6 +65,9 @@ pub(crate) const EDITOR_REDO: &str = "tui.editor.redo";
 pub(crate) const INPUT_NEW_LINE: &str = "tui.input.newLine";
 pub(crate) const INPUT_SUBMIT: &str = "tui.input.submit";
 pub(crate) const INPUT_TAB: &str = "tui.input.tab";
+/// Pi binds this to Ctrl+C when a selection exists. Vanora has no selection
+/// model, so Ctrl+Shift+C copies the whole prompt instead of shadowing clear.
+pub(crate) const INPUT_COPY: &str = "tui.input.copy";
 pub(crate) const SELECT_UP: &str = "tui.select.up";
 pub(crate) const SELECT_DOWN: &str = "tui.select.down";
 pub(crate) const SELECT_PAGE_UP: &str = "tui.select.pageUp";
@@ -210,6 +216,10 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
+            action: SESSION_RENAME,
+            default_keys: vec!["ctrl+r"],
+        },
+        KeyBindingDefinition {
             action: TREE_FOLD_OR_UP,
             default_keys: tree_fold,
         },
@@ -244,6 +254,14 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         KeyBindingDefinition {
             action: TREE_FILTER_CYCLE_BACKWARD,
             default_keys: vec!["shift+ctrl+o"],
+        },
+        KeyBindingDefinition {
+            action: TREE_EDIT_LABEL,
+            default_keys: vec!["shift+l"],
+        },
+        KeyBindingDefinition {
+            action: TREE_TOGGLE_LABEL_TIMESTAMP,
+            default_keys: vec!["shift+t"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_UP,
@@ -352,6 +370,12 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         KeyBindingDefinition {
             action: INPUT_TAB,
             default_keys: vec!["tab"],
+        },
+        KeyBindingDefinition {
+            action: INPUT_COPY,
+            // Pi uses Ctrl+C in selection context; Vanora has no editor
+            // selection and keeps Ctrl+C for clear/quit.
+            default_keys: vec!["ctrl+shift+c"],
         },
         KeyBindingDefinition {
             action: SELECT_UP,
@@ -511,8 +535,12 @@ fn legacy_action_alias(action: &str) -> Option<&'static str> {
         "tree" => SESSION_TREE,
         "fork" => SESSION_FORK,
         "resume" => SESSION_RESUME,
+        "renameSession" => SESSION_RENAME,
         "treeFoldOrUp" => TREE_FOLD_OR_UP,
         "treeUnfoldOrDown" => TREE_UNFOLD_OR_DOWN,
+        "treeEditLabel" => TREE_EDIT_LABEL,
+        "treeToggleLabelTimestamp" => TREE_TOGGLE_LABEL_TIMESTAMP,
+        "copy" => INPUT_COPY,
         _ => return None,
     })
 }
@@ -1135,6 +1163,10 @@ mod tests {
         assert_eq!(keymap.action_keys(TREE_FILTER_NO_TOOLS), ["Ctrl+T"]);
         assert_eq!(keymap.action_keys(TREE_FILTER_USER_ONLY), ["Ctrl+U"]);
         assert_eq!(keymap.action_keys(TREE_FILTER_ALL), ["Ctrl+A"]);
+        assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["Shift+L"]);
+        assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["Shift+T"]);
+        assert_eq!(keymap.action_keys(SESSION_RENAME), ["Ctrl+R"]);
+        assert_eq!(keymap.action_keys(INPUT_COPY), ["Ctrl+Shift+C"]);
         assert!(keymap.diagnostics().is_empty());
     }
 
@@ -1177,21 +1209,26 @@ mod tests {
     }
 
     #[test]
-    fn unmappable_pi_actions_are_still_warned_and_ignored() {
-        let path = temp_keybindings_path("unmappable");
+    fn pi_label_and_rename_actions_map_and_unmappable_actions_warn() {
+        let path = temp_keybindings_path("label-rename");
         let text = r#"{
             "app.tree.editLabel": "f2",
             "treeEditLabel": "f3",
-            "app.session.rename": "f4"
+            "app.tree.toggleLabelTimestamp": "f4",
+            "app.session.rename": "f5",
+            "not.a.real.action": "f6"
         }"#;
         let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["F2"]);
+        assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["F4"]);
+        assert_eq!(keymap.action_keys(SESSION_RENAME), ["F5"]);
         assert_eq!(
             keymap
                 .diagnostics()
                 .iter()
                 .filter(|warning| warning.contains("unknown keybinding action"))
                 .count(),
-            3,
+            1,
             "{:?}",
             keymap.diagnostics()
         );
