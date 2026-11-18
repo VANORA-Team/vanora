@@ -814,3 +814,84 @@ fn successful_stdout(output: Output) -> String {
     );
     String::from_utf8(output.stdout).expect("CLI prints UTF-8")
 }
+
+#[tokio::test]
+async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
+    let project = TestProject::new();
+    let store = project.store();
+    let session = create_session(&store, None);
+    let records = project
+        .rpc_records(
+            &["--session", &session.id.to_string()],
+            concat!(
+                r#"{"type":"set_goal","id":"goal-set","input":{"action":"set","objective":"Align /goal with Codex"}}"#,
+                "\n",
+                r#"{"type":"get_state","id":"state"}"#,
+                "\n",
+            )
+            .as_bytes(),
+        )
+        .await;
+
+    let set_goal = records
+        .iter()
+        .find(|record| record["id"] == "goal-set")
+        .expect("set_goal response");
+    assert_eq!(set_goal["success"], true, "{set_goal}");
+    assert_eq!(
+        set_goal["data"]["goal"]["goal"]["title"],
+        "Align /goal with Codex"
+    );
+    assert_eq!(set_goal["data"]["goal"]["goal"]["status"], "active");
+    assert!(
+        set_goal["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Align /goal with Codex")
+    );
+
+    let state = records
+        .iter()
+        .find(|record| record["id"] == "state")
+        .expect("get_state response");
+    assert_eq!(
+        state["data"]["goal"]["goal"]["title"],
+        "Align /goal with Codex"
+    );
+
+    let persisted = store.load(session.id).expect("load persisted session");
+    let goal_entry = persisted
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == "goal_state")
+        .expect("persisted goal_state entry");
+    assert_eq!(goal_entry.data["goal"]["title"], "Align /goal with Codex");
+
+    // Invalid input is reported as a failure without dropping the stored goal.
+    let records = project
+        .rpc_records(
+            &["--session", &session.id.to_string()],
+            br#"{"type":"set_goal","id":"goal-bad","input":{"action":"set","objective":""}}
+"#,
+        )
+        .await;
+    let failed = records
+        .iter()
+        .find(|record| record["id"] == "goal-bad")
+        .expect("failed set_goal response");
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(
+        failed["error"].as_str().unwrap().contains("title"),
+        "{failed}"
+    );
+    let persisted = store.load(session.id).expect("load persisted session");
+    assert_eq!(
+        persisted
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "goal_state")
+            .count(),
+        1
+    );
+}

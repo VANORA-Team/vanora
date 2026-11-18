@@ -2876,6 +2876,16 @@ pub struct AgentSession {
     mcp: mcp::McpClientManager,
 }
 
+/// Result returned after a frontend (not model) goal mutation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalActionResult {
+    /// User-facing message produced by the goal state machine.
+    pub message: String,
+    /// Complete goal state after the mutation.
+    pub goal: GoalState,
+}
+
 /// Result returned after a manual headless context compaction.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -5043,6 +5053,43 @@ impl AgentSession {
         &self.goal
     }
 
+    /// Apply a frontend-requested goal mutation outside a model turn.
+    ///
+    /// The frontend `/goal` command uses this instead of calling the `goal`
+    /// tool, so a user-driven change persists exactly like a tool-driven one.
+    /// Codex names the objective `objective`; that key is accepted as an alias
+    /// for Vanora's `title` so the command surface stays aligned.
+    pub fn apply_goal_action(&mut self, input: &serde_json::Value) -> Result<GoalActionResult> {
+        let mut input = input.clone();
+        let object = input
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("goal action must be a JSON object"))?;
+        if !object.contains_key("title")
+            && let Some(objective) = object.get("objective").cloned()
+        {
+            object.insert("title".to_owned(), objective);
+        }
+        object.remove("objective");
+
+        let previous = self.goal.clone();
+        let message = self.goal.execute(&input)?;
+        if self.goal != previous
+            && let Err(error) = append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "goal_state",
+                serde_json::to_value(&self.goal)?,
+            )
+        {
+            self.goal = previous;
+            return Err(error.context("could not persist goal state"));
+        }
+        Ok(GoalActionResult {
+            message,
+            goal: self.goal.clone(),
+        })
+    }
+
     /// Return this conversation's serializable TODO list.
     pub fn todo_state(&self) -> &TodoState {
         &self.todos
@@ -5940,6 +5987,58 @@ mod session_initialization_tests {
             .unwrap_or_else(|| panic!("missing {kind} entry"))
             .data
             .clone()
+    }
+
+    #[test]
+    fn frontend_goal_actions_persist_and_accept_codex_objective_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        assert!(session.goal_state().current().is_none());
+
+        let result = session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Align /goal with Codex"
+            }))
+            .unwrap();
+        assert!(result.message.contains("Align /goal with Codex"));
+        assert_eq!(
+            session.goal_state().current().unwrap().title,
+            "Align /goal with Codex"
+        );
+        let snapshot = session.session_read_handle().unwrap().load().unwrap();
+        assert_eq!(snapshot.goal["goal"]["title"], "Align /goal with Codex");
+
+        session
+            .apply_goal_action(&json!({"action": "pause"}))
+            .unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        session
+            .apply_goal_action(&json!({"action": "resume"}))
+            .unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Active
+        );
+
+        let error = session
+            .apply_goal_action(&json!({"action": "set", "objective": ""}))
+            .unwrap_err();
+        assert!(error.to_string().contains("title"), "{error:#}");
+        assert_eq!(
+            session.goal_state().current().unwrap().title,
+            "Align /goal with Codex"
+        );
+
+        session
+            .apply_goal_action(&json!({"action": "clear"}))
+            .unwrap();
+        assert!(session.goal_state().current().is_none());
+        let snapshot = session.session_read_handle().unwrap().load().unwrap();
+        assert_eq!(snapshot.goal["goal"], Value::Null);
     }
 
     fn assert_runtime_settings(session: &AgentSession, expected: SessionDefaults) {

@@ -465,6 +465,15 @@ enum UiEvent {
         goal: GoalState,
         todos: TodoState,
     },
+    /// A `/goal` mutation applied by the session worker.
+    GoalChanged {
+        goal: GoalState,
+        message: String,
+    },
+    /// A `/goal` mutation the session worker rejected.
+    GoalChangeFailed {
+        message: String,
+    },
     SessionNameInfo(Option<String>),
     SessionInfoFinished {
         session_name: Option<String>,
@@ -967,6 +976,8 @@ enum SessionSettingRequest {
     },
     PromptCommandsRefresh,
     ScopedModels(Vec<ScopedModel>),
+    /// Apply a user-requested goal action through the owning session.
+    Goal(serde_json::Value),
 }
 
 struct PendingRemotePrompt {
@@ -2721,9 +2732,140 @@ fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
         Ok(()) => {
             app.show_todos = true;
             app.todos_scroll_from_bottom = 0;
+            app.show_goal = false;
+            app.goal_scroll_from_bottom = 0;
             app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
         Err(message) => app.status = message,
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+const GOAL_USAGE: &str = "Usage: /goal [<objective>|clear|edit|pause|resume]";
+
+enum TuiGoalCommand {
+    Show,
+    Set(String),
+    Edit,
+    Pause,
+    Resume,
+    Clear,
+}
+
+fn parse_tui_goal_command(prompt: &str) -> Option<std::result::Result<TuiGoalCommand, String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/goal")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    let command = if argument.is_empty() {
+        TuiGoalCommand::Show
+    } else if argument.eq_ignore_ascii_case("help") {
+        return Some(Err(GOAL_USAGE.to_owned()));
+    } else if argument.eq_ignore_ascii_case("edit") {
+        TuiGoalCommand::Edit
+    } else if argument.eq_ignore_ascii_case("clear") {
+        TuiGoalCommand::Clear
+    } else if argument.eq_ignore_ascii_case("pause") {
+        TuiGoalCommand::Pause
+    } else if argument.eq_ignore_ascii_case("resume") {
+        TuiGoalCommand::Resume
+    } else {
+        // Any other argument is the objective, matching Codex's `/goal <objective>`.
+        TuiGoalCommand::Set(argument.to_owned())
+    };
+    Some(Ok(command))
+}
+
+fn request_goal_change(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    input: serde_json::Value,
+    pending_status: &str,
+) {
+    if app.is_view_only() {
+        app.status = "View-only guest · goal changes are disabled".to_owned();
+        return;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Goal changes are available after the current turn and interaction settle".to_owned();
+        return;
+    }
+    let Some(setting_tx) = setting_tx else {
+        app.status = "Goal changes are unavailable in this tab".to_owned();
+        return;
+    };
+    match setting_tx.send(SessionSettingRequest::Goal(input)) {
+        Ok(()) => app.status = pending_status.to_owned(),
+        Err(_) => {
+            app.status =
+                "Goal changes are unavailable; the session worker is not running".to_owned();
+        }
+    }
+}
+
+fn handle_tui_goal_command(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_goal_command(prompt) else {
+        return false;
+    };
+    let command = match parsed {
+        Ok(command) => command,
+        Err(message) => {
+            app.status = message;
+            clear_submitted_command(app, prompt);
+            return true;
+        }
+    };
+    match command {
+        TuiGoalCommand::Show => {
+            app.show_goal = true;
+            app.goal_scroll_from_bottom = 0;
+            app.show_todos = false;
+            app.todos_scroll_from_bottom = 0;
+            app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
+        }
+        TuiGoalCommand::Edit => match app.goal_state.current() {
+            Some(goal) => {
+                let objective = format!("/goal {}", goal.title);
+                app.set_prompt(objective);
+                let end = app.prompt.len();
+                app.cursor = end;
+                app.status =
+                    "Edit the goal objective and press Enter · Esc clears the input".to_owned();
+            }
+            None => app.status = "Create a goal before editing it.".to_owned(),
+        },
+        TuiGoalCommand::Set(objective) => request_goal_change(
+            app,
+            setting_tx,
+            serde_json::json!({ "action": "set", "objective": objective }),
+            "Updating goal…",
+        ),
+        TuiGoalCommand::Pause | TuiGoalCommand::Resume | TuiGoalCommand::Clear => {
+            if app.goal_state.current().is_none() {
+                app.status = "No goal is currently set.".to_owned();
+                clear_submitted_command(app, prompt);
+                return true;
+            }
+            let (action, pending) = match command {
+                TuiGoalCommand::Pause => ("pause", "Pausing goal…"),
+                TuiGoalCommand::Resume => ("resume", "Resuming goal…"),
+                _ => ("clear", "Clearing goal…"),
+            };
+            request_goal_change(
+                app,
+                setting_tx,
+                serde_json::json!({ "action": action }),
+                pending,
+            );
+        }
     }
     clear_submitted_command(app, prompt);
     true
@@ -3637,6 +3779,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.branch_picker.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
+        || app.show_goal
     {
         return None;
     }
@@ -3990,7 +4133,7 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript
         .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
     app.transcript.push_str(
-        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/todos` · `/theme`\n",
+        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/goal` · `/todos` · `/theme`\n",
     );
     app.transcript.push_str(
         "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
@@ -5394,7 +5537,7 @@ fn thinking_save_status(app: &App) -> String {
 fn default_status_hint(keymap: &keymap::Keymap) -> String {
     let keys = |action| keymap.display_keys(action);
     format!(
-        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
+        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /goal · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
         keys(keymap::THINKING_CYCLE),
         keys(keymap::MODEL_CYCLE_FORWARD),
         keys(keymap::MODEL_CYCLE_BACKWARD),
@@ -6723,6 +6866,8 @@ struct App {
     show_progress_details: bool,
     show_todos: bool,
     todos_scroll_from_bottom: usize,
+    show_goal: bool,
+    goal_scroll_from_bottom: usize,
     expanded_tool_details: HashSet<u64>,
     tool_detail_focus: Option<usize>,
     reveal_focused_tool_detail: bool,
@@ -7290,6 +7435,8 @@ impl App {
             show_progress_details: false,
             show_todos: false,
             todos_scroll_from_bottom: 0,
+            show_goal: false,
+            goal_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
             tool_detail_focus: None,
             reveal_focused_tool_detail: false,
@@ -8254,6 +8401,20 @@ impl App {
             UiEvent::AgentState { goal, todos } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
+            }
+            UiEvent::GoalChanged { goal, message } => {
+                let resume_hint = goal
+                    .current()
+                    .is_some_and(|goal| goal.status == GoalStatus::Paused);
+                self.goal_state = goal;
+                let mut status = sanitize_single_line(&message);
+                if resume_hint {
+                    status.push_str(" · /goal resume");
+                }
+                self.status = status;
+            }
+            UiEvent::GoalChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
             }
             UiEvent::SessionNameInfo(name) => {
                 self.session_name = name;
@@ -11316,6 +11477,11 @@ pub async fn run() -> Result<()> {
                                 SessionMode::Local(_) => None,
                             };
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_goal_command(
+                                    &mut tabs[active_tab].app,
+                                    Some(&setting_tx),
+                                    &prompt,
+                                )
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
                                 || login::handle_login_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
@@ -13429,6 +13595,12 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                             }));
                         }
                         SessionSettingRequest::PromptCommands => {}
+                        SessionSettingRequest::Goal(_) => {
+                            let _ = event_tx.send((tab_id, UiEvent::GoalChangeFailed {
+                                message: "connection was lost while changing the goal; the session state will be refreshed after reconnect"
+                                    .to_owned(),
+                            }));
+                        }
                         SessionSettingRequest::CycleThinkingLevel => {
                             let _ = event_tx.send((tab_id, UiEvent::ThinkingCycleFinished {
                                 level: None,
@@ -14056,6 +14228,16 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
                                     id: Some(id),
+                                }))
+                                .await?;
+                        }
+                        SessionSettingRequest::Goal(input) => {
+                            pending_settings
+                                .insert(id.clone(), SessionSettingRequest::Goal(input.clone()));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+                                    id: Some(id),
+                                    input,
                                 }))
                                 .await?;
                         }
@@ -14688,6 +14870,46 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     uncertain: false,
                                     changed: true,
                                 }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_goal" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Goal(_)) =
+                                pending_settings.remove(id)
+                        {
+                            let event = if response.success {
+                                let data = response
+                                    .data
+                                    .unwrap_or_else(|| json!({}));
+                                match serde_json::from_value::<GoalState>(
+                                    data.get("goal").cloned().unwrap_or_else(|| json!({})),
+                                ) {
+                                    Ok(goal) => UiEvent::GoalChanged {
+                                        goal,
+                                        message: data
+                                            .get("message")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("Goal updated")
+                                            .to_owned(),
+                                    },
+                                    Err(error) => UiEvent::GoalChangeFailed {
+                                        message: format!(
+                                            "could not decode the updated goal state: {error}"
+                                        ),
+                                    },
+                                }
+                            } else {
+                                UiEvent::GoalChangeFailed {
+                                    message: response
+                                        .error
+                                        .unwrap_or_else(|| "unknown goal error".to_owned()),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
@@ -15962,6 +16184,20 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                     uncertain: false,
                                     changed,
                                 }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::Goal(input) => {
+                            let event = match session.apply_goal_action(&input) {
+                                Ok(result) => UiEvent::GoalChanged {
+                                    goal: result.goal,
+                                    message: result.message,
+                                },
+                                Err(error) => UiEvent::GoalChangeFailed {
+                                    message: format!("{error:#}"),
+                                },
+                            };
+                            event_tx
+                                .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::EntryLabel { target, label } => {
@@ -17437,6 +17673,12 @@ fn prompt_command_suggestions(
         ),
         ("followup", "Alias for /follow-up", "<message>", true),
         ("fork", "Fork from a previous user message", "", false),
+        (
+            "goal",
+            "Set, inspect, or change the session goal",
+            "<objective>|clear|edit|pause|resume",
+            false,
+        ),
         ("hotkeys", "Show keyboard shortcuts", "", false),
         (
             "image",
@@ -17982,6 +18224,34 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             }
             KeyCode::Home => app.todos_scroll_from_bottom = usize::MAX,
             KeyCode::End => app.todos_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+    if app.show_goal {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_goal = false;
+            app.goal_scroll_from_bottom = 0;
+            app.status = "Closed goal".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.goal_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.goal_scroll_from_bottom = 0,
             _ => {}
         }
         return Action::None;
@@ -19055,6 +19325,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     || parse_tui_model_command(&prompt).is_some()
                     || parse_tui_theme_command(&prompt).is_some()
                     || parse_tui_todos_command(&prompt).is_some()
+                    || parse_tui_goal_command(&prompt).is_some()
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
                     || parse_tui_manual_compaction_command(&prompt).is_some()
@@ -19782,7 +20053,7 @@ fn plan_step_line(first: bool, item: &TodoItem) -> String {
     line
 }
 
-fn render_progress_panel(app: &App) -> Vec<String> {
+fn goal_panel_lines(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(goal) = app.goal_state.current() {
         let status = match goal.status {
@@ -19796,8 +20067,9 @@ fn render_progress_panel(app: &App) -> Vec<String> {
             theme::foreground("text", "Goal")
         ));
         lines.push(format!(
-            "  {} {}",
+            "  {} {}: {}",
             theme::foreground("dim", "└"),
+            theme::foreground("dim", "Objective"),
             theme::foreground("text", &sanitize_single_line(&goal.title))
         ));
         for (label, value) in [
@@ -19817,15 +20089,41 @@ fn render_progress_panel(app: &App) -> Vec<String> {
                 ));
             }
         }
+        // Codex lists the commands that apply to the current lifecycle state.
+        let commands = match goal.status {
+            GoalStatus::Active => "/goal edit, /goal pause, /goal clear",
+            GoalStatus::Paused => "/goal edit, /goal resume, /goal clear",
+            GoalStatus::Completed => "/goal edit, /goal clear",
+        };
+        lines.push(format!(
+            "    {} {commands}",
+            theme::foreground("dim", "Commands:")
+        ));
     } else {
         lines.push(format!(
             "{} {}",
             theme::foreground("dim", "•"),
             theme::foreground("text", "Goal")
         ));
-        lines.push(format!("  {} none", theme::foreground("dim", "└")));
+        lines.push(format!(
+            "  {} {}",
+            theme::foreground("dim", "└"),
+            theme::foreground("text", "No goal is currently set.")
+        ));
+        lines.push(format!(
+            "    {} /goal <objective>",
+            theme::foreground("dim", "Set one with")
+        ));
     }
+    lines
+}
 
+fn render_goal_panel(app: &App) -> String {
+    goal_panel_lines(app).join("\n")
+}
+
+fn render_progress_panel(app: &App) -> Vec<String> {
+    let mut lines = goal_panel_lines(app);
     let items = app.todo_state.items();
     let completed = items
         .iter()
@@ -20154,8 +20452,13 @@ fn draw_transcript_lines(
     output_rows: usize,
 ) -> Vec<(u64, u16)> {
     let total = lines.line_count();
-    let scroll_from_bottom = if app.show_todos && app.durable_panel.is_none() {
+    let scroll_from_bottom = if app.durable_panel.is_some() {
+        app.scroll_from_bottom
+    } else if app.show_todos {
         app.todos_scroll_from_bottom
+            .min(total.saturating_sub(output_rows))
+    } else if app.show_goal {
+        app.goal_scroll_from_bottom
             .min(total.saturating_sub(output_rows))
     } else {
         app.scroll_from_bottom
@@ -20203,6 +20506,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
+        && !app.show_goal
         && !app.is_view_only()
         && !app.has_pending_session_operation();
     let prompt_input_width = safe_width.max(1);
@@ -20221,6 +20525,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         && app.scoped_models_editor.is_none()
         && app.durable_panel.is_none()
         && !app.show_todos
+        && !app.show_goal
         && !app.is_view_only()
         && app
             .current_interaction()
@@ -20310,7 +20615,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         &theme::foreground("border", &"─".repeat(safe_width)),
     );
 
-    if app.show_progress_details && !app.show_todos {
+    if app.show_progress_details && !app.show_todos && !app.show_goal {
         let panel_lines = render_progress_panel(app);
         let available_rows = status_row.saturating_sub(transcript_start + 2);
         let visible_lines = panel_lines.len().min(available_rows);
@@ -20809,12 +21114,16 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
+    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let tool_detail_rows = if let Some(base_text) = base_text {
         let lines =
             TranscriptLines::from_text(wrap_text(&format!("{base_text}{overlay}"), safe_width));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else if todos_body {
         let lines = TranscriptLines::from_text(wrap_text(&render_todos_panel(app), safe_width));
+        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
+    } else if goal_body {
+        let lines = TranscriptLines::from_text(wrap_text(&render_goal_panel(app), safe_width));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else {
         let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
@@ -24478,6 +24787,7 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.show_todos
+        || app.show_goal
     {
         return BracketedPasteTarget::Ignored;
     }
@@ -26821,6 +27131,241 @@ mod tests {
 
     fn test_app() -> App {
         App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    fn test_app_with_active_goal() -> App {
+        let mut app = test_app();
+        app.goal_state
+            .execute(&serde_json::json!({
+                "action": "set",
+                "title": "Ship /goal",
+                "description": "Add a TUI slash command for the session goal",
+                "success_criteria": "cargo test --package vanora-tui passes",
+                "verification": "Open /goal and read the panel",
+                "constraints": "No new dependencies"
+            }))
+            .expect("goal set");
+        app.goal_state
+            .execute(&serde_json::json!({
+                "action": "update",
+                "progress": "Panel wired"
+            }))
+            .expect("goal update");
+        app
+    }
+
+    #[test]
+    fn goal_command_parses_the_codex_command_surface() {
+        assert!(matches!(
+            parse_tui_goal_command("/goal"),
+            Some(Ok(TuiGoalCommand::Show))
+        ));
+        assert!(matches!(
+            parse_tui_goal_command("  /goal  "),
+            Some(Ok(TuiGoalCommand::Show))
+        ));
+        for (argument, expected) in [("clear", 0), ("edit", 1), ("pause", 2), ("resume", 3)] {
+            let parsed = parse_tui_goal_command(&format!("/goal {argument}"))
+                .expect("goal subcommand")
+                .expect("valid goal subcommand");
+            let matched = match parsed {
+                TuiGoalCommand::Clear => 0,
+                TuiGoalCommand::Edit => 1,
+                TuiGoalCommand::Pause => 2,
+                TuiGoalCommand::Resume => 3,
+                TuiGoalCommand::Show | TuiGoalCommand::Set(_) => 4,
+            };
+            assert_eq!(matched, expected, "{argument}");
+        }
+        assert!(matches!(
+            parse_tui_goal_command("/goal improve benchmark coverage"),
+            Some(Ok(TuiGoalCommand::Set(objective))) if objective == "improve benchmark coverage"
+        ));
+        assert!(matches!(
+            parse_tui_goal_command("/goal help"),
+            Some(Err(message)) if message == GOAL_USAGE
+        ));
+        assert!(parse_tui_goal_command("/goals").is_none());
+        assert!(parse_tui_goal_command("/todos").is_none());
+        assert!(parse_tui_goal_command("goal").is_none());
+    }
+
+    #[test]
+    fn goal_command_opens_scrolls_and_closes_the_goal_panel() {
+        let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app_with_active_goal();
+        app.prompt = "/goal".to_owned();
+        app.cursor = app.prompt.len();
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal"
+        ));
+        assert!(app.show_goal);
+        assert!(app.prompt.is_empty());
+        assert_eq!(app.status, "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(app.goal_scroll_from_bottom, 5);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(app.goal_scroll_from_bottom, 0);
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            80,
+        );
+        assert!(!app.show_goal);
+        assert_eq!(app.status, "Closed goal");
+    }
+
+    #[test]
+    fn goal_command_requests_codex_lifecycle_actions() {
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app_with_active_goal();
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal pause"
+        ));
+        match setting_rx.try_recv().expect("pause request") {
+            SessionSettingRequest::Goal(input) => {
+                assert_eq!(input["action"], "pause");
+            }
+            _ => panic!("expected a goal request"),
+        }
+        assert_eq!(app.status, "Pausing goal…");
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal resume"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::Goal(input)) if input["action"] == "resume"
+        ));
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal clear"
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::Goal(input)) if input["action"] == "clear"
+        ));
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal improve benchmark coverage"
+        ));
+        match setting_rx.try_recv().expect("set request") {
+            SessionSettingRequest::Goal(input) => {
+                assert_eq!(input["action"], "set");
+                assert_eq!(input["objective"], "improve benchmark coverage");
+            }
+            _ => panic!("expected a goal request"),
+        }
+    }
+
+    #[test]
+    fn goal_command_reports_missing_goals_and_guards_editing() {
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal pause"
+        ));
+        assert_eq!(app.status, "No goal is currently set.");
+        assert!(setting_rx.try_recv().is_err());
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal edit"
+        ));
+        assert_eq!(app.status, "Create a goal before editing it.");
+
+        let mut app = test_app_with_active_goal();
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal edit"
+        ));
+        assert_eq!(app.prompt, "/goal Ship /goal");
+        assert_eq!(app.cursor, app.prompt.len());
+        assert!(setting_rx.try_recv().is_err());
+
+        let mut app = test_app_with_active_goal();
+        app.state = RunState::Running;
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal pause"
+        ));
+        assert!(
+            app.status.contains("after the current turn"),
+            "{}",
+            app.status
+        );
+        assert!(setting_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn goal_and_todos_panels_are_mutually_exclusive() {
+        let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app_with_active_goal();
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal"
+        ));
+        assert!(handle_tui_todos_command(&mut app, "/todos"));
+        assert!(app.show_todos);
+        assert!(!app.show_goal);
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            "/goal"
+        ));
+        assert!(app.show_goal);
+        assert!(!app.show_todos);
+    }
+
+    #[test]
+    fn goal_panel_shows_the_goal_details_and_a_placeholder() {
+        init_test_theme();
+        let app = test_app_with_active_goal();
+        let text = strip_ansi(&render_goal_panel(&app));
+        assert!(text.contains("Goal"), "{text}");
+        assert!(text.contains("active"), "{text}");
+        assert!(text.contains("Objective: Ship /goal"), "{text}");
+        assert!(text.contains("Progress: Panel wired"), "{text}");
+        assert!(
+            text.contains("Success: cargo test --package vanora-tui passes"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Commands: /goal edit, /goal pause, /goal clear"),
+            "{text}"
+        );
+        assert!(!text.contains("Plan"), "{text}");
+
+        let empty = strip_ansi(&render_goal_panel(&test_app()));
+        assert!(empty.contains("No goal is currently set."), "{empty}");
+        assert!(empty.contains("Set one with"), "{empty}");
     }
 
     fn tree_node(_id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {

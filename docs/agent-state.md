@@ -52,8 +52,37 @@ current list under `todos`; the tool's result is also visible in the assistant
 transcript. The TUI displays the state but does not provide direct checklist
 editing controls.
 
-The TUI shows a compact goal/TODO status line; `Ctrl+O` opens the detailed
-goal and checklist view. TODO items remain metadata: they do not schedule or
-execute work by themselves. The server now has a separate Durable task service
-with a built-in `server.wait_for_signal` workflow, but TODO items are not yet
-bound to Durable task execution or recovery.
+The TUI shows a compact goal/TODO status line; `Alt+O` toggles the detailed
+goal and plan view. `/todos` opens the read-only checklist panel; it scrolls
+with `↑/↓`/`PgUp`/`PgDn` and closes with `Esc` or `Ctrl+C`.
+
+## `/goal` command
+
+The command surface follows Codex's goal command:
+
+```text
+/goal                                  open the goal panel
+/goal <objective>                      set or replace the objective
+/goal edit                             prefill the prompt with the objective
+/goal pause | resume | clear           user-requested lifecycle changes
+Usage: /goal [<objective>|clear|edit|pause|resume]
+```
+
+The panel lists the `Objective` plus description, progress, success criteria,
+verification, constraints, evidence, and the commands that apply to the current
+lifecycle state (`/goal edit, /goal pause, /goal clear` while active,
+`/goal edit, /goal resume, /goal clear` while paused, `/goal edit, /goal clear`
+once completed). Without a goal it reports `No goal is currently set.` and
+`/goal edit` reports `Create a goal before editing it.`
+
+Mutations go through the owning session (local worker or the `set_goal` RPC), so
+they persist as `goal_state` exactly like a model-driven goal change, and a
+paused goal appends `· /goal resume` to the status line. Goal changes require an
+idle session and full access: a running turn reports that changes are available
+after the turn settles, and view-only guests get `View-only guest · goal changes
+are disabled`.
+
+TODO items remain metadata: they do not schedule or execute work by themselves.
+The server now has a separate Durable task service with a built-in
+`server.wait_for_signal` workflow, but TODO items are not yet bound to Durable
+task execution or recovery.

@@ -90,6 +90,8 @@ pub const COMMAND_ABORT_BASH: &str = "abort_bash";
 pub const COMMAND_EXPORT_HTML: &str = "export_html";
 /// Set the current session's display name.
 pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
+/// Apply a user-requested goal mutation (set, pause, resume, clear).
+pub const COMMAND_SET_GOAL: &str = "set_goal";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -253,6 +255,12 @@ pub enum RpcCommand {
         id: Option<String>,
         name: String,
     },
+    SetGoal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Goal tool input, for example `{"action":"set","objective":"…"}`.
+        input: Value,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -359,6 +367,7 @@ impl RpcCommand {
             | Self::AbortBash { id }
             | Self::ExportHtml { id, .. }
             | Self::SetSessionName { id, .. }
+            | Self::SetGoal { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -399,6 +408,7 @@ impl RpcCommand {
             Self::AbortBash { .. } => COMMAND_ABORT_BASH,
             Self::ExportHtml { .. } => COMMAND_EXPORT_HTML,
             Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
+            Self::SetGoal { .. } => COMMAND_SET_GOAL,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -1479,6 +1489,29 @@ mod tests {
         assert!(wire.get("session_path").is_none());
         assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
         assert!(serde_json::from_value::<RpcCommand>(json!({"type": "switch_session"})).is_err());
+    }
+
+    #[test]
+    fn set_goal_round_trips_its_tool_input() {
+        let command: RpcCommand = serde_json::from_value(json!({
+            "type": "set_goal",
+            "id": "goal-1",
+            "input": { "action": "set", "objective": "Align /goal with Codex" },
+        }))
+        .unwrap();
+        assert_eq!(command.id(), Some("goal-1"));
+        assert_eq!(command.command_name(), COMMAND_SET_GOAL);
+        assert!(matches!(
+            &command,
+            RpcCommand::SetGoal { input, .. }
+                if input["objective"] == "Align /goal with Codex"
+        ));
+
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["type"], "set_goal");
+        assert_eq!(wire["input"]["action"], "set");
+        assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
+        assert!(serde_json::from_value::<RpcCommand>(json!({"type": "set_goal"})).is_err());
     }
 
     #[test]

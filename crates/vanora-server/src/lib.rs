@@ -3433,6 +3433,7 @@ fn authorize_rpc_input(
             | RpcCommand::AbortBash { .. }
             | RpcCommand::ExportHtml { .. }
             | RpcCommand::SetSessionName { .. }
+            | RpcCommand::SetGoal { .. }
             | RpcCommand::Compact { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -4408,6 +4409,20 @@ fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<()> {
 
 fn emit_session_info_changed(events: &SessionEventHub, name: Option<String>) {
     let _ = emit(events, AgentEvent::SessionInfoChanged { name });
+}
+
+fn emit_goal_todo_state_changed(
+    events: &SessionEventHub,
+    goal: &vanora_core::GoalState,
+    todos: &vanora_core::TodoState,
+) {
+    let _ = emit(
+        events,
+        AgentEvent::GoalTodoStateChanged {
+            goal: goal.clone(),
+            todos: todos.clone(),
+        },
+    );
 }
 
 fn emit_session_thinking_level_changed(events: &SessionEventHub, level: &str) {
@@ -5588,6 +5603,13 @@ async fn handle_idle_command(
             }
             Err(error) => Ok(Some(failure(id, "set_session_name", format!("{error:#}")))),
         },
+        RpcCommand::SetGoal { id, input } => match agent.apply_goal_action(&input) {
+            Ok(result) => {
+                emit_goal_todo_state_changed(events, agent.goal_state(), agent.todo_state());
+                Ok(Some(success(id, "set_goal", Some(json!(result)))))
+            }
+            Err(error) => Ok(Some(failure(id, "set_goal", format!("{error:#}")))),
+        },
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             match reader
@@ -6044,6 +6066,13 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             }
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
+        RpcCommand::SetGoal { id, .. } => send_failure(
+            response,
+            id,
+            "set_goal",
+            "goal changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
         RpcCommand::ExportHtml { id, output_path } => {
             send_export_html_response(response, id, output_path.as_deref(), session_reader)
         }

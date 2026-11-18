@@ -723,3 +723,88 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
     writer.close().await.expect("close reconnected socket");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
+    let server = TestServer::start().await;
+    let client = server.client(OWNER_TOKEN);
+    let session_id = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session_id)
+        .await
+        .expect("connect session")
+        .into_parts();
+    let RpcOutputRecord::SessionEvent(_ready) = next_record(&mut reader).await else {
+        panic!("expected the stream ready event");
+    };
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("goal-set".to_owned()),
+            input: json!({"action": "set", "objective": "Align /goal with Codex"}),
+        }))
+        .await
+        .expect("set the goal");
+    let response = loop {
+        if let RpcOutputRecord::Response(reply) = next_record(&mut reader).await
+            && reply.id.as_deref() == Some("goal-set")
+        {
+            break reply;
+        }
+    };
+    assert!(response.success, "{:?}", response.error);
+    assert_eq!(response.command, "set_goal");
+    let data = response.data.expect("set_goal data");
+    assert_eq!(data["goal"]["goal"]["title"], "Align /goal with Codex");
+    assert!(
+        data["message"]
+            .as_str()
+            .unwrap()
+            .contains("Align /goal with Codex")
+    );
+    let broadcast = loop {
+        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut reader).await
+            && event.event["type"] == "goal_todo_state_changed"
+        {
+            break event;
+        }
+    };
+    assert_eq!(
+        broadcast.event["goal"]["goal"]["title"],
+        "Align /goal with Codex"
+    );
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+            id: Some("state".to_owned()),
+        }))
+        .await
+        .expect("read state");
+    let state = next_success(&mut reader).await;
+    let state = state.data.expect("state data");
+    assert_eq!(state["goal"]["goal"]["title"], "Align /goal with Codex");
+    assert_eq!(state["goal"]["goal"]["status"], "active");
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("goal-clear".to_owned()),
+            input: json!({"action": "clear"}),
+        }))
+        .await
+        .expect("clear the goal");
+    let cleared = loop {
+        if let RpcOutputRecord::Response(reply) = next_record(&mut reader).await
+            && reply.id.as_deref() == Some("goal-clear")
+        {
+            break reply;
+        }
+    };
+    assert!(cleared.success, "{:?}", cleared.error);
+    assert_eq!(
+        cleared.data.expect("cleared data")["goal"]["goal"],
+        serde_json::Value::Null
+    );
+
+    writer.close().await.expect("close client");
+    server.stop().await;
+}

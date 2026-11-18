@@ -667,6 +667,7 @@ The command records are:
 - `set_steering_mode` and `set_follow_up_mode` to select queue delivery modes;
 - `set_auto_compaction` and `set_auto_retry` to change automatic runtime behavior;
 - `set_session_name` to set the display name for the session;
+- `set_goal` to apply a user-requested goal mutation (set, pause, resume, or clear);
 - `export_html` to write a standalone HTML copy of a persisted session;
 - `new_session` for replacing the session attached to this connection;
 - `fork` and `clone` for creating a separate branch session;
@@ -836,6 +837,15 @@ rejects an empty result. It updates the persisted session metadata and is
 available while a prompt, Bash command, or compaction is running. `get_state`
 includes `sessionName` when a name has been set; starting a fresh session clears
 the name, while a fork inherits the copied session metadata.
+
+`set_goal` accepts the `goal` tool input under `input`, for example
+`{"action":"set","objective":"Ship the release"}` or `{"action":"pause"}`. It
+applies the change through the owning session only while the session is idle, so
+the persisted `goal_state` entry is written exactly like a model-driven goal
+change. The response returns `message` and the complete `goal` state, and the
+server broadcasts `goal_todo_state_changed`. While a turn is running the command
+fails instead of racing the session; Goal/TODO snapshots are otherwise delivered
+by `get_state`.
 
 `export_html` requires a persisted session, accepts an optional `outputPath`,
 and returns the written path in `data.path`. Without a path it writes
