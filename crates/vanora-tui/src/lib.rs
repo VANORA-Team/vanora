@@ -4,6 +4,7 @@
 //! prompts, streams agent events into a scrollable transcript, and keeps the
 //! conversation open until the user closes the screen.
 
+mod keymap;
 mod login;
 mod theme;
 
@@ -123,6 +124,10 @@ struct Args {
     /// Choose the initial TUI theme without changing the saved preference.
     #[arg(long = "use-theme")]
     use_theme: Option<String>,
+
+    /// Pi-style keybindings JSON. Defaults to ~/.vanora/keybindings.json.
+    #[arg(long, value_name = "PATH")]
+    keybindings: Option<PathBuf>,
 
     /// Provider credential. Falls back to the provider-specific environment variables.
     #[arg(long)]
@@ -291,6 +296,7 @@ struct LocalSessionMode {
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     scoped_model_options: Vec<ScopedModelOption>,
+    keymap: keymap::KeymapCell,
 }
 
 #[derive(Clone)]
@@ -298,6 +304,7 @@ struct RemoteSessionMode {
     client: RemoteServerClient,
     access: RemoteAccess,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
+    keymap: keymap::KeymapCell,
 }
 
 impl SessionMode {
@@ -317,6 +324,7 @@ impl SessionMode {
                 model_autocomplete_items: local.model_autocomplete_items.clone(),
                 thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                 scoped_model_options: local.scoped_model_options.clone(),
+                keymap: local.keymap.clone(),
                 event_tx,
             })),
             Self::Remote(remote) => {
@@ -331,6 +339,7 @@ impl SessionMode {
                     remote.client.clone(),
                     remote.access.clone(),
                     remote.model_autocomplete_items.clone(),
+                    remote.keymap.clone(),
                     event_tx,
                 ))
             }
@@ -361,6 +370,7 @@ impl SessionMode {
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                     scoped_model_options: local.scoped_model_options.clone(),
+                    keymap: local.keymap.clone(),
                     event_tx,
                 });
                 tab.app.transcript.merge_history_after_header(transcript);
@@ -400,6 +410,7 @@ impl SessionMode {
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                     scoped_model_options: local.scoped_model_options.clone(),
+                    keymap: local.keymap.clone(),
                     event_tx,
                 });
                 tab.app.transcript.merge_history_after_header(transcript);
@@ -761,12 +772,19 @@ struct QueuedInputRequest {
     image_source_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueRestoreReason {
+    Interrupted,
+    Dequeue,
+}
+
 struct QueueDraftRestore {
     messages: Vec<String>,
     matched_requests: Vec<QueuedInputRequest>,
     images: Vec<RawImageContent>,
     image_source_bytes: usize,
     unmatched_messages: usize,
+    reason: QueueRestoreReason,
 }
 
 #[derive(Clone)]
@@ -1074,6 +1092,8 @@ const MARKDOWN_START_MARKER: &str = "\u{e000}vanora-md:start\u{e001}";
 const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
 const TRANSCRIPT_THEME_STYLE_MARKER_PREFIX: &str = "\u{e000}vanora-theme-style:";
 const TRANSCRIPT_THEME_STYLE_END_MARKER: &str = "\u{e000}vanora-theme-style:end\u{e001}";
+const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
+const THINKING_END_MARKER: &str = "\u{e000}vanora-thinking:end\u{e001}";
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
@@ -1127,6 +1147,14 @@ impl Transcript {
 
     fn end_theme_style(&mut self) {
         self.text.push_str(TRANSCRIPT_THEME_STYLE_END_MARKER);
+    }
+
+    fn begin_thinking(&mut self) {
+        self.text.push_str(THINKING_START_MARKER);
+    }
+
+    fn end_thinking(&mut self) {
+        self.text.push_str(THINKING_END_MARKER);
     }
 
     fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
@@ -1396,6 +1424,7 @@ impl Transcript {
         focused_detail: Option<u64>,
         width: usize,
         workspace_root: Option<&Path>,
+        hide_thinking: bool,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
@@ -1413,6 +1442,8 @@ impl Transcript {
                     TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
                     TranscriptMarkerKind::ThemeStyle,
                 ),
+                (THINKING_START_MARKER, TranscriptMarkerKind::ThinkingStart),
+                (THINKING_END_MARKER, TranscriptMarkerKind::ThinkingEnd),
             ] {
                 if let Some(position) = rest.find(marker)
                     && next_position.is_none_or(|(best, _)| position < best)
@@ -1481,6 +1512,20 @@ impl Transcript {
                         rendered.push_str("[invalid tool details marker]");
                     }
                     rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
+                }
+                TranscriptMarkerKind::ThinkingStart => {
+                    if hide_thinking {
+                        let after_start = &rest[THINKING_START_MARKER.len()..];
+                        let Some(end) = after_start.find(THINKING_END_MARKER) else {
+                            break;
+                        };
+                        rest = &after_start[end + THINKING_END_MARKER.len()..];
+                    } else {
+                        rest = &rest[THINKING_START_MARKER.len()..];
+                    }
+                }
+                TranscriptMarkerKind::ThinkingEnd => {
+                    rest = &rest[THINKING_END_MARKER.len()..];
                 }
                 TranscriptMarkerKind::ThemeStyle => {
                     if rest.starts_with(TRANSCRIPT_THEME_STYLE_END_MARKER) {
@@ -2558,23 +2603,51 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.finish_assistant_markdown();
     app.transcript.push('\n');
     app.transcript.begin_markdown();
+    let keymap = app.keymap.current();
+    let keys = |action| keymap.display_keys(action);
     app.transcript.push_str("### Keyboard shortcuts\n");
     app.transcript
         .push_str("- `Enter` send · `Shift+Enter` newline\n");
     app.transcript
         .push_str("- `Ctrl+C` clear · `Ctrl+C` twice exit · `Ctrl+D` exit\n");
-    app.transcript.push_str(
-        "- `Esc` interrupt · `Shift+Tab` thinking · `Ctrl+P` model forward · `Ctrl+Shift+P` model backward\n",
-    );
-    app.transcript
-        .push_str("- `Ctrl+L` model selector · `Ctrl+V` paste clipboard\n");
-    app.transcript
-        .push_str("- `Ctrl+N` new tab · `Ctrl+Tab` switch · `Ctrl+Shift+W` close\n");
+    app.transcript.push_str(&format!(
+        "- `Esc` interrupt · {} thinking · {} model forward · {} model backward\n",
+        keys(keymap::THINKING_CYCLE),
+        keys(keymap::MODEL_CYCLE_FORWARD),
+        keys(keymap::MODEL_CYCLE_BACKWARD)
+    ));
+    app.transcript.push_str(&format!(
+        "- {} model selector · {} paste clipboard · {} copy last message\n",
+        keys(keymap::MODEL_SELECT),
+        keys(keymap::CLIPBOARD_PASTE_IMAGE),
+        keys(keymap::MESSAGE_COPY)
+    ));
+    app.transcript.push_str(&format!(
+        "- {} new tab · {} switch · {} close\n",
+        keys(keymap::TAB_NEW),
+        keys(keymap::TAB_NEXT),
+        keys(keymap::TAB_CLOSE)
+    ));
     app.transcript.push_str(
         "- `Esc` twice opens the session tree · `↑/↓` move · `PgUp/PgDn` page · `Ctrl/Alt+←/→` fold/unfold\n",
     );
-    app.transcript
-        .push_str("- `Ctrl+T` tool details · `F4` browse tools · `Ctrl+O` goal/TODO\n");
+    app.transcript.push_str(&format!(
+        "- {} tool details · `F4` browse tools · {} goal/TODO · {} thinking blocks\n",
+        keys(keymap::TOOLS_EXPAND),
+        keys(keymap::PROGRESS_TOGGLE),
+        keys(keymap::THINKING_TOGGLE)
+    ));
+    app.transcript.push_str(&format!(
+        "- {} queue follow-up · {} restore queued messages · {} external editor\n",
+        keys(keymap::MESSAGE_FOLLOW_UP),
+        keys(keymap::MESSAGE_DEQUEUE),
+        keys(keymap::EDITOR_EXTERNAL)
+    ));
+    app.transcript.push_str(&format!(
+        "- {} save thinking level (session only; not persisted) · {} suspend\n",
+        keys(keymap::THINKING_SAVE),
+        keys(keymap::SUSPEND)
+    ));
     app.transcript
         .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
     app.transcript.push_str(
@@ -2592,6 +2665,12 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript.push_str(
         "- `/durable` (remote owner) · ↑/↓ select · Enter details · n next page · r refresh · Esc back/close · read-only\n",
     );
+    app.transcript.push_str(&format!(
+        "- Keybindings: `{}` · object of action id -> key string or array · `/reload` re-reads it\n",
+        app.keymap
+            .path()
+            .map_or_else(|| "~/.vanora/keybindings.json".to_owned(), |path| path.display().to_string())
+    ));
     app.transcript.end_markdown();
     app.transcript.push('\n');
     app.status = "Keyboard shortcuts".to_owned();
@@ -3357,6 +3436,19 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
         clear_submitted_command(&mut tab.app, prompt);
         return true;
     }
+    let reloaded_keymap = tab.app.keymap.reload();
+    for warning in reloaded_keymap.diagnostics() {
+        eprintln!("vanora-tui: warning: {warning}");
+    }
+    let keymap_summary = if reloaded_keymap.diagnostics().is_empty() {
+        "keybindings reloaded".to_owned()
+    } else {
+        format!(
+            "keybindings reloaded with {} warning(s): {}",
+            reloaded_keymap.diagnostics().len(),
+            reloaded_keymap.diagnostics().join("; ")
+        )
+    };
     let app = &mut tab.app;
     match mode {
         SessionMode::Local(local) => {
@@ -3395,7 +3487,7 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 "session unavailable; autocomplete refreshed only"
             };
             app.status = format!(
-                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {session_summary} · context files require a new session"
+                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · context files require a new session"
             );
         }
         SessionMode::Remote(_) => {
@@ -3404,7 +3496,7 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 .send(SessionSettingRequest::PromptCommandsRefresh)
             {
                 Ok(()) => {
-                    app.status = "Refreshing remote slash commands…".to_owned();
+                    app.status = format!("Refreshing remote slash commands… · {keymap_summary}");
                 }
                 Err(_) => {
                     app.status =
@@ -4157,6 +4249,17 @@ fn handle_tui_queue_input_command(
             return true;
         }
     };
+    send_tui_queued_input(app, queue_tx, remote, mode, message, command)
+}
+
+fn send_tui_queued_input(
+    app: &mut App,
+    queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
+    remote: bool,
+    mode: QueueInputMode,
+    message: String,
+    command: String,
+) -> bool {
     if remote {
         if message.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
             app.status = format!(
@@ -4208,6 +4311,33 @@ fn handle_tui_queue_input_command(
         }
     }
     true
+}
+
+fn queue_follow_up_prompt(
+    app: &mut App,
+    queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
+    remote: bool,
+) -> bool {
+    if app.state != RunState::Running {
+        return false;
+    }
+    if app.pending_queue_input.is_some() {
+        app.status = "Wait for the current queue request to be acknowledged".to_owned();
+        return true;
+    }
+    let message = app.expanded_prompt().trim().to_owned();
+    if message.is_empty() {
+        app.status = "Type a follow-up message before queueing".to_owned();
+        return true;
+    }
+    send_tui_queued_input(
+        app,
+        queue_tx,
+        remote,
+        QueueInputMode::FollowUp,
+        message.clone(),
+        message,
+    )
 }
 
 fn load_prompt_image(argument: &str) -> Result<(RawImageContent, String, usize)> {
@@ -4504,7 +4634,7 @@ fn collapsed_bash_preview(output: &str, width: usize) -> (Vec<String>, Option<St
         .skip(omitted_lines)
         .collect::<Vec<_>>();
     let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} earlier lines · Ctrl+T to expand"));
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} earlier lines · Ctrl+O to expand"));
     (preview, notice)
 }
 
@@ -4520,7 +4650,7 @@ fn collapsed_search_preview(output: &str, max_lines: usize) -> (Vec<String>, Opt
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(max_lines);
     let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+T to expand"));
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+O to expand"));
     (preview, notice)
 }
 
@@ -4543,7 +4673,7 @@ fn collapsed_write_preview(detail: &ToolCallDetails) -> (Vec<String>, Option<Str
         .collect::<Vec<_>>();
     let remaining = total_lines.saturating_sub(preview.len());
     let notice = (remaining > 0)
-        .then(|| format!("… {remaining} more lines, {total_lines} total · Ctrl+T to expand"));
+        .then(|| format!("… {remaining} more lines, {total_lines} total · Ctrl+O to expand"));
     (preview, notice)
 }
 
@@ -4561,7 +4691,7 @@ fn collapsed_read_preview(output: &str, is_error: bool) -> (Vec<String>, Option<
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
     let notice =
-        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+T to expand"));
+        (omitted_lines > 0).then(|| format!("… {omitted_lines} more lines · Ctrl+O to expand"));
     (preview, notice)
 }
 
@@ -5044,6 +5174,8 @@ struct App {
     uncertain_queue_drafts: Vec<QueuedInputRequest>,
     queue_input_uncertain: bool,
     prompt: String,
+    keymap: keymap::KeymapCell,
+    show_thinking_blocks: bool,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
     prompt_undo: Vec<PromptSnapshot>,
@@ -5159,6 +5291,7 @@ struct Tab {
     remote_session_id: Option<String>,
     prompt_tx: mpsc::UnboundedSender<TuiPrompt>,
     queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
+    dequeue_tx: mpsc::UnboundedSender<()>,
     setting_tx: mpsc::UnboundedSender<SessionSettingRequest>,
     remote_interaction_tx: Option<mpsc::UnboundedSender<RemoteInteractionReply>>,
     cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
@@ -5176,6 +5309,7 @@ struct NewTabParams {
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     scoped_model_options: Vec<ScopedModelOption>,
+    keymap: keymap::KeymapCell,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 }
 
@@ -5191,6 +5325,7 @@ impl Tab {
             model_autocomplete_items,
             thinking_autocomplete_items,
             scoped_model_options,
+            keymap,
             event_tx,
         } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
@@ -5216,6 +5351,14 @@ impl Tab {
             String::new(),
             session_id,
         );
+        app.keymap = keymap;
+        if !app.keymap.current().diagnostics().is_empty() {
+            app.status = format!(
+                "{} · Keybindings: {}",
+                app.status,
+                app.keymap.current().diagnostics().join(" · ")
+            );
+        }
         app.model_autocomplete_items = model_autocomplete_items;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.scoped_model_options = scoped_model_options;
@@ -5238,6 +5381,7 @@ impl Tab {
         );
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
+        let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
         let interaction_worker = tokio::spawn(forward_interactions(
@@ -5252,6 +5396,7 @@ impl Tab {
             interaction_client,
             prompt_rx,
             queue_rx,
+            dequeue_rx,
             setting_rx,
             cancel_rx,
             event_tx,
@@ -5272,6 +5417,7 @@ impl Tab {
             remote_session_id: None,
             prompt_tx,
             queue_tx,
+            dequeue_tx,
             setting_tx,
             remote_interaction_tx: None,
             cancel_tx,
@@ -5286,6 +5432,7 @@ impl Tab {
         client: RemoteServerClient,
         access: RemoteAccess,
         model_autocomplete_items: Vec<PromptAutocompleteItem>,
+        keymap: keymap::KeymapCell,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Self {
         let session_id = connection.session_id().to_owned();
@@ -5296,12 +5443,21 @@ impl Tab {
             String::new(),
             Some(session_id.clone()),
         );
+        app.keymap = keymap;
         app.model_autocomplete_items = model_autocomplete_items;
         app.remote_access = Some(access);
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();
+        if !app.keymap.current().diagnostics().is_empty() {
+            app.status = format!(
+                "{} · Keybindings: {}",
+                app.status,
+                app.keymap.current().diagnostics().join(" · ")
+            );
+        }
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
+        let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
         let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
         let _ = setting_tx.send(SessionSettingRequest::PromptCommands);
         let (remote_interaction_tx, remote_interaction_rx) =
@@ -5316,6 +5472,7 @@ impl Tab {
             reader,
             prompt_rx,
             queue_rx,
+            dequeue_rx,
             setting_rx,
             interaction_rx: remote_interaction_rx,
             cancel_rx,
@@ -5334,6 +5491,7 @@ impl Tab {
             remote_session_id: Some(session_id),
             prompt_tx,
             queue_tx,
+            dequeue_tx,
             setting_tx,
             remote_interaction_tx: Some(remote_interaction_tx),
             cancel_tx,
@@ -5570,6 +5728,8 @@ impl App {
             pending_queue_input: None,
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
+            keymap: keymap::KeymapCell::default(),
+            show_thinking_blocks: true,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -5599,7 +5759,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · Ctrl+T thinking · Alt+Enter follow-up · Alt+Up restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+O tool details · Alt+O goal/TODO · Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -6454,6 +6614,7 @@ impl App {
             self.transcript.push('\n');
         }
         self.transcript.begin_theme_style("thinkingText", None);
+        self.transcript.begin_thinking();
         self.transcript.push_str("[thinking]\n");
     }
 
@@ -6498,6 +6659,7 @@ impl App {
             self.transcript.push('\n');
         }
         self.transcript.push_str("[/thinking]\n\n");
+        self.transcript.end_thinking();
         self.transcript.end_theme_style();
         self.finish_assistant_markdown();
     }
@@ -7104,13 +7266,26 @@ impl App {
                     .pending_image_source_bytes
                     .saturating_add(restore.image_source_bytes);
                 self.pending_queue_input = None;
-                self.status = if restore.unmatched_messages == 0 {
-                    "Interrupted · queued input restored to prompt".to_owned()
-                } else {
-                    format!(
-                        "Interrupted · queued text restored; attachments for {} unmatched item(s) may be unavailable",
-                        restore.unmatched_messages
-                    )
+                let queued_count = restore.messages.len();
+                self.status = match (restore.reason, restore.unmatched_messages, queued_count) {
+                    (QueueRestoreReason::Dequeue, _, 0) => {
+                        "No queued messages to restore".to_owned()
+                    }
+                    (QueueRestoreReason::Dequeue, 0, count) => {
+                        format!(
+                            "Restored {count} queued message{} to prompt",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    }
+                    (QueueRestoreReason::Dequeue, unmatched, _) => format!(
+                        "Restored queued text to prompt; attachments for {unmatched} unmatched item(s) may be unavailable"
+                    ),
+                    (QueueRestoreReason::Interrupted, 0, _) => {
+                        "Interrupted · queued input restored to prompt".to_owned()
+                    }
+                    (QueueRestoreReason::Interrupted, unmatched, _) => format!(
+                        "Interrupted · queued text restored; attachments for {unmatched} unmatched item(s) may be unavailable"
+                    ),
                 };
                 self.reset_prompt_undo_after_submit();
             }
@@ -7239,7 +7414,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /scoped-models · /durable · /login · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · Ctrl+T thinking · Alt+Enter follow-up · Alt+Up restore · /scoped-models · /durable · /login · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+O tool details · Alt+O goal/TODO · Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -7612,25 +7787,25 @@ impl App {
         if let Some(id) = selected {
             if !self.expanded_tool_details.remove(&id) {
                 self.expanded_tool_details.insert(id);
-                self.status = "Tool details shown · Ctrl+T to hide · F4 to browse calls".to_owned();
+                self.status = "Tool details shown · Ctrl+O to hide · F4 to browse calls".to_owned();
             } else {
                 self.status =
-                    "Tool details hidden · Ctrl+T to show · F4 to browse calls".to_owned();
+                    "Tool details hidden · Ctrl+O to show · F4 to browse calls".to_owned();
             }
         } else if !self.streaming_tool_calls.is_empty() {
             self.show_streaming_tool_details = !self.show_streaming_tool_details;
             self.status = if self.show_streaming_tool_details {
-                "Streaming tool details shown · Ctrl+T to hide".to_owned()
+                "Streaming tool details shown · Ctrl+O to hide".to_owned()
             } else {
-                "Streaming tool details hidden · Ctrl+T to show".to_owned()
+                "Streaming tool details hidden · Ctrl+O to show".to_owned()
             };
         } else if let Some(id) = ids.last().copied() {
             if !self.expanded_tool_details.remove(&id) {
                 self.expanded_tool_details.insert(id);
-                self.status = "Tool details shown · Ctrl+T to hide · F4 to browse calls".to_owned();
+                self.status = "Tool details shown · Ctrl+O to hide · F4 to browse calls".to_owned();
             } else {
                 self.status =
-                    "Tool details hidden · Ctrl+T to show · F4 to browse calls".to_owned();
+                    "Tool details hidden · Ctrl+O to show · F4 to browse calls".to_owned();
             }
         } else {
             self.status = "No tool call details available".to_owned();
@@ -7643,7 +7818,7 @@ impl App {
             self.status = if self.streaming_tool_calls.is_empty() {
                 "No tool calls to browse".to_owned()
             } else {
-                "Tool call is still streaming · Ctrl+T toggles its preview".to_owned()
+                "Tool call is still streaming · Ctrl+O toggles its preview".to_owned()
             };
             return;
         }
@@ -8619,6 +8794,114 @@ fn restore_terminal(_keyboard_enhancement_pushed: bool, modify_other_keys_active
     let _ = terminal::disable_raw_mode();
 }
 
+fn external_editor_command() -> String {
+    env::var("VISUAL")
+        .ok()
+        .filter(|command| !command.trim().is_empty())
+        .or_else(|| {
+            env::var("EDITOR")
+                .ok()
+                .filter(|command| !command.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_owned()
+            } else {
+                "nano".to_owned()
+            }
+        })
+}
+
+fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", &format!("{command} \"{}\"", path.display())])
+            .status()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut parts = command.split_whitespace();
+        let program = parts.next().unwrap_or(command);
+        std::process::Command::new(program)
+            .args(parts)
+            .arg(path)
+            .status()
+    }
+}
+
+fn run_external_editor(app: &mut App, terminal: &TerminalSession) -> bool {
+    if !prompt_editor_active(app) {
+        app.status = "External editor is available while editing the prompt".to_owned();
+        return false;
+    }
+    let command = external_editor_command();
+    let directory = env::temp_dir().join(format!(
+        "vanora-editor-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let path = directory.join("prompt.md");
+    let original = app.expanded_prompt();
+    if let Err(error) =
+        std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&path, &original))
+    {
+        app.status = format!("Could not prepare the external editor: {error}");
+        return false;
+    }
+
+    terminal.terminal_io().restore();
+    let mut stdout = io::stdout();
+    let _ = writeln!(
+        stdout,
+        "Launching external editor: {command}\nVanora will resume when the editor exits."
+    );
+    let _ = stdout.flush();
+    let status = external_editor_status(&command, &path);
+    let reenter = terminal.reenter();
+    let result = if let Err(error) = reenter {
+        Err(format!(
+            "Could not restore the terminal after the editor: {error:#}"
+        ))
+    } else {
+        match status {
+            Ok(status) if status.success() => match std::fs::read_to_string(&path) {
+                Ok(content) => Ok(Some(content)),
+                Err(error) => Err(format!("Could not read the edited prompt: {error}")),
+            },
+            Ok(status) => Err(format!(
+                "External editor exited with {status}; prompt unchanged"
+            )),
+            Err(error) => Err(format!(
+                "Could not launch external editor {command:?}: {error}"
+            )),
+        }
+    };
+    let _ = std::fs::remove_dir_all(&directory);
+
+    match result {
+        Ok(Some(content)) => {
+            let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            let content = content.strip_suffix('\n').unwrap_or(content);
+            if content == original {
+                app.status = "No prompt changes from external editor".to_owned();
+                false
+            } else {
+                app.set_prompt(content.to_owned());
+                app.status = "Updated prompt from external editor".to_owned();
+                true
+            }
+        }
+        Ok(None) => false,
+        Err(message) => {
+            app.status = message;
+            false
+        }
+    }
+}
+
 struct TerminationSignal {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -8754,6 +9037,15 @@ pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     theme::initialize(args.use_theme.as_deref())?;
     let prompt = args.prompt.join(" ");
+    let keybindings_path = args.keybindings.clone().or_else(|| {
+        user_config_dir()
+            .ok()
+            .map(|directory| directory.join("keybindings.json"))
+    });
+    let keymap = keymap::KeymapCell::new(keybindings_path);
+    for warning in keymap.current().diagnostics() {
+        eprintln!("vanora-tui: warning: {warning}");
+    }
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, UiEvent)>();
     let (mut mode, initial_tab, resumed_transcript) = if let Some(server_url) =
         args.server.as_deref()
@@ -8798,6 +9090,7 @@ pub async fn run() -> Result<()> {
             client.clone(),
             access.clone(),
             model_autocomplete_items.clone(),
+            keymap.clone(),
             event_tx.clone(),
         );
         (
@@ -8805,6 +9098,7 @@ pub async fn run() -> Result<()> {
                 client,
                 access,
                 model_autocomplete_items,
+                keymap,
             })),
             tab,
             None,
@@ -9102,6 +9396,7 @@ pub async fn run() -> Result<()> {
             model_autocomplete_items: model_autocomplete_items.clone(),
             thinking_autocomplete_items: thinking_autocomplete_items.clone(),
             scoped_model_options: scoped_model_options.clone(),
+            keymap: keymap.clone(),
             event_tx: event_tx.clone(),
         });
         (
@@ -9113,6 +9408,7 @@ pub async fn run() -> Result<()> {
                 model_autocomplete_items,
                 thinking_autocomplete_items,
                 scoped_model_options,
+                keymap,
             })),
             tab,
             resumed_transcript,
@@ -9843,13 +10139,54 @@ pub async fn run() -> Result<()> {
                                 !tabs[active_tab].app.show_progress_details;
                             tabs[active_tab].app.status =
                                 if tabs[active_tab].app.show_progress_details {
-                                    "Goal/TODO details shown · Ctrl+O to hide".to_owned()
+                                    "Goal/TODO details shown · Alt+O to hide".to_owned()
                                 } else {
-                                    "Goal/TODO details hidden · Ctrl+O to show".to_owned()
+                                    "Goal/TODO details hidden · Alt+O to show".to_owned()
                                 };
                         }
                         Action::ToggleToolDetails => {
                             tabs[active_tab].app.toggle_tool_details();
+                        }
+                        Action::ToggleThinkingBlocks => {
+                            let app = &mut tabs[active_tab].app;
+                            app.show_thinking_blocks = !app.show_thinking_blocks;
+                            let key = app.keymap.current().display_keys(keymap::THINKING_TOGGLE);
+                            app.status = if app.show_thinking_blocks {
+                                format!("Thinking blocks shown · {key} to hide")
+                            } else {
+                                format!("Thinking blocks hidden · {key} to show")
+                            };
+                        }
+                        Action::SaveThinkingLevel => {
+                            let app = &mut tabs[active_tab].app;
+                            app.status = format!(
+                                "Thinking level is {} for this session · saving a default level is not supported yet (set defaultThinkingLevel in ~/.vanora/settings.json)",
+                                thinking_selection_label(app.thinking_selection)
+                            );
+                        }
+                        Action::QueueFollowUp => {
+                            let queue_tx = tabs[active_tab].queue_tx.clone();
+                            queue_follow_up_prompt(
+                                &mut tabs[active_tab].app,
+                                &queue_tx,
+                                matches!(&mode, SessionMode::Remote(_)),
+                            );
+                        }
+                        Action::Dequeue => {
+                            let tab = &mut tabs[active_tab];
+                            match tab.dequeue_tx.send(()) {
+                                Ok(()) => {
+                                    tab.app.status = "Restoring queued messages…".to_owned();
+                                }
+                                Err(_) => {
+                                    tab.app.status =
+                                        "Session unavailable · queued messages were not restored"
+                                            .to_owned();
+                                }
+                            }
+                        }
+                        Action::ExternalEditor => {
+                            run_external_editor(&mut tabs[active_tab].app, &terminal);
                         }
                         Action::FocusToolDetails => {
                             tabs[active_tab].app.focus_tool_details();
@@ -10803,12 +11140,14 @@ fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
         transcript.push('\n');
     }
     transcript.begin_theme_style("thinkingText", None);
+    transcript.begin_thinking();
     transcript.push_str("[thinking]\n");
     transcript.push_str(&thinking);
     if !transcript.ends_with('\n') {
         transcript.push('\n');
     }
     transcript.push_str("[/thinking]\n");
+    transcript.end_thinking();
     transcript.end_theme_style();
     transcript.begin_markdown();
 }
@@ -10906,6 +11245,7 @@ struct RemoteSessionWorkerParams {
     reader: RemoteSessionReader,
     prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    dequeue_rx: mpsc::UnboundedReceiver<()>,
     setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
@@ -10921,6 +11261,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
         reader,
         mut prompt_rx,
         mut queue_rx,
+        mut dequeue_rx,
         mut setting_rx,
         mut interaction_rx,
         mut cancel_rx,
@@ -10939,6 +11280,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
     let mut pending_abort_id: Option<String> = None;
     let mut clear_queue_pending = false;
     let mut pending_queue_clear_id: Option<String> = None;
+    let mut queue_clear_reason = QueueRestoreReason::Interrupted;
     let mut queue_clear_uncertain = false;
     let mut cancel_event_reported = false;
     let mut ignored_prompt_settlements = HashSet::new();
@@ -10950,6 +11292,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
     let mut prompt_commands_refresh = false;
     let mut setting_channel_open = true;
     let mut queue_channel_open = true;
+    let mut dequeue_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
 
@@ -10979,6 +11322,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                     active_prompt.cancelled = true;
                                 }
                                 clear_queue_pending = true;
+                                queue_clear_reason = QueueRestoreReason::Interrupted;
                                 abort_pending = true;
                                 cancel_event_reported = false;
                             }
@@ -11008,6 +11352,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                     active_prompt.cancelled = true;
                                 }
                                 clear_queue_pending = true;
+                                queue_clear_reason = QueueRestoreReason::Interrupted;
                                 abort_pending = true;
                                 cancel_event_reported = false;
                             }
@@ -11095,6 +11440,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
             pending_abort_id: &mut pending_abort_id,
             clear_queue_pending: &mut clear_queue_pending,
             pending_queue_clear_id: &mut pending_queue_clear_id,
+            queue_clear_reason: &mut queue_clear_reason,
             queue_clear_uncertain: &mut queue_clear_uncertain,
             cancel_event_reported: &mut cancel_event_reported,
             ignored_prompt_settlements: &mut ignored_prompt_settlements,
@@ -11105,7 +11451,9 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
             pending_agent_settings_refreshes: &mut pending_agent_settings_refreshes,
             prompt_commands_refresh: &mut prompt_commands_refresh,
             queue_rx: &mut queue_rx,
+            dequeue_rx: &mut dequeue_rx,
             queue_channel_open: &mut queue_channel_open,
+            dequeue_channel_open: &mut dequeue_channel_open,
             setting_channel_open: &mut setting_channel_open,
             prompt_id_namespace: &prompt_id_namespace,
         })
@@ -11435,6 +11783,7 @@ struct RemoteConnectionParams<'a> {
     pending_abort_id: &'a mut Option<String>,
     clear_queue_pending: &'a mut bool,
     pending_queue_clear_id: &'a mut Option<String>,
+    queue_clear_reason: &'a mut QueueRestoreReason,
     queue_clear_uncertain: &'a mut bool,
     cancel_event_reported: &'a mut bool,
     ignored_prompt_settlements: &'a mut HashSet<String>,
@@ -11445,7 +11794,9 @@ struct RemoteConnectionParams<'a> {
     pending_agent_settings_refreshes: &'a mut HashSet<u64>,
     prompt_commands_refresh: &'a mut bool,
     queue_rx: &'a mut mpsc::UnboundedReceiver<QueuedInputRequest>,
+    dequeue_rx: &'a mut mpsc::UnboundedReceiver<()>,
     queue_channel_open: &'a mut bool,
+    dequeue_channel_open: &'a mut bool,
     setting_channel_open: &'a mut bool,
     prompt_id_namespace: &'a str,
 }
@@ -11468,6 +11819,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
         pending_abort_id,
         clear_queue_pending,
         pending_queue_clear_id,
+        queue_clear_reason,
         queue_clear_uncertain,
         cancel_event_reported,
         ignored_prompt_settlements,
@@ -11478,7 +11830,9 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
         pending_agent_settings_refreshes,
         prompt_commands_refresh,
         queue_rx,
+        dequeue_rx,
         queue_channel_open,
+        dequeue_channel_open,
         setting_channel_open,
         prompt_id_namespace,
     } = params;
@@ -11495,6 +11849,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
     let mut latest_stats_id: Option<String> = None;
     let mut refresh_state_ids = HashMap::<String, u64>::new();
     if *clear_queue_pending {
+        *queue_clear_reason = QueueRestoreReason::Interrupted;
         while let Ok(request) = queue_rx.try_recv() {
             send_remote_queue_input(
                 tab_id,
@@ -11588,6 +11943,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                         }
                         let clear_id = format!("t{tab_id}-clear-{}", *next_command_id);
                         *next_command_id += 1;
+                        *queue_clear_reason = QueueRestoreReason::Interrupted;
                         *pending_queue_clear_id = Some(clear_id.clone());
                         writer
                             .send_record(RpcInputRecord::Command(RpcCommand::ClearQueue {
@@ -11843,6 +12199,23 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                     .await?;
                 } else {
                     *queue_channel_open = false;
+                }
+            }
+            request = dequeue_rx.recv(), if *dequeue_channel_open => {
+                if request.is_some() {
+                    if pending_queue_clear_id.is_none() {
+                        let id = format!("t{tab_id}-clear-{}", *next_command_id);
+                        *next_command_id += 1;
+                        *queue_clear_reason = QueueRestoreReason::Dequeue;
+                        *pending_queue_clear_id = Some(id.clone());
+                        writer
+                            .send_record(RpcInputRecord::Command(RpcCommand::ClearQueue {
+                                id: Some(id),
+                            }))
+                            .await?;
+                    }
+                } else {
+                    *dequeue_channel_open = false;
                 }
             }
             response = interaction_rx.recv(), if *interactions_open => {
@@ -12607,10 +12980,15 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     tracked_queue_inputs,
                                     &steering,
                                     &follow_up,
+                                    *queue_clear_reason,
                                 );
                                 *queue_clear_uncertain = false;
+                                let report_empty = restore.reason == QueueRestoreReason::Dequeue;
                                 tracked_queue_inputs.clear();
-                                if !restore.messages.is_empty() || !restore.images.is_empty() {
+                                if report_empty
+                                    || !restore.messages.is_empty()
+                                    || !restore.images.is_empty()
+                                {
                                     event_tx
                                         .send((tab_id, UiEvent::QueueDraftRestored(restore)))
                                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -13488,6 +13866,7 @@ struct SessionWorkerParams {
     interaction_client: InteractionClient,
     prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    dequeue_rx: mpsc::UnboundedReceiver<()>,
     setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
     cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -13501,6 +13880,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
         interaction_client,
         mut prompt_rx,
         mut queue_rx,
+        mut dequeue_rx,
         mut setting_rx,
         mut cancel_rx,
         event_tx,
@@ -13508,6 +13888,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
     send_agent_state(tab_id, &session, &event_tx)?;
     let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
     let mut queue_channel_open = true;
+    let mut dequeue_channel_open = true;
     let mut setting_channel_open = true;
     loop {
         let prompt = tokio::select! {
@@ -13525,6 +13906,21 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 } else {
                     queue_channel_open = false;
+                }
+                None
+            },
+            request = dequeue_rx.recv(), if dequeue_channel_open => {
+                if request.is_some() {
+                    let restore = clear_local_queue(
+                        &session.queue_handle(),
+                        &mut tracked_queue_inputs,
+                        QueueRestoreReason::Dequeue,
+                    );
+                    event_tx
+                        .send((tab_id, UiEvent::QueueDraftRestored(restore)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                } else {
+                    dequeue_channel_open = false;
                 }
                 None
             },
@@ -13839,6 +14235,20 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                         queue_channel_open = false;
                     }
                 }
+                request = dequeue_rx.recv(), if dequeue_channel_open => {
+                    if request.is_some() {
+                        let restore = clear_local_queue(
+                            &prompt_queue,
+                            &mut tracked_queue_inputs,
+                            QueueRestoreReason::Dequeue,
+                        );
+                        event_tx
+                            .send((tab_id, UiEvent::QueueDraftRestored(restore)))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    } else {
+                        dequeue_channel_open = false;
+                    }
+                }
                 command = cancel_rx.changed() => {
                     let command = if command.is_ok() {
                         *cancel_rx.borrow_and_update()
@@ -13896,6 +14306,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                 &tracked_queue_inputs,
                 &cleared.steering,
                 &cleared.follow_up,
+                QueueRestoreReason::Interrupted,
             ))
         } else {
             None
@@ -14107,6 +14518,7 @@ fn restore_queue_draft(
     tracked: &[QueuedInputRequest],
     steering: &[String],
     follow_up: &[String],
+    reason: QueueRestoreReason,
 ) -> QueueDraftRestore {
     fn match_mode(
         tracked: &[QueuedInputRequest],
@@ -14158,7 +14570,19 @@ fn restore_queue_draft(
         images,
         image_source_bytes,
         unmatched_messages,
+        reason,
     }
+}
+
+fn clear_local_queue(
+    queue: &AgentQueueHandle,
+    tracked: &mut Vec<QueuedInputRequest>,
+    reason: QueueRestoreReason,
+) -> QueueDraftRestore {
+    let cleared = queue.clear_queue();
+    let restore = restore_queue_draft(tracked, &cleared.steering, &cleared.follow_up, reason);
+    tracked.clear();
+    restore
 }
 
 fn send_agent_state(
@@ -14246,6 +14670,11 @@ enum Action {
     PasteClipboard,
     ToggleProgressDetails,
     ToggleToolDetails,
+    ToggleThinkingBlocks,
+    SaveThinkingLevel,
+    QueueFollowUp,
+    Dequeue,
+    ExternalEditor,
     FocusToolDetails,
     ExitToolDetailFocus,
     MoveToolDetailFocus(isize),
@@ -15367,25 +15796,6 @@ fn apply_prompt_autocomplete(
     app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
 }
 
-fn model_cycle_shortcut(key: &KeyEvent) -> Option<ModelCycleDirection> {
-    if !matches!(key.code, KeyCode::Char('p' | 'P')) {
-        return None;
-    }
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        let backward =
-            key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::Char('P');
-        return Some(if backward {
-            ModelCycleDirection::Backward
-        } else {
-            ModelCycleDirection::Forward
-        });
-    }
-    if cfg!(windows) && key.modifiers.contains(KeyModifiers::ALT) {
-        return Some(ModelCycleDirection::Backward);
-    }
-    None
-}
-
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if app.show_todos {
         if key.code == KeyCode::Esc
@@ -15904,27 +16314,57 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         }
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        match key.code {
-            KeyCode::Tab | KeyCode::PageDown => return Action::NextTab,
-            KeyCode::PageUp => return Action::PreviousTab,
-            KeyCode::Char('n') => return Action::NewTab,
-            KeyCode::Char('w' | 'W') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                return Action::CloseTab;
-            }
-            KeyCode::Char('w') if prompt_editor_active(app) => {}
-            KeyCode::Char('w') => return Action::CloseTab,
-            KeyCode::Char('o') => return Action::ToggleProgressDetails,
-            KeyCode::Char('t') => return Action::ToggleToolDetails,
-            KeyCode::Char('l') => return Action::OpenModelPicker,
-            KeyCode::Char('v') => return Action::PasteClipboard,
-            KeyCode::Char('x') => return Action::CopyLastMessage,
-            KeyCode::Char('z') => return Action::Suspend,
-            _ => {}
+    let keymap = app.keymap.current();
+    if keymap.matches(&key, keymap::TAB_NEXT) {
+        return Action::NextTab;
+    }
+    if keymap.matches(&key, keymap::TAB_PREVIOUS) {
+        return Action::PreviousTab;
+    }
+    if keymap.matches(&key, keymap::TAB_NEW) {
+        return Action::NewTab;
+    }
+    if keymap.matches(&key, keymap::TAB_CLOSE)
+        && (!prompt_editor_active(app) || key.modifiers.contains(KeyModifiers::SHIFT))
+    {
+        return Action::CloseTab;
+    }
+    if keymap.matches(&key, keymap::TOOLS_EXPAND) {
+        return Action::ToggleToolDetails;
+    }
+    if keymap.matches(&key, keymap::THINKING_TOGGLE) {
+        return Action::ToggleThinkingBlocks;
+    }
+    if keymap.matches(&key, keymap::MODEL_SELECT) {
+        return Action::OpenModelPicker;
+    }
+    if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+        return Action::PasteClipboard;
+    }
+    if keymap.matches(&key, keymap::MESSAGE_COPY) {
+        return Action::CopyLastMessage;
+    }
+    if keymap.matches(&key, keymap::THINKING_SAVE) {
+        return Action::SaveThinkingLevel;
+    }
+    if keymap.matches(&key, keymap::PROGRESS_TOGGLE) {
+        return Action::ToggleProgressDetails;
+    }
+    if keymap.matches(&key, keymap::SUSPEND) {
+        return Action::Suspend;
+    }
+    if matches!(app.state, RunState::Running) {
+        if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+            return Action::QueueFollowUp;
+        }
+        if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
+            return Action::Dequeue;
         }
     }
-
-    if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if keymap.matches(&key, keymap::EDITOR_EXTERNAL) && prompt_editor_active(app) {
+        return Action::ExternalEditor;
+    }
+    if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
         return if app.access_panel.is_some() {
             Action::Access(AccessAction::Close)
         } else {
@@ -16100,13 +16540,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if prompt_editor_active(app) {
-        if key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
-        {
+        if keymap.matches(&key, keymap::THINKING_CYCLE) {
             return Action::CycleThinkingLevel;
         }
-        if let Some(direction) = model_cycle_shortcut(&key) {
-            return Action::CycleModel(direction);
+        if keymap.matches(&key, keymap::MODEL_CYCLE_FORWARD) {
+            return Action::CycleModel(ModelCycleDirection::Forward);
+        }
+        if keymap.matches(&key, keymap::MODEL_CYCLE_BACKWARD) {
+            return Action::CycleModel(ModelCycleDirection::Backward);
         }
     }
 
@@ -16584,9 +17025,9 @@ fn render_progress_summary(app: &App) -> String {
         },
     );
     let details = if app.show_progress_details {
-        "Ctrl+O hide"
+        "Alt+O hide"
     } else {
-        "Ctrl+O details"
+        "Alt+O details"
     };
     format!(
         " {goal} · Plan {completed}/{} · {details} ",
@@ -17204,14 +17645,21 @@ fn draw(
     let chat_bottom_row = status_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let version = env!("CARGO_PKG_VERSION");
+    let keymap = app.keymap.current();
+    let header_hint = format!(
+        "Ctrl+C clear · Ctrl+D exit · {} new · {} switch · {} model · {} details · {} thinking · {} goal/TODO",
+        keymap.display_keys(keymap::TAB_NEW),
+        keymap.display_keys(keymap::TAB_NEXT),
+        keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+        keymap.display_keys(keymap::TOOLS_EXPAND),
+        keymap.display_keys(keymap::THINKING_TOGGLE),
+        keymap.display_keys(keymap::PROGRESS_TOGGLE),
+    );
     let header = format!(
         " {} {}  {} ",
         theme::foreground("accent", "Vanora"),
         theme::foreground("dim", &format!("v{version}")),
-        theme::foreground(
-            "muted",
-            "ctrl+c clear · ctrl+d exit · ctrl+n new · ctrl+tab switch · ctrl+p model · ctrl+o more"
-        )
+        theme::foreground("muted", &header_hint)
     );
     queue!(
         stdout,
@@ -17270,6 +17718,7 @@ fn draw(
                 app.focused_tool_detail_id(),
                 safe_width,
                 app.workspace_root.as_deref(),
+                !app.show_thinking_blocks,
             )
         };
     if app.access_panel.is_none() && app.durable_panel.is_none() {
@@ -17282,7 +17731,7 @@ fn draw(
                         Some("toolTitle"),
                         Some("toolPendingBg"),
                         &format!(
-                            "[preparing tool] {} · Hide details (Ctrl+T)",
+                            "[preparing tool] {} · Hide details (Ctrl+O)",
                             sanitize_terminal_text(&call.name)
                         )
                     ),
@@ -17299,7 +17748,7 @@ fn draw(
                         Some("toolTitle"),
                         Some("toolPendingBg"),
                         &format!(
-                            "[preparing tool] {} · Show details (Ctrl+T)",
+                            "[preparing tool] {} · Show details (Ctrl+O)",
                             sanitize_terminal_text(&call.name)
                         )
                     )
@@ -17771,18 +18220,18 @@ fn draw(
     {
         ""
     } else {
-        " · click tool details · Ctrl+T latest tool · F4 browse tools"
+        " · click tool details · Ctrl+O latest tool · F4 browse tools"
     };
     let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
         format!(
-            "{} · view-only · Ctrl+G access{tool_detail_hint}",
+            "{} · view-only · Ctrl+Shift+A access{tool_detail_hint}",
             app.status
         )
     } else if app.provider_label == "Remote server" {
         format!(
-            "{}{editor_hint}{tool_detail_hint} · Ctrl+G access",
+            "{}{editor_hint}{tool_detail_hint} · Ctrl+Shift+A access",
             app.status
         )
     } else {
@@ -17977,7 +18426,7 @@ fn draw(
         queue!(
             stdout,
             MoveTo(0, input_row),
-            Print(" View-only guest · prompts and cancellation disabled · Ctrl+G access ")
+            Print(" View-only guest · prompts and cancellation disabled · Ctrl+Shift+A access ")
         )?;
     } else {
         match app.state {
@@ -18105,7 +18554,7 @@ fn draw(
                     stdout,
                     MoveTo(0, input_row),
                     Print(
-                        " Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word · Esc/q close "
+                        " Ctrl+Shift+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word · Esc/q close "
                     )
                 )?;
             }
@@ -18295,6 +18744,8 @@ enum TranscriptMarkerKind {
     MarkdownStart,
     MarkdownEnd,
     ThemeStyle,
+    ThinkingStart,
+    ThinkingEnd,
 }
 
 fn append_transcript_segment(
@@ -21587,7 +22038,7 @@ mod tests {
         assert_eq!(preview, ["3", "4", "5", "6", "7"]);
         assert_eq!(
             notice.as_deref(),
-            Some("… 2 earlier lines · Ctrl+T to expand")
+            Some("… 2 earlier lines · Ctrl+O to expand")
         );
     }
 
@@ -21598,7 +22049,7 @@ mod tests {
         assert_eq!(preview, ["2", "3", "4", "5", "6"]);
         assert_eq!(
             notice.as_deref(),
-            Some("… 3 earlier lines · Ctrl+T to expand")
+            Some("… 3 earlier lines · Ctrl+O to expand")
         );
     }
 
@@ -21869,7 +22320,7 @@ mod tests {
         let (preview, notice) = collapsed_read_preview(&output, true);
 
         assert_eq!(preview, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
-        assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+T to expand"));
+        assert_eq!(notice.as_deref(), Some("… 2 more lines · Ctrl+O to expand"));
     }
 
     fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
@@ -21939,13 +22390,13 @@ mod tests {
         assert_eq!(preview.len(), 20);
         assert_eq!(preview[0], "1");
         assert_eq!(preview[19], "20");
-        assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+T to expand"));
+        assert_eq!(notice.as_deref(), Some("… 5 more lines · Ctrl+O to expand"));
 
         let (preview, notice) = collapsed_search_preview(&output, 15);
         assert_eq!(preview.len(), 15);
         assert_eq!(
             notice.as_deref(),
-            Some("… 10 more lines · Ctrl+T to expand")
+            Some("… 10 more lines · Ctrl+O to expand")
         );
     }
 
@@ -21964,31 +22415,197 @@ mod tests {
         assert_eq!(preview[9], "10");
         assert_eq!(
             notice.as_deref(),
-            Some("… 3 more lines, 13 total · Ctrl+T to expand")
+            Some("… 3 more lines, 13 total · Ctrl+O to expand")
         );
     }
 
     #[test]
-    fn backward_model_cycle_shortcut_is_shift_ctrl_p() {
-        assert_eq!(
-            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
-            Some(ModelCycleDirection::Forward)
-        );
-        assert_eq!(
-            model_cycle_shortcut(&KeyEvent::new(
-                KeyCode::Char('P'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            )),
-            Some(ModelCycleDirection::Backward)
-        );
-        assert_eq!(
-            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL)),
-            Some(ModelCycleDirection::Backward)
-        );
-        assert_eq!(
-            model_cycle_shortcut(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
-            None
-        );
+    fn remapped_shortcuts_dispatch_through_the_keymap() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::CONTROL), 80),
+            Action::ToggleToolDetails
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80),
+            Action::ToggleThinkingBlocks
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::CONTROL), 80),
+            Action::CopyLastMessage
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('s'), KeyModifiers::CONTROL), 80),
+            Action::SaveThinkingLevel
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('g'), KeyModifiers::CONTROL), 80),
+            Action::ExternalEditor
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::ToggleAccess
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('o'), KeyModifiers::ALT), 80),
+            Action::ToggleProgressDetails
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::Char('N'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::NewTab
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::CONTROL), 80),
+            Action::NextTab
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::BackTab,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::PreviousTab
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::Char('W'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::CloseTab
+        ));
+    }
+
+    #[test]
+    fn alt_enter_and_alt_up_use_queue_actions_while_running() {
+        let mut app = test_app();
+        app.state = RunState::Running;
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::QueueFollowUp
+        ));
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+            Action::Dequeue
+        ));
+    }
+
+    #[test]
+    fn user_keybinding_override_changes_dispatch() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-keymap-dispatch-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, r#"{"app.tools.expand":"ctrl+n"}"#).unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::ToggleToolDetails
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn thinking_blocks_can_be_hidden_in_the_rendered_transcript() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.push_str("before\n");
+        transcript.begin_theme_style("thinkingText", None);
+        transcript.begin_thinking();
+        transcript.push_str("[thinking]\nprivate reasoning\n[/thinking]\n");
+        transcript.end_thinking();
+        transcript.end_theme_style();
+        transcript.push_str("after\n");
+
+        let expanded = HashSet::new();
+        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false);
+        assert!(shown.contains("private reasoning"));
+        assert!(shown.contains("before"));
+        assert!(shown.contains("after"));
+
+        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true);
+        assert!(!hidden.contains("private reasoning"));
+        assert!(!hidden.contains("[thinking]"));
+        assert!(hidden.contains("before"));
+        assert!(hidden.contains("after"));
+    }
+
+    #[test]
+    fn model_cycle_shortcuts_are_dispatched_through_the_keymap() {
+        let mut app = test_app();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::CycleModel(ModelCycleDirection::Forward)
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(
+                    KeyCode::Char('P'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::CycleModel(ModelCycleDirection::Backward)
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::CycleModel(ModelCycleDirection::Backward)
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+                80
+            ),
+            Action::None
+        ));
         assert_eq!(
             parse_tui_model_command("/model").and_then(std::result::Result::ok),
             Some(ModelCommand::Open)
