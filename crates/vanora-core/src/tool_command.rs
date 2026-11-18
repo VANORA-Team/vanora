@@ -90,6 +90,10 @@ pub struct ToolCommandSessionSnapshot {
     /// Output in the order the executor observed it across stdout and stderr.
     /// Executors that cannot retain a combined order may leave this unavailable.
     pub combined_output: Option<Vec<u8>>,
+    /// `combined_output` decoded as UTF-8 while retaining an incomplete trailing
+    /// sequence for the session's next read. Executors that decode incrementally
+    /// should populate this instead of making callers decode each snapshot alone.
+    pub combined_output_text: Option<String>,
     pub stdout_truncated_bytes: usize,
     pub stderr_truncated_bytes: usize,
     pub status: ToolCommandSessionStatus,
@@ -220,7 +224,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
                 stderr: output.stderr,
-                exit_code: output.status.code(),
+                exit_code: exit_code_from_status(output.status),
             })
         })
     }
@@ -235,7 +239,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 output
                     .combined
                     .context("combined shell output was not captured")?,
-                output.status.code(),
+                exit_code_from_status(output.status),
             ))
         })
     }
@@ -249,7 +253,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             let output =
                 execute_local_command_stream(request, OutputCapture::StreamOnly, Some(on_output))
                     .await?;
-            Ok(output.status.code())
+            Ok(exit_code_from_status(output.status))
         })
     }
 
@@ -606,7 +610,9 @@ struct LocalCommandSessionState {
     stderr_truncated_bytes: usize,
     readers_remaining: usize,
     exit_code: Option<Option<i32>>,
+    exit_observed_at: Option<Instant>,
     timed_out: bool,
+    combined_decoder: Utf8StreamDecoder,
 }
 
 impl LocalCommandSessionState {
@@ -640,7 +646,9 @@ impl LocalCommandSession {
                 stderr_truncated_bytes: 0,
                 readers_remaining: 2,
                 exit_code: None,
+                exit_observed_at: None,
                 timed_out: false,
+                combined_decoder: Utf8StreamDecoder::default(),
             }),
             notify: Notify::new(),
             terminate,
@@ -670,7 +678,9 @@ impl LocalCommandSession {
                 // A pty merges both output streams into one reader.
                 readers_remaining: 1,
                 exit_code: None,
+                exit_observed_at: None,
                 timed_out: false,
+                combined_decoder: Utf8StreamDecoder::default(),
             }),
             notify: Notify::new(),
             terminate,
@@ -784,6 +794,7 @@ fn spawn_pty_child_waiter(
         });
         let mut state = session.state.lock().await;
         state.exit_code = Some(exit_code);
+        state.exit_observed_at = Some(Instant::now());
         drop(state);
         session.notify.notify_waiters();
     });
@@ -806,7 +817,8 @@ fn spawn_child_waiter(
             }
         };
         let mut state = session.state.lock().await;
-        state.exit_code = Some(status.ok().and_then(|status| status.code()));
+        state.exit_code = Some(status.ok().and_then(exit_code_from_status));
+        state.exit_observed_at = Some(Instant::now());
         drop(state);
         session.notify.notify_waiters();
     });
@@ -1128,12 +1140,20 @@ async fn wait_for_session_termination(session: &LocalCommandSession, wait: Durat
 }
 
 async fn snapshot(id: &str, session: &LocalCommandSession) -> ToolCommandSessionSnapshot {
+    wait_for_exit_readers(session).await;
     let mut state = session.state.lock().await;
-    let status = state
-        .exit_code
-        .map_or(ToolCommandSessionStatus::Running, |exit_code| {
-            ToolCommandSessionStatus::Exited { exit_code }
-        });
+    let status = if state.exit_code.is_some()
+        && (state.readers_remaining == 0
+            || state
+                .exit_observed_at
+                .is_none_or(|at| Instant::now() >= at + POST_EXIT_OUTPUT_IDLE))
+    {
+        ToolCommandSessionStatus::Exited {
+            exit_code: state.exit_code.flatten(),
+        }
+    } else {
+        ToolCommandSessionStatus::Running
+    };
     let chunks = std::mem::take(&mut state.output_chunks);
     state.stdout_bytes = 0;
     state.stderr_bytes = 0;
@@ -1148,16 +1168,108 @@ async fn snapshot(id: &str, session: &LocalCommandSession) -> ToolCommandSession
             OutputStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
         }
     }
+    let combined_output_text = state.combined_decoder.push(&combined_output);
     ToolCommandSessionSnapshot {
         id: id.to_owned(),
         stdout,
         stderr,
         combined_output: Some(combined_output),
+        combined_output_text: Some(combined_output_text),
         stdout_truncated_bytes: std::mem::take(&mut state.stdout_truncated_bytes),
         stderr_truncated_bytes: std::mem::take(&mut state.stderr_truncated_bytes),
         status,
         timed_out: state.timed_out,
     }
+}
+
+/// Give the output readers a short chance to drain after the child exits. A
+/// session is not finished while readers still hold buffered output, matching
+/// Pi's 100 ms post-exit quiet window. The wait is bounded so a background
+/// child that keeps a pipe open cannot make an exited session look running.
+async fn wait_for_exit_readers(session: &LocalCommandSession) {
+    loop {
+        let deadline = {
+            let state = session.state.lock().await;
+            if state.exit_code.is_none() || state.readers_remaining == 0 {
+                return;
+            }
+            let Some(exit_observed_at) = state.exit_observed_at else {
+                return;
+            };
+            exit_observed_at + POST_EXIT_OUTPUT_IDLE
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        let notified = session.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let state = session.state.lock().await;
+            if state.exit_code.is_none()
+                || state.readers_remaining == 0
+                || state
+                    .exit_observed_at
+                    .is_none_or(|at| Instant::now() >= at + POST_EXIT_OUTPUT_IDLE)
+            {
+                return;
+            }
+        }
+        let _ = timeout_at(deadline, notified).await;
+    }
+}
+
+/// Incremental UTF-8 decoder that keeps an incomplete trailing sequence for the
+/// next read instead of replacing it with U+FFFD at a chunk boundary.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut output = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    output.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        output.push_str(
+                            std::str::from_utf8(&self.pending[..valid])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    if let Some(invalid_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        self.pending.drain(..valid + invalid_len);
+                    } else {
+                        self.pending.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+fn exit_code_from_status(status: ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|signal| 128 + signal)
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 fn append_session_output(state: &mut LocalCommandSessionState, stream: OutputStream, bytes: &[u8]) {
@@ -1242,3 +1354,65 @@ fn configure_process_group(command: &mut Command) {
 
 #[cfg(not(unix))]
 fn configure_process_group(_command: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_decoder_keeps_a_split_sequence_for_the_next_read() {
+        let mut decoder = Utf8StreamDecoder::default();
+        assert_eq!(decoder.push(&[0xe2, 0x82]), "");
+        assert_eq!(decoder.push(&[0xac]), "€");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_snapshot_decodes_a_split_sequence_across_reads() -> Result<()> {
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let working_directory = ToolPath::new(directory.path().to_string_lossy().into_owned());
+        let mut snapshot = executor
+            .start_session(ToolCommandSessionStart {
+                command: "printf '\\342'; sleep 0.4; printf '\\202\\254'; sleep 0.2".to_owned(),
+                working_directory,
+                initial_wait: Duration::ZERO,
+                timeout: None,
+                tty: false,
+            })
+            .await?;
+        let id = snapshot.id.clone();
+        let mut text = snapshot.combined_output_text.clone().unwrap_or_default();
+        for _ in 0..20 {
+            if text.contains('€')
+                || matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. })
+            {
+                break;
+            }
+            snapshot = executor
+                .read_session(&id, Duration::from_millis(250))
+                .await?;
+            text.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
+        }
+        let _ = executor.terminate_session(&id).await;
+        assert!(text.contains('€'), "decoded output was {text:?}");
+        assert!(!text.contains('\u{fffd}'), "decoded output was {text:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_termination_uses_the_shell_exit_code_convention() -> Result<()> {
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let output = executor
+            .execute(ToolCommandRequest {
+                command: "kill -TERM $$".to_owned(),
+                working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
+                timeout: None,
+            })
+            .await?;
+        assert_eq!(output.exit_code, Some(143));
+        Ok(())
+    }
+}

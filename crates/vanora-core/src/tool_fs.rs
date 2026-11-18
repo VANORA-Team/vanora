@@ -851,6 +851,10 @@ impl ToolFileSystem for LocalToolFileSystem {
         let cancellation = cancellation.clone();
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<ToolWalkStreamEvent>>(1);
         let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
+            // The ignore crate requires a Git repository before applying
+            // .gitignore by default. Pi applies ignore files in plain
+            // directories too, so only require Git when an ancestor has one.
+            let require_git = has_git_ancestor(&walk_root);
             let walker = ignore::WalkBuilder::new(&walk_root)
                 .hidden(false)
                 .git_ignore(true)
@@ -858,6 +862,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .git_exclude(true)
                 .ignore(true)
                 .parents(true)
+                .require_git(require_git)
                 .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
                 .build();
             let mut scanned_entries = 0usize;
@@ -968,12 +973,69 @@ fn local_path(path: &ToolPath) -> PathBuf {
 }
 
 fn resolve_path(root: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
+    let path = normalize_tool_path(path);
+    let path = Path::new(&path);
     if path.is_absolute() {
         path.to_owned()
     } else {
         root.join(path)
     }
+}
+
+/// Normalize the path forms Pi accepts before containment is checked: Unicode
+/// space variants, a leading `@` from CLI-style file arguments, and `~` home
+/// expansion.
+fn normalize_tool_path(input: &str) -> String {
+    normalize_tool_path_with_home(input, home_directory().as_deref())
+}
+
+fn normalize_tool_path_with_home(input: &str, home: Option<&Path>) -> String {
+    let mut normalized = input
+        .chars()
+        .map(|ch| {
+            if matches!(
+                ch,
+                '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            ) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    if normalized.starts_with('@') {
+        normalized.remove(0);
+    }
+    if let Some(home) = home {
+        if normalized == "~" {
+            return home.to_string_lossy().into_owned();
+        }
+        if let Some(suffix) = normalized.strip_prefix("~/") {
+            return home.join(suffix).to_string_lossy().into_owned();
+        }
+        #[cfg(windows)]
+        if let Some(suffix) = normalized.strip_prefix("~\\") {
+            return home.join(suffix).to_string_lossy().into_owned();
+        }
+    }
+    normalized
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn has_git_ancestor(path: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(directory) = current {
+        if directory.join(".git").exists() {
+            return true;
+        }
+        current = directory.parent();
+    }
+    false
 }
 
 fn normalize_absolute_path(path: &Path) -> PathBuf {
@@ -992,4 +1054,67 @@ fn normalize_absolute_path(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_paths_normalize_pi_input_forms() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            normalize_tool_path_with_home("@notes.txt", Some(home)),
+            "notes.txt"
+        );
+        assert_eq!(
+            normalize_tool_path_with_home("~/notes.txt", Some(home)),
+            "/home/tester/notes.txt"
+        );
+        assert_eq!(
+            normalize_tool_path_with_home("dir\u{00a0}name.txt", Some(home)),
+            "dir name.txt"
+        );
+        assert_eq!(
+            normalize_tool_path_with_home("dir\u{3000}name.txt", Some(home)),
+            "dir name.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_for_write_accepts_at_prefix_and_unicode_spaces() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let target = root.join("unicode name.txt");
+        fs::write(&target, "content").await?;
+        let file_system = LocalToolFileSystem;
+        let root = ToolPath::new(root.to_string_lossy().into_owned());
+        let resolved = file_system
+            .resolve_for_write(&root, "@unicode\u{00a0}name.txt")
+            .await?;
+        assert_eq!(resolved.as_str(), target.canonicalize()?.to_string_lossy());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn walk_entries_applies_gitignore_outside_a_git_repository() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        assert!(!root.join(".git").exists());
+        fs::write(root.join(".gitignore"), "ignored.txt\n").await?;
+        fs::write(root.join("ignored.txt"), "ignored").await?;
+        fs::write(root.join("kept.txt"), "kept").await?;
+
+        let file_system = LocalToolFileSystem;
+        let root = ToolPath::new(root.to_string_lossy().into_owned());
+        let walk = file_system.walk_entries(&root, 100).await?;
+        let paths = walk
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&"kept.txt"), "walked paths: {paths:?}");
+        assert!(!paths.contains(&"ignored.txt"), "walked paths: {paths:?}");
+        Ok(())
+    }
 }

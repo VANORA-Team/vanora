@@ -169,7 +169,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files.".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths must stay inside the workspace.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -178,7 +178,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".to_owned(),
-            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB stop the search rather than being buffered without bound; shorter output lines are shortened.".to_owned(),
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB are skipped with a notice; shorter output lines are shortened.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -247,7 +247,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".to_owned(),
-            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap.".to_owned(),
+            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths must stay inside the workspace.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -336,7 +336,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write".to_owned(),
-            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories.".to_owned(),
+            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories. Paths must stay inside the workspace.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -923,7 +923,8 @@ pub(crate) async fn authorize(
         );
     }
 
-    if session_allowed_tools.contains(&call.name) {
+    let permission_key = session_permission_key(call);
+    if session_allowed_tools.contains(&permission_key) {
         return Ok(AuthorizedCall { call: call.clone() });
     }
 
@@ -952,7 +953,7 @@ pub(crate) async fn authorize(
             Ok(AuthorizedCall { call: call.clone() })
         }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
-            session_allowed_tools.insert(call.name.clone());
+            session_allowed_tools.insert(permission_key);
             Ok(AuthorizedCall { call: call.clone() })
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
@@ -968,13 +969,18 @@ pub(crate) async fn authorize(
 }
 
 fn is_side_effecting(call: &ToolCall) -> bool {
-    if call.name.starts_with("mcp__") {
-        // MCP annotations are not yet mapped into Vanora's policy model, so
-        // every external server call fails closed through the permission gate.
-        return true;
-    }
     match call.name.as_str() {
-        "bash" | "edit" | "write" | "spawn_subagent" => true,
+        // Enumerate the known read-only tools explicitly. Unknown tools,
+        // future tools, MCP calls, and unrecognized action variants fail closed
+        // through the permission gate instead of being treated as read-only.
+        "read"
+        | "grep"
+        | "find"
+        | "ls"
+        | "ask"
+        | "list_mcp_resources"
+        | "list_mcp_resource_templates"
+        | "read_mcp_resource" => false,
         // Treat only output inspection as read-only. Fail closed for missing
         // or future action variants so adding a process operation cannot
         // accidentally bypass the permission guard.
@@ -986,7 +992,29 @@ fn is_side_effecting(call: &ToolCall) -> bool {
             call.input.get("action").and_then(Value::as_str),
             Some("list" | "workspaces" | "status" | "wait" | "result")
         ),
-        _ => false,
+        _ => true,
+    }
+}
+
+/// Session grants are per action variant for tools whose actions have different
+/// side effects. Approving `process terminate` must not authorize `process start`.
+fn session_permission_key(call: &ToolCall) -> String {
+    match call.name.as_str() {
+        "process" => format!(
+            "process:{}",
+            call.input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        "subagent" => format!(
+            "subagent:{}",
+            call.input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("start")
+        ),
+        _ => call.name.clone(),
     }
 }
 
@@ -2344,7 +2372,7 @@ async fn list_directory(
         .resolve_existing(&workspace.root, input_path)
         .await?;
     if !workspace.file_system.is_directory(&path).await? {
-        bail!("Not a directory: {input_path}");
+        bail!("Not a directory: {}", path.as_str());
     }
     let effective_limit = number_arg(input, "limit")?
         .unwrap_or(500.0)
@@ -2496,10 +2524,7 @@ async fn find_files(
     truncate_to_complete_lines(&mut output, MAX_SEARCH_OUTPUT_BYTES);
     let mut notices = Vec::new();
     if result_limit_reached {
-        notices.push(format!(
-            "{effective_limit} results limit reached. Use limit={} for more, or refine pattern",
-            effective_limit.saturating_mul(2)
-        ));
+        notices.push(format!("{effective_limit} results limit reached"));
     }
     if byte_truncated {
         notices.push(format!(
@@ -2631,6 +2656,7 @@ async fn grep_files(
     let mut match_count = 0usize;
     let mut match_limit_reached = false;
     let mut lines_truncated = false;
+    let mut overlong_lines_skipped = 0usize;
     let mut stop_search = false;
     let mut last_match_path = String::new();
     let mut last_match_trailing_end = 0u64;
@@ -2682,11 +2708,17 @@ async fn grep_files(
             if cancellation.is_cancelled() {
                 bail!("Operation aborted");
             }
-            let bytes_read = read_grep_line(&mut reader, &mut line_buffer, cancellation)
+            match read_grep_line(&mut reader, &mut line_buffer, cancellation)
                 .await
-                .with_context(|| format!("read {display_path}"))?;
-            if bytes_read == 0 {
-                break;
+                .with_context(|| format!("read {display_path}"))?
+            {
+                GrepLineRead::Eof => break,
+                GrepLineRead::Line => {}
+                GrepLineRead::Skipped => {
+                    line_number = line_number.saturating_add(1);
+                    overlong_lines_skipped = overlong_lines_skipped.saturating_add(1);
+                    continue;
+                }
             }
             line_number = line_number.saturating_add(1);
             if line_buffer.last() == Some(&b'\n') {
@@ -2840,15 +2872,22 @@ async fn grep_files(
     }
 
     if match_count == 0 {
+        let mut notices = Vec::new();
         if walk_truncated {
-            return Ok((
-                format!(
-                    "No matches found\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob]"
-                ),
-                None,
+            notices.push(format!(
+                "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob"
             ));
         }
-        return Ok(("No matches found".to_owned(), None));
+        if overlong_lines_skipped > 0 {
+            notices.push(overlong_grep_lines_notice(overlong_lines_skipped));
+        }
+        if notices.is_empty() {
+            return Ok(("No matches found".to_owned(), None));
+        }
+        return Ok((
+            format!("No matches found\n\n[{}]", notices.join(". ")),
+            None,
+        ));
     }
     let (mut text, truncation) = output.finish();
     let byte_truncated = truncation.is_some();
@@ -2870,6 +2909,9 @@ async fn grep_files(
             "Some lines truncated to {MAX_GREP_LINE_CHARS} chars. Use read tool to see full lines"
         ));
     }
+    if overlong_lines_skipped > 0 {
+        notices.push(overlong_grep_lines_notice(overlong_lines_skipped));
+    }
     if walk_truncated {
         notices.push(format!(
             "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob"
@@ -2886,38 +2928,65 @@ async fn grep_files(
     if lines_truncated {
         details["linesTruncated"] = json!(true);
     }
+    if overlong_lines_skipped > 0 {
+        details["linesSkipped"] = json!(overlong_lines_skipped);
+    }
     let details = (!details.as_object().is_some_and(serde_json::Map::is_empty)).then_some(details);
     Ok((text, details))
+}
+
+enum GrepLineRead {
+    Eof,
+    Line,
+    Skipped,
+}
+
+fn overlong_grep_lines_notice(count: usize) -> String {
+    format!("{count} line(s) exceeded the {MAX_GREP_LINE_BYTES}-byte scan limit and were skipped")
 }
 
 async fn read_grep_line<R>(
     reader: &mut R,
     line_buffer: &mut Vec<u8>,
     cancellation: &CancellationToken,
-) -> Result<usize>
+) -> Result<GrepLineRead>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
     line_buffer.clear();
+    let mut skipped = false;
     loop {
         let available = tokio::select! {
             _ = cancellation.cancelled() => bail!("Operation aborted"),
             result = reader.fill_buf() => result.context("read grep line")?,
         };
         if available.is_empty() {
-            return Ok(line_buffer.len());
+            return Ok(if skipped {
+                GrepLineRead::Skipped
+            } else if line_buffer.is_empty() {
+                GrepLineRead::Eof
+            } else {
+                GrepLineRead::Line
+            });
         }
 
         let newline = available.iter().position(|byte| *byte == b'\n');
         let chunk_len = newline.map_or(available.len(), |index| index + 1);
-        if line_buffer.len().saturating_add(chunk_len) > MAX_GREP_LINE_BYTES {
-            bail!("grep line exceeds the {MAX_GREP_LINE_BYTES}-byte scan limit");
+        if !skipped && line_buffer.len().saturating_add(chunk_len) > MAX_GREP_LINE_BYTES {
+            skipped = true;
+            line_buffer.clear();
         }
-        line_buffer.extend_from_slice(&available[..chunk_len]);
+        if !skipped {
+            line_buffer.extend_from_slice(&available[..chunk_len]);
+        }
         reader.consume(chunk_len);
 
         if newline.is_some() {
-            return Ok(line_buffer.len());
+            return Ok(if skipped {
+                GrepLineRead::Skipped
+            } else {
+                GrepLineRead::Line
+            });
         }
     }
 }
@@ -3368,26 +3437,29 @@ struct BashTruncation {
 }
 
 impl BashTruncation {
-    fn notice(&self) -> Option<String> {
+    fn notice(&self, full_output_path: Option<&str>) -> Option<String> {
         if !self.truncated {
             return None;
         }
         let start_line = self.total_lines - self.output_lines + 1;
         let end_line = self.total_lines;
+        let full_output = full_output_path
+            .map(|path| format!(" Full output: {path}"))
+            .unwrap_or_default();
         if self.last_line_partial {
             Some(format!(
-                "[Showing last {} of line {end_line} (line is {}).]",
+                "[Showing last {} of line {end_line} (line is {}).{full_output}]",
                 format_size(self.output_bytes),
                 format_size(self.last_line_bytes)
             ))
         } else if self.truncated_by_lines {
             Some(format!(
-                "[Showing lines {start_line}-{end_line} of {}.]",
+                "[Showing lines {start_line}-{end_line} of {}.{full_output}]",
                 self.total_lines
             ))
         } else {
             Some(format!(
-                "[Showing lines {start_line}-{end_line} of {} ({} limit).]",
+                "[Showing lines {start_line}-{end_line} of {} ({} limit).{full_output}]",
                 self.total_lines,
                 format_size(MAX_BASH_OUTPUT_BYTES)
             ))
@@ -3665,7 +3737,9 @@ async fn edit_file(
     let new_content = apply_text_replacements(content, &base_replacements);
     if new_content == *content {
         if edits.len() == 1 {
-            bail!("No changes made to {path_arg}. The replacement produced identical content.");
+            bail!(
+                "No changes made to {path_arg}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+            );
         }
         bail!("No changes made to {path_arg}. The replacements produced identical content.");
     }
@@ -4801,17 +4875,15 @@ async fn run_shell_with_session(
         output_events.push(&final_chunk, emit_event)?;
         output_events.finish(emit_event)?;
         let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
-        if let Some(notice) = truncation.notice() {
+        if let Some(notice) = truncation.notice(full_output_path.as_deref()) {
             combined.push_str("\n\n");
             combined.push_str(&notice);
         }
-        if truncation.truncated {
-            let full_output_notice =
-                match (full_output_path.as_deref(), full_output_error.as_deref()) {
-                    (Some(path), _) => format!("[Full output: {path}]"),
-                    (None, Some(error)) => format!("[Full output unavailable: {error}]"),
-                    (None, None) => "[Full output unavailable]".to_owned(),
-                };
+        if truncation.truncated && full_output_path.is_none() {
+            let full_output_notice = match full_output_error.as_deref() {
+                Some(error) => format!("[Full output unavailable: {error}]"),
+                None => "[Full output unavailable]".to_owned(),
+            };
             combined.push_str(&format!("\n\n{full_output_notice}"));
         }
         append_bash_status(&mut combined, "Command aborted");
@@ -4829,28 +4901,24 @@ async fn run_shell_with_session(
         ));
     }
 
-    let final_chunk = decoder.finish();
-    output.push(&final_chunk);
-    output_events.push(&final_chunk, emit_event)?;
+    let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
+    if !running {
+        let final_chunk = decoder.finish();
+        output.push(&final_chunk);
+        output_events.push(&final_chunk, emit_event)?;
+    }
     output_events.finish(emit_event)?;
 
-    let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
     let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
     let raw_display_output = combined.clone();
-    if let Some(notice) = truncation.notice() {
+    if let Some(notice) = truncation.notice(full_output_path.as_deref()) {
         combined.push_str("\n\n");
         combined.push_str(&notice);
     }
-    if truncation.truncated {
-        let label = if running {
-            "Full output so far"
-        } else {
-            "Full output"
-        };
-        let full_output_notice = match (full_output_path.as_deref(), full_output_error.as_deref()) {
-            (Some(path), _) => format!("[{label}: {path}]"),
-            (None, Some(error)) => format!("[Full output unavailable: {error}]"),
-            (None, None) => "[Full output unavailable]".to_owned(),
+    if truncation.truncated && full_output_path.is_none() {
+        let full_output_notice = match full_output_error.as_deref() {
+            Some(error) => format!("[Full output unavailable: {error}]"),
+            None => "[Full output unavailable]".to_owned(),
         };
         combined.push_str(&format!("\n\n{full_output_notice}"));
     }
@@ -4902,14 +4970,10 @@ async fn run_shell_with_session(
         }
         ToolCommandSessionStatus::Exited { exit_code } => {
             if snapshot.timed_out {
-                let seconds = timeout.map_or(0.0, |timeout| timeout.as_secs_f64());
                 if combined.is_empty() {
                     combined.push_str("(no output)");
                 }
-                append_bash_status(
-                    &mut combined,
-                    &format!("Command timed out after {seconds} seconds"),
-                );
+                append_bash_status(&mut combined, &bash_timeout_status(timeout));
                 return Ok(tool_error_result(combined, details));
             }
             let structured_output = exit_code.map(|exit_code| {
@@ -4967,6 +5031,10 @@ fn push_session_output(
         .saturating_add(snapshot.stderr_truncated_bytes);
     snapshot.stdout_truncated_bytes = 0;
     snapshot.stderr_truncated_bytes = 0;
+    if let Some(decoded) = snapshot.combined_output_text.take() {
+        output.push(&decoded);
+        return output_events.push(&decoded, emit_event);
+    }
     let bytes = snapshot.combined_output.take().unwrap_or_else(|| {
         let mut bytes = std::mem::take(&mut snapshot.stdout);
         bytes.append(&mut snapshot.stderr);
@@ -5029,6 +5097,25 @@ fn append_bash_status(output: &mut String, status: &str) {
     } else {
         output.push_str("\n\n");
         output.push_str(status);
+    }
+}
+
+fn bash_timeout_status(timeout: Option<Duration>) -> String {
+    match timeout {
+        Some(timeout) => format!(
+            "Command timed out after {} seconds",
+            format_timeout_seconds(timeout)
+        ),
+        None => "Command timed out".to_owned(),
+    }
+}
+
+fn format_timeout_seconds(timeout: Duration) -> String {
+    let seconds = timeout.as_secs_f64();
+    if seconds.fract() == 0.0 {
+        format!("{}", seconds as u64)
+    } else {
+        format!("{seconds}")
     }
 }
 
@@ -5614,16 +5701,18 @@ fn process_snapshot_result(
 }
 
 fn format_process_snapshot(
-    snapshot: ToolCommandSessionSnapshot,
+    mut snapshot: ToolCommandSessionSnapshot,
 ) -> (String, Option<String>, Option<Value>) {
-    let bytes = snapshot.combined_output.unwrap_or_else(|| {
-        let mut bytes = snapshot.stdout;
-        bytes.extend_from_slice(&snapshot.stderr);
-        bytes
+    let combined = snapshot.combined_output_text.take().unwrap_or_else(|| {
+        let bytes = snapshot.combined_output.take().unwrap_or_else(|| {
+            let mut bytes = snapshot.stdout;
+            bytes.extend_from_slice(&snapshot.stderr);
+            bytes
+        });
+        String::from_utf8_lossy(&bytes).into_owned()
     });
-    let combined = String::from_utf8_lossy(&bytes);
     let (mut output, truncation) = truncate_bash_tail(&combined);
-    if let Some(notice) = truncation.notice() {
+    if let Some(notice) = truncation.notice(None) {
         output.push_str("\n\n");
         output.push_str(&notice);
     }
@@ -5645,6 +5734,10 @@ fn format_process_snapshot(
     }
     output.push_str("\n\n");
     match snapshot.status {
+        ToolCommandSessionStatus::Running if snapshot.timed_out => output.push_str(&format!(
+            "Process session `{}` reached its timeout and is being terminated.",
+            snapshot.id
+        )),
         ToolCommandSessionStatus::Running => output.push_str(&format!(
             "Process session `{}` is running. Use `process` with this sessionId to read output, write input, or terminate it.",
             snapshot.id
@@ -5943,5 +6036,377 @@ mod skill_read_tests {
             .is_err()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tool_alignment_tests {
+    use std::fs;
+
+    use crate::{
+        InteractionEvent,
+        tool_command::{LocalToolCommandExecutor, ToolCommandSessionSnapshot},
+    };
+
+    use super::*;
+
+    fn tool_call(name: &str, input: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call-{name}"),
+            name: name.to_owned(),
+            input,
+            arguments_error: None,
+        }
+    }
+
+    fn process_session_id(content: &str) -> String {
+        content
+            .split('`')
+            .nth(1)
+            .expect("process output names its session")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn bash_drains_output_after_exit_before_finalizing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let result = run_shell(
+            &json!({
+                "command": "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf 'FINAL-TAIL-SENTINEL\\n'",
+                "yieldMs": 10000
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-bash-tail",
+            &mut emit,
+        )
+        .await?;
+        assert!(
+            result.content.contains("FINAL-TAIL-SENTINEL"),
+            "missing final tail: {}",
+            result.content
+        );
+        let full_output_path = result
+            .details
+            .as_ref()
+            .and_then(|details| details["truncation"]["fullOutput"]["path"].as_str())
+            .context("expected a full-output file for truncated bash output")?;
+        let full_output = fs::read_to_string(full_output_path)?;
+        assert!(
+            full_output.contains("FINAL-TAIL-SENTINEL"),
+            "full output did not contain the final tail"
+        );
+        let _ = fs::remove_file(full_output_path);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let start = run_shell(
+            &json!({
+                "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'",
+                "yieldMs": 50
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-bash-utf8",
+            &mut emit,
+        )
+        .await?;
+        let session_id = process_session_id(&start.content);
+        let mut output = start.content;
+        for _ in 0..5 {
+            let read = run_process(
+                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
+                &root,
+                &executor,
+                &cancellation,
+                "call-process-utf8",
+                &mut emit,
+            )
+            .await?;
+            output.push_str(&read.content);
+            if output.contains('€') {
+                break;
+            }
+        }
+        assert!(output.contains('€'), "decoded output was {output:?}");
+        assert!(
+            !output.contains('\u{fffd}'),
+            "decoded output was {output:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_reads_keep_a_split_utf8_sequence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let start = run_process(
+            &json!({
+                "action": "start",
+                "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'; sleep 0.2",
+                "waitMs": 100
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-split-start",
+            &mut emit,
+        )
+        .await?;
+        let session_id = process_session_id(&start.content);
+        let mut output = start.content;
+        for _ in 0..5 {
+            let read = run_process(
+                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
+                &root,
+                &executor,
+                &cancellation,
+                "call-process-split-read",
+                &mut emit,
+            )
+            .await?;
+            output.push_str(&read.content);
+            if output.contains('€') {
+                break;
+            }
+        }
+        assert!(output.contains('€'), "decoded output was {output:?}");
+        assert!(
+            !output.contains('\u{fffd}'),
+            "decoded output was {output:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grep_skips_an_overlong_line_and_continues() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut contents = vec![b'a'; MAX_GREP_LINE_BYTES + 10];
+        contents.push(b'\n');
+        contents.extend_from_slice(b"needle\n");
+        fs::write(directory.path().join("large.txt"), contents)?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let (content, details) = grep_files(
+            &json!({"pattern": "needle", "path": "large.txt"}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(content.contains("needle"), "grep output was {content:?}");
+        assert!(
+            content.contains("scan limit and were skipped"),
+            "grep output was {content:?}"
+        );
+        assert_eq!(
+            details
+                .as_ref()
+                .and_then(|details| details["linesSkipped"].as_u64()),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_limit_notice_matches_pi() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(directory.path().join(name), "x")?;
+        }
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let content = find_files(
+            &json!({"pattern": "*.txt", "limit": 1}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(
+            content.contains("[1 results limit reached]"),
+            "find output was {content:?}"
+        );
+        assert!(
+            !content.contains("Use limit="),
+            "find output was {content:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ls_not_a_directory_error_uses_the_resolved_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("file.txt");
+        fs::write(&file, "x")?;
+        let file = file.canonicalize()?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let error = match list_directory(
+            &json!({"path": "file.txt"}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected a Not a directory error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("Not a directory: {}", file.display())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_edit_no_change_matches_pi_message() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("file.txt"), "hello\n")?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let error = match edit_file(
+            &json!({"path": "file.txt", "oldText": "hello", "newText": "hello"}),
+            "call-edit",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected a no-change error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "No changes made to file.txt. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bash_truncation_notice_is_single_inline_block() {
+        let truncation = BashTruncation {
+            truncated: true,
+            truncated_by_lines: true,
+            total_lines: 10,
+            output_lines: 3,
+            total_bytes: 1000,
+            output_bytes: 300,
+            last_line_partial: false,
+            last_line_bytes: 0,
+        };
+        assert_eq!(
+            truncation.notice(Some("/tmp/full.log")),
+            Some("[Showing lines 8-10 of 10. Full output: /tmp/full.log]".to_owned())
+        );
+    }
+
+    #[test]
+    fn bash_timeout_status_uses_the_configured_timeout() {
+        assert_eq!(
+            bash_timeout_status(Some(Duration::from_millis(500))),
+            "Command timed out after 0.5 seconds"
+        );
+        assert_eq!(bash_timeout_status(None), "Command timed out");
+    }
+
+    #[test]
+    fn running_timed_out_process_mentions_its_timeout() {
+        let (content, _, _) = format_process_snapshot(ToolCommandSessionSnapshot {
+            id: "cmd-1".to_owned(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            combined_output: Some(b"output".to_vec()),
+            combined_output_text: Some("output".to_owned()),
+            stdout_truncated_bytes: 0,
+            stderr_truncated_bytes: 0,
+            status: ToolCommandSessionStatus::Running,
+            timed_out: true,
+        });
+        assert!(
+            content.contains("reached its timeout and is being terminated"),
+            "process output was {content:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_are_side_effecting_under_ask() {
+        let mut allowed = HashSet::new();
+        let error = match authorize(
+            &tool_call("future_tool", json!({})),
+            PermissionMode::Ask,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("unknown tool was authorized without prompting"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires permission"),
+            "authorization error was {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_is_scoped_to_the_process_action() {
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected a permission request");
+            };
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
+        });
+        let mut allowed = HashSet::new();
+        let terminate = tool_call("process", json!({"action": "terminate", "sessionId": "x"}));
+        authorize(
+            &terminate,
+            PermissionMode::Ask,
+            Some(&client),
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert_eq!(allowed, HashSet::from([session_permission_key(&terminate)]));
+        let start = tool_call("process", json!({"action": "start", "command": "true"}));
+        let error = match authorize(
+            &start,
+            PermissionMode::Ask,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("process start reused the terminate grant"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires permission"),
+            "authorization error was {error:?}"
+        );
     }
 }
