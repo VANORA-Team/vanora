@@ -246,6 +246,43 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: None,
         },
         ToolSpec {
+            name: "lsp".to_owned(),
+            description: "Query a language server for code intelligence: definition, references, hover, document symbols, or workspace symbols. `path` selects the language server by file extension and must stay inside the workspace. `line` and `character` are 1-based; `character` counts Unicode characters, not bytes. Definitions and references return at most `limit` locations (default 100). `workspace_symbols` searches every file handled by that server and needs `query`. Servers come from ~/.vanora/lsp.json; built-in presets cover Rust, C/C++, TypeScript/JavaScript, Python, Go, and Lua. This tool only reads: it never edits files.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["definition", "references", "hover", "document_symbols", "workspace_symbols"]},
+                    "path": {"type": "string", "description": "Workspace file whose language server handles the request."},
+                    "line": {"type": "integer", "minimum": 1, "description": "1-based line for definition, references, and hover."},
+                    "character": {"type": "integer", "minimum": 1, "description": "1-based Unicode character column for definition, references, and hover."},
+                    "query": {"type": "string", "description": "Symbol name fragment for workspace_symbols."},
+                    "includeDeclaration": {"type": "boolean", "description": "Include the declaration in references; defaults to false."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum results (default 100)."},
+                    "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Request timeout in milliseconds; defaults to the configured timeout."}
+                },
+                "required": ["operation", "path"],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "lsp_diagnostics".to_owned(),
+            description: "Report compiler and analyzer diagnostics for one file (`path`) or up to 50 files (`paths`). Uses pull diagnostics when the server supports them, otherwise waits for published diagnostics; the first call can take as long as the server needs to start. `severity` is errors, warnings (errors and warnings), or all. This tool only runs when called; edits do not trigger it automatically.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File to check; provide either path or paths."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 50, "description": "Files to check; provide either path or paths."},
+                    "severity": {"type": "string", "enum": ["errors", "warnings", "all"], "description": "Diagnostics to include; defaults to warnings (errors and warnings)."},
+                    "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Timeout per file in milliseconds; defaults to the configured timeout."}
+                },
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
             name: "edit".to_owned(),
             description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths must stay inside the workspace.".to_owned(),
             input_schema: json!({
@@ -630,7 +667,17 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
         || name.starts_with("mcp__")
         || matches!(
             name,
-            "read" | "grep" | "find" | "ls" | "write" | "edit" | "bash" | "process" | "ask"
+            "read"
+                | "grep"
+                | "find"
+                | "ls"
+                | "write"
+                | "edit"
+                | "bash"
+                | "process"
+                | "ask"
+                | "lsp"
+                | "lsp_diagnostics"
         )
 }
 
@@ -877,6 +924,22 @@ async fn dispatch_stateless(
                 },
             );
         }
+        "lsp" => {
+            return Some(
+                match crate::lsp::execute_navigation(&call.input, workspace, cancellation).await {
+                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "lsp_diagnostics" => {
+            return Some(
+                match crate::lsp::execute_diagnostics(&call.input, workspace, cancellation).await {
+                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
         "ask" => ask_user(&call.input, interaction).await,
         name if name.starts_with("mcp__") => {
             return Some(finalize_tool_result(
@@ -978,6 +1041,8 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         | "find"
         | "ls"
         | "ask"
+        | "lsp"
+        | "lsp_diagnostics"
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => false,
@@ -6056,6 +6121,20 @@ mod tool_alignment_tests {
             name: name.to_owned(),
             input,
             arguments_error: None,
+        }
+    }
+
+    #[test]
+    fn lsp_tools_are_registered_read_only_and_parallel_safe() {
+        let specs = definitions();
+        for name in ["lsp", "lsp_diagnostics"] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(spec.execution_mode, None);
+            assert!(!is_side_effecting(&tool_call(name, json!({}))));
+            assert!(is_stateless_tool(name));
         }
     }
 
