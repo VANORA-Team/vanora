@@ -1,0 +1,690 @@
+//! Interactive provider login compatible with Pi's `auth.json`.
+//!
+//! API-key and OAuth credentials are written to the same file, with the same
+//! lock, as Pi's own login flow. OAuth support covers Pi's browser-PKCE,
+//! manual-code, and device-code methods for every built-in provider that
+//! declares one.
+
+mod anthropic;
+mod github_copilot;
+mod kimi_coding;
+mod meta;
+mod openai_chatgpt;
+mod openai_codex;
+mod openrouter;
+mod radius;
+mod support;
+mod xai;
+
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use crate::{CancellationToken, ModelConfig, ModelRecord, ProviderKind, all_providers};
+
+use super::credentials;
+
+type PromptFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+type PromptHandler = Arc<dyn Fn(LoginPrompt) -> PromptFuture + Send + Sync>;
+type NoticeHandler = Arc<dyn Fn(LoginNotice) + Send + Sync>;
+
+const OAUTH_PROVIDERS: &[(&str, bool, Option<&str>)] = &[
+    ("anthropic", true, None),
+    ("github-copilot", true, None),
+    ("kimi-coding", true, Some("Sign in with Kimi Code")),
+    ("meta", true, Some("Sign in with Meta")),
+    ("openai", true, Some("Sign in with ChatGPT")),
+    ("openai-codex", true, None),
+    ("openrouter", false, Some("Sign in with OpenRouter")),
+    ("radius", false, None),
+    ("xai", true, Some("Sign in with SuperGrok or X Premium")),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAuthType {
+    OAuth,
+    ApiKey,
+}
+
+impl LoginAuthType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OAuth => "oauth",
+            Self::ApiKey => "api_key",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginCredentialStatus {
+    pub auth_type: LoginAuthType,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginProviderInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub auth_type: LoginAuthType,
+    pub status: Option<LoginCredentialStatus>,
+    pub subscription: bool,
+    pub login_label: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginPromptOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginPrompt {
+    Secret {
+        message: String,
+        placeholder: Option<String>,
+    },
+    Text {
+        message: String,
+        placeholder: Option<String>,
+    },
+    Select {
+        message: String,
+        options: Vec<LoginPromptOption>,
+    },
+    ManualCode {
+        message: String,
+        placeholder: Option<String>,
+    },
+}
+
+impl LoginPrompt {
+    pub fn secret(message: impl Into<String>) -> Self {
+        Self::Secret {
+            message: message.into(),
+            placeholder: None,
+        }
+    }
+
+    pub fn text(message: impl Into<String>) -> Self {
+        Self::Text {
+            message: message.into(),
+            placeholder: None,
+        }
+    }
+
+    pub fn text_with_placeholder(
+        message: impl Into<String>,
+        placeholder: impl Into<String>,
+    ) -> Self {
+        Self::Text {
+            message: message.into(),
+            placeholder: Some(placeholder.into()),
+        }
+    }
+
+    pub fn select(message: impl Into<String>, options: &[(&str, &str)]) -> Self {
+        let message: String = message.into();
+        support::select_prompt(&message, options)
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Secret { message, .. }
+            | Self::Text { message, .. }
+            | Self::Select { message, .. }
+            | Self::ManualCode { message, .. } => message,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginInfoLink {
+    pub label: Option<String>,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginNotice {
+    Info {
+        message: String,
+        links: Vec<LoginInfoLink>,
+    },
+    AuthUrl {
+        url: String,
+        instructions: Option<String>,
+    },
+    DeviceCode {
+        user_code: String,
+        verification_uri: String,
+        expires_in_seconds: Option<u64>,
+    },
+    Progress(String),
+    /// The flow stopped waiting for a prompt because an out-of-band event
+    /// completed the same step, such as the browser callback.
+    ClearPrompt,
+}
+
+impl LoginNotice {
+    pub fn info(message: impl Into<String>) -> Self {
+        Self::Info {
+            message: message.into(),
+            links: Vec::new(),
+        }
+    }
+
+    pub fn progress(message: impl Into<String>) -> Self {
+        Self::Progress(message.into())
+    }
+}
+
+/// Prompt/notify bridge between a login flow and its frontend.
+pub struct LoginInteraction {
+    cancel: CancellationToken,
+    prompt: PromptHandler,
+    notify: NoticeHandler,
+}
+
+impl LoginInteraction {
+    pub fn new<P, PF, N>(cancel: CancellationToken, prompt: P, notify: N) -> Self
+    where
+        P: Fn(LoginPrompt) -> PF + Send + Sync + 'static,
+        PF: Future<Output = Result<String>> + Send + 'static,
+        N: Fn(LoginNotice) + Send + Sync + 'static,
+    {
+        Self {
+            cancel,
+            prompt: Arc::new(move |request| Box::pin(prompt(request))),
+            notify: Arc::new(notify),
+        }
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub async fn prompt(&self, prompt: LoginPrompt) -> Result<String> {
+        if self.cancel.is_cancelled() {
+            bail!("Login cancelled");
+        }
+        let future = (self.prompt)(prompt);
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("Login cancelled"),
+            value = future => {
+                let value = value?;
+                if self.cancel.is_cancelled() {
+                    bail!("Login cancelled");
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    pub fn notify(&self, notice: LoginNotice) {
+        (self.notify)(notice);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LoginOptions {
+    /// Stable installation UUID used by Sign in with ChatGPT.
+    pub device_id: Option<String>,
+    /// Radius gateway override; otherwise `PI_RADIUS_GATEWAY` or Pi's default.
+    pub radius_gateway: Option<String>,
+    /// Open the authorization URL with the platform URL handler.
+    pub open_browser: bool,
+    /// Callback bind host; otherwise `PI_OAUTH_CALLBACK_HOST` or 127.0.0.1.
+    pub callback_host: Option<String>,
+    /// Test-only auth file override. Production uses Pi's `auth.json`.
+    pub auth_path: Option<PathBuf>,
+}
+
+impl LoginOptions {
+    pub(crate) fn callback_host(&self) -> String {
+        support::callback_host(self.callback_host.as_deref())
+    }
+
+    fn auth_path(&self) -> Result<PathBuf> {
+        match self.auth_path.as_ref() {
+            Some(path) => Ok(path.clone()),
+            None => credentials::auth_file_path(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LoginOutcome {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub auth_type: LoginAuthType,
+}
+
+/// Login options for every provider that can authenticate interactively.
+///
+/// `auth_type` filters the result to one method when the frontend already
+/// selected account or API-key sign-in.
+pub fn login_providers(auth_type: Option<LoginAuthType>) -> Result<Vec<LoginProviderInfo>> {
+    let stored = credentials::stored_credentials()?;
+    let mut providers = Vec::new();
+    for spec in all_providers() {
+        let status = provider_status(spec.id, spec.api_key_env, stored.get(spec.id));
+        if let Some((_, subscription, login_label)) =
+            OAUTH_PROVIDERS.iter().find(|(id, _, _)| *id == spec.id)
+            && auth_type != Some(LoginAuthType::ApiKey)
+        {
+            providers.push(LoginProviderInfo {
+                id: spec.id,
+                name: spec.name,
+                auth_type: LoginAuthType::OAuth,
+                status: status.clone(),
+                subscription: *subscription,
+                login_label: *login_label,
+            });
+        }
+        if spec.id != "openai-codex" && auth_type != Some(LoginAuthType::OAuth) {
+            providers.push(LoginProviderInfo {
+                id: spec.id,
+                name: spec.name,
+                auth_type: LoginAuthType::ApiKey,
+                status,
+                subscription: false,
+                login_label: None,
+            });
+        }
+    }
+    Ok(providers)
+}
+
+/// Provider auth types that expose interactive login.
+pub fn login_auth_types(provider_id: &str) -> Result<Vec<LoginAuthType>> {
+    let providers = login_providers(None)?;
+    let mut types = Vec::new();
+    if providers
+        .iter()
+        .any(|provider| provider.id == provider_id && provider.auth_type == LoginAuthType::OAuth)
+    {
+        types.push(LoginAuthType::OAuth);
+    }
+    if providers
+        .iter()
+        .any(|provider| provider.id == provider_id && provider.auth_type == LoginAuthType::ApiKey)
+    {
+        types.push(LoginAuthType::ApiKey);
+    }
+    if types.is_empty() {
+        bail!("provider {provider_id:?} does not support interactive login");
+    }
+    Ok(types)
+}
+
+pub fn login_provider_name(provider_id: &str) -> Option<&'static str> {
+    all_providers()
+        .iter()
+        .find(|spec| spec.id == provider_id)
+        .map(|spec| spec.name)
+}
+
+/// Resolve a provider reference the way `/login <provider>` does: exact id,
+/// exact name, unique id prefix, then unique name prefix. Matching is
+/// case-insensitive.
+pub fn match_login_provider(reference: &str) -> Vec<&'static str> {
+    let reference = reference.trim().to_ascii_lowercase();
+    if reference.is_empty() {
+        return Vec::new();
+    }
+    let all = all_providers();
+    if let Some(spec) = all.iter().find(|spec| spec.id == reference) {
+        return vec![spec.id];
+    }
+    if let Some(spec) = all
+        .iter()
+        .find(|spec| spec.name.to_ascii_lowercase() == reference)
+    {
+        return vec![spec.id];
+    }
+    let prefix_matches = all
+        .iter()
+        .filter(|spec| spec.id.starts_with(&reference))
+        .map(|spec| spec.id)
+        .collect::<Vec<_>>();
+    if !prefix_matches.is_empty() {
+        return prefix_matches;
+    }
+    all.iter()
+        .filter(|spec| spec.name.to_ascii_lowercase().starts_with(&reference))
+        .map(|spec| spec.id)
+        .collect()
+}
+
+fn provider_status(
+    provider_id: &str,
+    api_key_env: &'static [&'static str],
+    stored: Option<&Value>,
+) -> Option<LoginCredentialStatus> {
+    if let Some(credential) = stored {
+        let auth_type = match credential.get("type").and_then(Value::as_str) {
+            Some("oauth") => LoginAuthType::OAuth,
+            Some("api_key") => LoginAuthType::ApiKey,
+            _ => return None,
+        };
+        return Some(LoginCredentialStatus {
+            auth_type,
+            source: "stored credential".to_owned(),
+        });
+    }
+    if let Some(source) = api_key_env.iter().find(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|value| !value.is_empty())
+    }) {
+        return Some(LoginCredentialStatus {
+            auth_type: LoginAuthType::ApiKey,
+            source: (*source).to_owned(),
+        });
+    }
+    ambient_status(provider_id).map(|source| LoginCredentialStatus {
+        auth_type: LoginAuthType::ApiKey,
+        source,
+    })
+}
+
+fn ambient_status(provider_id: &str) -> Option<String> {
+    match provider_id {
+        "amazon-bedrock" => {
+            if std::env::var("AWS_PROFILE")
+                .ok()
+                .is_some_and(|value| !value.is_empty())
+            {
+                return Some("AWS_PROFILE".to_owned());
+            }
+            if std::env::var("AWS_ACCESS_KEY_ID")
+                .ok()
+                .is_some_and(|value| !value.is_empty())
+                && std::env::var("AWS_SECRET_ACCESS_KEY")
+                    .ok()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                return Some("AWS access keys".to_owned());
+            }
+            if std::env::var("AWS_WEB_IDENTITY_TOKEN_FILE")
+                .ok()
+                .is_some_and(|value| !value.is_empty())
+            {
+                return Some("web identity token".to_owned());
+            }
+            None
+        }
+        "google-vertex" => {
+            let credentials = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| {
+                        PathBuf::from(home)
+                            .join(".config/gcloud/application_default_credentials.json")
+                    })
+                });
+            let configured = credentials.is_some_and(|path| path.is_file())
+                && std::env::var("GOOGLE_CLOUD_PROJECT")
+                    .ok()
+                    .is_some_and(|value| !value.is_empty())
+                && std::env::var("GOOGLE_CLOUD_LOCATION")
+                    .ok()
+                    .is_some_and(|value| !value.is_empty());
+            configured.then(|| "gcloud application default credentials".to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Run one interactive login and persist its credential only after every
+/// network step succeeded.
+pub async fn perform_login(
+    provider_id: &str,
+    auth_type: LoginAuthType,
+    interaction: &LoginInteraction,
+    options: &LoginOptions,
+) -> Result<LoginOutcome> {
+    let provider_name = login_provider_name(provider_id)
+        .with_context(|| format!("unknown login provider {provider_id:?}"))?;
+    let credential = match auth_type {
+        LoginAuthType::ApiKey => api_key_credential(provider_id, interaction).await?,
+        LoginAuthType::OAuth => oauth_credential(provider_id, interaction, options).await?,
+    };
+    if credential.get("type").and_then(Value::as_str) != Some(auth_type.as_str()) {
+        bail!("provider {provider_id:?} returned a credential with the wrong type");
+    }
+    credentials::store_provider_credential_at(&options.auth_path()?, provider_id, credential)
+        .await?;
+    Ok(LoginOutcome {
+        provider_id: provider_id.to_owned(),
+        provider_name: provider_name.to_owned(),
+        auth_type,
+    })
+}
+
+async fn api_key_credential(provider_id: &str, interaction: &LoginInteraction) -> Result<Value> {
+    match provider_id {
+        "amazon-bedrock" => bedrock_api_key(interaction).await,
+        "cloudflare-ai-gateway" => cloudflare_api_key(interaction, true).await,
+        "cloudflare-workers-ai" => cloudflare_api_key(interaction, false).await,
+        "google-vertex" => vertex_api_key(interaction).await,
+        "openai-codex" => bail!("OpenAI Codex does not support API-key login"),
+        other => {
+            let message = format!("Enter {}", api_key_label(other));
+            let key = interaction.prompt(LoginPrompt::secret(message)).await?;
+            let key = non_empty_input(key)?;
+            Ok(json!({"type": "api_key", "key": key}))
+        }
+    }
+}
+
+fn non_empty_input(value: String) -> Result<String> {
+    if value.trim().is_empty() {
+        bail!("Login cancelled");
+    }
+    Ok(value)
+}
+
+fn api_key_label(provider_id: &str) -> String {
+    match provider_id {
+        "anthropic" => "Anthropic API key".to_owned(),
+        "github-copilot" => "GitHub Copilot token".to_owned(),
+        "google" => "Gemini API key".to_owned(),
+        "huggingface" => "Hugging Face token".to_owned(),
+        "openrouter" => "OpenRouter API key".to_owned(),
+        "vercel-ai-gateway" => "Vercel AI Gateway API key".to_owned(),
+        other => login_provider_name(other)
+            .map(|name| format!("{name} API key"))
+            .unwrap_or_else(|| format!("{other} API key")),
+    }
+}
+
+async fn bedrock_api_key(interaction: &LoginInteraction) -> Result<Value> {
+    let method = interaction
+        .prompt(LoginPrompt::select(
+            "Select Amazon Bedrock authentication method:",
+            &[
+                ("bearer-token", "Bearer token"),
+                ("aws-profile", "AWS profile"),
+                ("credential-chain", "Existing AWS credential chain"),
+            ],
+        ))
+        .await?;
+    match method.as_str() {
+        "bearer-token" => {
+            let key = interaction
+                .prompt(LoginPrompt::secret("Enter Amazon Bedrock bearer token"))
+                .await?;
+            Ok(json!({"type": "api_key", "key": non_empty_input(key)?}))
+        }
+        "aws-profile" => {
+            let profile = interaction
+                .prompt(LoginPrompt::text("Enter AWS profile name"))
+                .await?;
+            Ok(json!({"type": "api_key", "env": {"AWS_PROFILE": non_empty_input(profile)?}}))
+        }
+        "credential-chain" => {
+            interaction
+                .notify(LoginNotice::Info {
+                    message: "Configure AWS credentials, then press Enter to continue".to_owned(),
+                    links: vec![LoginInfoLink {
+                        label: Some("AWS credential provider chain".to_owned()),
+                        url: "https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html"
+                            .to_owned(),
+                    }],
+                });
+            interaction
+                .prompt(LoginPrompt::text(
+                    "Configure AWS credentials, then press Enter to continue",
+                ))
+                .await?;
+            Ok(json!({"type": "api_key"}))
+        }
+        other => bail!("unknown Amazon Bedrock authentication method {other:?}"),
+    }
+}
+
+async fn cloudflare_api_key(interaction: &LoginInteraction, gateway: bool) -> Result<Value> {
+    let key = interaction
+        .prompt(LoginPrompt::secret("Enter Cloudflare API key"))
+        .await?;
+    let key = non_empty_input(key)?;
+    let account = interaction
+        .prompt(LoginPrompt::text("Enter Cloudflare account ID"))
+        .await?;
+    let account = non_empty_input(account)?;
+    let mut env = Map::new();
+    env.insert("CLOUDFLARE_ACCOUNT_ID".to_owned(), Value::String(account));
+    if gateway {
+        let gateway_id = interaction
+            .prompt(LoginPrompt::text("Enter Cloudflare AI Gateway ID"))
+            .await?;
+        env.insert(
+            "CLOUDFLARE_GATEWAY_ID".to_owned(),
+            Value::String(non_empty_input(gateway_id)?),
+        );
+    }
+    Ok(json!({"type": "api_key", "key": key, "env": env}))
+}
+
+async fn vertex_api_key(interaction: &LoginInteraction) -> Result<Value> {
+    let method = interaction
+        .prompt(LoginPrompt::select(
+            "Select Google Vertex AI authentication method:",
+            &[
+                ("api-key", "Google Cloud API key"),
+                ("adc", "Application Default Credentials"),
+                ("service-account", "Service account credentials file"),
+            ],
+        ))
+        .await?;
+    match method.as_str() {
+        "api-key" => {
+            let key = interaction
+                .prompt(LoginPrompt::secret("Enter Google Cloud API key"))
+                .await?;
+            Ok(json!({"type": "api_key", "key": non_empty_input(key)?}))
+        }
+        "adc" | "service-account" => {
+            interaction.notify(LoginNotice::Info {
+                message: if method == "adc" {
+                    "Run `gcloud auth application-default login`, then provide the project and location."
+                        .to_owned()
+                } else {
+                    "Provide a service account credentials file, project, and location.".to_owned()
+                },
+                links: vec![LoginInfoLink {
+                    label: Some("Application Default Credentials".to_owned()),
+                    url: "https://cloud.google.com/docs/authentication/provide-credentials-adc"
+                        .to_owned(),
+                }],
+            });
+            let project = interaction
+                .prompt(LoginPrompt::text("Enter Google Cloud project ID"))
+                .await?;
+            let location = interaction
+                .prompt(LoginPrompt::text("Enter Google Cloud location"))
+                .await?;
+            let mut env = Map::new();
+            env.insert(
+                "GOOGLE_CLOUD_PROJECT".to_owned(),
+                Value::String(non_empty_input(project)?),
+            );
+            env.insert(
+                "GOOGLE_CLOUD_LOCATION".to_owned(),
+                Value::String(non_empty_input(location)?),
+            );
+            if method == "service-account" {
+                let path = interaction
+                    .prompt(LoginPrompt::text(
+                        "Enter service account credentials file path",
+                    ))
+                    .await?;
+                env.insert(
+                    "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
+                    Value::String(non_empty_input(path)?),
+                );
+            }
+            Ok(json!({"type": "api_key", "env": env}))
+        }
+        other => bail!("unknown Google Vertex AI authentication method {other:?}"),
+    }
+}
+
+async fn oauth_credential(
+    provider_id: &str,
+    interaction: &LoginInteraction,
+    options: &LoginOptions,
+) -> Result<Value> {
+    match provider_id {
+        "anthropic" => anthropic::login(interaction, options).await,
+        "github-copilot" => github_copilot::login(interaction, options).await,
+        "kimi-coding" => kimi_coding::login(interaction, options).await,
+        "meta" => meta::login(interaction, options).await,
+        "openai" => openai_chatgpt::login(interaction, options).await,
+        "openai-codex" => openai_codex::login(interaction, options).await,
+        "openrouter" => openrouter::login(interaction, options).await,
+        "radius" => radius::login(interaction, options).await,
+        "xai" => xai::login(interaction, options).await,
+        other => bail!("provider {other:?} does not support account login"),
+    }
+}
+
+/// Reload the authenticated model catalog for one provider after login.
+pub async fn login_provider_models(provider_id: &str) -> Result<Vec<ModelRecord>> {
+    let model_config = ModelConfig::load_default()?;
+    let provider = model_config
+        .provider_kind(provider_id)?
+        .or_else(|| provider_id.parse::<ProviderKind>().ok());
+    let Some(provider) = provider else {
+        return Ok(Vec::new());
+    };
+    let configured = crate::provider::configured_chat_models_with_config(
+        Some(provider),
+        None,
+        None,
+        None,
+        Some(&model_config),
+    )
+    .await?;
+    Ok(configured
+        .into_iter()
+        .flat_map(|provider| provider.models)
+        .collect())
+}
+
+pub(crate) fn oauth_json(access: String, refresh: String, expires: u64) -> Value {
+    json!({
+        "type": "oauth",
+        "access": access,
+        "refresh": refresh,
+        "expires": expires,
+    })
+}
+
+#[cfg(test)]
+mod tests;

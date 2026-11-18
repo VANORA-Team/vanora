@@ -75,12 +75,18 @@ pub use model_catalog::{
     replace_dynamic_provider_image_models, replace_dynamic_provider_models, static_image_models,
     static_models,
 };
-pub use model_config::ModelConfig;
+pub use model_config::{ModelConfig, strip_json_comments};
 pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
     resolve_model_scope,
 };
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
+pub use provider::login::{
+    LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginInteraction, LoginNotice,
+    LoginOptions, LoginOutcome, LoginPrompt, LoginPromptOption, LoginProviderInfo,
+    login_auth_types, login_provider_models, login_provider_name, login_providers,
+    match_login_provider, perform_login,
+};
 pub use provider::{
     BedrockThinkingDisplay, CacheRetention, ClientAttribution, ClientIdentity,
     ConfiguredProviderModels, DeferredFetchOptions, DeferredOptions, DeferredWindow,

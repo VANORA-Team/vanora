@@ -956,6 +956,49 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
     }
 }
 
+pub(crate) fn auth_file_path() -> Result<PathBuf> {
+    pi_auth_path()
+}
+
+/// Read all stored credentials for status reporting without resolving secrets.
+pub(crate) fn stored_credentials_at(path: &Path) -> Result<BTreeMap<String, Value>> {
+    let Some(data) = read_auth_data(path)? else {
+        return Ok(BTreeMap::new());
+    };
+    let credentials = data
+        .as_object()
+        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+    Ok(credentials
+        .iter()
+        .map(|(provider_id, credential)| (provider_id.clone(), credential.clone()))
+        .collect())
+}
+
+pub(crate) fn stored_credentials() -> Result<BTreeMap<String, Value>> {
+    stored_credentials_at(&pi_auth_path()?)
+}
+
+/// Replace one provider's credential under Pi's auth-file lock, preserving the
+/// other entries and only publishing the complete file through an atomic rename.
+pub(crate) async fn store_provider_credential_at(
+    path: &Path,
+    provider_id: &str,
+    credential: Value,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Pi auth file has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create Pi credential directory {}", parent.display()))?;
+    let _lock = AuthFileLock::acquire(path).await?;
+    let mut data = read_auth_data(path)?.unwrap_or_else(|| Value::Object(Map::new()));
+    let credentials = data
+        .as_object_mut()
+        .with_context(|| format!("Pi credentials at {} must be a JSON object", path.display()))?;
+    credentials.insert(provider_id.to_owned(), credential);
+    write_auth_data_atomically(path, &data)
+}
+
 fn read_auth_data(path: &Path) -> Result<Option<Value>> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,

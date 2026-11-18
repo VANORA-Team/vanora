@@ -10,6 +10,7 @@ mod default_model;
 pub(crate) mod estimate;
 mod google_genai;
 mod google_vertex;
+pub mod login;
 mod mistral;
 mod openai;
 mod openai_codex;

@@ -4048,6 +4048,7 @@ dependencies = [
  "tokio-tungstenite",
  "unicode-normalization",
  "unicode-segmentation",
+ "uuid",
  "vanora-durable",
  "vanora-session",
  "yaml-rust2",
