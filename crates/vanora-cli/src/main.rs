@@ -1292,78 +1292,110 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
                 return;
             }
         };
-        let stdin = io::stdin();
-        let mut input = String::new();
-        while let Some(event) = runtime.block_on(receiver.recv()) {
-            let request = match event {
-                InteractionEvent::Request(request) => request,
-                // The blocking terminal prompt cannot be withdrawn while
-                // read_line is waiting; an answer send then reports that the
-                // request is gone.
-                InteractionEvent::Withdrawn(_) => continue,
-            };
-            let response = match request.kind() {
-                InteractionKind::Question { question, choices } => {
-                    eprintln!("\nQuestion: {}", sanitize_terminal_text(question));
-                    for (index, choice) in choices.iter().enumerate() {
-                        eprintln!("  {}. {}", index + 1, sanitize_terminal_text(choice));
-                    }
-                    eprint!("Answer: ");
-                    if io::stderr().flush().is_err() {
-                        break;
-                    }
-                    input.clear();
-                    match stdin.lock().read_line(&mut input) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let answer = input.trim_end_matches(['\r', '\n']).to_owned();
-                            let answer = answer
-                                .parse::<usize>()
-                                .ok()
-                                .and_then(|choice| choice.checked_sub(1))
-                                .and_then(|choice| choices.get(choice))
-                                .cloned()
-                                .unwrap_or(answer);
-                            InteractionResponse::Answer(answer)
-                        }
-                    }
+        // Read stdin on its own thread so a prompt can be withdrawn while the
+        // terminal waits for an answer.
+        let (line_sender, mut line_receiver) = tokio::sync::mpsc::unbounded_channel();
+        thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                if line_sender.send(line).is_err() {
+                    break;
                 }
-                InteractionKind::Permission {
-                    tool_name,
-                    input: tool_input,
-                } => {
-                    eprintln!(
-                        "\nPermission request: {}",
-                        sanitize_terminal_text(tool_name)
-                    );
-                    eprintln!("Input: {tool_input}");
-                    eprint!("[a]llow once, [s]ession, [d]eny: ");
-                    if io::stderr().flush().is_err() {
-                        break;
-                    }
-                    input.clear();
-                    match stdin.lock().read_line(&mut input) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let decision = match input.trim().to_ascii_lowercase().as_str() {
-                                "a" | "allow" | "allow-once" | "once" | "1" => {
-                                    PermissionDecision::AllowOnce
-                                }
-                                "s" | "session" | "allow-session" | "2" => {
-                                    PermissionDecision::AllowSession
-                                }
-                                _ => PermissionDecision::Deny,
-                            };
-                            InteractionResponse::Permission(decision)
-                        }
-                    }
-                }
-            };
-            if let Err(error) = request.respond(response) {
-                eprintln!("vanora: could not deliver interaction response: {error:#}");
             }
-        }
+        });
+
+        runtime.block_on(async move {
+            let mut queued = std::collections::VecDeque::new();
+            loop {
+                // Drop lines typed for a prompt that was already answered or
+                // withdrawn; they are not answers to the next prompt.
+                while line_receiver.try_recv().is_ok() {}
+                let request = match queued.pop_front() {
+                    Some(request) => request,
+                    None => match receiver.recv().await {
+                        Some(InteractionEvent::Request(request)) => request,
+                        Some(InteractionEvent::Withdrawn(_)) => continue,
+                        None => break,
+                    },
+                };
+                if !print_interaction_prompt(request.kind()) {
+                    break;
+                }
+                let input = loop {
+                    tokio::select! {
+                        event = receiver.recv() => match event {
+                            Some(InteractionEvent::Request(next)) => queued.push_back(next),
+                            Some(InteractionEvent::Withdrawn(id)) if id == request.id() => {
+                                eprintln!("\n[prompt withdrawn]");
+                                break None;
+                            }
+                            Some(InteractionEvent::Withdrawn(id)) => {
+                                queued.retain(|pending| pending.id() != id);
+                            }
+                            None => break None,
+                        },
+                        line = line_receiver.recv() => match line {
+                            Some(line) => break Some(line),
+                            None => break None,
+                        },
+                    }
+                };
+                let Some(input) = input else {
+                    continue;
+                };
+                let response = build_interaction_response(request.kind(), &input);
+                if let Err(error) = request.respond(response) {
+                    eprintln!("vanora: could not deliver interaction response: {error:#}");
+                }
+            }
+        });
     })
+}
+
+fn print_interaction_prompt(kind: &InteractionKind) -> bool {
+    match kind {
+        InteractionKind::Question { question, choices } => {
+            eprintln!("\nQuestion: {}", sanitize_terminal_text(question));
+            for (index, choice) in choices.iter().enumerate() {
+                eprintln!("  {}. {}", index + 1, sanitize_terminal_text(choice));
+            }
+            eprint!("Answer: ");
+        }
+        InteractionKind::Permission { tool_name, input } => {
+            eprintln!(
+                "\nPermission request: {}",
+                sanitize_terminal_text(tool_name)
+            );
+            eprintln!("Input: {input}");
+            eprint!("[a]llow once, [s]ession, [d]eny: ");
+        }
+    }
+    io::stderr().flush().is_ok()
+}
+
+fn build_interaction_response(kind: &InteractionKind, input: &str) -> InteractionResponse {
+    match kind {
+        InteractionKind::Question { choices, .. } => {
+            let answer = input.trim_end_matches(['\r', '\n']).to_owned();
+            let answer = answer
+                .parse::<usize>()
+                .ok()
+                .and_then(|choice| choice.checked_sub(1))
+                .and_then(|choice| choices.get(choice))
+                .cloned()
+                .unwrap_or(answer);
+            InteractionResponse::Answer(answer)
+        }
+        InteractionKind::Permission { .. } => {
+            let decision = match input.trim().to_ascii_lowercase().as_str() {
+                "a" | "allow" | "allow-once" | "once" | "1" => PermissionDecision::AllowOnce,
+                "s" | "session" | "allow-session" | "2" => PermissionDecision::AllowSession,
+                _ => PermissionDecision::Deny,
+            };
+            InteractionResponse::Permission(decision)
+        }
+    }
 }
 
 fn sanitize_terminal_text(text: &str) -> String {
