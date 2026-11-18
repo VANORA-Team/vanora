@@ -39,13 +39,17 @@ jobs:
           cargo build --release --locked
           --package vanora-cli --package vanora-tui
 
-      - name: Upload Linux binaries
+      - name: Package Linux release archive
+        run: >-
+          tar -czf target/vanora-x86_64-unknown-linux-gnu.tar.gz
+          -C target/release vanora vanora-tui
+
+      - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
         with:
           name: vanora-x86_64-unknown-linux-gnu
-          path: |
-            target/release/vanora
-            target/release/vanora-tui
+          path: target/vanora-x86_64-unknown-linux-gnu.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
@@ -113,13 +117,19 @@ jobs:
       - name: Build Linux release binaries
         run: cargo build --release --locked --package vanora-cli --package vanora-tui --target ${{ matrix.target }}
 
-      - name: Upload Linux binaries
+      - name: Package Linux release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >-
+          tar -czf "target/vanora-${TARGET}.tar.gz"
+          -C "target/${TARGET}/release" vanora vanora-tui
+
+      - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
         with:
           name: vanora-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/vanora
-            target/${{ matrix.target }}/release/vanora-tui
+          path: target/vanora-${{ matrix.target }}.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
