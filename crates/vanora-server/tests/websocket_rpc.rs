@@ -388,6 +388,33 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     assert_eq!(denied.id.as_deref(), Some("forbidden-name"));
     assert!(!denied.success);
 
+    // The read-only view allowance matches the documented set and the HTTP
+    // model catalog access rule; model catalog reads require owner or full.
+    for command in [
+        RpcCommand::GetAvailableModels {
+            id: Some("forbidden-models".to_owned()),
+        },
+        RpcCommand::GetAvailableThinkingLevels {
+            id: Some("forbidden-levels".to_owned()),
+        },
+    ] {
+        let expected_id = command.id().expect("command ID").to_owned();
+        view_writer
+            .send_record(RpcInputRecord::Command(command))
+            .await
+            .expect("send viewer model catalog command");
+        let denied = next_response(&mut view_reader).await;
+        assert_eq!(denied.id.as_deref(), Some(expected_id.as_str()));
+        assert!(!denied.success);
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("permission denied")),
+            "{denied:?}"
+        );
+    }
+
     full_writer
         .send_record(rename("shared-name"))
         .await

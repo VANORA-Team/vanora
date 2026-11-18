@@ -11,7 +11,10 @@
 //!   run configuration, because the workflow needs a provider, a tool
 //!   workspace, and the server's permission policy.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -52,6 +55,9 @@ pub struct DurableSubmission {
 pub struct DurableManager {
     harness: Harness,
     kinds: Arc<[DurableTaskKind]>,
+    /// Serializes request-ID admission so agent submissions and direct tasks
+    /// cannot both claim the same key in this process.
+    request_admission: Arc<Mutex<()>>,
 }
 
 impl DurableManager {
@@ -68,6 +74,7 @@ impl DurableManager {
                 kind: WAIT_FOR_SIGNAL_TASK_KIND,
                 version: 1,
             }]),
+            request_admission: Arc::new(Mutex::new(())),
         })
     }
 
@@ -95,6 +102,7 @@ impl DurableManager {
                     version: 1,
                 },
             ]),
+            request_admission: Arc::new(Mutex::new(())),
         })
     }
 
@@ -125,6 +133,7 @@ impl DurableManager {
                     version: 1,
                 },
             ]),
+            request_admission: Arc::new(Mutex::new(())),
         })
     }
 
@@ -161,6 +170,13 @@ impl DurableManager {
         background: bool,
         abandon_on_restart: bool,
     ) -> Result<DurableSubmission> {
+        let _admission = request_id.as_ref().map(|_| self.lock_request_admission());
+        if let Some(request_id) = request_id.as_deref()
+            && let Some(replayed) =
+                self.replay_unlocked(request_id, kind, &input, background, abandon_on_restart)?
+        {
+            return Ok(replayed);
+        }
         if kind == AGENT_TASK_KIND {
             if background {
                 bail!("Durable agent tasks cannot be background tasks");
@@ -200,6 +216,12 @@ impl DurableManager {
         })
     }
 
+    fn lock_request_admission(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.request_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn validate_submission(
         &self,
         kind: &str,
@@ -209,13 +231,14 @@ impl DurableManager {
         match kind {
             WAIT_FOR_SIGNAL_TASK_KIND => WaitForSignalInput::parse(input).map(|_| ()),
             AGENT_TASK_KIND => {
-                if !self.agent_enabled() {
+                if self.agent_enabled() {
+                    if background {
+                        bail!("Durable agent tasks cannot be background tasks");
+                    }
+                    agent_prompt(input).map(|_| ())
+                } else {
                     bail!("this server does not have the Durable agent workflow enabled");
                 }
-                if background {
-                    bail!("Durable agent tasks cannot be background tasks");
-                }
-                agent_prompt(input).map(|_| ())
             }
             _ => bail!("unknown Durable task kind {kind:?}"),
         }
@@ -233,36 +256,53 @@ impl DurableManager {
         background: bool,
         abandon_on_restart: bool,
     ) -> Result<Option<DurableSubmission>> {
+        let _admission = self.lock_request_admission();
+        self.replay_unlocked(request_id, kind, input, background, abandon_on_restart)
+    }
+
+    fn replay_unlocked(
+        &self,
+        request_id: &str,
+        kind: &str,
+        input: &Value,
+        background: bool,
+        abandon_on_restart: bool,
+    ) -> Result<Option<DurableSubmission>> {
+        // Agent submissions and direct tasks persist request IDs in separate
+        // tables. Look in both so one key cannot be claimed by either kind.
+        let submission = self
+            .harness
+            .store()
+            .submission_by_request(ROOT_CONVERSATION_ID, request_id)?;
+        let task = self
+            .harness
+            .store()
+            .task_by_request(ROOT_CONVERSATION_ID, request_id)?;
         if kind == AGENT_TASK_KIND {
-            let Some(submission) = self
-                .harness
-                .store()
-                .submission_by_request(ROOT_CONVERSATION_ID, request_id)?
-            else {
+            if task.is_some() {
+                return Err(request_conflict(request_id));
+            }
+            let Some(submission) = submission else {
                 return Ok(None);
             };
             if submission.kind != SubmissionKind::Input
                 || submission.payload.as_ref() != Some(input)
+                || background
             {
-                return Err(vanora_durable::TaskRequestConflict {
-                    request_id: request_id.to_owned(),
-                }
-                .into());
+                return Err(request_conflict(request_id));
             }
             let dispatch = self.submission_dispatch(submission)?;
-            if dispatch.task.abandon_on_restart != Some(abandon_on_restart) {
-                return Err(vanora_durable::TaskRequestConflict {
-                    request_id: request_id.to_owned(),
-                }
-                .into());
+            if dispatch.task.background
+                || dispatch.task.abandon_on_restart != Some(abandon_on_restart)
+            {
+                return Err(request_conflict(request_id));
             }
             return Ok(Some(dispatch));
         }
-        let Some(task) = self
-            .harness
-            .store()
-            .task_by_request(ROOT_CONVERSATION_ID, request_id)?
-        else {
+        if submission.is_some() {
+            return Err(request_conflict(request_id));
+        }
+        let Some(task) = task else {
             return Ok(None);
         };
         if task.kind != kind
@@ -270,10 +310,7 @@ impl DurableManager {
             || task.background != background
             || task.abandon_on_restart != Some(abandon_on_restart)
         {
-            return Err(vanora_durable::TaskRequestConflict {
-                request_id: request_id.to_owned(),
-            }
-            .into());
+            return Err(request_conflict(request_id));
         }
         Ok(Some(DurableSubmission {
             task,
@@ -369,6 +406,13 @@ impl DurableManager {
     pub async fn run_forever(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
         self.harness.run_forever(8, shutdown).await
     }
+}
+
+fn request_conflict(request_id: &str) -> anyhow::Error {
+    vanora_durable::TaskRequestConflict {
+        request_id: request_id.to_owned(),
+    }
+    .into()
 }
 
 fn agent_prompt(input: &Value) -> Result<String> {

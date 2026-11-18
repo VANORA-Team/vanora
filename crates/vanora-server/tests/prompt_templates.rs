@@ -142,7 +142,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
     };
     assert_eq!(
         command(&mut writer, &mut reader, steering).await,
-        json!({ "disposition": "queued" })
+        json!({ "disposition": "queued", "runId": initial["runId"] })
     );
     let queued_prompt = RpcCommand::Prompt {
         id: Some("streaming-prompt".into()),
@@ -165,7 +165,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         };
         assert_eq!(
             command(&mut writer, &mut reader, follow_up).await,
-            json!({ "disposition": "queued" })
+            json!({ "disposition": "queued", "runId": initial["runId"] })
         );
     }
 

@@ -718,10 +718,20 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     {
         config.thinking_selection = selection;
     }
-    let durable = vanora_server::DurableManager::open_with_agent(
-        args.runtime.tool_dir.join(".vanora/durable.sqlite"),
-        &config,
-    )?;
+    let durable_path = args.runtime.tool_dir.join(".vanora/durable.sqlite");
+    let durable = match vanora_server::DurableManager::open_with_agent(&durable_path, &config) {
+        Ok(durable) => Some(durable),
+        Err(error) => {
+            eprintln!(
+                "vanora: warning: could not open the optional Durable task store at {}: {error:#}",
+                durable_path.display()
+            );
+            eprintln!(
+                "vanora: continuing without Durable routes and the Durable scheduler; sessions remain available"
+            );
+            None
+        }
+    };
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
@@ -779,8 +789,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
 
     let grants_database = args.runtime.tool_dir.join(".vanora/grants.sqlite");
-    match tls {
-        Some(tls) => {
+    match (tls, durable) {
+        (Some(tls), Some(durable)) => {
             vanora_server::serve_tls(
                 listener,
                 sessions,
@@ -791,8 +801,22 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             )
             .await
         }
-        None => {
+        (Some(tls), None) => {
+            vanora_server::serve_tls_without_durable(
+                listener,
+                sessions,
+                owner_token,
+                grants_database,
+                tls,
+            )
+            .await
+        }
+        (None, Some(durable)) => {
             vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
+        }
+        (None, None) => {
+            vanora_server::serve_without_durable(listener, sessions, owner_token, grants_database)
+                .await
         }
     }
 }

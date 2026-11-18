@@ -209,9 +209,12 @@ hashes rather than bearer tokens. The SQLite database
 HTTP session request reservations, prompt run state, and archive timestamps
 for project sessions. Server-owned
 Durable tasks use the separate SQLite database
-`<tool-dir>/.vanora/durable.sqlite`. On server startup
-Vanora opens these databases, takes their exclusive process locks, applies
-Durable recovery, then runs its scheduler alongside the HTTP/WebSocket listener.
+`<tool-dir>/.vanora/durable.sqlite`. Durable is optional: if that database
+cannot be opened, `vanora serve` logs a warning and starts the HTTP/WebSocket
+server without `/v2/durable/*` routes and without the Durable scheduler.
+Session APIs continue to work. When the store opens, Vanora takes its exclusive
+process lock, applies Durable recovery, and runs the scheduler alongside the
+HTTP/WebSocket listener.
 
 ## HTTP API
 
@@ -326,7 +329,9 @@ The response returns its numeric `task.id`. Repeating the request with the
 same `requestId` and identical task parameters returns that task instead of
 creating another one. Reusing the key with a different kind, input, or task
 option returns HTTP `409`, even when the changed task kind is not registered.
-Without `requestId`, each POST creates a new task.
+A `requestId` is one namespace across direct tasks and `vanora.agent`
+submissions: reusing an agent key for a direct task, or the reverse, also
+returns HTTP `409`. Without `requestId`, each POST creates a new task.
 When the task is sleeping, deliver a
 signal with `{"signal":"approval","key":"change-42","version":1,"value":{"approved":true}}`
 to `/v2/durable/tasks/{task_id}/signals`. Read the settled task and its Durable
@@ -345,10 +350,12 @@ The server admits a submission, writes the prompt to the root Durable
 conversation, and schedules a generation task. The response carries `task`,
 `submission`, and `entry`; `submission.taskId` is the scheduled task and
 `submission.entry` is the placed user entry. Repeating the same `requestId`
-with the same input returns those original records; a different input returns
-HTTP `409`. A missing or blank `prompt`, an unknown or disabled kind, and
-`background: true` return HTTP `400`. `abandonOnRestart: true` aborts the task
-with reason `restart` after a server restart instead of resuming it.
+with the same input and options returns those original records; a different
+input, `background`, `abandonOnRestart`, or kind returns HTTP `409` (including
+reuse of a direct task's key). A new request with a missing or blank `prompt`,
+an unknown or disabled kind, or `background: true` returns HTTP `400`.
+`abandonOnRestart: true` aborts the task with reason `restart` after a server
+restart instead of resuming it.
 
 Read the task at `/v2/durable/tasks/{task_id}` and the transcript at
 `/v2/durable/conversations/1/entries`. Assistant turns, user input, and tool
@@ -545,9 +552,12 @@ account.
 The read-only RPC commands are `get_state`, `get_messages`,
 `get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`,
 `get_session_stats`, and `get_commands`. Both grant types may use these
-commands. `full` also allows the normal session control commands and
-interaction replies, but it does not allow a grant holder to create grants or
-change which session the connection is attached to.
+commands. `get_available_models` and `get_available_thinking_levels` are not in
+the `view` allowance: they expose the server-wide model catalog and require the
+owner or a `full` grant, matching the access rule for `GET /v2/models`. `full`
+also allows the normal session control commands and interaction replies, but it
+does not allow a grant holder to create grants or change which session the
+connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `goal`, `todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
@@ -639,6 +649,10 @@ Binary frames receive a parse failure response. The server enqueues commands
 in the order they arrive on a connection. Responses can arrive out of order
 and interleave with events. Clients should read continuously and give each
 outstanding command a distinct `id` to correlate its response.
+A well-formed record with an unknown `type` receives a failure response whose
+`id` and `command` are taken from that record, with `unknown command: <type>`
+as the error. Malformed JSON or a known command with invalid fields receives an
+uncorrelated `command: "parse"` failure.
 A successful `prompt` response reports that the prompt was accepted; it does
 not indicate that the run has completed.
 An `abort` command can cancel the active prompt from attachment preparation
@@ -703,10 +717,21 @@ turn or runtime error. A successful retry can recover an earlier failed turn.
 The legacy `success` field describes whether the core prompt call returned
 normally, which also happens after cancellation and some model failures.
 
-A successful `set_model` that changes the provider, model ID, or API also
-publishes a cursor-bearing `session_model_changed` event to every client on
-that session. A no-op selection and a failed selection do not emit it. The
-event is replayed with the session cursor after reconnect when retained:
+When the session is idle, a successful `set_model` applies the change before
+responding and, if the provider, model ID, or API changes, publishes a
+cursor-bearing `session_model_changed` event to every client on that session.
+A no-op selection and a failed selection do not emit it. While a run owns the
+session, `set_model` and `cycle_model` only validate and queue the switch for
+the next turn boundary. Their successful response data contains `pending: true`
+(and, for `set_model`, the requested model projection fields); no
+`session_model_changed` event is emitted at acceptance, and `get_state.model`
+keeps reporting the model that is still active. The queued switch is applied
+before the next provider request, after which the session snapshot and
+`get_state.model` reflect it. A deferred `cycle_model` response contains only
+`{"pending": true}` because its target is resolved when it applies. Clients
+should check `pending` before using model fields from a response. Re-read
+`get_state` or the snapshot after the run settles to observe the applied model.
+The event is replayed with the session cursor after reconnect when retained:
 
 ```json
 {
@@ -725,8 +750,9 @@ event is replayed with the session cursor after reconnect when retained:
 }
 ```
 
-`set_model` response data and `get_state.model` use the same credential-free
-model projection. It may include `provider`, `id`, `name`, `api`, `reasoning`,
+An idle `set_model` response and `get_state.model` use the same credential-free
+model projection. A deferred response carries the same projection plus
+`pending: true`. It may include `provider`, `id`, `name`, `api`, `reasoning`,
 `thinkingLevelMap`, `input`, `contextWindow`, `maxTokens`, `cost`,
 `promptCache`, and `inputLimits`; absent fields are omitted. The server never
 sends `baseUrl`, `headers`, `compat`, unknown model fields, or provider request
@@ -797,8 +823,12 @@ on that connection, so send cancellation commands before requesting a switch.
 An owner or `full` grant can send `compact` with optional `customInstructions`.
 The server emits `compaction_start` and `compaction_end`. When compaction
 writes a checkpoint, its result includes the estimated token counts and
-`retainedMessages`. `firstKeptEntryId` identifies the first original message
-retained in model context when there is one. The checkpoint applies to future
+`retainedMessages`. A successful `compact` response additionally carries an
+optional `usage` object in Pi's usage shape: `input`, `output`, `cacheRead`,
+`cacheWrite`, `totalTokens`, and `cost`. It matches the usage attached to Pi
+JSON events and does not use `inputTokens`-style names. `firstKeptEntryId`
+identifies the first original message retained in model context when there is
+one. The checkpoint applies to future
 model requests and is restored from the session file after a restart. Session
 history retains the original messages, including attempts omitted from model
 context after an overflow.
@@ -929,10 +959,17 @@ terminal leg so the client can reconnect.
 Successful changes to queue modes, automatic compaction, and automatic retry
 produce `session_settings_changed` events. The `setting` is `steeringMode`,
 `followUpMode`, `autoCompactionEnabled`, or `autoRetryEnabled`, and `value`
-carries the applied mode or boolean. The worker records each change before
-it can capture a later snapshot. Automatic compaction and retry changes are
-saved on the active branch. Queue mode overrides apply during the worker's
-lifetime, and a new worker loads the session's captured defaults.
+carries the accepted mode or boolean. Queue mode changes apply immediately.
+During an active run, `set_auto_compaction` and `set_auto_retry` are
+pending-until-next-turn: the response data contains `pending: true`, the
+current `get_state` keeps the previous active value, and the server emits the
+`session_settings_changed` event immediately for the accepted target. That
+event therefore reports the target, not necessarily the value already active.
+The runtime applies and persists the target at the next turn boundary. The
+worker records each change before it can capture a later snapshot. Automatic
+compaction and retry changes are saved on the active branch. Queue mode
+overrides apply during the worker's lifetime, and a new worker loads the
+session's captured defaults.
 
 Changes to pending counts produce `session_queue_changed` with
 `steeringCount`, `followUpCount`, and the `isBusy` state at that point.

@@ -79,6 +79,15 @@ use vanora_durable::{
     ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
 };
 use vanora_protocol::{
+    COMMAND_ABORT, COMMAND_ABORT_BASH, COMMAND_ABORT_RETRY, COMMAND_BASH, COMMAND_CLEAR_QUEUE,
+    COMMAND_CLONE, COMMAND_COMPACT, COMMAND_CYCLE_MODEL, COMMAND_CYCLE_THINKING_LEVEL,
+    COMMAND_EXPORT_HTML, COMMAND_FOLLOW_UP, COMMAND_FORK, COMMAND_GET_AVAILABLE_MODELS,
+    COMMAND_GET_AVAILABLE_THINKING_LEVELS, COMMAND_GET_COMMANDS, COMMAND_GET_ENTRIES,
+    COMMAND_GET_FORK_MESSAGES, COMMAND_GET_LAST_ASSISTANT_TEXT, COMMAND_GET_MESSAGES,
+    COMMAND_GET_SESSION_STATS, COMMAND_GET_STATE, COMMAND_GET_TREE, COMMAND_NEW_SESSION,
+    COMMAND_PROMPT, COMMAND_REPLY_INTERACTION, COMMAND_SET_AUTO_COMPACTION, COMMAND_SET_AUTO_RETRY,
+    COMMAND_SET_FOLLOW_UP_MODE, COMMAND_SET_MODEL, COMMAND_SET_SESSION_NAME,
+    COMMAND_SET_STEERING_MODE, COMMAND_SET_THINKING_LEVEL, COMMAND_STEER, COMMAND_SWITCH_SESSION,
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
     InteractionKind as ProtocolInteractionKind, InteractionReplyStatus, InteractionRequestMessage,
@@ -2067,10 +2076,16 @@ impl SessionHandle {
 #[derive(Clone)]
 struct ServerState {
     sessions: SessionManager,
-    durable: DurableManager,
+    durable: Option<DurableManager>,
     owner_token: Arc<str>,
     grants: Arc<SessionGrantStore>,
     grant_revocations: broadcast::Sender<SessionGrantId>,
+}
+
+impl ServerState {
+    fn durable(&self) -> Result<&DurableManager, StatusCode> {
+        self.durable.as_ref().ok_or(StatusCode::NOT_FOUND)
+    }
 }
 
 /// A validated rustls certificate and private key pair for the server.
@@ -2121,12 +2136,25 @@ pub async fn serve(
     serve_inner(
         listener,
         sessions,
-        durable,
+        Some(durable),
         owner_token,
         grants_database,
         None,
     )
     .await
+}
+
+/// Run the HTTP/WebSocket server without Durable task routes or its scheduler.
+///
+/// This is the graceful-degradation path for hosts where the optional Durable
+/// store cannot be opened. Session APIs continue to work normally.
+pub async fn serve_without_durable(
+    listener: TcpListener,
+    sessions: SessionManager,
+    owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
+) -> Result<()> {
+    serve_inner(listener, sessions, None, owner_token, grants_database, None).await
 }
 
 /// Run the HTTPS/WebSocket server with a previously validated TLS key pair.
@@ -2144,7 +2172,26 @@ pub async fn serve_tls(
     serve_inner(
         listener,
         sessions,
-        durable,
+        Some(durable),
+        owner_token,
+        grants_database,
+        Some(tls),
+    )
+    .await
+}
+
+/// Run the HTTPS/WebSocket server without Durable task routes or its scheduler.
+pub async fn serve_tls_without_durable(
+    listener: TcpListener,
+    sessions: SessionManager,
+    owner_token: String,
+    grants_database: impl AsRef<std::path::Path>,
+    tls: TlsConfig,
+) -> Result<()> {
+    serve_inner(
+        listener,
+        sessions,
+        None,
         owner_token,
         grants_database,
         Some(tls),
@@ -2155,7 +2202,7 @@ pub async fn serve_tls(
 async fn serve_inner(
     listener: TcpListener,
     sessions: SessionManager,
-    durable: DurableManager,
+    durable: Option<DurableManager>,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
     tls: Option<TlsConfig>,
@@ -2172,38 +2219,18 @@ async fn serve_inner(
     let grants = SessionGrantStore::open(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
 
+    let scheduler_durable = durable.clone();
     let state = ServerState {
         sessions,
-        durable: durable.clone(),
+        durable,
         owner_token: Arc::from(owner_token),
         grants: Arc::new(grants),
         grant_revocations,
     };
     let shutdown_signal = shutdown_signal()?;
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/v2/health", get(health))
         .route("/v2/models", get(list_models))
-        .route("/v2/durable/task-kinds", get(durable_task_kinds))
-        .route(
-            "/v2/durable/tasks",
-            get(list_durable_tasks).post(submit_durable_task),
-        )
-        .route(
-            "/v2/durable/tasks/{task_id}",
-            get(get_durable_task).delete(abort_durable_task),
-        )
-        .route(
-            "/v2/durable/tasks/{task_id}/signals",
-            post(deliver_durable_signal),
-        )
-        .route(
-            "/v2/durable/submissions/{submission_id}",
-            get(get_durable_submission),
-        )
-        .route(
-            "/v2/durable/conversations/{conversation_id}/entries",
-            get(get_durable_entries),
-        )
         .route("/v2/access", get(access_info))
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
@@ -2236,8 +2263,32 @@ async fn serve_inner(
             get(list_session_grants).post(create_session_grant),
         )
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
-        .route("/v2/sessions/{session_id}/ws", get(session_websocket))
-        .with_state(state);
+        .route("/v2/sessions/{session_id}/ws", get(session_websocket));
+    if scheduler_durable.is_some() {
+        app = app
+            .route("/v2/durable/task-kinds", get(durable_task_kinds))
+            .route(
+                "/v2/durable/tasks",
+                get(list_durable_tasks).post(submit_durable_task),
+            )
+            .route(
+                "/v2/durable/tasks/{task_id}",
+                get(get_durable_task).delete(abort_durable_task),
+            )
+            .route(
+                "/v2/durable/tasks/{task_id}/signals",
+                post(deliver_durable_signal),
+            )
+            .route(
+                "/v2/durable/submissions/{submission_id}",
+                get(get_durable_submission),
+            )
+            .route(
+                "/v2/durable/conversations/{conversation_id}/entries",
+                get(get_durable_entries),
+            );
+    }
+    let app = app.with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
@@ -2286,7 +2337,23 @@ async fn serve_inner(
         }),
     };
     let mut server = tokio::spawn(server);
-    let scheduler = durable.run_forever(durable_shutdown_rx);
+    let scheduler = async move {
+        match scheduler_durable {
+            Some(durable) => durable.run_forever(durable_shutdown_rx).await,
+            None => {
+                let mut shutdown = durable_shutdown_rx;
+                loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    if shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
     tokio::pin!(scheduler);
     enum ServerExit {
         Api(std::result::Result<Result<()>, tokio::task::JoinError>),
@@ -2396,7 +2463,7 @@ async fn durable_task_kinds(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let task_kinds = state
-        .durable
+        .durable()?
         .task_kinds()
         .iter()
         .map(|kind| json!({ "kind": kind.kind, "version": kind.version }))
@@ -2426,8 +2493,9 @@ async fn submit_durable_task(
     Json(request): Json<SubmitDurableTaskRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
+    let durable = state.durable()?;
     if let Some(request_id) = request.request_id.as_deref() {
-        match state.durable.replay(
+        match durable.replay(
             request_id,
             &request.kind,
             &request.input,
@@ -2442,12 +2510,10 @@ async fn submit_durable_task(
             Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
-    state
-        .durable
+    durable
         .validate_submission(&request.kind, &request.input, request.background)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let submitted = state
-        .durable
+    let submitted = durable
         .submit_with_request_id(
             request.request_id,
             &request.kind,
@@ -2480,7 +2546,7 @@ async fn list_durable_tasks(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let tasks = state
-        .durable
+        .durable()?
         .tasks()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
@@ -2497,7 +2563,7 @@ async fn get_durable_task(
     authorize(&headers, &state.owner_token)?;
     let task_id = parse_durable_task_id(&raw_task_id)?;
     let task = state
-        .durable
+        .durable()?
         .task(task_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -2515,7 +2581,7 @@ async fn get_durable_submission(
     authorize(&headers, &state.owner_token)?;
     let submission_id = parse_durable_submission_id(&raw_submission_id)?;
     let submission = state
-        .durable
+        .durable()?
         .submission(submission_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -2550,7 +2616,7 @@ async fn deliver_durable_signal(
     }
     let task_id = parse_durable_task_id(&raw_task_id)?;
     let delivery = state
-        .durable
+        .durable()?
         .deliver_signal(
             task_id,
             &request.signal,
@@ -2579,7 +2645,7 @@ async fn abort_durable_task(
     authorize(&headers, &state.owner_token)?;
     let task_id = parse_durable_task_id(&raw_task_id)?;
     if state
-        .durable
+        .durable()?
         .task(task_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .is_none()
@@ -2587,7 +2653,7 @@ async fn abort_durable_task(
         return Err(StatusCode::NOT_FOUND);
     }
     let affected = state
-        .durable
+        .durable()?
         .request_abort(task_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
@@ -2661,14 +2727,14 @@ async fn get_durable_entries(
     authorize(&headers, &state.owner_token)?;
     let conversation_id = parse_durable_conversation_id(&raw_conversation_id)?;
     if !state
-        .durable
+        .durable()?
         .has_conversation(conversation_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
         return Err(StatusCode::NOT_FOUND.into());
     }
     let entries = state
-        .durable
+        .durable()?
         .entries(conversation_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -3326,9 +3392,7 @@ fn authorize_rpc_input(
             | RpcCommand::GetTree { .. }
             | RpcCommand::GetLastAssistantText { .. }
             | RpcCommand::GetSessionStats { .. }
-            | RpcCommand::GetCommands { .. }
-            | RpcCommand::GetAvailableModels { .. }
-            | RpcCommand::GetAvailableThinkingLevels { .. } => RpcAccess::Allowed,
+            | RpcCommand::GetCommands { .. } => RpcAccess::Allowed,
             RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. }
@@ -3339,6 +3403,8 @@ fn authorize_rpc_input(
             | RpcCommand::SetThinkingLevel { .. }
             | RpcCommand::SetModel { .. }
             | RpcCommand::CycleModel { .. }
+            | RpcCommand::GetAvailableModels { .. }
+            | RpcCommand::GetAvailableThinkingLevels { .. }
             | RpcCommand::CycleThinkingLevel { .. }
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
@@ -3404,6 +3470,88 @@ fn grant_recheck_delay(principal: &AuthenticatedPrincipal) -> std::time::Duratio
     // one-second check is already the earliest useful wakeup.
     let remaining_ms = expires_at_ms.saturating_sub(now_ms);
     std::time::Duration::from_millis(remaining_ms.min(1_000))
+}
+
+fn parse_websocket_input(text: &str) -> std::result::Result<RpcWebSocketInput, Box<RpcResponse>> {
+    // Parse the JSON value first so a well-formed request with an unknown
+    // command type can receive a correlated failure instead of a generic
+    // parse error. Malformed JSON keeps the uncorrelated "parse" response.
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| Box::new(RpcResponse::failure(None, "parse", error.to_string())))?;
+    match serde_json::from_value::<RpcWebSocketInput>(value.clone()) {
+        Ok(input) => Ok(input),
+        Err(error) => {
+            if let Some((id, command)) = unknown_command_correlation(&value) {
+                return Err(Box::new(RpcResponse::failure(
+                    id,
+                    command.clone(),
+                    format!("unknown command: {command}"),
+                )));
+            }
+            Err(Box::new(RpcResponse::failure(
+                None,
+                "parse",
+                error.to_string(),
+            )))
+        }
+    }
+}
+
+/// Recover the correlation ID and command name from an unknown command
+/// object. Known commands that fail to decode keep the generic parse error.
+fn unknown_command_correlation(value: &serde_json::Value) -> Option<(Option<String>, String)> {
+    let object = value.as_object()?;
+    let command = object.get("type")?.as_str()?;
+    if known_websocket_record_type(command) {
+        return None;
+    }
+    let id = object
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some((id, command.to_owned()))
+}
+
+fn known_websocket_record_type(command: &str) -> bool {
+    matches!(
+        command,
+        COMMAND_PROMPT
+            | COMMAND_STEER
+            | COMMAND_FOLLOW_UP
+            | COMMAND_ABORT
+            | COMMAND_CLEAR_QUEUE
+            | COMMAND_SET_STEERING_MODE
+            | COMMAND_SET_FOLLOW_UP_MODE
+            | COMMAND_SET_THINKING_LEVEL
+            | COMMAND_SET_MODEL
+            | COMMAND_CYCLE_MODEL
+            | COMMAND_GET_AVAILABLE_MODELS
+            | COMMAND_CYCLE_THINKING_LEVEL
+            | COMMAND_GET_AVAILABLE_THINKING_LEVELS
+            | COMMAND_SET_AUTO_COMPACTION
+            | COMMAND_SET_AUTO_RETRY
+            | COMMAND_ABORT_RETRY
+            | COMMAND_REPLY_INTERACTION
+            | COMMAND_BASH
+            | COMMAND_ABORT_BASH
+            | COMMAND_EXPORT_HTML
+            | COMMAND_SET_SESSION_NAME
+            | COMMAND_COMPACT
+            | COMMAND_NEW_SESSION
+            | COMMAND_FORK
+            | COMMAND_CLONE
+            | COMMAND_SWITCH_SESSION
+            | COMMAND_GET_STATE
+            | COMMAND_GET_MESSAGES
+            | COMMAND_GET_FORK_MESSAGES
+            | COMMAND_GET_ENTRIES
+            | COMMAND_GET_TREE
+            | COMMAND_GET_LAST_ASSISTANT_TEXT
+            | COMMAND_GET_SESSION_STATS
+            | COMMAND_GET_COMMANDS
+            | "rpc_request"
+            | "interaction_response"
+    )
 }
 
 fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
@@ -3808,7 +3956,7 @@ async fn websocket_connection(
                     };
                     received_frame.send_replace(tokio::time::Instant::now());
                     match message {
-                        Message::Text(text) => match serde_json::from_str::<RpcWebSocketInput>(text.as_str()) {
+                        Message::Text(text) => match parse_websocket_input(text.as_str()) {
                             Ok(input) => {
                                 let (record, request_id) = match input {
                                     RpcWebSocketInput::Request(envelope) => (
@@ -3858,12 +4006,8 @@ async fn websocket_connection(
                                     }
                                 }
                             }
-                            Err(error) => {
-                                let record = RpcOutputRecord::Response(RpcResponse::failure(
-                                    None,
-                                    "parse",
-                                    error.to_string(),
-                                ));
+                            Err(response) => {
+                                let record = RpcOutputRecord::Response(*response);
                                 if outbound.send(SocketOutput::Record(record)).await.is_err() {
                                     break;
                                 }
@@ -5065,21 +5209,33 @@ async fn run_compact(params: RunCompactParams<'_>) {
     }
 }
 
+fn pi_usage_value(usage: &vanora_core::ProviderUsage) -> serde_json::Value {
+    let cost = usage.cost.as_ref().map_or_else(
+        || json!({"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}),
+        |cost| {
+            json!({
+                "input": cost.input,
+                "output": cost.output,
+                "cacheRead": cost.cache_read,
+                "cacheWrite": cost.cache_write,
+                "total": cost.total,
+            })
+        },
+    );
+    json!({
+        "input": usage.input_tokens,
+        "output": usage.output_tokens,
+        "cacheRead": usage.cache_read_tokens,
+        "cacheWrite": usage.cache_write_tokens,
+        "totalTokens": usage.total_tokens,
+        "cost": cost,
+    })
+}
+
 fn compact_result_value(
     result: ManualCompactionResult,
 ) -> std::result::Result<serde_json::Value, String> {
-    let usage = result.usage.map(|usage| {
-        json!({
-            "inputTokens": usage.input_tokens,
-            "outputTokens": usage.output_tokens,
-            "cacheReadTokens": usage.cache_read_tokens,
-            "cacheWriteTokens": usage.cache_write_tokens,
-            "totalTokens": usage.total_tokens,
-            "cost": usage.cost,
-            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
-            "reasoningTokens": usage.reasoning_tokens,
-        })
-    });
+    let usage = result.usage.as_ref().map(pi_usage_value);
     serde_json::to_value(CompactResult {
         summary: result.summary,
         tokens_before: result.tokens_before,
@@ -5804,7 +5960,11 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             };
             send_response(
                 response,
-                RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
+                RpcResponse::success(
+                    id,
+                    "steer",
+                    Some(json!({ "disposition": disposition, "runId": run_id })),
+                ),
             );
         }
         RpcCommand::FollowUp {
@@ -5828,7 +5988,11 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             };
             send_response(
                 response,
-                RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),
+                RpcResponse::success(
+                    id,
+                    "follow_up",
+                    Some(json!({ "disposition": disposition, "runId": run_id })),
+                ),
             );
         }
         RpcCommand::Abort { id } => {
@@ -5909,15 +6073,21 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             provider,
             model_id,
         } => match pending_switch.request_model(&provider, &model_id) {
-            Ok(model) => send_response(
-                response,
-                RpcResponse::success(id, "set_model", Some(public_model_info(model))),
-            ),
+            Ok(model) => {
+                let mut model = public_model_info(model);
+                if let Some(object) = model.as_object_mut() {
+                    object.insert("pending".to_owned(), json!(true));
+                }
+                send_response(response, RpcResponse::success(id, "set_model", Some(model)));
+            }
             Err(error) => send_failure(response, id, "set_model", format!("{error:#}")),
         },
         RpcCommand::CycleModel { id, direction } => {
             pending_switch.request_model_cycle(core_cycle_direction(direction));
-            send_response(response, RpcResponse::success(id, "cycle_model", None));
+            send_response(
+                response,
+                RpcResponse::success(id, "cycle_model", Some(json!({ "pending": true }))),
+            );
         }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
@@ -5929,13 +6099,32 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             events.publish_setting(SessionSettingChange::AutoCompactionEnabled(enabled));
             send_response(
                 response,
-                RpcResponse::success(id, "set_auto_compaction", None),
+                RpcResponse::success(
+                    id,
+                    "set_auto_compaction",
+                    Some(json!({
+                        "pending": true,
+                        "setting": "autoCompactionEnabled",
+                        "value": enabled,
+                    })),
+                ),
             );
         }
         RpcCommand::SetAutoRetry { id, enabled } => {
             pending_switch.request_auto_retry(enabled);
             events.publish_setting(SessionSettingChange::AutoRetryEnabled(enabled));
-            send_response(response, RpcResponse::success(id, "set_auto_retry", None));
+            send_response(
+                response,
+                RpcResponse::success(
+                    id,
+                    "set_auto_retry",
+                    Some(json!({
+                        "pending": true,
+                        "setting": "autoRetryEnabled",
+                        "value": enabled,
+                    })),
+                ),
+            );
         }
         RpcCommand::Bash { id, .. } => send_failure(
             response,
@@ -6257,6 +6446,66 @@ fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_unknown_command_keeps_its_request_id_and_name() {
+        let response = parse_websocket_input(r#"{"type":"set_theme","id":"req-1"}"#)
+            .expect_err("unknown command must fail");
+        assert!(!response.success);
+        assert_eq!(response.id.as_deref(), Some("req-1"));
+        assert_eq!(response.command, "set_theme");
+        assert_eq!(
+            response.error.as_deref(),
+            Some("unknown command: set_theme")
+        );
+    }
+
+    #[test]
+    fn websocket_malformed_json_returns_an_uncorrelated_parse_failure() {
+        let response = parse_websocket_input(r#"{"type":"set_model","id":"req-1""#)
+            .expect_err("malformed JSON must fail");
+        assert!(!response.success);
+        assert!(response.id.is_none());
+        assert_eq!(response.command, "parse");
+        assert!(response.error.is_some());
+    }
+
+    #[test]
+    fn websocket_known_command_with_bad_fields_keeps_the_parse_error() {
+        let response = parse_websocket_input(r#"{"type":"set_model","id":"req-1"}"#)
+            .expect_err("missing model fields must fail");
+        assert!(!response.success);
+        assert!(response.id.is_none());
+        assert_eq!(response.command, "parse");
+    }
+
+    #[test]
+    fn compact_usage_uses_pi_token_names() {
+        let value = compact_result_value(ManualCompactionResult {
+            summary: Some("summary".to_owned()),
+            tokens_before: 100,
+            estimated_tokens_after: 20,
+            first_kept_entry_id: None,
+            retained_messages: 1,
+            usage: Some(vanora_core::ProviderUsage {
+                input_tokens: 95,
+                output_tokens: 5,
+                cache_read_tokens: 3,
+                cache_write_tokens: 2,
+                total_tokens: 105,
+                ..vanora_core::ProviderUsage::default()
+            }),
+        })
+        .expect("compact result value");
+        let usage = &value["usage"];
+        assert_eq!(usage["input"], 95);
+        assert_eq!(usage["output"], 5);
+        assert_eq!(usage["cacheRead"], 3);
+        assert_eq!(usage["cacheWrite"], 2);
+        assert_eq!(usage["totalTokens"], 105);
+        assert_eq!(usage["cost"]["total"], 0.0);
+        assert!(usage.get("inputTokens").is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn websocket_activity_restarts_the_probe_and_timeout() {

@@ -385,7 +385,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
 
     let steering = "Apply this steering input.";
     let follow_up = "Then apply this follow-up.";
-    request_success(
+    let steered = request_success(
         &mut writer,
         &mut reader,
         RpcCommand::Steer {
@@ -395,7 +395,9 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         },
     )
     .await;
-    request_success(
+    assert_eq!(steered["disposition"], "queued");
+    assert_eq!(steered["runId"], run_id);
+    let queued_follow_up = request_success(
         &mut writer,
         &mut reader,
         RpcCommand::Prompt {
@@ -406,6 +408,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         },
     )
     .await;
+    assert_eq!(queued_follow_up["runId"], run_id);
     let queued = snapshot(&viewer, &session_id).await;
     assert_queue_snapshot(&queued, 1, 1, true);
     let (mut view_writer, mut view_reader) = viewer
@@ -484,7 +487,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     let abort_run = prompt(&mut writer, &mut reader, "abort-queue").await;
     next_event(&mut view_reader, "text_delta").await;
     let retained = "Retain this until clear.";
-    request_success(
+    let retained_follow_up = request_success(
         &mut writer,
         &mut reader,
         RpcCommand::FollowUp {
@@ -494,6 +497,8 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         },
     )
     .await;
+    assert_eq!(retained_follow_up["disposition"], "queued");
+    assert_eq!(retained_follow_up["runId"], abort_run);
     assert_queue_event(&mut view_reader, 0, 1, true).await;
     request_success(
         &mut writer,

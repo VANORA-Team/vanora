@@ -169,6 +169,69 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         "{error:#}"
     );
 
+    let mut background_conflict = submission.clone();
+    background_conflict.background = true;
+    let error = client
+        .submit_durable_task(&background_conflict)
+        .await
+        .expect_err("agent background replay must conflict");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        409,
+        "{error:#}"
+    );
+
+    let mut direct_with_agent_key = RemoteDurableTaskSubmission::new(
+        "server.wait_for_signal",
+        json!({ "signal": "approve", "key": "agent-key" }),
+    );
+    direct_with_agent_key.request_id = Some("req-1".to_owned());
+    let error = client
+        .submit_durable_task(&direct_with_agent_key)
+        .await
+        .expect_err("direct task must not reuse an agent request ID");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        409,
+        "{error:#}"
+    );
+
+    let mut direct = RemoteDurableTaskSubmission::new(
+        "server.wait_for_signal",
+        json!({ "signal": "approve", "key": "direct-key" }),
+    );
+    direct.request_id = Some("req-direct".to_owned());
+    let direct_admission = client
+        .submit_durable_task(&direct)
+        .await
+        .expect("submit direct task");
+    assert_eq!(direct_admission.task.kind, "server.wait_for_signal");
+    let mut agent_with_direct_key = agent_submission("reuse a direct task key");
+    agent_with_direct_key.request_id = Some("req-direct".to_owned());
+    let error = client
+        .submit_durable_task(&agent_with_direct_key)
+        .await
+        .expect_err("agent submission must not reuse a direct task request ID");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        409,
+        "{error:#}"
+    );
+    assert_eq!(
+        client.list_durable_tasks().await.expect("list tasks").len(),
+        2,
+        "cross-kind conflicts must not admit another task"
+    );
+
     let task = timeout(Duration::from_secs(10), async {
         loop {
             let task = client
@@ -210,6 +273,48 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
     assert_eq!(settled.answer, Some(answer));
     assert_eq!(settled.task_id, Some(admission.task.id));
     assert_eq!(settled.entry, Some(placed.id));
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn server_starts_without_durable_routes_when_the_store_is_unavailable() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let sessions = SessionManager::new(
+        SessionStore::project(directory.path()),
+        common::test_config(
+            directory.path(),
+            "test-model",
+            ThinkingSelection::Unspecified,
+        ),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind server");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(vanora_server::serve_without_durable(
+        listener,
+        sessions,
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+    let client = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+
+    let health = client.health().await.expect("server health");
+    assert_eq!(health.status, "ok");
+    let error = client
+        .list_durable_task_kinds()
+        .await
+        .expect_err("Durable routes are disabled");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        404,
+        "{error:#}"
+    );
 
     server.abort();
     let _ = server.await;

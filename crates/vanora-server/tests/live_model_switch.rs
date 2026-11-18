@@ -68,6 +68,13 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
     )
     .await;
     assert!(follow_up.success, "{:?}", follow_up.error);
+    assert_eq!(
+        follow_up
+            .data
+            .as_ref()
+            .and_then(|data| data["runId"].as_str()),
+        Some(run_id.as_str())
+    );
 
     let switched = send_command(
         &mut writer,
@@ -84,6 +91,14 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
     assert_eq!(
         switched.data.as_ref().and_then(|data| data["id"].as_str()),
         Some(SECOND_MODEL)
+    );
+    assert_eq!(
+        switched
+            .data
+            .as_ref()
+            .and_then(|data| data["pending"].as_bool()),
+        Some(true),
+        "a deferred model switch must be marked pending"
     );
 
     release_first
@@ -177,7 +192,11 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
     )
     .await;
     assert!(cycled.success, "{:?}", cycled.error);
-    assert!(cycled.data.is_none(), "deferred cycle has no model yet");
+    assert_eq!(
+        cycled.data.as_ref(),
+        Some(&json!({ "pending": true })),
+        "deferred cycle reports only a pending marker"
+    );
 
     let thinking = send_command(
         &mut writer,
@@ -202,6 +221,14 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
     )
     .await;
     assert!(retry.success, "{:?}", retry.error);
+    assert_eq!(
+        retry.data.as_ref(),
+        Some(&json!({
+            "pending": true,
+            "setting": "autoRetryEnabled",
+            "value": false,
+        }))
+    );
     assert_eq!(
         retry_setting.event,
         json!({
