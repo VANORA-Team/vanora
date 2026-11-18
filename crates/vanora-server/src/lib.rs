@@ -7,6 +7,7 @@
 
 mod active_bash;
 mod active_run;
+mod compaction_activity;
 mod durable;
 mod grants;
 mod rpc_request_store;
@@ -14,6 +15,7 @@ mod session_export;
 mod session_requests;
 
 use active_run::ActiveRun;
+use compaction_activity::{CompactionEvents, CompactionUpdate};
 pub use durable::{DurableManager, WAIT_FOR_SIGNAL_TASK_KIND};
 use rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
@@ -78,10 +80,11 @@ use vanora_protocol::{
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
     MAX_RPC_TREE_JSON_DEPTH, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash, SessionActiveRun,
-    SessionArchiveResponse, SessionBashSummary, SessionEventEnvelope, SessionEventType,
-    SessionListItem, SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse,
-    SessionStatsTokens, StreamingBehavior, serialized_json_size,
+    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash,
+    SessionActiveCompaction, SessionActiveRun, SessionArchiveResponse, SessionBashSummary,
+    SessionCompactionSummary, SessionEventEnvelope, SessionEventType, SessionListItem,
+    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, SessionStatsTokens,
+    StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -98,7 +101,7 @@ const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const RPC_REQUEST_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const BASH_ACTIVITY_ID_BYTES: usize = 1024;
+const RPC_ACTIVITY_ID_BYTES: usize = 1024;
 const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
@@ -179,6 +182,8 @@ struct EventJournal {
     last_run: Option<SessionRunSummary>,
     active_bash: Option<SessionActiveBash>,
     last_bash: Option<SessionBashSummary>,
+    active_compaction: Option<SessionActiveCompaction>,
+    last_compaction: Option<SessionCompactionSummary>,
 }
 
 enum ActivityUpdate<'a> {
@@ -188,6 +193,7 @@ enum ActivityUpdate<'a> {
     BashStarted(SessionActiveBash),
     BashOutput(&'a str),
     BashSettled(SessionBashSummary),
+    Compaction(CompactionUpdate),
 }
 
 struct SessionActivitySnapshot {
@@ -196,6 +202,8 @@ struct SessionActivitySnapshot {
     last_run: Option<SessionRunSummary>,
     active_bash: Option<SessionActiveBash>,
     last_bash: Option<SessionBashSummary>,
+    active_compaction: Option<SessionActiveCompaction>,
+    last_compaction: Option<SessionCompactionSummary>,
 }
 
 struct JournaledEvent {
@@ -899,6 +907,7 @@ impl SessionEventHub {
                 }
                 ActivityUpdate::PromptSettled(run) => {
                     journal.active_run = None;
+                    journal.active_compaction = None;
                     journal.last_run = Some(run);
                 }
                 ActivityUpdate::BashStarted(active) => journal.active_bash = Some(active),
@@ -910,6 +919,13 @@ impl SessionEventHub {
                 ActivityUpdate::BashSettled(summary) => {
                     journal.active_bash = None;
                     journal.last_bash = Some(summary);
+                }
+                ActivityUpdate::Compaction(CompactionUpdate::Started(active)) => {
+                    journal.active_compaction = Some(active);
+                }
+                ActivityUpdate::Compaction(CompactionUpdate::Finished(summary)) => {
+                    journal.active_compaction = None;
+                    journal.last_compaction = Some(summary);
                 }
             }
             if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
@@ -1015,6 +1031,10 @@ impl SessionEventHub {
         mutex_lock(&self.journal).active_bash.is_some()
     }
 
+    fn is_compacting(&self) -> bool {
+        mutex_lock(&self.journal).active_compaction.is_some()
+    }
+
     fn snapshot_activity(&self) -> SessionActivitySnapshot {
         let journal = mutex_lock(&self.journal);
         SessionActivitySnapshot {
@@ -1023,6 +1043,8 @@ impl SessionEventHub {
             last_run: journal.last_run.clone(),
             active_bash: journal.active_bash.clone(),
             last_bash: journal.last_bash.clone(),
+            active_compaction: journal.active_compaction.clone(),
+            last_compaction: journal.last_compaction.clone(),
         }
     }
 
@@ -3898,6 +3920,7 @@ fn emit_prompt_event(
     events: &SessionEventHub,
     prompt_id: Option<&str>,
     run_id: &str,
+    compaction: &mut CompactionEvents,
     event: AgentEvent,
 ) -> Result<()> {
     let mut value = serde_json::to_value(&event).context("serialize server event")?;
@@ -3905,10 +3928,13 @@ fn emit_prompt_event(
         object.insert("promptId".to_owned(), json!(prompt_id));
         object.insert("runId".to_owned(), json!(run_id));
     }
-    events.publish_with_activity(
-        RpcOutputRecord::Event(value),
-        ActivityUpdate::PromptEvent(&event),
-    )
+    let update = compaction
+        .observe(&event, &mut value, Some(run_id), None)
+        .map_or(
+            ActivityUpdate::PromptEvent(&event),
+            ActivityUpdate::Compaction,
+        );
+    events.publish_with_activity(RpcOutputRecord::Event(value), update)
 }
 
 /// Remove server-side provider configuration from model data sent to remote
@@ -4330,7 +4356,7 @@ async fn run_bash(params: RunBashParams<'_>) {
     let execution_id = Uuid::new_v4().to_string();
     let activity_id = id
         .as_ref()
-        .filter(|id| id.len() <= BASH_ACTIVITY_ID_BYTES)
+        .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
         .cloned();
     if let Err(error) = events.begin_bash(active_bash::start(
         execution_id.clone(),
@@ -4515,7 +4541,18 @@ async fn run_compact(params: RunCompactParams<'_>) {
         model_snapshot,
     } = params;
     let _operation_guard = operation_gate.lock().await;
-    let mut sink = |event| emit(events, event);
+    let command_id = id
+        .as_ref()
+        .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
+        .cloned();
+    let mut compaction = CompactionEvents::default();
+    let mut sink = |event: AgentEvent| {
+        let mut value = serde_json::to_value(&event).context("serialize compaction event")?;
+        let update = compaction
+            .observe(&event, &mut value, None, command_id.as_deref())
+            .map_or(ActivityUpdate::Unchanged, ActivityUpdate::Compaction);
+        events.publish_with_activity(RpcOutputRecord::Event(value), update)
+    };
     let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
     tokio::pin!(compact_future);
     let mut abort_responses = AbortResponses::new();
@@ -4972,6 +5009,7 @@ async fn handle_idle_command(
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let bash_running = events.is_bash_running();
+            let compacting = events.is_compacting();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 session_name: agent.session_name(),
@@ -4981,11 +5019,13 @@ async fn handle_idle_command(
                 message_count: agent.message_count(),
                 is_busy: Some(
                     bash_running
+                        || compacting
                         || queue.running
                         || !queue.steering.is_empty()
                         || !queue.follow_up.is_empty(),
                 ),
                 is_bash_running: Some(bash_running),
+                is_compacting: Some(compacting),
                 pending_message_count: Some(
                     queue.steering.len().saturating_add(queue.follow_up.len()),
                 ),
@@ -5106,6 +5146,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let mut pending_compaction = None;
     let prompt_id = id.clone();
     let mut outcome = SessionRunOutcome::Completed;
+    let mut compaction = CompactionEvents::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
         match &event {
             AgentEvent::TurnEnd { stop_reason, .. } => {
@@ -5129,7 +5170,13 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                 ),
             );
         }
-        emit_prompt_event(events, prompt_id.as_deref(), &run_id, event)
+        emit_prompt_event(
+            events,
+            prompt_id.as_deref(),
+            &run_id,
+            &mut compaction,
+            event,
+        )
     };
 
     let result = {
@@ -5519,6 +5566,7 @@ fn capture_session_snapshot(
         &snapshot,
         Some(&queue.snapshot()),
         activity.active_bash.is_some(),
+        activity.active_compaction.is_some(),
     );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -5532,6 +5580,8 @@ fn capture_session_snapshot(
         last_run: activity.last_run,
         active_bash: activity.active_bash,
         last_bash: activity.last_bash,
+        active_compaction: activity.active_compaction,
+        last_compaction: activity.last_compaction,
     })
 }
 
@@ -5539,6 +5589,7 @@ fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
     queue: Option<&AgentQueueSnapshot>,
     bash_running: bool,
+    compacting: bool,
 ) -> RpcSessionState {
     RpcSessionState {
         session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
@@ -5547,11 +5598,13 @@ fn session_state_from_snapshot(
         message_count: snapshot.message_count,
         is_busy: queue.map(|queue| {
             bash_running
+                || compacting
                 || queue.running
                 || !queue.steering.is_empty()
                 || !queue.follow_up.is_empty()
         }),
         is_bash_running: queue.map(|_| bash_running),
+        is_compacting: queue.map(|_| compacting),
         pending_message_count: queue
             .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
         steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
@@ -5584,6 +5637,7 @@ fn session_read_response(
                     &snapshot,
                     Some(&queue.snapshot()),
                     events.is_bash_running(),
+                    events.is_compacting(),
                 ))?)
             }),
         ),

@@ -960,6 +960,97 @@ async fn snapshot_restores_direct_bash_activity_before_replayed_output() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn snapshot_restores_compaction_before_the_replayed_end() {
+    let (listener, client) = listener_and_client().await;
+    let active = json!({
+        "compactionId": "manual-attempt",
+        "reason": "manual",
+        "commandId": "compact-1"
+    });
+    let last = json!({
+        "compactionId": "automatic-attempt",
+        "reason": "threshold",
+        "runId": "previous-run",
+        "outcome": "failed",
+        "willRetry": false,
+        "error": "could not summarize context"
+    });
+    let snapshot_body = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": 71,
+        "state": {"sessionId": SESSION_ID, "isBusy": true, "isCompacting": true},
+        "entries": [],
+        "activeCompaction": active,
+        "lastCompaction": last
+    });
+    let end = json!({
+        "type": "compaction_end",
+        "compactionId": "manual-attempt",
+        "reason": "manual",
+        "commandId": "compact-1",
+        "outcome": "completed",
+        "aborted": false,
+        "will_retry": false
+    });
+    let replayed_end = end.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &snapshot_body.to_string(),
+        )
+        .await;
+        let mut socket = accept_websocket(&listener, Some(71)).await;
+        socket_json(
+            &mut socket,
+            json!({
+                "type": "session_event",
+                "sessionId": SESSION_ID,
+                "cursor": 72,
+                "replayed": true,
+                "event": replayed_end,
+            }),
+        )
+        .await;
+        socket_event(&mut socket, 72, "server_event_stream_ready").await;
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, Some(71)).await;
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected the compaction snapshot before replay");
+    };
+    assert_eq!(snapshot.cursor, Some(71));
+    assert_eq!(snapshot.state.is_compacting, Some(true));
+    assert_eq!(
+        serde_json::to_value(&snapshot.active_compaction).unwrap(),
+        active
+    );
+    assert_eq!(
+        serde_json::to_value(&snapshot.last_compaction).unwrap(),
+        last
+    );
+    let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =
+        require_update(&mut coordinator).await
+    else {
+        panic!("expected compaction end after the snapshot");
+    };
+    assert_eq!(event.cursor, 72);
+    assert!(event.replayed);
+    assert_eq!(event.event, end);
+    expect_ready(&mut coordinator, 72, RemoteSessionContinuity::Initial).await;
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn serve_linear_snapshot(depth: usize) -> (RemoteServerClient, JoinHandle<()>) {
     let (listener, client) = listener_and_client().await;
     let server = tokio::spawn(async move {
@@ -1176,6 +1267,9 @@ async fn legacy_snapshot_waits_for_all_three_read_responses() {
     assert!(snapshot.flat_entries.is_none());
     assert!(snapshot.active_run.is_none());
     assert!(snapshot.last_run.is_none());
+    assert!(snapshot.state.is_compacting.is_none());
+    assert!(snapshot.active_compaction.is_none());
+    assert!(snapshot.last_compaction.is_none());
     assert!(matches!(
         next_status(&mut coordinator).await,
         Some(RemoteSessionConnectionStatus::Ready {

@@ -524,6 +524,9 @@ pub struct RpcSessionState {
     /// Whether a direct RPC Bash command is running in the session worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_bash_running: Option<bool>,
+    /// Whether manual or automatic context compaction is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_compacting: Option<bool>,
     /// Number of queued steering and follow-up messages. Snapshot-only readers
     /// may omit the field when the runtime queue is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,6 +699,55 @@ pub struct SessionBashSummary {
     pub error: Option<String>,
 }
 
+/// What started a context compaction attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
+}
+
+/// How one context compaction attempt settled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCompactionOutcome {
+    Completed,
+    Skipped,
+    Aborted,
+    Failed,
+}
+
+/// Live context compaction activity at the session snapshot cursor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActiveCompaction {
+    /// Server-issued identifier shared by the attempt's activity events.
+    pub compaction_id: String,
+    pub reason: SessionCompactionReason,
+    /// Prompt run that initiated automatic compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Original RPC correlation ID for manual compaction, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+}
+
+/// The most recent settled compaction attempt in a session worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactionSummary {
+    #[serde(flatten)]
+    pub activity: SessionActiveCompaction,
+    pub outcome: SessionCompactionOutcome,
+    /// Whether the agent will retry the interrupted model request.
+    #[serde(default)]
+    pub will_retry: bool,
+    /// Bounded diagnostic for a failed attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Session state, history, and live activity captured at one event cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -716,6 +768,12 @@ pub struct SessionSnapshotResponse {
     /// Most recent direct RPC Bash result available at this cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bash: Option<SessionBashSummary>,
+    /// Manual or automatic compaction running at this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_compaction: Option<SessionActiveCompaction>,
+    /// Most recent settled compaction attempt available at this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compaction: Option<SessionCompactionSummary>,
     /// Entries in append order and the ID of the active leaf.
     #[serde(flatten)]
     pub entries: GetEntriesResult,
@@ -1083,4 +1141,36 @@ pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Err
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     serde_json::from_slice(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compaction_fields_preserve_legacy_snapshots_and_explicit_idle_state() {
+        let mut wire = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "cursor": 42,
+            "state": {"sessionId": "existing-session"},
+            "entries": []
+        });
+        let snapshot: SessionSnapshotResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(snapshot.state.is_compacting, None);
+        assert!(snapshot.active_compaction.is_none());
+        assert!(snapshot.last_compaction.is_none());
+        let encoded = serde_json::to_value(snapshot).unwrap();
+        assert!(encoded["state"].get("isCompacting").is_none());
+        assert!(encoded.get("activeCompaction").is_none());
+        assert!(encoded.get("lastCompaction").is_none());
+
+        wire["state"]["isCompacting"] = json!(false);
+        let snapshot: SessionSnapshotResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(snapshot.state.is_compacting, Some(false));
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["state"]["isCompacting"],
+            false
+        );
+    }
 }

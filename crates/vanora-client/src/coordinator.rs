@@ -26,8 +26,9 @@ use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
     GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveRun, SessionBashSummary,
-    SessionRunSummary, SessionSnapshotResponse, serialized_json_size,
+    RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveCompaction, SessionActiveRun,
+    SessionBashSummary, SessionCompactionSummary, SessionRunSummary, SessionSnapshotResponse,
+    serialized_json_size,
 };
 
 use crate::{
@@ -294,6 +295,10 @@ pub struct RemoteSessionSnapshot {
     pub active_bash: Option<SessionActiveBash>,
     /// Most recent direct Bash result recorded at the snapshot cursor.
     pub last_bash: Option<SessionBashSummary>,
+    /// Replace displayed compaction activity before applying later events.
+    pub active_compaction: Option<SessionActiveCompaction>,
+    /// Most recent settled compaction attempt recorded at the snapshot cursor.
+    pub last_compaction: Option<SessionCompactionSummary>,
 }
 
 enum ActorCommand {
@@ -476,6 +481,8 @@ fn project_snapshot(
         last_run: response.last_run,
         active_bash: response.active_bash,
         last_bash: response.last_bash,
+        active_compaction: response.active_compaction,
+        last_compaction: response.last_compaction,
     })
 }
 
@@ -1106,6 +1113,8 @@ fn legacy_snapshot_response(
         last_run: None,
         active_bash: None,
         last_bash: None,
+        active_compaction: None,
+        last_compaction: None,
     }))
 }
 
