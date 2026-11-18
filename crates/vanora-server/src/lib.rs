@@ -75,7 +75,9 @@ use vanora_core::{
     SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
     configured_chat_models_with_config, parse_image_contents,
 };
-use vanora_durable::{ConversationId, DurableTaskId, SignalDelivery, TaskRequestConflict};
+use vanora_durable::{
+    ConversationId, DurableTaskId, SignalDelivery, SubmissionId, TaskRequestConflict,
+};
 use vanora_protocol::{
     CompactResult, ForkMessage, GetEntriesResult, GetForkMessagesResult,
     GetLastAssistantTextResult, GetMessagesResult, GetSessionStatsResult, GetTreeResult,
@@ -2191,6 +2193,10 @@ async fn serve_inner(
             post(deliver_durable_signal),
         )
         .route(
+            "/v2/durable/submissions/{submission_id}",
+            get(get_durable_submission),
+        )
+        .route(
             "/v2/durable/conversations/{conversation_id}/entries",
             get(get_durable_entries),
         )
@@ -2497,6 +2503,24 @@ async fn get_durable_task(
     })))
 }
 
+async fn get_durable_submission(
+    State(state): State<ServerState>,
+    Path(raw_submission_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let submission_id = parse_durable_submission_id(&raw_submission_id)?;
+    let submission = state
+        .durable
+        .submission(submission_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "submission": submission,
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeliverDurableSignalRequest {
@@ -2595,6 +2619,14 @@ async fn get_durable_entries(
 }
 
 fn parse_durable_task_id(raw_id: &str) -> Result<DurableTaskId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn parse_durable_submission_id(raw_id: &str) -> Result<SubmissionId, StatusCode> {
     let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
     if id <= 0 {
         return Err(StatusCode::NOT_FOUND);

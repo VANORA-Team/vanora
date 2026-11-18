@@ -244,6 +244,7 @@ by route.
 | `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition; optional `requestId` makes retries idempotent. |
 | `GET` | `/v2/durable/tasks` | Owner | List Durable task records. |
 | `GET` | `/v2/durable/tasks/{task_id}` | Owner | Read one task's persisted state and outcome. |
+| `GET` | `/v2/durable/submissions/{submission_id}` | Owner | Read one submission with its placed entry, answer, or unanswered reason. |
 | `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |
 | `POST` | `/v2/durable/tasks/{task_id}/signals` | Owner | Persist a versioned signal and wake a waiting task. |
 | `GET` | `/v2/durable/conversations/{conversation_id}/entries` | Owner | Read the Durable transcript, which is separate from session history. |
@@ -352,7 +353,9 @@ Read the task at `/v2/durable/tasks/{task_id}` and the transcript at
 results are `message` and `tool_result` entries. A completed task's outcome
 contains `submissionId`, `answerEntryId`, and the assistant `result`; an
 aborted or failed task leaves its submission `unanswered` with a `reason`.
-Abort with `DELETE /v2/durable/tasks/{task_id}`.
+Abort with `DELETE /v2/durable/tasks/{task_id}`. Read the admission record at
+`/v2/durable/submissions/{submission_id}`; it reports `placed`, `done` with the
+answer entry, or `unanswered` with a reason.
 
 The workflow reuses the server's configured provider, model, tool workspace,
 permission mode, MCP servers, subagent configuration, and CodeMode store, and

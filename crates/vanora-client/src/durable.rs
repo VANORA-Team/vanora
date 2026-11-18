@@ -186,6 +186,26 @@ impl RemoteServerClient {
         })
     }
 
+    /// Read one persisted Durable submission. An unknown ID remains an HTTP
+    /// 404 error from the server. The owner bearer token is required.
+    pub async fn get_durable_submission(
+        &self,
+        submission_id: i64,
+    ) -> Result<RemoteDurableSubmission> {
+        let submission_id_text = submission_id.to_string();
+        let url = self.endpoint(&["v2", "durable", "submissions", &submission_id_text])?;
+        let response: DurableSubmissionResponse = self
+            .get_json(self.http.get(url))
+            .await
+            .context("read Vanora Durable submission")?;
+        check_protocol_version(response.protocol_version)?;
+        validate_submission_identity(&response.submission)?;
+        if response.submission.id != submission_id {
+            bail!("Vanora server returned a different Durable submission ID");
+        }
+        Ok(response.submission)
+    }
+
     /// Read the append-ordered Durable transcript for a conversation. An
     /// unknown conversation remains an HTTP 404 error from the server. The
     /// owner bearer token is required.
@@ -425,6 +445,13 @@ struct DurableTaskAdmissionResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DurableSubmissionResponse {
+    protocol_version: u32,
+    submission: RemoteDurableSubmission,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DurableTaskAbortResponse {
     protocol_version: u32,
     task_id: i64,
@@ -486,8 +513,16 @@ fn validate_task(task: &RemoteDurableTask) -> Result<()> {
 }
 
 fn validate_submission(submission: &RemoteDurableSubmission, conversation_id: i64) -> Result<()> {
+    validate_submission_identity(submission)?;
+    if submission.conversation_id != conversation_id {
+        bail!("Vanora server returned a Durable submission for another conversation");
+    }
+    Ok(())
+}
+
+fn validate_submission_identity(submission: &RemoteDurableSubmission) -> Result<()> {
     if submission.id <= 0
-        || submission.conversation_id != conversation_id
+        || submission.conversation_id <= 0
         || submission.kind.trim().is_empty()
         || submission.status.trim().is_empty()
         || submission.entry.is_some_and(|entry| entry <= 0)

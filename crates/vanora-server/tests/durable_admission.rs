@@ -187,6 +187,15 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
     assert_eq!(entries[0].id, placed.id);
     assert_eq!(Some(entries[1].id), Some(answer));
 
+    let settled = client
+        .get_durable_submission(record.id)
+        .await
+        .expect("read submission");
+    assert_eq!(settled.status, "done");
+    assert_eq!(settled.answer, Some(answer));
+    assert_eq!(settled.task_id, Some(admission.task.id));
+    assert_eq!(settled.entry, Some(placed.id));
+
     server.abort();
     let _ = server.await;
 }
