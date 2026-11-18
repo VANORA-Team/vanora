@@ -176,6 +176,33 @@ async fn handshake_preserves_http_status_and_vanora_error_code_without_a_body() 
 }
 
 #[tokio::test]
+async fn handshake_times_out_when_the_peer_keeps_the_socket_open_without_an_upgrade() {
+    let (listener, client) = listener_and_client().await;
+    let (finish, finished) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/ws "));
+        // A peer can accept the TCP connection and then stop before upgrade.
+        finished.await.unwrap();
+        drop(socket);
+    });
+
+    let result = timeout(Duration::from_secs(25), client.connect_session(SESSION_ID))
+        .await
+        .expect("client should time out before the outer deadline");
+    let Err(error) = result else {
+        panic!("expected a WebSocket handshake timeout");
+    };
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+    );
+    finish.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn authentication_and_authorization_rejections_stop_the_coordinator() {
     for (status, expected_status) in [("401 Unauthorized", 401), ("403 Forbidden", 403)] {
         let (client, server) = serve_rejections(vec![http_reply(status, "", "")]).await;
@@ -1344,6 +1371,127 @@ async fn coordinator_drops_a_deep_flat_snapshot_and_keeps_receiving_events() {
 
     expect_event(&mut coordinator, 81, "following_snapshot").await;
     expect_ready(&mut coordinator, 81, RemoteSessionContinuity::Initial).await;
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn silent_socket_reconnects_from_last_cursor_without_resending_an_unanswered_command() {
+    let (listener, client) = listener_and_client().await;
+    let (report_probe, probe) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut old = accept_websocket(&listener, Some(80)).await;
+        socket_event(&mut old, 81, "retained").await;
+        socket_event(&mut old, 81, "server_event_stream_ready").await;
+        let command = old.next().await.unwrap().unwrap().into_text().unwrap();
+        let command: Value = serde_json::from_str(command.as_str()).unwrap();
+        assert_eq!(command["requestId"], "idle-rename");
+        assert_eq!(command["command"]["id"], "rename");
+
+        assert!(matches!(old.next().await, Some(Ok(Message::Ping(_)))));
+        report_probe.send(()).unwrap();
+        // Stop reading and writing without closing the first socket. The
+        // automatic Pong queued by Tungstenite stays unsent.
+        let mut new = accept_websocket(&listener, Some(81)).await;
+        drop(old);
+        socket_json(
+            &mut new,
+            json!({
+                "type": "session_event",
+                "sessionId": SESSION_ID,
+                "cursor": 82,
+                "replayed": true,
+                "event": {"type": "unseen_while_disconnected"},
+            }),
+        )
+        .await;
+        socket_event(&mut new, 82, "server_event_stream_ready").await;
+        let next = new.next().await;
+        assert!(
+            matches!(next, Some(Ok(Message::Close(_)))),
+            "unexpected RPC after reconnect: {next:?}"
+        );
+    });
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(80)).unwrap();
+    expect_open(&mut coordinator, Some(80)).await;
+    expect_event(&mut coordinator, 81, "retained").await;
+    expect_ready(&mut coordinator, 81, RemoteSessionContinuity::SameWorker).await;
+    coordinator
+        .send_request(
+            "idle-rename",
+            RpcCommand::SetSessionName {
+                id: Some("rename".to_owned()),
+                name: "requested-name".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(20), probe)
+        .await
+        .expect("client should probe an idle peer")
+        .expect("peer should receive a WebSocket Ping");
+    let update = timeout(Duration::from_secs(20), coordinator.next_update())
+        .await
+        .expect("client should abandon the silent socket after its probe")
+        .expect("coordinator should continue reconnecting");
+    assert!(
+        matches!(update, RemoteSessionUpdate::RequestOutcomeUnknown { request_id: Some(ref request_id), ref command_id, ref command } if request_id == "idle-rename" && command_id == "rename" && command == "set_session_name"),
+        "unexpected update: {update:?}"
+    );
+    assert!(matches!(
+        next_status(&mut coordinator).await,
+        Some(RemoteSessionConnectionStatus::Disconnected { error, .. })
+            if error.contains("heartbeat timed out")
+    ));
+
+    expect_open(&mut coordinator, Some(81)).await;
+    let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =
+        require_update(&mut coordinator).await
+    else {
+        panic!("expected replay from the last received cursor");
+    };
+    assert_eq!(event.cursor, 82);
+    assert!(event.replayed);
+    assert_eq!(event.event["type"], "unseen_while_disconnected");
+    expect_ready(&mut coordinator, 82, RemoteSessionContinuity::SameWorker).await;
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pong_keeps_an_idle_session_connected_past_the_first_deadline() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        let mut socket = accept_websocket(&listener, Some(81)).await;
+        socket_event(&mut socket, 81, "server_event_stream_ready").await;
+        for _ in 0..2 {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Ping(_)))));
+            // Reading the Ping queued a matching Pong. Send it before waiting
+            // for the next probe so the client sees traffic between probes.
+            socket.flush().await.unwrap();
+        }
+        socket_event(&mut socket, 82, "following_pong").await;
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(81)).unwrap();
+    expect_open(&mut coordinator, Some(81)).await;
+    expect_ready(&mut coordinator, 81, RemoteSessionContinuity::SameWorker).await;
+    let update = timeout(Duration::from_secs(36), coordinator.next_update())
+        .await
+        .expect("expected an event after two answered probes");
+    assert!(
+        matches!(update, Some(RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(ref event))) if event.cursor == 82 && event.event["type"] == "following_pong"),
+        "unexpected update: {update:?}"
+    );
     coordinator.close().await.unwrap();
     timeout(Duration::from_secs(5), server)
         .await
