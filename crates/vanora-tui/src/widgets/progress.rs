@@ -75,7 +75,7 @@ pub(crate) fn progress_panel(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn goal_lines(app: &App) -> Vec<Line<'static>> {
+pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
     let Some(goal) = app.goal_state.current() else {
         return vec![
             text::line(vec![
@@ -153,7 +153,7 @@ fn goal_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn plan_step_line(first: bool, item: &TodoItem) -> Line<'static> {
+pub(crate) fn plan_step_line(first: bool, item: &TodoItem) -> Line<'static> {
     let prefix = if first {
         text::span(theme::fg("dim"), "  └ ")
     } else {

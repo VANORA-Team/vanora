@@ -546,10 +546,7 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 fn login_panel(app: &App) -> Vec<Line<'static>> {
-    let Some(panel) = login::render_panel(app) else {
-        return Vec::new();
-    };
-    text::from_ansi(&panel)
+    login::render_panel(app).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1693,7 +1690,7 @@ mod tests {
             ));
         }
         if let Some(panel) = login::render_panel(app) {
-            overlay.push_str(&panel);
+            overlay.push_str(&text::to_ansi(&panel));
         }
         overlay
     }

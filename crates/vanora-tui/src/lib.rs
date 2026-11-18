@@ -16,7 +16,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     ffi::OsString,
-    fmt::Write as FmtWrite,
     fs::File,
     io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
@@ -44,7 +43,13 @@ use crossterm::{
 };
 use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
-use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect, text::Line};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::{Color, Style},
+    text::Line,
+};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
@@ -75,7 +80,7 @@ use vanora_protocol::{
     PermissionDecision as RpcPermissionDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };
-use widgets::markdown::MarkdownLayout;
+use widgets::{markdown::MarkdownLayout, text};
 
 /// Whether this argv opens the interactive frontend instead of the headless CLI.
 ///
@@ -1468,11 +1473,13 @@ impl Transcript {
         detail.image_previews.clear();
         detail
             .image_previews
-            .push(render_image_preview(first_image));
+            .push(text::to_ansi(&render_image_preview(first_image)));
         let mut rendered_previews = 1usize;
         let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
         for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
-            detail.image_previews.push(render_image_preview(image));
+            detail
+                .image_previews
+                .push(text::to_ansi(&render_image_preview(image)));
             rendered_previews = rendered_previews.saturating_add(1);
         }
         if images.next().is_some() {
@@ -1543,7 +1550,7 @@ impl Transcript {
         }
         let mut preview_count = 0usize;
         for image in images.by_ref().take(allowed) {
-            self.push_escaped_str(&render_image_preview(image));
+            self.push_escaped_str(&text::to_ansi(&render_image_preview(image)));
             self.push_escaped_str("\n");
             preview_count = preview_count.saturating_add(1);
         }
@@ -2544,26 +2551,36 @@ fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image
     transcript.end_theme_style();
 }
 
-fn render_image_preview(image: &Value) -> String {
+/// The thumbnail rows of an image tool result: a header row and one row of half-block cells per
+/// two pixel rows, each cell carrying the colours of the pixels it covers on its own span.
+fn render_image_preview(image: &Value) -> Vec<Line<'static>> {
     let Some(mime_type) = image
         .get("mimeType")
         .or_else(|| image.get("mime_type"))
         .and_then(Value::as_str)
     else {
-        return "[Image preview unavailable: missing MIME type.]".to_owned();
+        return vec![plain_row("[Image preview unavailable: missing MIME type.]")];
     };
     let safe_mime_type = sanitize_single_line(mime_type);
     let Some(format) = tool_image_format(mime_type) else {
-        return format!("[Image preview unavailable: unsupported {safe_mime_type} format.]\n");
+        return preview_notice(format!(
+            "[Image preview unavailable: unsupported {safe_mime_type} format.]"
+        ));
     };
     let Some(encoded) = image.get("data").and_then(Value::as_str) else {
-        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        return preview_notice(format!(
+            "[Image preview unavailable: invalid {safe_mime_type} data.]"
+        ));
     };
     if encoded.len() > MAX_IMAGE_BASE64_BYTES {
-        return format!("[Image preview skipped: {safe_mime_type} payload is too large.]\n");
+        return preview_notice(format!(
+            "[Image preview skipped: {safe_mime_type} payload is too large.]"
+        ));
     }
     let Ok(bytes) = STANDARD.decode(encoded) else {
-        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        return preview_notice(format!(
+            "[Image preview unavailable: invalid {safe_mime_type} data.]"
+        ));
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
@@ -2572,29 +2589,37 @@ fn render_image_preview(image: &Value) -> String {
     limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
     reader.limits(limits);
     let Ok(decoded) = reader.decode() else {
-        return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
+        return preview_notice(format!(
+            "[Image preview unavailable: could not decode {safe_mime_type}.]"
+        ));
     };
     let (source_width, source_height) = decoded.dimensions();
     let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
-    let mut preview =
-        format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n");
+    let mut lines = vec![plain_row(format!(
+        "Image preview · {safe_mime_type} · {source_width}×{source_height}"
+    ))];
     for y in (0..thumbnail.height()).step_by(2) {
+        let mut spans = Vec::with_capacity(thumbnail.width() as usize);
         for x in 0..thumbnail.width() {
             let top = blend_preview_pixel(thumbnail.get_pixel(x, y).0);
             let bottom = (y + 1 < thumbnail.height())
                 .then(|| blend_preview_pixel(thumbnail.get_pixel(x, y + 1).0));
-            let _ = match bottom {
-                Some(bottom) => write!(
-                    preview,
-                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
-                    top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
-                ),
-                None => write!(preview, "\x1b[38;2;{};{};{};49m▀", top[0], top[1], top[2]),
-            };
+            let mut style = Style::new().fg(Color::Rgb(top[0], top[1], top[2]));
+            if let Some(bottom) = bottom {
+                style = style.bg(Color::Rgb(bottom[0], bottom[1], bottom[2]));
+            }
+            spans.push(text::span(style, "▀"));
         }
-        preview.push_str("\x1b[0m\n");
+        lines.push(text::line(spans));
     }
-    preview
+    // The builder closed every row with a reset and a newline, which opens a last empty row.
+    lines.push(text::line(Vec::new()));
+    lines
+}
+
+/// A one-row preview notice followed by the empty row the builder's trailing newline painted.
+fn preview_notice(message: String) -> Vec<Line<'static>> {
+    vec![plain_row(message), text::line(Vec::new())]
 }
 
 fn tool_image_format(mime_type: &str) -> Option<ImageFormat> {
@@ -4743,58 +4768,51 @@ fn handle_tui_durable_command(
     true
 }
 
-fn render_durable_panel(panel: &DurablePanel) -> String {
-    let mut text = String::new();
+/// The Durable panel rows: every section opens with the blank row its leading newline painted,
+/// and the body ends on the empty row its trailing newline opened.
+fn render_durable_panel(panel: &DurablePanel) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     if let Some(detail) = &panel.detail {
-        text.push_str(&theme::foreground(
-            "accent",
-            "\n── Durable task detail ──\n",
-        ));
+        push_panel_section(&mut lines, "── Durable task detail ──");
         for (label, value) in durable_detail_fields(detail) {
-            text.push_str(&format!("  {label}: {}\n", sanitize_terminal_text(&value)));
+            lines.push(plain_row(format!(
+                "  {label}: {}",
+                sanitize_terminal_text(&value)
+            )));
         }
-        text.push_str(&theme::foreground("accent", "\n── Durable transcript ──\n"));
+        push_panel_section(&mut lines, "── Durable transcript ──");
         if detail.entries.is_empty() {
-            text.push_str(&theme::foreground(
-                "muted",
-                if detail.loading {
-                    "  Loading transcript…\n"
-                } else {
-                    "  No transcript entries on this page.\n"
-                },
-            ));
+            lines.push(muted_row(if detail.loading {
+                "  Loading transcript…"
+            } else {
+                "  No transcript entries on this page."
+            }));
         } else {
             for entry in &detail.entries {
-                text.push_str(&format!("  {}\n", durable_entry_row(entry)));
+                lines.push(plain_row(format!("  {}", durable_entry_row(entry))));
             }
         }
         if detail.loading && !detail.entries.is_empty() {
-            text.push_str(&theme::foreground("muted", "  Loading next page…\n"));
+            lines.push(muted_row("  Loading next page…"));
         } else if detail.next_after.is_some() {
-            text.push_str(&theme::foreground(
-                "muted",
-                "  n load next transcript page\n",
-            ));
+            lines.push(muted_row("  n load next transcript page"));
         } else {
-            text.push_str(&theme::foreground("muted", "  End of transcript\n"));
+            lines.push(muted_row("  End of transcript"));
         }
-        text.push_str(&theme::foreground(
-            "muted",
-            "  Read-only · no submit, abort, or signal actions\n",
+        lines.push(muted_row(
+            "  Read-only · no submit, abort, or signal actions",
         ));
-        return text;
+        lines.push(text::line(Vec::new()));
+        return lines;
     }
 
-    text.push_str(&theme::foreground("accent", "\n── Durable tasks ──\n"));
+    push_panel_section(&mut lines, "── Durable tasks ──");
     if panel.tasks.is_empty() {
-        text.push_str(&theme::foreground(
-            "muted",
-            if panel.loading {
-                "  Loading Durable tasks…\n"
-            } else {
-                "  No Durable tasks.\n"
-            },
-        ));
+        lines.push(muted_row(if panel.loading {
+            "  Loading Durable tasks…"
+        } else {
+            "  No Durable tasks."
+        }));
     } else {
         const VISIBLE_TASKS: usize = 10;
         let start = panel
@@ -4809,29 +4827,46 @@ fn render_durable_panel(panel: &DurablePanel) -> String {
             .take(VISIBLE_TASKS)
         {
             let marker = if index == panel.selected { "›" } else { " " };
-            let line = format!("{marker} {}", durable_task_row(task));
-            if index == panel.selected {
-                text.push_str(&theme::foreground("text", &line));
+            let row = format!("{marker} {}", durable_task_row(task));
+            let token = if index == panel.selected {
+                "text"
             } else {
-                text.push_str(&theme::foreground("muted", &line));
-            }
-            text.push('\n');
+                "muted"
+            };
+            lines.push(text::line(vec![text::span(theme::fg(token), row)]));
         }
         if panel.tasks.len() > VISIBLE_TASKS {
-            text.push_str(&theme::foreground(
-                "muted",
-                &format!("  ({}/{})\n", panel.selected + 1, panel.tasks.len()),
-            ));
+            lines.push(muted_row(format!(
+                "  ({}/{})",
+                panel.selected + 1,
+                panel.tasks.len()
+            )));
         }
     }
     if panel.loading && !panel.tasks.is_empty() {
-        text.push_str(&theme::foreground("muted", "  Refreshing…\n"));
+        lines.push(muted_row("  Refreshing…"));
     }
-    text.push_str(&theme::foreground(
-        "muted",
-        "  Read-only · no submit, abort, or signal actions\n",
+    lines.push(muted_row(
+        "  Read-only · no submit, abort, or signal actions",
     ));
-    text
+    lines.push(text::line(Vec::new()));
+    lines
+}
+
+/// Opens a panel section: the blank row the section's leading newline painted, then its header.
+fn push_panel_section(lines: &mut Vec<Line<'static>>, title: &'static str) {
+    lines.push(text::line(Vec::new()));
+    lines.push(text::line(vec![text::span(theme::fg("accent"), title)]));
+}
+
+/// A panel body row in the theme's default colours.
+fn plain_row(content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::plain(content.into())])
+}
+
+/// A panel body row in the theme's muted foreground.
+fn muted_row(content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("muted"), content.into())])
 }
 
 fn durable_detail_fields(detail: &DurableTaskDetail) -> Vec<(&'static str, String)> {
@@ -19217,6 +19252,9 @@ fn streaming_arguments_preview(arguments: &str) -> String {
     }
 }
 
+/// The ANSI predecessor of [`widgets::progress::plan_step_line`]; only the frozen oracle copies
+/// still build plan rows as strings.
+#[cfg(test)]
 fn plan_step_line(first: bool, item: &TodoItem) -> String {
     let prefix = if first {
         theme::foreground("dim", "  └ ")
@@ -19247,6 +19285,9 @@ fn plan_step_line(first: bool, item: &TodoItem) -> String {
     line
 }
 
+/// The ANSI predecessor of [`widgets::progress::goal_lines`]; only the frozen oracle copies still
+/// build goal rows as strings.
+#[cfg(test)]
 fn goal_panel_lines(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(goal) = app.goal_state.current() {
@@ -19312,45 +19353,53 @@ fn goal_panel_lines(app: &App) -> Vec<String> {
     lines
 }
 
-fn render_goal_panel(app: &App) -> String {
-    goal_panel_lines(app).join("\n")
+fn render_goal_panel(app: &App) -> Vec<Line<'static>> {
+    widgets::progress::goal_lines(app)
 }
 
-fn render_todos_panel(app: &App) -> String {
+fn render_todos_panel(app: &App) -> Vec<Line<'static>> {
     let items = app.todo_state.items();
     let completed = items
         .iter()
         .filter(|item| item.status == TodoStatus::Completed)
         .count();
-    let mut lines = vec![format!(
-        "{} {}  {completed}/{} completed",
-        theme::foreground("dim", "•"),
-        theme::foreground("text", "Plan"),
-        items.len()
-    )];
+    let mut lines = vec![text::line(vec![
+        text::span(theme::fg("dim"), "•"),
+        text::plain(" "),
+        text::span(theme::fg("text"), "Plan"),
+        text::plain(format!("  {completed}/{} completed", items.len())),
+    ])];
     if items.is_empty() {
-        lines.push(format!(
-            "  {} (no steps provided)",
-            theme::foreground("dim", "└")
-        ));
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("dim"), "└"),
+            text::plain(" (no steps provided)"),
+        ]));
     } else {
         for (index, item) in items.iter().enumerate() {
-            lines.push(plan_step_line(index == 0, item));
+            lines.push(widgets::progress::plan_step_line(index == 0, item));
         }
     }
-    lines.join("\n")
+    lines
 }
 
-fn render_access_panel(panel: &AccessPanel) -> String {
-    let mut text = format!(
-        "── Server access and sharing ──\nSession: {}\n\n",
-        sanitize_terminal_text(&panel.session_id)
-    );
+/// The access panel rows: a plain-text body, one line per row the builder's newlines split into.
+fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        plain_row("── Server access and sharing ──"),
+        plain_row(format!(
+            "Session: {}",
+            sanitize_terminal_text(&panel.session_id)
+        )),
+        text::line(Vec::new()),
+    ];
     match &panel.identity {
         RemoteAccess::Owner => {
-            text.push_str("Identity: server owner\n\nActive sharing grants:\n");
+            lines.push(plain_row("Identity: server owner"));
+            lines.push(text::line(Vec::new()));
+            lines.push(plain_row("Active sharing grants:"));
             if panel.grants.is_empty() {
-                text.push_str("  (none)\n");
+                lines.push(plain_row("  (none)"));
             } else {
                 for (index, grant) in panel.grants.iter().enumerate() {
                     let marker = if index == panel.selected { "›" } else { " " };
@@ -19358,15 +19407,18 @@ fn render_access_panel(panel: &AccessPanel) -> String {
                         || "never".to_owned(),
                         |expires| format!("{expires} ms since Unix epoch"),
                     );
-                    text.push_str(&format!(
-                        "{marker} {} · grant {} · created {} ms · expires {expires_at}\n",
+                    lines.push(plain_row(format!(
+                        "{marker} {} · grant {} · created {} ms · expires {expires_at}",
                         grant.permission,
                         sanitize_terminal_text(&grant.grant_id),
                         grant.created_at_ms
-                    ));
+                    )));
                 }
             }
-            text.push_str("\nView grants can read this session. Full grants can send prompts and control it.\n");
+            lines.push(text::line(Vec::new()));
+            lines.push(plain_row(
+                "View grants can read this session. Full grants can send prompts and control it.",
+            ));
         }
         RemoteAccess::Grant {
             grant_id,
@@ -19374,37 +19426,47 @@ fn render_access_panel(panel: &AccessPanel) -> String {
             permission,
             expires_at_ms,
         } => {
-            text.push_str("Identity: guest bearer grant\n");
-            text.push_str(&format!("Permission: {permission}\n"));
-            text.push_str(&format!(
-                "Grant ID: {}\nSession: {}\n",
-                sanitize_terminal_text(grant_id),
+            lines.push(plain_row("Identity: guest bearer grant"));
+            lines.push(plain_row(format!("Permission: {permission}")));
+            lines.push(plain_row(format!(
+                "Grant ID: {}",
+                sanitize_terminal_text(grant_id)
+            )));
+            lines.push(plain_row(format!(
+                "Session: {}",
                 sanitize_terminal_text(session_id)
-            ));
-            if let Some(expires_at_ms) = expires_at_ms {
-                text.push_str(&format!(
-                    "Expires at: {expires_at_ms} ms since Unix epoch\n"
-                ));
-            } else {
-                text.push_str("Expires: never\n");
-            }
-            text.push_str("This token applies to this session only.\n");
+            )));
+            lines.push(match expires_at_ms {
+                Some(expires_at_ms) => {
+                    plain_row(format!("Expires at: {expires_at_ms} ms since Unix epoch"))
+                }
+                None => plain_row("Expires: never"),
+            });
+            lines.push(plain_row("This token applies to this session only."));
         }
     }
     if let Some(created) = &panel.created_token {
-        text.push_str(&format!(
-            "\n── New {} bearer token · shown once ──\n{}\n\nCopy or record it now; the server cannot retrieve it later.\n",
-            created.grant.permission,
-            sanitize_terminal_text(&created.bearer_token)
+        lines.push(text::line(Vec::new()));
+        lines.push(plain_row(format!(
+            "── New {} bearer token · shown once ──",
+            created.grant.permission
+        )));
+        lines.push(plain_row(sanitize_terminal_text(&created.bearer_token)));
+        lines.push(text::line(Vec::new()));
+        lines.push(plain_row(
+            "Copy or record it now; the server cannot retrieve it later.",
         ));
     }
     if let Some(grant_id) = &panel.revoke_confirmation {
-        text.push_str(&format!(
-            "\nConfirm revocation of grant {}? Press y to revoke or n to cancel.\n",
+        lines.push(text::line(Vec::new()));
+        lines.push(plain_row(format!(
+            "Confirm revocation of grant {}? Press y to revoke or n to cancel.",
             sanitize_terminal_text(grant_id)
-        ));
+        )));
     }
-    text
+    // The builder terminated every row with a newline, which opens a last empty row.
+    lines.push(text::line(Vec::new()));
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19749,7 +19811,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     }
     let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
 
-    let base_text = if let Some(panel) = &app.durable_panel {
+    let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
     } else {
         app.access_panel.as_ref().map(render_access_panel)
@@ -19759,21 +19821,27 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
-    let tool_detail_rows = if let Some(base_text) = base_text {
+    let tool_detail_rows = if let Some(base_lines) = base_lines {
+        // The panel body and the overlay are still joined as strings only to reuse `wrap_text`: the
+        // two row lists are concatenated in that order before wrapping.
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &format!("{base_text}{}", widgets::text::to_ansi(&overlay)),
+            &format!(
+                "{}{}",
+                widgets::text::to_ansi(&base_lines),
+                widgets::text::to_ansi(&overlay)
+            ),
             safe_width,
         ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else if todos_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &render_todos_panel(app),
+            &widgets::text::to_ansi(&render_todos_panel(app)),
             safe_width,
         ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else if goal_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &render_goal_panel(app),
+            &widgets::text::to_ansi(&render_goal_panel(app)),
             safe_width,
         ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
@@ -23203,7 +23271,7 @@ mod tests {
     fn goal_panel_shows_the_goal_details_and_a_placeholder() {
         init_test_theme();
         let app = test_app_with_active_goal();
-        let text = strip_ansi(&render_goal_panel(&app));
+        let text = strip_ansi(&text::to_ansi(&render_goal_panel(&app)));
         assert!(text.contains("Goal"), "{text}");
         assert!(text.contains("active"), "{text}");
         assert!(text.contains("Objective: Ship /goal"), "{text}");
@@ -23218,7 +23286,7 @@ mod tests {
         );
         assert!(!text.contains("Plan"), "{text}");
 
-        let empty = strip_ansi(&render_goal_panel(&test_app()));
+        let empty = strip_ansi(&text::to_ansi(&render_goal_panel(&test_app())));
         assert!(empty.contains("No goal is currently set."), "{empty}");
         assert!(empty.contains("Set one with"), "{empty}");
     }
@@ -24208,5 +24276,699 @@ mod tests {
             Action::Submit(prompt) if prompt == "hello"
         ));
         let _ = std::fs::remove_file(path);
+    }
+
+    // Frozen ANSI copies of the panel and preview producers, kept beside the line oracles that
+    // compare against them. The cleanup slice deletes them together with the string path.
+    fn legacy_render_image_preview(image: &Value) -> String {
+        use std::fmt::Write as _;
+
+        let Some(mime_type) = image
+            .get("mimeType")
+            .or_else(|| image.get("mime_type"))
+            .and_then(Value::as_str)
+        else {
+            return "[Image preview unavailable: missing MIME type.]".to_owned();
+        };
+        let safe_mime_type = sanitize_single_line(mime_type);
+        let Some(format) = tool_image_format(mime_type) else {
+            return format!("[Image preview unavailable: unsupported {safe_mime_type} format.]\n");
+        };
+        let Some(encoded) = image.get("data").and_then(Value::as_str) else {
+            return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        };
+        if encoded.len() > MAX_IMAGE_BASE64_BYTES {
+            return format!("[Image preview skipped: {safe_mime_type} payload is too large.]\n");
+        }
+        let Ok(bytes) = STANDARD.decode(encoded) else {
+            return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        };
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+        limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
+        reader.limits(limits);
+        let Ok(decoded) = reader.decode() else {
+            return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
+        };
+        let (source_width, source_height) = decoded.dimensions();
+        let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
+        let mut preview =
+            format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n");
+        for y in (0..thumbnail.height()).step_by(2) {
+            for x in 0..thumbnail.width() {
+                let top = blend_preview_pixel(thumbnail.get_pixel(x, y).0);
+                let bottom = (y + 1 < thumbnail.height())
+                    .then(|| blend_preview_pixel(thumbnail.get_pixel(x, y + 1).0));
+                let _ = match bottom {
+                    Some(bottom) => write!(
+                        preview,
+                        "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
+                        top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
+                    ),
+                    None => write!(preview, "\x1b[38;2;{};{};{};49m▀", top[0], top[1], top[2]),
+                };
+            }
+            preview.push_str("\x1b[0m\n");
+        }
+        preview
+    }
+
+    fn legacy_render_durable_panel(panel: &DurablePanel) -> String {
+        let mut text = String::new();
+        if let Some(detail) = &panel.detail {
+            text.push_str(&theme::foreground(
+                "accent",
+                "\n── Durable task detail ──\n",
+            ));
+            for (label, value) in durable_detail_fields(detail) {
+                text.push_str(&format!("  {label}: {}\n", sanitize_terminal_text(&value)));
+            }
+            text.push_str(&theme::foreground("accent", "\n── Durable transcript ──\n"));
+            if detail.entries.is_empty() {
+                text.push_str(&theme::foreground(
+                    "muted",
+                    if detail.loading {
+                        "  Loading transcript…\n"
+                    } else {
+                        "  No transcript entries on this page.\n"
+                    },
+                ));
+            } else {
+                for entry in &detail.entries {
+                    text.push_str(&format!("  {}\n", durable_entry_row(entry)));
+                }
+            }
+            if detail.loading && !detail.entries.is_empty() {
+                text.push_str(&theme::foreground("muted", "  Loading next page…\n"));
+            } else if detail.next_after.is_some() {
+                text.push_str(&theme::foreground(
+                    "muted",
+                    "  n load next transcript page\n",
+                ));
+            } else {
+                text.push_str(&theme::foreground("muted", "  End of transcript\n"));
+            }
+            text.push_str(&theme::foreground(
+                "muted",
+                "  Read-only · no submit, abort, or signal actions\n",
+            ));
+            return text;
+        }
+
+        text.push_str(&theme::foreground("accent", "\n── Durable tasks ──\n"));
+        if panel.tasks.is_empty() {
+            text.push_str(&theme::foreground(
+                "muted",
+                if panel.loading {
+                    "  Loading Durable tasks…\n"
+                } else {
+                    "  No Durable tasks.\n"
+                },
+            ));
+        } else {
+            const VISIBLE_TASKS: usize = 10;
+            let start = panel
+                .selected
+                .saturating_sub(VISIBLE_TASKS / 2)
+                .min(panel.tasks.len().saturating_sub(VISIBLE_TASKS));
+            for (index, task) in panel
+                .tasks
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_TASKS)
+            {
+                let marker = if index == panel.selected { "›" } else { " " };
+                let line = format!("{marker} {}", durable_task_row(task));
+                if index == panel.selected {
+                    text.push_str(&theme::foreground("text", &line));
+                } else {
+                    text.push_str(&theme::foreground("muted", &line));
+                }
+                text.push('\n');
+            }
+            if panel.tasks.len() > VISIBLE_TASKS {
+                text.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})\n", panel.selected + 1, panel.tasks.len()),
+                ));
+            }
+        }
+        if panel.loading && !panel.tasks.is_empty() {
+            text.push_str(&theme::foreground("muted", "  Refreshing…\n"));
+        }
+        text.push_str(&theme::foreground(
+            "muted",
+            "  Read-only · no submit, abort, or signal actions\n",
+        ));
+        text
+    }
+
+    fn legacy_render_goal_panel(app: &App) -> String {
+        goal_panel_lines(app).join("\n")
+    }
+
+    fn legacy_render_todos_panel(app: &App) -> String {
+        let items = app.todo_state.items();
+        let completed = items
+            .iter()
+            .filter(|item| item.status == TodoStatus::Completed)
+            .count();
+        let mut lines = vec![format!(
+            "{} {}  {completed}/{} completed",
+            theme::foreground("dim", "•"),
+            theme::foreground("text", "Plan"),
+            items.len()
+        )];
+        if items.is_empty() {
+            lines.push(format!(
+                "  {} (no steps provided)",
+                theme::foreground("dim", "└")
+            ));
+        } else {
+            for (index, item) in items.iter().enumerate() {
+                lines.push(plan_step_line(index == 0, item));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn legacy_render_access_panel(panel: &AccessPanel) -> String {
+        let mut text = format!(
+            "── Server access and sharing ──\nSession: {}\n\n",
+            sanitize_terminal_text(&panel.session_id)
+        );
+        match &panel.identity {
+            RemoteAccess::Owner => {
+                text.push_str("Identity: server owner\n\nActive sharing grants:\n");
+                if panel.grants.is_empty() {
+                    text.push_str("  (none)\n");
+                } else {
+                    for (index, grant) in panel.grants.iter().enumerate() {
+                        let marker = if index == panel.selected { "›" } else { " " };
+                        let expires_at = grant.expires_at_ms.map_or_else(
+                            || "never".to_owned(),
+                            |expires| format!("{expires} ms since Unix epoch"),
+                        );
+                        text.push_str(&format!(
+                            "{marker} {} · grant {} · created {} ms · expires {expires_at}\n",
+                            grant.permission,
+                            sanitize_terminal_text(&grant.grant_id),
+                            grant.created_at_ms
+                        ));
+                    }
+                }
+                text.push_str("\nView grants can read this session. Full grants can send prompts and control it.\n");
+            }
+            RemoteAccess::Grant {
+                grant_id,
+                session_id,
+                permission,
+                expires_at_ms,
+            } => {
+                text.push_str("Identity: guest bearer grant\n");
+                text.push_str(&format!("Permission: {permission}\n"));
+                text.push_str(&format!(
+                    "Grant ID: {}\nSession: {}\n",
+                    sanitize_terminal_text(grant_id),
+                    sanitize_terminal_text(session_id)
+                ));
+                if let Some(expires_at_ms) = expires_at_ms {
+                    text.push_str(&format!(
+                        "Expires at: {expires_at_ms} ms since Unix epoch\n"
+                    ));
+                } else {
+                    text.push_str("Expires: never\n");
+                }
+                text.push_str("This token applies to this session only.\n");
+            }
+        }
+        if let Some(created) = &panel.created_token {
+            text.push_str(&format!(
+                "\n── New {} bearer token · shown once ──\n{}\n\nCopy or record it now; the server cannot retrieve it later.\n",
+                created.grant.permission,
+                sanitize_terminal_text(&created.bearer_token)
+            ));
+        }
+        if let Some(grant_id) = &panel.revoke_confirmation {
+            text.push_str(&format!(
+                "\nConfirm revocation of grant {}? Press y to revoke or n to cancel.\n",
+                sanitize_terminal_text(grant_id)
+            ));
+        }
+        text
+    }
+
+    /// The widths every panel oracle compares at.
+    const PANEL_WIDTHS: [usize; 3] = [40, 80, 120];
+
+    /// The rows a panel, preview or login body hands to the transcript: the body wrapped the way
+    /// `draw` wraps it before the overlay is appended.
+    fn panel_rows(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+        text::wrap_ansi(&text::to_ansi(lines), width)
+    }
+
+    fn durable_detail(
+        entries: Vec<RemoteDurableEntry>,
+        next_after: Option<i64>,
+        loading: bool,
+    ) -> DurableTaskDetail {
+        DurableTaskDetail {
+            task: durable_task(7),
+            entries,
+            next_after,
+            loading,
+        }
+    }
+
+    fn durable_panel_fixtures() -> Vec<(&'static str, DurablePanel)> {
+        let list = |tasks: Vec<RemoteDurableTask>, selected: usize, loading: bool| DurablePanel {
+            tasks,
+            selected,
+            loading,
+            detail: None,
+        };
+        let detail = |entries: Vec<RemoteDurableEntry>, next_after: Option<i64>, loading: bool| {
+            DurablePanel {
+                tasks: Vec::new(),
+                selected: 0,
+                loading: false,
+                detail: Some(durable_detail(entries, next_after, loading)),
+            }
+        };
+        vec![
+            ("loading list", list(Vec::new(), 0, true)),
+            ("empty list", list(Vec::new(), 0, false)),
+            (
+                "task list",
+                list((1..=3).map(durable_task).collect(), 1, false),
+            ),
+            (
+                "paged list while refreshing",
+                list((1..=14).map(durable_task).collect(), 12, true),
+            ),
+            (
+                "detail loading its first page",
+                detail(Vec::new(), None, true),
+            ),
+            (
+                "detail with a next page",
+                detail(vec![durable_entry(11), durable_entry(12)], Some(12), false),
+            ),
+            (
+                "detail at the end of the transcript",
+                detail(vec![durable_entry(11)], None, false),
+            ),
+            (
+                "detail loading the next page",
+                detail(vec![durable_entry(11), durable_entry(12)], Some(12), true),
+            ),
+        ]
+    }
+
+    fn access_panel_for(identity: RemoteAccess) -> AccessPanel {
+        AccessPanel {
+            identity,
+            session_id: "session-1".to_owned(),
+            grants: Vec::new(),
+            selected: 0,
+            created_token: None,
+            revoke_confirmation: None,
+            status: "access".to_owned(),
+        }
+    }
+
+    fn session_grant(
+        grant_id: &str,
+        permission: RemoteGrantPermission,
+        expires_at_ms: Option<u64>,
+    ) -> RemoteSessionGrant {
+        RemoteSessionGrant {
+            grant_id: grant_id.to_owned(),
+            session_id: "session-1".to_owned(),
+            permission,
+            created_at_ms: 1_700_000_000_000,
+            revoked_at_ms: None,
+            expires_at_ms,
+        }
+    }
+
+    fn guest_access(expires_at_ms: Option<u64>) -> RemoteAccess {
+        RemoteAccess::Grant {
+            grant_id: "grant-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            permission: RemoteGrantPermission::View,
+            expires_at_ms,
+        }
+    }
+
+    fn access_panel_fixtures() -> Vec<(&'static str, AccessPanel)> {
+        let mut with_grants = access_panel_for(RemoteAccess::Owner);
+        with_grants.grants = vec![
+            session_grant("grant-1", RemoteGrantPermission::View, None),
+            session_grant(
+                "grant-2",
+                RemoteGrantPermission::Full,
+                Some(1_700_003_600_000),
+            ),
+        ];
+        with_grants.selected = 1;
+
+        let mut created = access_panel_for(RemoteAccess::Owner);
+        created.grants = with_grants.grants.clone();
+        created.created_token = Some(RemoteCreatedGrant {
+            grant: session_grant(
+                "grant-3",
+                RemoteGrantPermission::View,
+                Some(1_700_007_200_000),
+            ),
+            bearer_token: "vanora-grant-token-3".to_owned(),
+        });
+
+        let mut revoking = access_panel_for(guest_access(None));
+        revoking.revoke_confirmation = Some("grant-1".to_owned());
+
+        vec![
+            (
+                "owner without grants",
+                access_panel_for(RemoteAccess::Owner),
+            ),
+            ("owner with grants", with_grants),
+            ("owner with a new token", created),
+            ("guest without expiry", access_panel_for(guest_access(None))),
+            (
+                "guest with expiry",
+                access_panel_for(guest_access(Some(1_700_003_600_000))),
+            ),
+            ("guest revoking a grant", revoking),
+        ]
+    }
+
+    fn goal_panel_fixtures() -> Vec<(&'static str, App)> {
+        let mut paused = test_app_with_active_goal();
+        paused
+            .goal_state
+            .execute(&json!({"action": "pause"}))
+            .expect("pause the goal");
+        let mut completed = test_app_with_active_goal();
+        completed
+            .goal_state
+            .execute(&json!({
+                "action": "complete",
+                "summary": "Panels converted",
+                "evidence": "cargo test -p vanora-tui passes",
+            }))
+            .expect("complete the goal");
+        vec![
+            ("without a goal", test_app()),
+            ("active goal", test_app_with_active_goal()),
+            ("paused goal", paused),
+            ("completed goal", completed),
+        ]
+    }
+
+    fn app_with_todos(count: usize) -> App {
+        let statuses = ["pending", "in_progress", "completed", "blocked"];
+        let mut app = test_app();
+        for index in 0..count {
+            app.todo_state
+                .execute(&json!({"action": "add", "title": format!("plan step {index}")}))
+                .expect("add a plan step");
+            app.todo_state
+                .execute(&json!({
+                    "action": "update",
+                    "id": index + 1,
+                    "status": statuses[index % statuses.len()],
+                }))
+                .expect("set the plan step status");
+        }
+        if count > 1 {
+            app.todo_state
+                .execute(&json!({"action": "update", "id": 2, "details": "needs a review"}))
+                .expect("add plan step details");
+        }
+        app
+    }
+
+    fn todos_panel_fixtures() -> Vec<(&'static str, App)> {
+        let mut scrolled = app_with_todos(12);
+        scrolled.todos_scroll_from_bottom = 4;
+        vec![
+            ("no steps", test_app()),
+            ("one step", app_with_todos(1)),
+            ("many steps", app_with_todos(12)),
+            ("many steps scrolled", scrolled),
+        ]
+    }
+
+    fn preview_png_base64(width: u32, height: u32) -> String {
+        use image::ImageEncoder;
+        let mut buffer = image::RgbaImage::new(width, height);
+        for (x, y, pixel) in buffer.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x * 7) as u8, (y * 11) as u8, 128, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                buffer.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("encode test png");
+        STANDARD.encode(bytes)
+    }
+
+    fn image_preview_fixtures() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "single pixel",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(1, 1)}),
+            ),
+            (
+                "small thumbnail",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(6, 4)}),
+            ),
+            (
+                "odd thumbnail height",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(12, 5)}),
+            ),
+            (
+                "wide source",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(120, 9)}),
+            ),
+            (
+                "tall source",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(12, 40)}),
+            ),
+            (
+                "thumbnail sized source",
+                json!({"type": "image", "mimeType": "image/png", "data": preview_png_base64(36, 18)}),
+            ),
+            (
+                "snake case mime type",
+                json!({"type": "image", "mime_type": "image/png", "data": preview_png_base64(9, 7)}),
+            ),
+        ]
+    }
+
+    fn image_preview_notice_fixtures() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "missing mime type",
+                json!({"type": "image", "data": "AAAA"}),
+            ),
+            (
+                "unsupported format",
+                json!({"type": "image", "mimeType": "image/tiff", "data": "AAAA"}),
+            ),
+            (
+                "missing data",
+                json!({"type": "image", "mimeType": "image/png"}),
+            ),
+            (
+                "invalid base64",
+                json!({"type": "image", "mimeType": "image/png", "data": "not base64!"}),
+            ),
+            (
+                "undecodable png",
+                json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": STANDARD.encode("not a png"),
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn durable_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, panel) in durable_panel_fixtures() {
+            let legacy = legacy_render_durable_panel(&panel);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("durable {label} width {width}"),
+                    &panel_rows(&render_durable_panel(&panel), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 8 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn access_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, panel) in access_panel_fixtures() {
+            let legacy = legacy_render_access_panel(&panel);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("access {label} width {width}"),
+                    &panel_rows(&render_access_panel(&panel), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 6 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn goal_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app) in goal_panel_fixtures() {
+            let legacy = legacy_render_goal_panel(&app);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("goal {label} width {width}"),
+                    &panel_rows(&render_goal_panel(&app), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 4 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn todos_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, app) in todos_panel_fixtures() {
+            let legacy = legacy_render_todos_panel(&app);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("todos {label} width {width}"),
+                    &panel_rows(&render_todos_panel(&app), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 4 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn image_preview_paints_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, image) in image_preview_fixtures() {
+            let legacy = legacy_render_image_preview(&image);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("preview {label} width {width}"),
+                    &panel_rows(&render_image_preview(&image), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 7 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn image_preview_notices_paint_the_same_cells_as_the_ansi_rows() {
+        init_test_theme();
+        let mut cases = 0;
+        for (label, image) in image_preview_notice_fixtures() {
+            let legacy = legacy_render_image_preview(&image);
+            for width in PANEL_WIDTHS {
+                widgets::equivalence::assert_same_rows(
+                    &format!("preview notice {label} width {width}"),
+                    &panel_rows(&render_image_preview(&image), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 5 * PANEL_WIDTHS.len());
+    }
+
+    #[test]
+    fn panel_bodies_join_the_overlay_like_the_ansi_concatenation() {
+        init_test_theme();
+        // The overlay opens on the separator blank row and continues with an accent header, the
+        // shape every picker block has.
+        let legacy_overlay = format!(
+            "\n{}  low\n",
+            theme::foreground("accent", "── Thinking level ──")
+        );
+        let overlay = text::from_ansi(&legacy_overlay);
+        let detail = DurablePanel {
+            tasks: Vec::new(),
+            selected: 0,
+            loading: false,
+            detail: Some(durable_detail(
+                vec![durable_entry(11), durable_entry(12)],
+                Some(12),
+                false,
+            )),
+        };
+        let mut access = access_panel_for(RemoteAccess::Owner);
+        access.grants = vec![session_grant("grant-1", RemoteGrantPermission::View, None)];
+        access.created_token = Some(RemoteCreatedGrant {
+            grant: session_grant("grant-2", RemoteGrantPermission::Full, None),
+            bearer_token: "token-2".to_owned(),
+        });
+        let cases = [
+            (
+                "durable detail",
+                legacy_render_durable_panel(&detail),
+                render_durable_panel(&detail),
+            ),
+            (
+                "access owner with a new token",
+                legacy_render_access_panel(&access),
+                render_access_panel(&access),
+            ),
+        ];
+        let mut cases_run = 0;
+        for (label, legacy_body, body) in cases {
+            for width in PANEL_WIDTHS {
+                let expected = wrap_text(&format!("{legacy_body}{legacy_overlay}"), width);
+                let joined = format!("{}{}", text::to_ansi(&body), text::to_ansi(&overlay));
+                widgets::equivalence::assert_same_rows(
+                    &format!("{label} with overlay width {width}"),
+                    &text::wrap_ansi(&joined, width),
+                    &expected,
+                    width as u16,
+                );
+                cases_run += 1;
+            }
+        }
+        assert_eq!(cases_run, 2 * PANEL_WIDTHS.len());
     }
 }

@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::text::Line;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use vanora_core::{
@@ -22,7 +23,7 @@ use vanora_core::{
 
 use super::{
     App, PromptAutocompleteItem, clear_submitted_command, normalize_bracketed_paste,
-    prompt_model_autocomplete_item, sanitize_single_line, sanitize_terminal_text,
+    prompt_model_autocomplete_item, sanitize_single_line, sanitize_terminal_text, widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -826,28 +827,25 @@ fn send_answer(
     true
 }
 
-pub(super) fn render_panel(app: &App) -> Option<String> {
+/// The login panel rows: every phase opens on the blank row its leading newline painted, and the
+/// trailing newline of its last row leaves one empty row at the end.
+pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
     let login = app.login.as_ref()?;
-    let mut text = String::new();
+    let mut lines = vec![text::line(Vec::new())];
     match &login.phase {
         Phase::AuthType {
             options, selected, ..
         } => {
-            text.push_str(&super::theme::foreground("accent", "\n── Login ──\n"));
+            lines.push(accent_row("── Login ──"));
             for (index, option) in options.iter().enumerate() {
                 let marker = if index == *selected { "›" } else { " " };
-                let line = format!("{marker} {}", option.label);
-                if index == *selected {
-                    text.push_str(&super::theme::foreground("text", &line));
+                let row = format!("{marker} {}", option.label);
+                lines.push(if index == *selected {
+                    text_row(row)
                 } else {
-                    text.push_str(&super::theme::foreground("muted", &line));
-                }
-                text.push('\n');
-                text.push_str(&super::theme::foreground(
-                    "muted",
-                    &format!("    {}", option.description),
-                ));
-                text.push('\n');
+                    muted_row(row)
+                });
+                lines.push(muted_row(format!("    {}", option.description)));
             }
         }
         Phase::Providers {
@@ -855,31 +853,25 @@ pub(super) fn render_panel(app: &App) -> Option<String> {
             items,
             selected,
         } => {
-            text.push_str(&super::theme::foreground(
-                "accent",
-                &format!("\n── Login · {} ──\n", auth_type_label(*auth_type)),
-            ));
+            lines.push(accent_row(format!(
+                "── Login · {} ──",
+                auth_type_label(*auth_type)
+            )));
             const VISIBLE: usize = 10;
             let start = selected
                 .saturating_sub(VISIBLE / 2)
                 .min(items.len().saturating_sub(VISIBLE));
             for (index, item) in items.iter().enumerate().skip(start).take(VISIBLE) {
                 let marker = if index == *selected { "›" } else { " " };
-                let line = format!("{marker} {} · {}", item.name, status_label(item));
-                let line = if index == *selected {
-                    super::theme::foreground("text", &line)
+                let row = format!("{marker} {} · {}", item.name, status_label(item));
+                lines.push(if index == *selected {
+                    text_row(row)
                 } else {
-                    super::theme::foreground("muted", &line)
-                };
-                text.push_str(&line);
-                text.push('\n');
+                    muted_row(row)
+                });
             }
             if items.len() > VISIBLE {
-                text.push_str(&super::theme::foreground(
-                    "muted",
-                    &format!("  ({}/{})", selected + 1, items.len()),
-                ));
-                text.push('\n');
+                lines.push(muted_row(format!("  ({}/{})", selected + 1, items.len())));
             }
         }
         Phase::Running {
@@ -887,35 +879,26 @@ pub(super) fn render_panel(app: &App) -> Option<String> {
             notices,
             status,
         } => {
-            text.push_str(&super::theme::foreground(
-                "accent",
-                &format!(
-                    "\n── Login · {} ──\n",
-                    sanitize_single_line(&login.provider)
-                ),
-            ));
+            lines.push(accent_row(format!(
+                "── Login · {} ──",
+                sanitize_single_line(&login.provider)
+            )));
             for notice in notices {
-                text.push_str(&super::theme::foreground("muted", notice));
-                text.push('\n');
+                lines.push(muted_row(notice.as_str()));
             }
-            text.push_str(&super::theme::foreground("muted", status));
-            text.push('\n');
+            lines.push(muted_row(status.as_str()));
             if let Some(active) = prompt {
-                text.push_str(&super::theme::foreground("text", active.prompt.message()));
-                text.push('\n');
+                lines.push(text_row(active.prompt.message()));
                 match &active.prompt {
                     LoginPrompt::Select { options, .. } => {
                         for (index, option) in options.iter().enumerate() {
                             let marker = if index == active.selected { "›" } else { " " };
-                            text.push_str(&super::theme::foreground(
-                                if index == active.selected {
-                                    "text"
-                                } else {
-                                    "muted"
-                                },
-                                &format!("{marker} {}", option.label),
-                            ));
-                            text.push('\n');
+                            let row = format!("{marker} {}", option.label);
+                            lines.push(if index == active.selected {
+                                text_row(row)
+                            } else {
+                                muted_row(row)
+                            });
                         }
                     }
                     _ => {
@@ -929,20 +912,31 @@ pub(super) fn render_panel(app: &App) -> Option<String> {
                         if shown.is_empty()
                             && let Some(placeholder) = placeholder
                         {
-                            text.push_str(&super::theme::foreground(
-                                "muted",
-                                &format!("  {placeholder}"),
-                            ));
-                            text.push('\n');
+                            lines.push(muted_row(format!("  {placeholder}")));
                         }
-                        text.push_str(&super::theme::foreground("text", &format!("  {shown}█")));
-                        text.push('\n');
+                        lines.push(text_row(format!("  {shown}█")));
                     }
                 }
             }
         }
     }
-    Some(text)
+    lines.push(text::line(Vec::new()));
+    Some(lines)
+}
+
+/// A login panel header row in the theme's accent colour.
+fn accent_row(title: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(super::theme::fg("accent"), title.into())])
+}
+
+/// A login panel row in the theme's text colour.
+fn text_row(content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(super::theme::fg("text"), content.into())])
+}
+
+/// A login panel row in the theme's muted foreground.
+fn muted_row(content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(super::theme::fg("muted"), content.into())])
 }
 
 fn prompt_placeholder(prompt: &LoginPrompt) -> Option<&str> {
@@ -1138,6 +1132,10 @@ mod tests {
     use std::sync::Once;
 
     use super::*;
+    use crate::{
+        widgets::{equivalence, text},
+        wrap_text,
+    };
 
     fn init_theme() {
         static ONCE: Once = Once::new();
@@ -1203,7 +1201,7 @@ mod tests {
             provider: "OpenAI".to_owned(),
             worker: None,
         });
-        let panel = render_panel(&app).expect("running login has a panel");
+        let panel = text::to_ansi(&render_panel(&app).expect("running login has a panel"));
         assert!(!panel.contains("sk-super-secret"));
         assert!(panel.contains("•••••••••••••••"));
         assert!(panel.contains("Enter OpenAI API key"));
@@ -1363,5 +1361,324 @@ mod tests {
         active.cursor = active.chars.len();
         active.backspace();
         assert_eq!(active.value(), "ompany.ghe.co");
+    }
+
+    /// The widths the login oracle compares at.
+    const PANEL_WIDTHS: [usize; 3] = [40, 80, 120];
+
+    /// The provider names the paging fixture lists.
+    const PROVIDER_NAMES: [&str; 12] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima",
+    ];
+
+    /// The ANSI predecessor of [`super::render_panel`], frozen beside the oracle that compares
+    /// against it.
+    fn legacy_render_panel(app: &App) -> Option<String> {
+        let login = app.login.as_ref()?;
+        let mut text = String::new();
+        match &login.phase {
+            Phase::AuthType {
+                options, selected, ..
+            } => {
+                text.push_str(&crate::theme::foreground("accent", "\n── Login ──\n"));
+                for (index, option) in options.iter().enumerate() {
+                    let marker = if index == *selected { "›" } else { " " };
+                    let line = format!("{marker} {}", option.label);
+                    if index == *selected {
+                        text.push_str(&crate::theme::foreground("text", &line));
+                    } else {
+                        text.push_str(&crate::theme::foreground("muted", &line));
+                    }
+                    text.push('\n');
+                    text.push_str(&crate::theme::foreground(
+                        "muted",
+                        &format!("    {}", option.description),
+                    ));
+                    text.push('\n');
+                }
+            }
+            Phase::Providers {
+                auth_type,
+                items,
+                selected,
+            } => {
+                text.push_str(&crate::theme::foreground(
+                    "accent",
+                    &format!("\n── Login · {} ──\n", auth_type_label(*auth_type)),
+                ));
+                const VISIBLE: usize = 10;
+                let start = selected
+                    .saturating_sub(VISIBLE / 2)
+                    .min(items.len().saturating_sub(VISIBLE));
+                for (index, item) in items.iter().enumerate().skip(start).take(VISIBLE) {
+                    let marker = if index == *selected { "›" } else { " " };
+                    let line = format!("{marker} {} · {}", item.name, status_label(item));
+                    let line = if index == *selected {
+                        crate::theme::foreground("text", &line)
+                    } else {
+                        crate::theme::foreground("muted", &line)
+                    };
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                if items.len() > VISIBLE {
+                    text.push_str(&crate::theme::foreground(
+                        "muted",
+                        &format!("  ({}/{})", selected + 1, items.len()),
+                    ));
+                    text.push('\n');
+                }
+            }
+            Phase::Running {
+                prompt,
+                notices,
+                status,
+            } => {
+                text.push_str(&crate::theme::foreground(
+                    "accent",
+                    &format!(
+                        "\n── Login · {} ──\n",
+                        sanitize_single_line(&login.provider)
+                    ),
+                ));
+                for notice in notices {
+                    text.push_str(&crate::theme::foreground("muted", notice));
+                    text.push('\n');
+                }
+                text.push_str(&crate::theme::foreground("muted", status));
+                text.push('\n');
+                if let Some(active) = prompt {
+                    text.push_str(&crate::theme::foreground("text", active.prompt.message()));
+                    text.push('\n');
+                    match &active.prompt {
+                        LoginPrompt::Select { options, .. } => {
+                            for (index, option) in options.iter().enumerate() {
+                                let marker = if index == active.selected { "›" } else { " " };
+                                text.push_str(&crate::theme::foreground(
+                                    if index == active.selected {
+                                        "text"
+                                    } else {
+                                        "muted"
+                                    },
+                                    &format!("{marker} {}", option.label),
+                                ));
+                                text.push('\n');
+                            }
+                        }
+                        _ => {
+                            let value = active.value();
+                            let shown = if active.is_secret() {
+                                "•".repeat(value.chars().count())
+                            } else {
+                                sanitize_single_line(&value)
+                            };
+                            let placeholder = prompt_placeholder(&active.prompt);
+                            if shown.is_empty()
+                                && let Some(placeholder) = placeholder
+                            {
+                                text.push_str(&crate::theme::foreground(
+                                    "muted",
+                                    &format!("  {placeholder}"),
+                                ));
+                                text.push('\n');
+                            }
+                            text.push_str(&crate::theme::foreground(
+                                "text",
+                                &format!("  {shown}█"),
+                            ));
+                            text.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+        Some(text)
+    }
+
+    fn login_ui(phase: Phase) -> LoginUi {
+        LoginUi {
+            phase,
+            provider: "OpenAI".to_owned(),
+            worker: None,
+        }
+    }
+
+    fn login_app(phase: Phase) -> App {
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        app.login = Some(login_ui(phase));
+        app
+    }
+
+    fn provider_item(
+        name: &'static str,
+        status: Option<vanora_core::LoginCredentialStatus>,
+    ) -> LoginProviderInfo {
+        LoginProviderInfo {
+            id: name,
+            name,
+            auth_type: LoginAuthType::OAuth,
+            status,
+            subscription: true,
+            login_label: None,
+        }
+    }
+
+    fn secret_prompt() -> ActivePrompt {
+        ActivePrompt {
+            id: 1,
+            prompt: LoginPrompt::Secret {
+                message: "Enter OpenAI API key".to_owned(),
+                placeholder: Some("sk-…".to_owned()),
+            },
+            chars: "sk-super-secret".chars().collect(),
+            cursor: 15,
+            selected: 0,
+        }
+    }
+
+    fn panel_fixtures() -> Vec<(&'static str, App)> {
+        let mut auth_type = App::new("OpenAI", None, "gpt", String::new(), None);
+        open_test_auth_type_panel(&mut auth_type);
+
+        let providers = login_app(Phase::Providers {
+            auth_type: LoginAuthType::OAuth,
+            items: vec![
+                provider_item(
+                    "anthropic",
+                    Some(vanora_core::LoginCredentialStatus {
+                        auth_type: LoginAuthType::OAuth,
+                        source: "stored credential".to_owned(),
+                    }),
+                ),
+                provider_item(
+                    "openai",
+                    Some(vanora_core::LoginCredentialStatus {
+                        auth_type: LoginAuthType::ApiKey,
+                        source: "OPENAI_API_KEY".to_owned(),
+                    }),
+                ),
+                provider_item("radius", None),
+            ],
+            selected: 1,
+        });
+
+        let mut paged = login_app(Phase::Providers {
+            auth_type: LoginAuthType::ApiKey,
+            items: PROVIDER_NAMES
+                .iter()
+                .map(|name| provider_item(name, None))
+                .collect(),
+            selected: 11,
+        });
+        paged.login.as_mut().expect("login").provider = "GitHub Enterprise".to_owned();
+
+        let select_option = |label: &str| vanora_core::LoginPromptOption {
+            id: label.to_owned(),
+            label: label.to_owned(),
+            description: None,
+        };
+        let mut select = ActivePrompt::new(
+            2,
+            LoginPrompt::Select {
+                message: "Choose an account".to_owned(),
+                options: vec![select_option("personal"), select_option("work")],
+            },
+        );
+        select.selected = 1;
+
+        let text_prompt = ActivePrompt::new(
+            3,
+            LoginPrompt::text_with_placeholder("Workspace", "company.ghe.com"),
+        );
+        let mut filled_text = ActivePrompt::new(4, LoginPrompt::text("Workspace"));
+        for ch in "company.ghe.com".chars() {
+            filled_text.insert(ch);
+        }
+
+        vec![
+            ("auth type list", auth_type),
+            ("provider list", providers),
+            ("provider list paging", paged),
+            (
+                "running select prompt",
+                login_app(Phase::Running {
+                    prompt: Some(select),
+                    notices: vec!["Opening a browser tab…".to_owned()],
+                    status: "Waiting for authorization".to_owned(),
+                }),
+            ),
+            (
+                "running secret prompt",
+                login_app(Phase::Running {
+                    prompt: Some(secret_prompt()),
+                    notices: Vec::new(),
+                    status: "Waiting for input…".to_owned(),
+                }),
+            ),
+            (
+                "running empty text prompt",
+                login_app(Phase::Running {
+                    prompt: Some(text_prompt),
+                    notices: Vec::new(),
+                    status: String::new(),
+                }),
+            ),
+            (
+                "running filled text prompt",
+                login_app(Phase::Running {
+                    prompt: Some(filled_text),
+                    notices: Vec::new(),
+                    status: "Checking the workspace".to_owned(),
+                }),
+            ),
+            (
+                "running without a prompt",
+                login_app(Phase::Running {
+                    prompt: None,
+                    notices: Vec::new(),
+                    status: "Waiting for authentication…".to_owned(),
+                }),
+            ),
+            (
+                "running with a finished notice",
+                login_app(Phase::Running {
+                    prompt: None,
+                    notices: vec!["✓ Signed in to the account".to_owned()],
+                    status: "Login finished".to_owned(),
+                }),
+            ),
+            (
+                "running with an error notice",
+                login_app(Phase::Running {
+                    prompt: None,
+                    notices: vec![
+                        "✓ Token received".to_owned(),
+                        "✗ Could not store the credential".to_owned(),
+                    ],
+                    status: "Login failed".to_owned(),
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn login_panel_paints_the_same_cells_as_the_ansi_rows() {
+        init_theme();
+        let mut cases = 0;
+        for (label, app) in panel_fixtures() {
+            let legacy = legacy_render_panel(&app).expect("the fixture opens a login panel");
+            let panel = render_panel(&app).expect("the fixture opens a login panel");
+            for width in PANEL_WIDTHS {
+                equivalence::assert_same_rows(
+                    &format!("login {label} width {width}"),
+                    &text::wrap_ansi(&text::to_ansi(&panel), width),
+                    &wrap_text(&legacy, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 10 * PANEL_WIDTHS.len());
     }
 }
