@@ -352,6 +352,8 @@ pub struct RemoteDurableTask {
     pub ended_at_ms: Option<u64>,
     #[serde(default)]
     pub restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
     #[serde(default)]
     pub memos: BTreeMap<String, Value>,
 }
@@ -548,4 +550,49 @@ fn validate_entry(entry: &RemoteDurableEntry, conversation_id: i64) -> Result<()
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn task_wire_value() -> Value {
+        json!({
+            "id": 7,
+            "conversationId": 1,
+            "requestId": "req-1",
+            "kind": "server.wait_for_signal",
+            "version": 1,
+            "input": { "signal": "go" },
+            "state": { "status": "pending" },
+            "background": false,
+            "abortRequested": false,
+            "restarts": 2,
+            "blockedReason": "waiting for tool permission",
+            "memos": {},
+        })
+    }
+
+    #[test]
+    fn task_reads_blocked_reason_and_tolerates_older_payloads() {
+        let task: RemoteDurableTask =
+            serde_json::from_value(task_wire_value()).expect("task with blockedReason");
+        assert_eq!(
+            task.blocked_reason.as_deref(),
+            Some("waiting for tool permission")
+        );
+        assert_eq!(task.restarts, 2);
+        let wire = serde_json::to_value(&task).expect("serialize task");
+        assert_eq!(wire["blockedReason"], json!("waiting for tool permission"));
+
+        let mut older = task_wire_value();
+        older
+            .as_object_mut()
+            .expect("object")
+            .remove("blockedReason");
+        let task: RemoteDurableTask =
+            serde_json::from_value(older).expect("task without blockedReason");
+        assert_eq!(task.blocked_reason, None);
+    }
 }
