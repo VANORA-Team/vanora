@@ -32,11 +32,13 @@ impl<'a> HookBus<'a> {
     ) -> PluginResult<ToolCallDecision> {
         let mut decision = ToolCallDecision::default();
         for plugin in self.manager.entries() {
-            if !plugin.host.events().contains(&PluginEventName::ToolCall) {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&PluginEventName::ToolCall) {
                 continue;
             }
-            let response = match plugin
-                .host
+            let response = match host
                 .dispatch(PluginEventName::ToolCall, payload.clone(), cwd, session_id)
                 .await
             {
@@ -77,11 +79,13 @@ impl<'a> HookBus<'a> {
         session_id: &str,
     ) -> PluginResult<()> {
         for plugin in self.manager.entries() {
-            if !plugin.host.events().contains(&PluginEventName::ToolResult) {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&PluginEventName::ToolResult) {
                 continue;
             }
-            let response = match plugin
-                .host
+            let response = match host
                 .dispatch(
                     PluginEventName::ToolResult,
                     payload.clone(),
@@ -130,11 +134,13 @@ impl<'a> HookBus<'a> {
         session_id: &str,
     ) -> PluginResult<()> {
         for plugin in self.manager.entries() {
-            if !plugin.host.events().contains(&PluginEventName::Input) {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&PluginEventName::Input) {
                 continue;
             }
-            let response = match plugin
-                .host
+            let response = match host
                 .dispatch(PluginEventName::Input, payload.clone(), cwd, session_id)
                 .await
             {
@@ -180,15 +186,13 @@ impl<'a> HookBus<'a> {
         });
         let mut appended = String::new();
         for plugin in self.manager.entries() {
-            if !plugin
-                .host
-                .events()
-                .contains(&PluginEventName::BeforeAgentStart)
-            {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&PluginEventName::BeforeAgentStart) {
                 continue;
             }
-            let response = match plugin
-                .host
+            let response = match host
                 .dispatch(
                     PluginEventName::BeforeAgentStart,
                     payload.clone(),
@@ -229,14 +233,13 @@ impl<'a> HookBus<'a> {
         session_id: &str,
     ) {
         for plugin in self.manager.entries() {
-            if !plugin.host.events().contains(&event) {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&event) {
                 continue;
             }
-            if let Err(error) = plugin
-                .host
-                .dispatch(event, payload.clone(), cwd, session_id)
-                .await
-            {
+            if let Err(error) = host.dispatch(event, payload.clone(), cwd, session_id).await {
                 eprintln!(
                     "vanora: plugin {} {:?} failed: {error}",
                     plugin.manifest.name, event

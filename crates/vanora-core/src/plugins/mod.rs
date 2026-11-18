@@ -9,7 +9,7 @@
 use std::{
     error::Error as StdError,
     fmt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::Deserialize;
@@ -258,7 +258,7 @@ pub struct PluginManager {
 pub(crate) struct LoadedPlugin {
     manifest: PluginManifest,
     root: PathBuf,
-    host: quickjs::QuickJsHost,
+    host: Option<quickjs::QuickJsHost>,
 }
 
 impl PluginManager {
@@ -285,13 +285,15 @@ impl PluginManager {
     pub fn tools(&self) -> impl Iterator<Item = &PluginToolSpec> {
         self.plugins
             .iter()
-            .flat_map(|plugin| plugin.host.tools().iter())
+            .filter_map(|plugin| plugin.host.as_ref())
+            .flat_map(|host| host.tools().iter())
     }
 
     pub fn commands(&self) -> impl Iterator<Item = &PluginCommandSpec> {
         self.plugins
             .iter()
-            .flat_map(|plugin| plugin.host.commands().iter())
+            .filter_map(|plugin| plugin.host.as_ref())
+            .flat_map(|host| host.commands().iter())
     }
 
     /// Load one plugin package. Fails if the plugin id, a tool name, or a
@@ -313,26 +315,32 @@ impl PluginManager {
             ));
         }
 
-        let host = quickjs::QuickJsHost::load(&manifest, &root).await?;
-        for tool in host.tools() {
-            if self.tools().any(|existing| existing.name == tool.name) {
-                return Err(PluginError::for_plugin(
-                    PluginErrorCode::InvalidManifest,
-                    manifest.name.clone(),
-                    format!("duplicate tool {}", tool.name),
-                ));
+        validate_resources(&manifest, &root)?;
+        let host = match manifest.runtime {
+            Some(_) => Some(quickjs::QuickJsHost::load(&manifest, &root).await?),
+            None => None,
+        };
+        if let Some(host) = &host {
+            for tool in host.tools() {
+                if self.tools().any(|existing| existing.name == tool.name) {
+                    return Err(PluginError::for_plugin(
+                        PluginErrorCode::InvalidManifest,
+                        manifest.name.clone(),
+                        format!("duplicate tool {}", tool.name),
+                    ));
+                }
             }
-        }
-        for command in host.commands() {
-            if self
-                .commands()
-                .any(|existing| existing.name == command.name)
-            {
-                return Err(PluginError::for_plugin(
-                    PluginErrorCode::InvalidManifest,
-                    manifest.name.clone(),
-                    format!("duplicate command {}", command.name),
-                ));
+            for command in host.commands() {
+                if self
+                    .commands()
+                    .any(|existing| existing.name == command.name)
+                {
+                    return Err(PluginError::for_plugin(
+                        PluginErrorCode::InvalidManifest,
+                        manifest.name.clone(),
+                        format!("duplicate command {}", command.name),
+                    ));
+                }
             }
         }
 
@@ -354,14 +362,24 @@ impl PluginManager {
         let plugin = self
             .plugins
             .iter()
-            .find(|plugin| plugin.host.tools().iter().any(|tool| tool.name == name))
+            .find(|plugin| {
+                plugin
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.tools().iter().any(|tool| tool.name == name))
+            })
             .ok_or_else(|| {
                 PluginError::new(
                     PluginErrorCode::Unsupported,
                     format!("no plugin owns tool {name:?}"),
                 )
             })?;
-        plugin.host.execute_tool(name, args, cwd, session_id).await
+        plugin
+            .host
+            .as_ref()
+            .expect("tool owner has a host")
+            .execute_tool(name, args, cwd, session_id)
+            .await
     }
 
     pub(crate) async fn execute_command(
@@ -371,24 +389,24 @@ impl PluginManager {
         cwd: &std::path::Path,
         session_id: &str,
     ) -> PluginResult<CommandOutcome> {
-        let plugin = self
-            .plugins
-            .iter()
-            .find(|plugin| {
-                plugin
-                    .host
-                    .commands()
-                    .iter()
-                    .any(|command| command.name == name)
-            })
-            .ok_or_else(|| {
-                PluginError::new(
-                    PluginErrorCode::Unsupported,
-                    format!("no plugin owns command {name:?}"),
-                )
-            })?;
+        let plugin =
+            self.plugins
+                .iter()
+                .find(|plugin| {
+                    plugin.host.as_ref().is_some_and(|host| {
+                        host.commands().iter().any(|command| command.name == name)
+                    })
+                })
+                .ok_or_else(|| {
+                    PluginError::new(
+                        PluginErrorCode::Unsupported,
+                        format!("no plugin owns command {name:?}"),
+                    )
+                })?;
         plugin
             .host
+            .as_ref()
+            .expect("command owner has a host")
             .execute_command(name, args, cwd, session_id)
             .await
     }
@@ -406,11 +424,13 @@ impl PluginManager {
         session_id: &str,
     ) -> PluginResult<Value> {
         for plugin in &self.plugins {
-            if !plugin.host.events().contains(&event) {
+            let Some(host) = plugin.host.as_ref() else {
+                continue;
+            };
+            if !host.events().contains(&event) {
                 continue;
             }
-            let response = plugin
-                .host
+            let response = host
                 .dispatch(event, payload.clone(), cwd, session_id)
                 .await?;
             if response
@@ -425,9 +445,56 @@ impl PluginManager {
 
     pub(crate) async fn shutdown(&mut self) {
         for plugin in &mut self.plugins {
-            plugin.host.shutdown().await;
+            if let Some(host) = plugin.host.as_mut() {
+                host.shutdown().await;
+            }
         }
         self.plugins.clear();
+    }
+
+    /// Skill roots contributed by loaded plugins.
+    pub fn skill_roots(&self) -> Vec<(PluginId, PathBuf)> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin.manifest.resources.skills.iter().map(move |path| {
+                    (
+                        PluginId::from(plugin.manifest.name.clone()),
+                        plugin.root.join(path),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Prompt roots contributed by loaded plugins.
+    pub fn prompt_paths(&self) -> Vec<(PluginId, PathBuf)> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin.manifest.resources.prompts.iter().map(move |path| {
+                    (
+                        PluginId::from(plugin.manifest.name.clone()),
+                        plugin.root.join(path),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// MCP config paths contributed by loaded plugins.
+    pub fn mcp_paths(&self) -> Vec<(PluginId, PathBuf)> {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| {
+                plugin.manifest.resources.mcp.as_ref().map(|path| {
+                    (
+                        PluginId::from(plugin.manifest.name.clone()),
+                        plugin.root.join(path),
+                    )
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn root_of(&self, name: &str) -> Option<&std::path::Path> {
@@ -512,6 +579,58 @@ mod tests {
         assert!(error.to_string().contains("grill-me"));
         assert!(error.to_string().contains("fs access denied"));
     }
+}
+
+fn validate_resources(manifest: &PluginManifest, root: &Path) -> PluginResult<()> {
+    let root = root.canonicalize().map_err(|error| {
+        PluginError::for_plugin(
+            PluginErrorCode::Io,
+            manifest.name.clone(),
+            format!("cannot resolve plugin root {}: {error}", root.display()),
+        )
+    })?;
+    let check = |relative: &Path, kind: &str| -> PluginResult<()> {
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                format!("{kind} path must be relative: {}", relative.display()),
+            ));
+        }
+        let path = root.join(relative);
+        let canonical = path.canonicalize().map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot resolve {kind} path {}: {error}", path.display()),
+            )
+        })?;
+        if !canonical.starts_with(&root) {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                format!(
+                    "{kind} path escapes the plugin root: {}",
+                    relative.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for path in &manifest.resources.skills {
+        check(path, "skill")?;
+    }
+    for path in &manifest.resources.prompts {
+        check(path, "prompt")?;
+    }
+    if let Some(path) = &manifest.resources.mcp {
+        check(path, "mcp")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -655,5 +774,42 @@ module.exports = function (vanora) {
 
         manager.shutdown().await;
         assert!(manager.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resource_only_plugins_load_without_a_runtime() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::create_dir_all(root.join("skills/review")).expect("skills dir");
+        fs::write(root.join("skills/review/SKILL.md"), "# Review").expect("skill");
+        fs::create_dir_all(root.join("prompts")).expect("prompts dir");
+        fs::write(root.join("prompts/ship.md"), "Ship").expect("prompt");
+        fs::write(root.join("mcp.json"), "{\"mcpServers\":{}}").expect("mcp");
+
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1,
+            "name": "resource-plugin",
+            "version": "0.1.0",
+            "resources": {
+                "skills": ["skills"],
+                "prompts": ["prompts"],
+                "mcp": "mcp.json"
+            }
+        }))
+        .expect("manifest");
+
+        let mut manager = PluginManager::empty();
+        manager
+            .load_plugin(manifest, root.to_path_buf())
+            .await
+            .expect("load resource-only plugin");
+        assert_eq!(manager.len(), 1);
+        assert_eq!(manager.tools().count(), 0);
+        assert_eq!(manager.commands().count(), 0);
+        assert_eq!(manager.skill_roots().len(), 1);
+        assert_eq!(manager.prompt_paths().len(), 1);
+        assert_eq!(manager.mcp_paths().len(), 1);
+
+        manager.shutdown().await;
     }
 }
