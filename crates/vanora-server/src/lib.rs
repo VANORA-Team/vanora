@@ -5,6 +5,7 @@
 //! all connected clients. Network transports authenticate clients and enforce
 //! session grants before calling [`SessionHandle::request`].
 
+mod active_bash;
 mod active_run;
 mod durable;
 mod grants;
@@ -76,9 +77,10 @@ use vanora_protocol::{
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
     MAX_RPC_TREE_JSON_DEPTH, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveRun, SessionArchiveResponse,
-    SessionEventEnvelope, SessionEventType, SessionListItem, SessionRunOutcome, SessionRunSummary,
-    SessionSnapshotResponse, SessionStatsTokens, StreamingBehavior, serialized_json_size,
+    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash, SessionActiveRun,
+    SessionArchiveResponse, SessionBashSummary, SessionEventEnvelope, SessionEventType,
+    SessionListItem, SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse,
+    SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -95,6 +97,8 @@ const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const RPC_REQUEST_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const RPC_REQUEST_LEDGER_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const BASH_ACTIVITY_ID_BYTES: usize = 1024;
+const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
 
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -172,12 +176,25 @@ struct EventJournal {
     events: VecDeque<JournaledEvent>,
     active_run: Option<ActiveRun>,
     last_run: Option<SessionRunSummary>,
+    active_bash: Option<SessionActiveBash>,
+    last_bash: Option<SessionBashSummary>,
 }
 
-enum ActiveRunUpdate<'a> {
+enum ActivityUpdate<'a> {
     Unchanged,
-    Event(&'a AgentEvent),
-    Settled(SessionRunSummary),
+    PromptEvent(&'a AgentEvent),
+    PromptSettled(SessionRunSummary),
+    BashStarted(SessionActiveBash),
+    BashOutput(&'a str),
+    BashSettled(SessionBashSummary),
+}
+
+struct SessionActivitySnapshot {
+    cursor: u64,
+    active_run: Option<SessionActiveRun>,
+    last_run: Option<SessionRunSummary>,
+    active_bash: Option<SessionActiveBash>,
+    last_bash: Option<SessionBashSummary>,
 }
 
 struct JournaledEvent {
@@ -856,13 +873,13 @@ impl SessionEventHub {
     }
 
     fn publish(&self, record: RpcOutputRecord) -> Result<()> {
-        self.publish_with_run_update(record, ActiveRunUpdate::Unchanged)
+        self.publish_with_activity(record, ActivityUpdate::Unchanged)
     }
 
-    fn publish_with_run_update(
+    fn publish_with_activity(
         &self,
         record: RpcOutputRecord,
-        update: ActiveRunUpdate<'_>,
+        update: ActivityUpdate<'_>,
     ) -> Result<()> {
         if let RpcOutputRecord::Event(event) = &record {
             let record_bytes = serde_json::to_vec(event).context("serialize server event")?;
@@ -873,15 +890,25 @@ impl SessionEventHub {
                 .context("server event cursor exhausted")?;
             let cursor = journal.cursor;
             match update {
-                ActiveRunUpdate::Unchanged => {}
-                ActiveRunUpdate::Event(runtime_event) => {
+                ActivityUpdate::Unchanged => {}
+                ActivityUpdate::PromptEvent(runtime_event) => {
                     if let Some(run) = journal.active_run.as_mut() {
                         run.observe(runtime_event, event, record_bytes.len());
                     }
                 }
-                ActiveRunUpdate::Settled(run) => {
+                ActivityUpdate::PromptSettled(run) => {
                     journal.active_run = None;
                     journal.last_run = Some(run);
+                }
+                ActivityUpdate::BashStarted(active) => journal.active_bash = Some(active),
+                ActivityUpdate::BashOutput(delta) => {
+                    if let Some(active) = journal.active_bash.as_mut() {
+                        active_bash::append_output(active, delta);
+                    }
+                }
+                ActivityUpdate::BashSettled(summary) => {
+                    journal.active_bash = None;
+                    journal.last_bash = Some(summary);
                 }
             }
             if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
@@ -952,7 +979,7 @@ impl SessionEventHub {
                 summary.run_id
             );
         }
-        self.publish_with_run_update(
+        self.publish_with_activity(
             RpcOutputRecord::Event(json!({
                 "type": "session_settled",
                 "promptId": prompt_id,
@@ -961,17 +988,41 @@ impl SessionEventHub {
                 "success": success,
                 "error": error,
             })),
-            ActiveRunUpdate::Settled(summary),
+            ActivityUpdate::PromptSettled(summary),
         )
     }
 
-    fn snapshot_runs(&self) -> (u64, Option<SessionActiveRun>, Option<SessionRunSummary>) {
-        let journal = mutex_lock(&self.journal);
-        (
-            journal.cursor,
-            journal.active_run.as_ref().map(ActiveRun::snapshot),
-            journal.last_run.clone(),
+    fn begin_bash(&self, active: SessionActiveBash) -> Result<()> {
+        let mut event = serde_json::to_value(&active).context("serialize Bash start")?;
+        event["type"] = json!("bash_execution_start");
+        self.publish_with_activity(
+            RpcOutputRecord::Event(event),
+            ActivityUpdate::BashStarted(active),
         )
+    }
+
+    fn settle_bash(&self, summary: SessionBashSummary) -> Result<()> {
+        let mut event = serde_json::to_value(&summary).context("serialize Bash summary")?;
+        event["type"] = json!("bash_execution_end");
+        self.publish_with_activity(
+            RpcOutputRecord::Event(event),
+            ActivityUpdate::BashSettled(summary),
+        )
+    }
+
+    fn is_bash_running(&self) -> bool {
+        mutex_lock(&self.journal).active_bash.is_some()
+    }
+
+    fn snapshot_activity(&self) -> SessionActivitySnapshot {
+        let journal = mutex_lock(&self.journal);
+        SessionActivitySnapshot {
+            cursor: journal.cursor,
+            active_run: journal.active_run.as_ref().map(ActiveRun::snapshot),
+            last_run: journal.last_run.clone(),
+            active_bash: journal.active_bash.clone(),
+            last_bash: journal.last_bash.clone(),
+        }
     }
 
     fn snapshot(&self, after: Option<u64>) -> EventJournalSnapshot {
@@ -1774,7 +1825,9 @@ impl SessionHandle {
     }
 
     fn is_busy(&self) -> bool {
-        self.queue.snapshot().running || self.session_reader.is_compacting()
+        self.queue.snapshot().running
+            || self.session_reader.is_compacting()
+            || self.events.is_bash_running()
     }
 
     /// Set the persistent session name through its worker command queue.
@@ -3839,9 +3892,9 @@ fn emit_prompt_event(
         object.insert("promptId".to_owned(), json!(prompt_id));
         object.insert("runId".to_owned(), json!(run_id));
     }
-    events.publish_with_run_update(
+    events.publish_with_activity(
         RpcOutputRecord::Event(value),
-        ActiveRunUpdate::Event(&event),
+        ActivityUpdate::PromptEvent(&event),
     )
 }
 
@@ -4261,18 +4314,35 @@ async fn run_bash(params: RunBashParams<'_>) {
         model_snapshot,
     } = params;
     let _operation_guard = operation_gate.lock().await;
-    let command_id = id.clone();
+    let execution_id = Uuid::new_v4().to_string();
+    let activity_id = id
+        .as_ref()
+        .filter(|id| id.len() <= BASH_ACTIVITY_ID_BYTES)
+        .cloned();
+    if let Err(error) = events.begin_bash(active_bash::start(
+        execution_id.clone(),
+        activity_id.clone(),
+        &command,
+        exclude_from_context,
+    )) {
+        send_failure(response, id, "bash", format!("{error:#}"));
+        return;
+    }
     let result = {
         let mut sink = |event| emit(events, event);
         let mut on_output = |chunk: &str| -> Result<()> {
             let mut value = json!({
                 "type": "bash_execution_update",
+                "executionId": execution_id,
                 "delta": chunk,
             });
-            if let Some(id) = &command_id {
+            if let Some(id) = &id {
                 value["id"] = json!(id);
             }
-            events.publish(RpcOutputRecord::Event(value))
+            events.publish_with_activity(
+                RpcOutputRecord::Event(value),
+                ActivityUpdate::BashOutput(chunk),
+            )
         };
         let bash_future =
             agent.execute_bash_rpc(&command, exclude_from_context, &mut on_output, &mut sink);
@@ -4353,7 +4423,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                         )) => send_response(
                             request.response,
                             model_read_response(&command, model_snapshot)
-                                .or_else(|| session_read_response(&command, session_reader, queue))
+                                .or_else(|| session_read_response(&command, session_reader, queue, events))
                                 .expect("matched session read command"),
                         ),
                         RpcInputRecord::Command(command) => send_failure(
@@ -4367,13 +4437,31 @@ async fn run_bash(params: RunBashParams<'_>) {
             }
         }
     };
-    match result {
+    let (cancelled, exit_code) = result
+        .as_ref()
+        .map_or((false, None), |result| (result.cancelled, result.exit_code));
+    let reply = match result {
         Ok(result) => match serde_json::to_value(result) {
-            Ok(data) => send_response(response, RpcResponse::success(id, "bash", Some(data))),
-            Err(error) => send_failure(response, id, "bash", format!("serialize result: {error}")),
+            Ok(data) => RpcResponse::success(id, "bash", Some(data)),
+            Err(error) => RpcResponse::failure(id, "bash", format!("serialize result: {error}")),
         },
-        Err(error) => send_failure(response, id, "bash", format!("{error:#}")),
+        Err(error) => RpcResponse::failure(id, "bash", format!("{error:#}")),
+    };
+    let summary = SessionBashSummary {
+        execution_id,
+        id: activity_id,
+        success: reply.success,
+        cancelled,
+        exit_code,
+        error: reply
+            .error
+            .as_deref()
+            .map(|error| active_bash::bounded_prefix(error, BASH_ACTIVITY_ERROR_BYTES).to_owned()),
+    };
+    if let Err(error) = events.settle_bash(summary) {
+        eprintln!("vanora: publish direct Bash outcome: {error:#}");
     }
+    send_response(response, reply);
 }
 
 fn send_response(
@@ -4504,7 +4592,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     )) => send_response(
                         request.response,
                         model_read_response(&command, model_snapshot)
-                            .or_else(|| session_read_response(&command, session_reader, queue))
+                            .or_else(|| session_read_response(&command, session_reader, queue, events))
                             .expect("matched session read command"),
                     ),
                     RpcInputRecord::Command(command) => send_failure(
@@ -4870,6 +4958,7 @@ async fn handle_idle_command(
         }
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
+            let bash_running = events.is_bash_running();
             let state = vanora_protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 session_name: agent.session_name(),
@@ -4878,8 +4967,12 @@ async fn handle_idle_command(
                 )),
                 message_count: agent.message_count(),
                 is_busy: Some(
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty(),
+                    bash_running
+                        || queue.running
+                        || !queue.steering.is_empty()
+                        || !queue.follow_up.is_empty(),
                 ),
+                is_bash_running: Some(bash_running),
                 pending_message_count: Some(
                     queue.steering.len().saturating_add(queue.follow_up.len()),
                 ),
@@ -4904,7 +4997,7 @@ async fn handle_idle_command(
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => Ok(Some(RpcOutputRecord::Response(
-            session_read_response(&command, session_reader, queue)
+            session_read_response(&command, session_reader, queue, events)
                 .expect("matched session read command"),
         ))),
         RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
@@ -5379,7 +5472,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => send_response(
             response,
-            session_read_response(&command, session_reader, queue)
+            session_read_response(&command, session_reader, queue, events)
                 .expect("matched session read command"),
         ),
         RpcCommand::NewSession { id, .. } => send_failure(
@@ -5408,24 +5501,31 @@ fn capture_session_snapshot(
     let snapshot = reader
         .context("session snapshot requires a persistent session")?
         .load_flat()?;
-    let state = session_state_from_snapshot(&snapshot, Some(&queue.snapshot()));
-    let (cursor, active_run, last_run) = events.snapshot_runs();
+    let activity = events.snapshot_activity();
+    let state = session_state_from_snapshot(
+        &snapshot,
+        Some(&queue.snapshot()),
+        activity.active_bash.is_some(),
+    );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
-        cursor,
+        cursor: activity.cursor,
         state,
         entries: GetEntriesResult {
             entries: snapshot.entries,
             leaf_id: snapshot.active_leaf,
         },
-        active_run,
-        last_run,
+        active_run: activity.active_run,
+        last_run: activity.last_run,
+        active_bash: activity.active_bash,
+        last_bash: activity.last_bash,
     })
 }
 
 fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
     queue: Option<&AgentQueueSnapshot>,
+    bash_running: bool,
 ) -> RpcSessionState {
     RpcSessionState {
         session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
@@ -5433,8 +5533,12 @@ fn session_state_from_snapshot(
         model: snapshot.model.clone().map(public_model_info),
         message_count: snapshot.message_count,
         is_busy: queue.map(|queue| {
-            queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty()
+            bash_running
+                || queue.running
+                || !queue.steering.is_empty()
+                || !queue.follow_up.is_empty()
         }),
+        is_bash_running: queue.map(|_| bash_running),
         pending_message_count: queue
             .map(|queue| queue.steering.len().saturating_add(queue.follow_up.len())),
         steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
@@ -5451,6 +5555,7 @@ fn session_read_response(
     command: &RpcCommand,
     reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
+    events: &SessionEventHub,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => (
@@ -5465,6 +5570,7 @@ fn session_read_response(
                 Ok(serde_json::to_value(session_state_from_snapshot(
                     &snapshot,
                     Some(&queue.snapshot()),
+                    events.is_bash_running(),
                 ))?)
             }),
         ),

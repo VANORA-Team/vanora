@@ -766,6 +766,90 @@ async fn snapshot_precedes_replayed_events_and_ready() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn snapshot_restores_direct_bash_activity_before_replayed_output() {
+    let (listener, client) = listener_and_client().await;
+    let active = json!({
+        "executionId": "active-bash",
+        "id": "command-id",
+        "command": "printf hello",
+        "commandTruncated": false,
+        "excludeFromContext": true,
+        "output": "bounded output tail",
+        "truncated": true
+    });
+    let last = json!({
+        "executionId": "previous-bash",
+        "success": true,
+        "cancelled": false,
+        "exitCode": 7
+    });
+    let body = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": 71,
+        "state": {"sessionId": SESSION_ID, "isBusy": true, "isBashRunning": true},
+        "entries": [],
+        "activeBash": active,
+        "lastBash": last
+    });
+    let delta = json!({
+        "type": "bash_execution_update",
+        "executionId": "active-bash",
+        "id": "command-id",
+        "delta": "next chunk"
+    });
+    let replayed_delta = delta.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &body.to_string(),
+        )
+        .await;
+        let mut socket = accept_websocket(&listener, Some(71)).await;
+        socket_json(
+            &mut socket,
+            json!({
+                "type": "session_event",
+                "sessionId": SESSION_ID,
+                "cursor": 72,
+                "replayed": true,
+                "event": replayed_delta,
+            }),
+        )
+        .await;
+        socket_event(&mut socket, 72, "server_event_stream_ready").await;
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    });
+
+    let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+    expect_open(&mut coordinator, Some(71)).await;
+    let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+        panic!("expected Bash activity snapshot before replayed output");
+    };
+    assert_eq!(snapshot.cursor, Some(71));
+    assert_eq!(snapshot.state.is_bash_running, Some(true));
+    assert_eq!(serde_json::to_value(&snapshot.active_bash).unwrap(), active);
+    assert_eq!(serde_json::to_value(&snapshot.last_bash).unwrap(), last);
+    let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =
+        require_update(&mut coordinator).await
+    else {
+        panic!("expected replayed output after the Bash activity snapshot");
+    };
+    assert_eq!(event.cursor, 72);
+    assert!(event.replayed);
+    assert_eq!(event.event, delta);
+    expect_ready(&mut coordinator, 72, RemoteSessionContinuity::Initial).await;
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn serve_linear_snapshot(depth: usize) -> (RemoteServerClient, JoinHandle<()>) {
     let (listener, client) = listener_and_client().await;
     let server = tokio::spawn(async move {

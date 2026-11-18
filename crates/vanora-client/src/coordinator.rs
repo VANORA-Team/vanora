@@ -7,7 +7,7 @@
 //! of dropping records. Commands are never automatically replayed. On resync,
 //! the coordinator emits `RequestOutcomeUnknown` for sent commands without a
 //! response and fetches a snapshot of session state, entries, active output,
-//! and the last recorded run outcome at one cursor. It delivers the snapshot
+//! and the last recorded outcomes at one cursor. It delivers the snapshot
 //! before replaying later events. The server persists bounded request-ID
 //! fingerprints and outcomes. Its response replay cache lives in the worker.
 //! Callers can reuse a stable `requestId` for an explicit retry. After an unknown
@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 use vanora_protocol::{
     GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    RpcResponse, RpcSessionState, SessionActiveRun, SessionRunSummary, SessionSnapshotResponse,
-    serialized_json_size,
+    RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveRun, SessionBashSummary,
+    SessionRunSummary, SessionSnapshotResponse, serialized_json_size,
 };
 
 use crate::{
@@ -272,7 +272,7 @@ pub enum RemoteSessionContinuity {
     Recovered,
 }
 
-/// Recovered server-side state, active-branch contents, and prompt activity.
+/// Recovered server-side state, active-branch contents, and live activity.
 #[derive(Clone, Debug)]
 pub struct RemoteSessionSnapshot {
     pub session_id: String,
@@ -290,6 +290,10 @@ pub struct RemoteSessionSnapshot {
     pub active_run: Option<SessionActiveRun>,
     /// Most recent terminal prompt run recorded at the snapshot cursor.
     pub last_run: Option<SessionRunSummary>,
+    /// Replace displayed direct Bash activity before applying later events.
+    pub active_bash: Option<SessionActiveBash>,
+    /// Most recent direct Bash result recorded at the snapshot cursor.
+    pub last_bash: Option<SessionBashSummary>,
 }
 
 enum ActorCommand {
@@ -470,6 +474,8 @@ fn project_snapshot(
         flat_entries,
         active_run: response.active_run,
         last_run: response.last_run,
+        active_bash: response.active_bash,
+        last_bash: response.last_bash,
     })
 }
 
@@ -1098,6 +1104,8 @@ fn legacy_snapshot_response(
         flat_entries: None,
         active_run: None,
         last_run: None,
+        active_bash: None,
+        last_bash: None,
     }))
 }
 

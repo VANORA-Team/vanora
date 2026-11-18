@@ -521,6 +521,9 @@ pub struct RpcSessionState {
     /// readers may omit the field when the runtime is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_busy: Option<bool>,
+    /// Whether a direct RPC Bash command is running in the session worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_bash_running: Option<bool>,
     /// Number of queued steering and follow-up messages. Snapshot-only readers
     /// may omit the field when the runtime queue is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,7 +657,46 @@ pub struct SessionRunSummary {
     pub outcome: SessionRunOutcome,
 }
 
-/// Session state, history, and prompt activity captured at one event cursor.
+/// Live activity of a direct RPC Bash command at the session snapshot cursor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActiveBash {
+    /// Server-issued identifier shared by the command's activity events.
+    pub execution_id: String,
+    /// Original RPC command ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub command_truncated: bool,
+    #[serde(default)]
+    pub exclude_from_context: bool,
+    /// Bounded output tail captured through the snapshot cursor.
+    #[serde(default)]
+    pub output: String,
+    /// Whether the server omitted earlier output.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The most recent settled direct RPC Bash command in a session worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBashSummary {
+    pub execution_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Whether the RPC Bash operation produced a command result.
+    pub success: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Session state, history, and live activity captured at one event cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotResponse {
@@ -668,6 +710,12 @@ pub struct SessionSnapshotResponse {
     /// Most recent terminal prompt run available at this cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<SessionRunSummary>,
+    /// Direct RPC Bash activity to display alongside the persisted entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bash: Option<SessionActiveBash>,
+    /// Most recent direct RPC Bash result available at this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bash: Option<SessionBashSummary>,
     /// Entries in append order and the ID of the active leaf.
     #[serde(flatten)]
     pub entries: GetEntriesResult,
