@@ -22,7 +22,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, sleep_until, timeout_at},
+};
 use vanora_protocol::{
     GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
@@ -33,8 +36,8 @@ use vanora_protocol::{
 
 use crate::{
     RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionConnection,
-    RemoteSessionReader, RemoteSessionWriter, history::validate_history_page_limit,
-    serialized_record_size,
+    RemoteSessionFrame, RemoteSessionReader, RemoteSessionWriter,
+    history::validate_history_page_limit, serialized_record_size,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -42,6 +45,8 @@ const UPDATE_CHANNEL_CAPACITY: usize = 128;
 const MAX_OUTSTANDING_REQUESTS: usize = 256;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
+const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_ID_PREFIX: &str = "vanora-client-internal-snapshot";
 // A serde_json tree uses the native stack when cloned, formatted or dropped.
 const MAX_NESTED_SNAPSHOT_DEPTH: usize = 128;
@@ -769,10 +774,13 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
     } = context;
     let mut stream_ready = false;
     let mut stream_control_seen = false;
+    let mut last_received = Instant::now();
+    let idle_timer = sleep_until(last_received + WEBSOCKET_PING_AFTER);
+    tokio::pin!(idle_timer);
 
     loop {
+        let idle_deadline = last_received + WEBSOCKET_IDLE_TIMEOUT;
         tokio::select! {
-            biased;
             command = commands.recv() => {
                 let Some(command) = command else {
                     return ActorExit::Closed;
@@ -803,7 +811,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             let _ = response.send(Err(error));
                             continue;
                         }
-                        match writer.send_record(record).await {
+                        match write_before_idle_deadline(idle_deadline, writer.send_record(record)).await {
                             Ok(()) => {
                                 let _ = response.send(Ok(()));
                             }
@@ -823,7 +831,8 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             let _ = response.send(Err(error));
                             continue;
                         }
-                        match writer.send_request(request_id, command).await {
+                        let write = writer.send_request(request_id, command);
+                        match write_before_idle_deadline(idle_deadline, write).await {
                             Ok(()) => {
                                 let _ = response.send(Ok(()));
                             }
@@ -836,9 +845,9 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                     }
                 }
             }
-            record = reader.receive_record() => {
-                let record = match record {
-                    Ok(Some(record)) => record,
+            frame = reader.receive_frame() => {
+                let frame = match frame {
+                    Ok(Some(frame)) => frame,
                     Ok(None) => return ActorExit::Disconnected {
                         error: "remote session WebSocket closed".to_owned(),
                         stable: stream_ready,
@@ -847,6 +856,11 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                         error: format!("read remote session WebSocket: {error:#}"),
                         stable: stream_ready,
                     },
+                };
+                last_received = Instant::now();
+                idle_timer.as_mut().reset(last_received + WEBSOCKET_PING_AFTER);
+                let RemoteSessionFrame::Record(record) = frame else {
+                    continue;
                 };
                 let event_cursor = match &record {
                     RpcOutputRecord::SessionEvent(event) if event.session_id != session_id => {
@@ -926,8 +940,32 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                     }
                 }
             }
+            () = &mut idle_timer => {
+                if Instant::now() >= idle_deadline {
+                    return ActorExit::Disconnected {
+                        error: "remote session WebSocket heartbeat timed out".to_owned(),
+                        stable: stream_ready,
+                    };
+                }
+                if let Err(error) = write_before_idle_deadline(idle_deadline, writer.send_ping()).await {
+                    return ActorExit::Disconnected {
+                        error: format!("send remote session WebSocket ping: {error:#}"),
+                        stable: stream_ready,
+                    };
+                }
+                idle_timer.as_mut().reset(idle_deadline);
+            }
         }
     }
+}
+
+async fn write_before_idle_deadline(
+    deadline: Instant,
+    write: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    timeout_at(deadline, write)
+        .await
+        .context("remote session WebSocket heartbeat timed out")?
 }
 
 fn record_control(record: &RpcOutputRecord) -> (bool, bool) {

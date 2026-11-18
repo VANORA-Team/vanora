@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -182,10 +183,19 @@ fn websocket_connect_error(error: WebSocketError) -> anyhow::Error {
 }
 
 const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
 type SessionSocketReader = SplitStream<SessionSocket>;
+
+fn http_client_builder() -> reqwest::ClientBuilder {
+    HttpClient::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+}
 
 /// Authenticated access to a Vanora server.
 ///
@@ -233,7 +243,9 @@ impl RemoteServerClient {
         Ok(Self {
             base_url,
             bearer_token,
-            http: HttpClient::new(),
+            http: http_client_builder()
+                .build()
+                .context("build Vanora HTTP client")?,
             websocket_tls: None,
         })
     }
@@ -253,7 +265,7 @@ impl RemoteServerClient {
         let additional_roots = parse_ca_certificates(ca_certificates_pem)?;
         let mut client = Self::new(server_url, bearer_token)?;
 
-        let mut http_builder = HttpClient::builder();
+        let mut http_builder = http_client_builder();
         for (index, root) in additional_roots.iter().enumerate() {
             let certificate = reqwest::Certificate::from_der(root.as_ref())
                 .with_context(|| format!("parse additional CA certificate {}", index + 1))?;
@@ -594,11 +606,14 @@ impl RemoteServerClient {
             .websocket_tls
             .as_ref()
             .map(|config| Connector::Rustls(Arc::clone(config)));
-        let (socket, response) =
-            connect_async_tls_with_config(request, Some(websocket_config), false, connector)
-                .await
-                .map_err(websocket_connect_error)
-                .context("connect to Vanora session WebSocket")?;
+        let (socket, response) = timeout(
+            CONNECT_TIMEOUT,
+            connect_async_tls_with_config(request, Some(websocket_config), false, connector),
+        )
+        .await
+        .context("timed out opening Vanora session WebSocket")?
+        .map_err(websocket_connect_error)
+        .context("connect to Vanora session WebSocket")?;
         let selected_protocol = response
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -1105,6 +1120,16 @@ pub fn serialized_record_size(record: &RpcInputRecord) -> Result<usize> {
     serialized_json_size(record).context("measure Vanora RPC input record")
 }
 
+async fn websocket_write(
+    write: impl Future<Output = std::result::Result<(), WebSocketError>>,
+    operation: &'static str,
+) -> Result<()> {
+    timeout(WEBSOCKET_WRITE_TIMEOUT, write)
+        .await
+        .with_context(|| format!("timed out trying to {operation}"))?
+        .context(operation)
+}
+
 impl RemoteSessionWriter {
     /// Serialize and send one protocol command or interaction response.
     pub async fn send_record(&mut self, record: RpcInputRecord) -> Result<()> {
@@ -1115,10 +1140,11 @@ impl RemoteSessionWriter {
             );
         }
         let record = serde_json::to_string(&record).context("serialize Vanora RPC input")?;
-        self.socket
-            .send(Message::Text(record.into()))
-            .await
-            .context("send Vanora WebSocket record")
+        websocket_write(
+            self.socket.send(Message::Text(record.into())),
+            "send Vanora WebSocket record",
+        )
+        .await
     }
 
     /// Send a command with a stable request ID for safe retries after a
@@ -1142,19 +1168,30 @@ impl RemoteSessionWriter {
         }
         let record =
             serde_json::to_string(&envelope).context("serialize Vanora idempotent RPC request")?;
-        self.socket
-            .send(Message::Text(record.into()))
-            .await
-            .context("send Vanora idempotent WebSocket request")
+        websocket_write(
+            self.socket.send(Message::Text(record.into())),
+            "send Vanora idempotent WebSocket request",
+        )
+        .await
+    }
+
+    pub(crate) async fn send_ping(&mut self) -> Result<()> {
+        websocket_write(
+            self.socket.send(Message::Ping(Default::default())),
+            "send Vanora WebSocket ping",
+        )
+        .await
     }
 
     /// Close the WebSocket command stream.
     pub async fn close(&mut self) -> Result<()> {
-        self.socket
-            .close()
-            .await
-            .context("close Vanora session WebSocket")
+        websocket_write(self.socket.close(), "close Vanora session WebSocket").await
     }
+}
+
+pub(crate) enum RemoteSessionFrame {
+    Record(RpcOutputRecord),
+    Control,
 }
 
 /// WebSocket half for receiving typed Vanora RPC records.
@@ -1178,6 +1215,16 @@ impl RemoteSessionReader {
     /// WebSocket. Binary and malformed server messages are reported as errors.
     pub async fn receive_record(&mut self) -> Result<Option<RpcOutputRecord>> {
         loop {
+            match self.receive_frame().await? {
+                Some(RemoteSessionFrame::Record(record)) => return Ok(Some(record)),
+                Some(RemoteSessionFrame::Control) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    pub(crate) async fn receive_frame(&mut self) -> Result<Option<RemoteSessionFrame>> {
+        loop {
             match self.socket.next().await {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(error)) => return Err(error).context("read Vanora session WebSocket"),
@@ -1187,12 +1234,14 @@ impl RemoteSessionReader {
                     if let RpcOutputRecord::SessionEvent(event) = &record {
                         self.last_event_cursor = Some(event.cursor);
                     }
-                    return Ok(Some(record));
+                    return Ok(Some(RemoteSessionFrame::Record(record)));
                 }
                 Some(Ok(Message::Binary(_))) => {
                     bail!("Vanora server sent a binary WebSocket record; expected JSON text");
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    return Ok(Some(RemoteSessionFrame::Control));
+                }
                 Some(Ok(_)) => {}
             }
         }
