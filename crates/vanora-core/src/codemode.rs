@@ -2797,7 +2797,11 @@ fn describe_codemode_globals() -> String {
     .join("\n")
 }
 
-pub(crate) fn create_description(listed: &[ToolSpec], mcp: Option<&McpClientManager>) -> String {
+pub(crate) fn create_description(
+    listed: &[ToolSpec],
+    mcp: Option<&McpClientManager>,
+    inline_budget: Option<usize>,
+) -> String {
     let mut sections = vec![
         CODEMODE_DESCRIPTION_INTRO.to_owned(),
         describe_codemode_globals(),
@@ -2838,7 +2842,7 @@ pub(crate) fn create_description(listed: &[ToolSpec], mcp: Option<&McpClientMana
         });
     }
     let groups = groups.into_values().collect::<Vec<_>>();
-    let shown = select_catalog(&groups, DEFAULT_INLINE_BUDGET);
+    let shown = select_catalog(&groups, inline_budget.unwrap_or(DEFAULT_INLINE_BUDGET));
     let mut tool_sections = vec!["Nested tools:".to_owned()];
     for group in &groups {
         let visible = group
@@ -2920,20 +2924,30 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
 /// declared tools. `listed` is the set of tools the CodeMode description lists:
 /// tools with `codemode` exposure, which are not declared directly.
 pub(crate) fn apply_model_tool_descriptions(
-    tool_specs: &mut [ToolSpec],
+    tool_specs: &mut Vec<ToolSpec>,
     listed: &[ToolSpec],
     mcp: &McpClientManager,
+    mode: crate::CodeModeMode,
+    inline_budget: Option<usize>,
 ) {
     if !tool_specs.iter().any(|tool| tool.name == "codemode") {
         return;
     }
-    let description = create_description(listed, Some(mcp));
+    let description = create_description(listed, Some(mcp), inline_budget);
     for tool in tool_specs.iter_mut() {
         if tool.name == "codemode" {
             tool.description = description.clone();
-            continue;
         }
-        if tool.name == "tool_search" || tool.description.contains("Codemode: `tools.") {
+    }
+    if mode == crate::CodeModeMode::Only {
+        tool_specs.retain(|tool| matches!(tool.name.as_str(), "codemode" | "tool_search"));
+        return;
+    }
+    for tool in tool_specs.iter_mut() {
+        if tool.name == "codemode"
+            || tool.name == "tool_search"
+            || tool.description.contains("Codemode: `tools.")
+        {
             continue;
         }
         let output = describe_output(&tool.name, &tool_output_schema(&tool.name));

@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
-    AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, GoalState,
+    AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, CodeModeMode, GoalState,
     InteractionClient, PermissionMode, ProviderRequestOptions, ProviderResponse, ProviderUsage,
     RetryControlHandle, SubagentConfig, TodoState, ToolCommandExecutor, ToolExecutionMode,
     ToolWorkspace,
@@ -574,7 +574,7 @@ pub(super) async fn compact_manually(
     message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
-    let tool_specs = current_model_tool_specs(messages, mcp, None)?;
+    let tool_specs = current_model_tool_specs(messages, mcp, None, CodeModeMode::On, None)?;
     let details = compaction::compact_manually(
         provider,
         messages,
@@ -871,7 +871,13 @@ async fn run_prompt_inner<F>(
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
-    let mut tool_specs = current_model_tool_specs(messages, mcp, allowed_tools)?;
+    let mut tool_specs = current_model_tool_specs(
+        messages,
+        mcp,
+        allowed_tools,
+        subagent_config.codemode_mode,
+        subagent_config.codemode_inline_budget,
+    )?;
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -1942,6 +1948,8 @@ pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,
     allowed_tools: Option<&HashSet<String>>,
+    codemode_mode: CodeModeMode,
+    codemode_inline_budget: Option<usize>,
 ) -> Result<Vec<crate::model::ToolSpec>> {
     let mut tool_specs = tools::definitions_for(allowed_tools)?;
     let tool_search_spec = tool_specs
@@ -1982,12 +1990,29 @@ pub(crate) fn current_model_tool_specs(
             tool_specs.push((*tool).clone());
         }
     }
-    let codemode_listed = mcp
-        .codemode_definitions()
-        .into_iter()
-        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-        .collect::<Vec<_>>();
-    crate::codemode::apply_model_tool_descriptions(&mut tool_specs, &codemode_listed, mcp);
+    let codemode_listed = if codemode_mode == CodeModeMode::Only {
+        let mut listed = tools::definitions_for(allowed_tools)?;
+        listed.extend(
+            mcp.definitions()
+                .iter()
+                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+                .cloned(),
+        );
+        listed.retain(|tool| !matches!(tool.name.as_str(), "codemode" | "tool_search"));
+        listed
+    } else {
+        mcp.codemode_definitions()
+            .into_iter()
+            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+            .collect()
+    };
+    crate::codemode::apply_model_tool_descriptions(
+        &mut tool_specs,
+        &codemode_listed,
+        mcp,
+        codemode_mode,
+        codemode_inline_budget,
+    );
     Ok(tool_specs)
 }
 

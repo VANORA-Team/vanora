@@ -5,7 +5,7 @@ use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 use common::test_config;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
-use vanora_core::{QueueMode, SessionDefaults, SessionStore, ThinkingSelection};
+use vanora_core::{CodeModeMode, QueueMode, SessionDefaults, SessionStore, ThinkingSelection};
 use vanora_protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
 };
@@ -26,6 +26,8 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         follow_up_mode: QueueMode::All,
         auto_compaction_enabled: false,
         auto_retry_enabled: false,
+        codemode_mode: CodeModeMode::On,
+        codemode_inline_budget: None,
     };
     let updated = SessionDefaults {
         auto_retry_enabled: true,
@@ -36,6 +38,8 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         follow_up_mode: QueueMode::OneAtATime,
         auto_compaction_enabled: true,
         auto_retry_enabled: false,
+        codemode_mode: CodeModeMode::On,
+        codemode_inline_budget: None,
     };
 
     let server = TestServer::start(directory.path(), initial).await;

@@ -206,7 +206,13 @@ impl Runtime {
         // MCP definitions are only known after the connection attempt, so the
         // tool loadout is computed afterwards, matching the interactive loop.
         state.mcp.connect(self.permission_mode, None).await?;
-        let tool_specs = agent::current_model_tool_specs(&messages, &state.mcp, None)?;
+        let tool_specs = agent::current_model_tool_specs(
+            &messages,
+            &state.mcp,
+            None,
+            crate::CodeModeMode::On,
+            None,
+        )?;
 
         let mut cancellation = request.cancellation.clone();
         let started = Instant::now();

@@ -441,7 +441,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode".to_owned(),
-            description: crate::codemode::create_description(&[], None),
+            description: crate::codemode::create_description(&[], None, None),
             input_schema: json!({"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),

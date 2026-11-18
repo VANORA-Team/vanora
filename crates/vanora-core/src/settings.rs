@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{QueueMode, SessionDefaults, ThinkingLevel, ThinkingSelection};
+use crate::{CodeModeMode, QueueMode, SessionDefaults, ThinkingLevel, ThinkingSelection};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
@@ -72,6 +72,30 @@ impl VanoraSettings {
         }
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;
+        }
+        if let Some(codemode) = fields.get("codemode").and_then(Value::as_object) {
+            if let Some(mode) = read_setting(
+                path,
+                "codemode.mode",
+                codemode.get("mode"),
+                "on or only",
+                |value| match value.as_str() {
+                    Some("on") => Some(CodeModeMode::On),
+                    Some("only") => Some(CodeModeMode::Only),
+                    _ => None,
+                },
+            ) {
+                self.session_defaults.codemode_mode = mode;
+            }
+            if let Some(budget) = read_setting(
+                path,
+                "codemode.inlineBudget",
+                codemode.get("inlineBudget"),
+                "a non-negative integer",
+                |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            ) {
+                self.session_defaults.codemode_inline_budget = Some(budget);
+            }
         }
     }
 }

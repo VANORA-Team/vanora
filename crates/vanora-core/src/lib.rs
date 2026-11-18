@@ -258,6 +258,17 @@ pub enum QueueMode {
     OneAtATime,
 }
 
+/// How CodeMode presents callable tools to the model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeModeMode {
+    /// Keep direct declarations and list only tools without direct exposure.
+    #[default]
+    On,
+    /// Hide direct declarations and list every callable tool in the CodeMode description.
+    Only,
+}
+
 /// Runtime defaults recorded when a conversation starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,6 +277,10 @@ pub struct SessionDefaults {
     pub follow_up_mode: QueueMode,
     pub auto_compaction_enabled: bool,
     pub auto_retry_enabled: bool,
+    #[serde(default)]
+    pub codemode_mode: CodeModeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_inline_budget: Option<usize>,
 }
 
 impl Default for SessionDefaults {
@@ -275,6 +290,8 @@ impl Default for SessionDefaults {
             follow_up_mode: QueueMode::OneAtATime,
             auto_compaction_enabled: true,
             auto_retry_enabled: true,
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
         }
     }
 }
@@ -1618,6 +1635,8 @@ pub(crate) struct SubagentConfig {
     pub agent_project_dir: PathBuf,
     pub request_options: ProviderRequestOptions,
     pub provider_overrides: HashMap<String, RuntimeProviderOverrides>,
+    pub codemode_mode: CodeModeMode,
+    pub codemode_inline_budget: Option<usize>,
     pub tool_execution_mode: ToolExecutionMode,
     pub system_prompt: String,
 }
@@ -1638,6 +1657,8 @@ impl SubagentConfig {
             agent_project_dir: config.agent_project_dir.clone(),
             request_options: config.request_options.clone(),
             provider_overrides: HashMap::new(),
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
             tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::SYSTEM_PROMPT.to_owned(),
         }
@@ -3125,6 +3146,8 @@ impl AgentSession {
         );
         let mut subagent_config = SubagentConfig::from_run_config(&config);
         subagent_config.system_prompt = system_prompt.clone();
+        subagent_config.codemode_mode = defaults.codemode_mode;
+        subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
         let provider = subagent_config.provider_client(None)?;
         let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
             &provider, defaults, None,
@@ -3692,6 +3715,8 @@ impl AgentSession {
             follow_up_mode: queue.follow_up_mode,
             auto_compaction_enabled: self.auto_compaction_enabled,
             auto_retry_enabled: self.auto_retry_enabled,
+            codemode_mode: self.subagent_config.codemode_mode,
+            codemode_inline_budget: self.subagent_config.codemode_inline_budget,
         };
         let metadata = session_metadata(&self.provider, defaults, parent_session);
         let new_persistence = if let Some(persistence) = &self.persistence {
@@ -4788,6 +4813,8 @@ mod session_initialization_tests {
             follow_up_mode: QueueMode::OneAtATime,
             auto_compaction_enabled: false,
             auto_retry_enabled: false,
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
         };
         let config = run_config(directory.path()).with_session_defaults(defaults);
         let mut session = AgentSession::new(config).unwrap();
@@ -4825,6 +4852,8 @@ mod session_initialization_tests {
             follow_up_mode: QueueMode::All,
             auto_compaction_enabled: false,
             auto_retry_enabled: false,
+            codemode_mode: CodeModeMode::On,
+            codemode_inline_budget: None,
         };
         let id = SessionId::new();
         let mut session = AgentSession::create_with_id(
