@@ -10,6 +10,7 @@ mod active_run;
 mod durable;
 mod grants;
 mod rpc_request_store;
+mod session_export;
 mod session_requests;
 
 use active_run::ActiveRun;
@@ -2103,6 +2104,10 @@ async fn serve_inner(
             "/v2/sessions/{session_id}/snapshot",
             get(get_session_snapshot),
         )
+        .route(
+            "/v2/sessions/{session_id}/export.html",
+            get(session_export::download_html),
+        )
         .route("/v2/sessions/{session_id}/fork", post(fork_session))
         .route(
             "/v2/sessions/{session_id}/grants",
@@ -2819,13 +2824,7 @@ async fn attach_http_session(
     principal: &AuthenticatedPrincipal,
     raw_session_id: &str,
 ) -> Result<SessionHandle, SessionHttpError> {
-    let session_id =
-        parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
-    if let AuthenticatedPrincipal::Grant { grant, .. } = principal
-        && grant.session_id != session_id
-    {
-        return Err(StatusCode::FORBIDDEN.into());
-    }
+    let session_id = authorize_http_session_id(principal, raw_session_id)?;
     let session = state
         .sessions
         .attach_session(session_id)
@@ -2833,6 +2832,20 @@ async fn attach_http_session(
         .map_err(SessionHttpError::Access)?;
     recheck_session_grant(principal, session_id, &state.grants)?;
     Ok(session)
+}
+
+fn authorize_http_session_id(
+    principal: &AuthenticatedPrincipal,
+    raw_session_id: &str,
+) -> Result<SessionId, SessionHttpError> {
+    let session_id =
+        parse_session_id(raw_session_id).map_err(|_| SessionHttpError::InvalidSessionId)?;
+    if let AuthenticatedPrincipal::Grant { grant, .. } = principal
+        && grant.session_id != session_id
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    Ok(session_id)
 }
 
 fn recheck_session_grant(

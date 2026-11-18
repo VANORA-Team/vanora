@@ -11,7 +11,10 @@ use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use reqwest::{Client as HttpClient, Url};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
@@ -509,6 +512,46 @@ impl RemoteServerClient {
         Ok(snapshot)
     }
 
+    /// Download a saved session as standalone HTML into a caller-owned writer.
+    /// Owner credentials or a grant for this session may authorize the download.
+    /// The caller controls flushing and finalization. Interrupted transfers can
+    /// leave a partial document in `destination`.
+    pub async fn download_session_html(
+        &self,
+        session_id: &str,
+        destination: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        if session_id.is_empty() {
+            bail!("Vanora session ID must not be empty");
+        }
+        let url = self.endpoint(&["v2", "sessions", session_id, "export.html"])?;
+        let mut response = self
+            .send_request(self.http.get(url).header(header::ACCEPT, "text/html"))
+            .await
+            .context("request Vanora session HTML download")?;
+        let header_token_matches = |name, expected: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|token| token.trim().eq_ignore_ascii_case(expected))
+        };
+        if response.status() != StatusCode::OK
+            || !header_token_matches(header::CONTENT_TYPE, "text/html")
+            || !header_token_matches(header::CONTENT_DISPOSITION, "attachment")
+        {
+            bail!("Vanora server did not return a complete HTML attachment");
+        }
+        while let Some(chunk) = response.chunk().await.context("read Vanora session HTML")? {
+            destination
+                .write_all(&chunk)
+                .await
+                .context("write Vanora session HTML")?;
+        }
+        Ok(())
+    }
+
     /// Open the versioned WebSocket for one existing session.
     pub async fn connect_session(&self, session_id: &str) -> Result<RemoteSessionConnection> {
         self.connect_session_after(session_id, None).await
@@ -604,10 +647,7 @@ impl RemoteServerClient {
         Ok(url)
     }
 
-    async fn get_json<T>(&self, request: reqwest::RequestBuilder) -> Result<T>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
+    async fn send_request(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let response = request
             .bearer_auth(&self.bearer_token)
             .send()
@@ -619,7 +659,15 @@ impl RemoteServerClient {
                 RemoteServerHttpError::from_response(status, response.headers(), None).into(),
             );
         }
-        response
+        Ok(response)
+    }
+
+    async fn get_json<T>(&self, request: reqwest::RequestBuilder) -> Result<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        self.send_request(request)
+            .await?
             .json()
             .await
             .context("decode Vanora server response")

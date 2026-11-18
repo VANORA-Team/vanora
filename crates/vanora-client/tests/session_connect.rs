@@ -3,8 +3,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, duplex},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     task::JoinHandle,
     time::timeout,
 };
@@ -23,6 +24,10 @@ use vanora_protocol::{
 };
 
 const SESSION_ID: &str = "session-id";
+const HTML_DOWNLOAD_HEADERS: &str = concat!(
+    "Content-Type: text/html; charset=utf-8\r\n",
+    "Content-Disposition: attachment; filename=\"vanora-session-session-id.html\"\r\n",
+);
 
 async fn listener_and_client() -> (TcpListener, RemoteServerClient) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -325,6 +330,111 @@ async fn session_archive_methods_reject_unexpected_session_ids_and_states() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn html_download_streams_through_a_relay_prefix_and_reports_a_truncated_body() {
+    const START: &str = "<!doctype html><p>";
+    const END: &str = "导出</p>";
+
+    for tail in [Some(END), None] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/relay/host", listener.local_addr().unwrap());
+        let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
+        let (release_tail, wait_for_first_write) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /relay/host/v2/sessions/session-id/export.html "));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n{HTML_DOWNLOAD_HEADERS}\r\n{:X}\r\n{START}\r\n",
+                        START.len(),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            wait_for_first_write.await.unwrap();
+            if let Some(tail) = tail {
+                stream
+                    .write_all(format!("{:X}\r\n{tail}\r\n0\r\n\r\n", tail.len()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            stream.shutdown().await.unwrap();
+        });
+        let (mut destination, mut reader) = duplex(8);
+        let download = async move {
+            client
+                .download_session_html(SESSION_ID, &mut destination)
+                .await
+        };
+        let read = async move {
+            let mut start = [0; START.len()];
+            reader.read_exact(&mut start).await.unwrap();
+            assert_eq!(start, START.as_bytes());
+            release_tail.send(()).unwrap();
+
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, tail.unwrap_or_default().as_bytes());
+        };
+        let (transfer, (), served) = timeout(Duration::from_secs(5), async {
+            tokio::join!(download, read, server)
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+        match tail {
+            Some(_) => transfer.unwrap(),
+            None => assert_eq!(
+                transfer.unwrap_err().to_string(),
+                "read Vanora session HTML"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn html_download_rejections_preserve_the_destination_and_typed_http_error() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        for (status, headers) in [
+            ("409 Conflict", "x-vanora-error-code: session_archived\r\n"),
+            ("200 OK", "Content-Type: text/html; charset=utf-8\r\n"),
+            ("200 OK", "Content-Disposition: attachment\r\n"),
+            ("206 Partial Content", HTML_DOWNLOAD_HEADERS),
+        ] {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/export.html "));
+            respond(&mut stream, status, headers, "unexpected response").await;
+        }
+    });
+
+    let mut destination = b"existing bytes".to_vec();
+    let error = client
+        .download_session_html(SESSION_ID, &mut destination)
+        .await
+        .unwrap_err();
+    let http_error = error.downcast_ref::<RemoteServerHttpError>().unwrap();
+    assert_eq!(http_error.status(), 409);
+    assert_eq!(
+        http_error.code(),
+        Some(RemoteServerHttpErrorCode::SessionArchived)
+    );
+    for _ in 0..3 {
+        let error = client
+            .download_session_html(SESSION_ID, &mut destination)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Vanora server did not return a complete HTML attachment"
+        );
+    }
+    assert_eq!(destination, b"existing bytes");
+    server.await.unwrap();
 }
 
 #[tokio::test]
