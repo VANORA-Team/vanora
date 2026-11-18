@@ -451,6 +451,8 @@ pub fn foreground(token: &str, text: &str) -> String {
     styled(Some(token), None, text)
 }
 
+/// Only the frozen ANSI oracle copies use this now.
+#[cfg(test)]
 pub fn background(token: &str, text: &str) -> String {
     styled(None, Some(token), text)
 }
