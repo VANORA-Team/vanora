@@ -19,6 +19,7 @@ pub mod model_catalog;
 mod model_config;
 mod prompt_templates;
 mod provider;
+mod session_history;
 mod settings;
 mod skills;
 pub mod subagent_request;
@@ -34,6 +35,7 @@ pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -90,6 +92,7 @@ pub use provider::{
     resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
+pub use session_history::{SessionHistoryPage, session_history_page};
 pub use settings::VanoraSettings;
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{
@@ -2759,6 +2762,30 @@ impl SessionReadHandle {
     /// Load a consistent snapshot with entries in append order and their parent IDs.
     /// The `tree` field is empty. Use [`Self::load`] for the nested projection.
     pub fn load_flat(&self) -> Result<SessionReadSnapshot> {
+        self.load_projected(None).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Load the latest entries of the selected branch in ancestor-to-leaf order.
+    ///
+    /// The snapshot's entries, messages, fork messages and last assistant text
+    /// cover just the page. Session state and the message count describe the
+    /// full active branch, and statistics describe the whole session tree.
+    /// When older ancestors exist, the second return value identifies the
+    /// first entry as an exclusive anchor for [`session_history_page`].
+    /// The byte target measures compact JSON entries and admits one whole
+    /// entry even when it exceeds that target.
+    pub fn load_recent_active(
+        &self,
+        max_entries: NonZeroUsize,
+        max_entry_bytes: usize,
+    ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
+        self.load_projected(Some((max_entries, max_entry_bytes)))
+    }
+
+    fn load_projected(
+        &self,
+        recent: Option<(NonZeroUsize, usize)>,
+    ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
         let snapshot = self.load_session_snapshot()?;
         let session_id = match &self.source {
             SessionReadSource::Persistent { id, .. } => Some(*id),
@@ -2777,15 +2804,29 @@ impl SessionReadHandle {
                 )
             })
             .transpose()?;
+        let branch = snapshot.active_branch()?;
+        let page = recent
+            .map(|(max_entries, max_entry_bytes)| {
+                session_history::project_history_page(&branch, max_entries, max_entry_bytes)
+            })
+            .transpose()?;
+        let projected_start = page
+            .as_ref()
+            .map_or(0, |page| branch.len() - page.entries.len());
+        let mut message_count = 0;
         let mut messages = Vec::new();
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
         let mut assistant_candidates = Vec::new();
         let mut excluded_entry_ids = std::collections::HashSet::new();
 
-        for entry in snapshot.active_branch()? {
+        for (index, entry) in branch.iter().enumerate() {
             match entry.kind.as_str() {
                 "message" => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
                     let message: model::Message = serde_json::from_value(entry.data.clone())
                         .with_context(|| {
                             format!("decode persisted conversation entry {}", entry.id)
@@ -2846,49 +2887,31 @@ impl SessionReadHandle {
                 kind => anyhow::bail!("unsupported persisted session entry kind {kind:?}"),
             }
         }
-        let entries = snapshot
-            .entries
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         let last_assistant_text = assistant_candidates
             .into_iter()
             .rev()
             .find(|(entry_id, _)| !excluded_entry_ids.contains(entry_id))
             .and_then(|(_, text)| text);
-        let mut fork_messages = Vec::new();
-        for entry in &snapshot.entries {
-            if entry.kind != "message" {
-                continue;
-            }
-            let message_type = entry.data.get("type").and_then(Value::as_str);
-            if !matches!(message_type, Some("user" | "user_with_images")) {
-                continue;
-            }
-            let payload = entry.data.get("payload");
-            let text = payload.and_then(Value::as_str).or_else(|| {
-                payload
-                    .and_then(|payload| payload.get("text"))
-                    .and_then(Value::as_str)
-            });
-            let images = payload
-                .and_then(|payload| payload.get("images"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            if text.is_some_and(|text| !text.is_empty())
-                || images.as_array().is_some_and(|v| !v.is_empty())
-            {
-                fork_messages.push(serde_json::json!({
-                    "entryId": entry.id.to_string(),
-                    "text": text.unwrap_or_default(),
-                    "images": images,
-                }));
-            }
-        }
-        Ok(SessionReadSnapshot {
+        let (entries, fork_messages, older_before) = match page {
+            Some(page) => (
+                page.entries,
+                session_fork_messages(branch[projected_start..].iter().copied()),
+                page.older_before,
+            ),
+            None => (
+                snapshot
+                    .entries
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                session_fork_messages(&snapshot.entries),
+                None,
+            ),
+        };
+        let view = SessionReadSnapshot {
             session_id,
             session_name: snapshot.display_name().map(str::to_owned),
-            message_count: messages.len(),
+            message_count,
             stats,
             model,
             thinking_selection,
@@ -2902,8 +2925,44 @@ impl SessionReadHandle {
             tree: Vec::new(),
             active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
             last_assistant_text,
-        })
+        };
+        Ok((view, older_before))
     }
+}
+
+fn session_fork_messages<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+) -> Vec<Value> {
+    let mut fork_messages = Vec::new();
+    for entry in entries {
+        if entry.kind != "message" {
+            continue;
+        }
+        let message_type = entry.data.get("type").and_then(Value::as_str);
+        if !matches!(message_type, Some("user" | "user_with_images")) {
+            continue;
+        }
+        let payload = entry.data.get("payload");
+        let text = payload.and_then(Value::as_str).or_else(|| {
+            payload
+                .and_then(|payload| payload.get("text"))
+                .and_then(Value::as_str)
+        });
+        let images = payload
+            .and_then(|payload| payload.get("images"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        if text.is_some_and(|text| !text.is_empty())
+            || images.as_array().is_some_and(|v| !v.is_empty())
+        {
+            fork_messages.push(serde_json::json!({
+                "entryId": entry.id.to_string(),
+                "text": text.unwrap_or_default(),
+                "images": images,
+            }));
+        }
+    }
+    fork_messages
 }
 
 fn resolve_session_export_path(
