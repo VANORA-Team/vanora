@@ -393,7 +393,9 @@ impl Runtime {
             result.is_error,
             duration_ms,
             result.content_blocks,
+            result.ordered_content,
             result.details.clone(),
+            result.usage,
         );
         Ok(DurableToolResult {
             output: json!({

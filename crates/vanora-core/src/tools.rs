@@ -65,6 +65,10 @@ pub(crate) struct ToolResult {
     /// Extra structured blocks appended after the legacy text projection.
     pub content_blocks: Vec<PiInputContent>,
     pub details: Option<Value>,
+    /// Usage reported by model calls made by this tool, when any.
+    pub usage: Option<crate::ProviderUsage>,
+    /// Ordered model-visible content, when the legacy text projection loses order.
+    pub ordered_content: Option<Vec<PiInputContent>>,
     /// Structured value exposed only to CodeMode nested calls.
     pub codemode_value: Option<Value>,
 }
@@ -76,6 +80,8 @@ impl ToolResult {
             is_error,
             content_blocks: Vec::new(),
             details: None,
+            usage: None,
+            ordered_content: None,
             codemode_value: None,
         }
     }
@@ -709,6 +715,8 @@ async fn dispatch_stateless(
                         is_error: false,
                         content_blocks: output.content_blocks,
                         details: output.details,
+                        usage: None,
+                        ordered_content: None,
                         codemode_value: None,
                     }),
                     Err(error) => error_result(format!("tool error: {error:#}")),
@@ -723,6 +731,8 @@ async fn dispatch_stateless(
                         is_error: false,
                         content_blocks: Vec::new(),
                         details,
+                        usage: None,
+                        ordered_content: None,
                         codemode_value: None,
                     }),
                     Err(error) => error_result(format!("tool error: {error:#}")),
@@ -740,6 +750,8 @@ async fn dispatch_stateless(
                         is_error: false,
                         content_blocks: Vec::new(),
                         details: Some(output.details),
+                        usage: None,
+                        ordered_content: None,
                         codemode_value: None,
                     }),
                     Err(error) => error_result(format!("tool error: {error:#}")),
@@ -965,6 +977,8 @@ async fn execute_mcp_resource_tool(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details: include_structured_result.then(|| json!({"mcpResourceResult": value})),
+                usage: None,
+                ordered_content: None,
                 codemode_value: None,
             }
         }
@@ -1067,6 +1081,8 @@ async fn mcp_resource_read_result(
                 }
             })
         }),
+        usage: None,
+        ordered_content: None,
         codemode_value: None,
     }
 }
@@ -4790,6 +4806,8 @@ async fn run_shell_with_session(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details: Some(details.clone()),
+                usage: None,
+                ordered_content: None,
                 codemode_value: Some(structured_output),
             })
         }
@@ -4836,6 +4854,8 @@ async fn run_shell_with_session(
                 is_error: false,
                 content_blocks: Vec::new(),
                 details,
+                usage: None,
+                ordered_content: None,
                 codemode_value: structured_output,
             })
         }
@@ -4892,6 +4912,8 @@ fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
         is_error: true,
         content_blocks: Vec::new(),
         details,
+        usage: None,
+        ordered_content: None,
         codemode_value: None,
     }
 }
@@ -4906,6 +4928,8 @@ fn tool_error_result_with_codemode(
         is_error: true,
         content_blocks: Vec::new(),
         details,
+        usage: None,
+        ordered_content: None,
         codemode_value: Some(codemode_value),
     }
 }
@@ -5492,6 +5516,8 @@ fn process_snapshot_result(
         is_error: false,
         content_blocks: Vec::new(),
         details,
+        usage: None,
+        ordered_content: None,
         codemode_value: None,
     })
 }

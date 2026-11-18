@@ -96,6 +96,7 @@ const models = Object.freeze({
 const __output = [];
 const __consoleOutput = [];
 const __imageOutput = [];
+const __outputItems = [];
 let __outputSize = 0;
 let __fatalOutputError;
 let __finished = false;
@@ -144,6 +145,7 @@ function __addOutput(rendered, isConsole) {
     __checkOutputLimit();
     if (isConsole) __consoleOutput.push(rendered);
     else __output.push(rendered);
+    __outputItems.push(isConsole ? { type: "text", text: rendered, console: true } : { type: "text", text: rendered });
     __outputEvent(rendered + "\n");
 }
 function text(value) {
@@ -209,7 +211,9 @@ function image(value) {
     }
     __outputSize += data.length;
     __checkOutputLimit();
-    __imageOutput.push({ type: "image", data, mimeType: signature[0] });
+    const item = { type: "image", data, mimeType: signature[0] };
+    __imageOutput.push(item);
+    __outputItems.push(item);
 }
 const console = Object.freeze(Object.fromEntries(
     ["log", "info", "warn", "error", "debug"].map((level) => [level, (...values) => __emitConsole(values)])
@@ -279,11 +283,11 @@ try {
     __value = await __run();
 } catch (error) {
     if (error !== __exit && !__finished && !__fatalOutputError) {
-        return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, error: __renderError(error) });
+        return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, outputItems: __outputItems, error: __renderError(error) });
     }
 }
 if (__fatalOutputError) {
-    return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, error: __fatalOutputError });
+    return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, outputItems: __outputItems, error: __fatalOutputError });
 }
 function __successResult(includeValue) {
     try {
@@ -292,11 +296,12 @@ function __successResult(includeValue) {
             output: __output,
             consoleOutput: __consoleOutput,
             imageOutput: __imageOutput,
+            outputItems: __outputItems,
             storeWrites: __storeWritesValue(),
             ...(includeValue && typeof __value !== "undefined" ? { value: __value } : {})
         });
     } catch (error) {
-        return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, error: __renderError(error) });
+        return __jsonStringify({ ok: false, output: __output, consoleOutput: __consoleOutput, imageOutput: __imageOutput, outputItems: __outputItems, error: __renderError(error) });
     }
 }
 if (__finished) return __successResult(false);

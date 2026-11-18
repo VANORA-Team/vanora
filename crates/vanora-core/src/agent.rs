@@ -1825,7 +1825,9 @@ where
                         result.is_error,
                         duration_ms,
                         result.content_blocks,
+                        result.ordered_content,
                         result.details,
+                        result.usage,
                     ),
                     persist,
                     sink,
@@ -2185,6 +2187,8 @@ fn tool_result_message_with_blocks(
         duration_ms,
         content_blocks,
         None,
+        None,
+        None,
     )
 }
 
@@ -2201,30 +2205,38 @@ fn tool_result_message_with_details(
         is_error,
         duration_ms,
         Vec::new(),
+        None,
         Some(details),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tool_result_message_with_blocks_and_details(
     call: &ToolCall,
     content: String,
     is_error: bool,
     duration_ms: Option<u64>,
     content_blocks: Vec<PiInputContent>,
+    ordered_content: Option<Vec<PiInputContent>>,
     details: Option<Value>,
+    usage: Option<ProviderUsage>,
 ) -> Message {
-    let mut replay_content = Vec::with_capacity(content_blocks.len() + 1);
-    replay_content.push(PiInputContent::Text(PiTextContent {
-        text: content.clone(),
-        text_signature: None,
-    }));
-    replay_content.extend(content_blocks);
+    let replay_content = ordered_content.unwrap_or_else(|| {
+        let mut replay_content = Vec::with_capacity(content_blocks.len() + 1);
+        replay_content.push(PiInputContent::Text(PiTextContent {
+            text: content.clone(),
+            text_signature: None,
+        }));
+        replay_content.extend(content_blocks);
+        replay_content
+    });
     let replay = PiToolResultMessage {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
         content: replay_content,
         details,
-        usage: None,
+        usage: usage.as_ref().map(crate::model::PiUsage::from),
         nested_calls: None,
         is_error,
         timestamp: unix_timestamp_ms(),
@@ -2501,7 +2513,9 @@ where
                 result.is_error,
                 duration_ms,
                 result.content_blocks,
+                result.ordered_content,
                 result.details,
+                result.usage,
             ),
             persist,
             sink,

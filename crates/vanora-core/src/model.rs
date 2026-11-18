@@ -660,6 +660,29 @@ pub(crate) struct PiUsage {
     pub cost: PiUsageCost,
 }
 
+impl From<&crate::ProviderUsage> for PiUsage {
+    fn from(usage: &crate::ProviderUsage) -> Self {
+        let cost = usage.cost.clone().unwrap_or_default();
+        Self {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cache_read: usage.cache_read_tokens,
+            cache_write: usage.cache_write_tokens,
+            cache_write_1h: usage.cache_write_1h_tokens,
+            reasoning: usage.reasoning_tokens,
+            total_tokens: usage.total_tokens,
+            cost: PiUsageCost {
+                input: cost.input,
+                output: cost.output,
+                cache_read: cost.cache_read,
+                cache_write: cost.cache_write,
+                total: cost.total,
+                total_from_provider: cost.total_from_provider,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PiUsageCost {

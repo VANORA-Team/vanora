@@ -2653,6 +2653,8 @@ pub(crate) async fn mcp_result_content(result: &Value) -> ToolResult {
         is_error,
         content_blocks,
         details,
+        usage: None,
+        ordered_content: None,
         codemode_value: None,
     }
 }

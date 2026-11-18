@@ -33,7 +33,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     AgentEvent, CancellationToken, ClassifierContext, ClassifierOptions, GoalState,
     InteractionClient, InteractionKind, InteractionResponse, ModelConfig, PermissionDecision,
-    PermissionMode, SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
+    PermissionMode, ProviderKind, ProviderRequestOptions, ProviderUsage, ProviderUsageCost,
+    SubagentConfig, TodoState, ToolCommandExecutor, ToolWorkspace,
     classifier::ClassifierSignal,
     classify,
     codemode_declarations::{
@@ -442,6 +443,11 @@ struct CodeModeNestedCall {
     started_at: StdInstant,
 }
 
+enum CodeModeOutputItem {
+    Text { text: String, console: bool },
+    Image(PiImageContent),
+}
+
 struct PendingCallGuard(Arc<AtomicUsize>);
 
 impl PendingCallGuard {
@@ -476,6 +482,11 @@ struct CodeModeModelRuntime {
     config: ModelConfig,
     cancellation: CancellationToken,
     semaphore: Arc<Semaphore>,
+    active_kind: ProviderKind,
+    active_provider: String,
+    active_api_key: Option<String>,
+    active_base_url: Option<String>,
+    request_options: ProviderRequestOptions,
 }
 
 struct ModelCallOutcome {
@@ -483,6 +494,7 @@ struct ModelCallOutcome {
     status: &'static str,
     error: Option<String>,
     cost: Option<f64>,
+    usage: Option<ProviderUsage>,
 }
 
 impl ModelCallOutcome {
@@ -496,6 +508,7 @@ impl ModelCallOutcome {
             status: "ok",
             error: None,
             cost: None,
+            usage: None,
         }
     }
 
@@ -509,6 +522,7 @@ impl ModelCallOutcome {
             status: "error",
             error: Some(message),
             cost: None,
+            usage: None,
         }
     }
 
@@ -527,6 +541,7 @@ impl ModelCallOutcome {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let cost = value.pointer("/usage/cost/total").and_then(Value::as_f64);
+        let usage = provider_usage_from_value(&value);
         Self {
             reply: BridgeReply {
                 ok: true,
@@ -536,17 +551,165 @@ impl ModelCallOutcome {
             status,
             error,
             cost,
+            usage,
         }
     }
 }
 
+fn usage_u64(value: Option<&Value>) -> u64 {
+    value
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0).round() as u64))
+        })
+        .unwrap_or_default()
+}
+
+fn usage_optional_u64(value: Option<&Value>) -> Option<u64> {
+    value.and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().map(|number| number.max(0.0).round() as u64))
+    })
+}
+
+fn provider_usage_from_value(value: &Value) -> Option<ProviderUsage> {
+    let usage = value.get("usage")?;
+    let cost = usage.get("cost");
+    Some(ProviderUsage {
+        input_tokens: usage_u64(usage.get("input")),
+        output_tokens: usage_u64(usage.get("output")),
+        cache_read_tokens: usage_u64(usage.get("cacheRead")),
+        cache_write_tokens: usage_u64(usage.get("cacheWrite")),
+        cost: cost.map(|cost| ProviderUsageCost {
+            input: cost
+                .get("input")
+                .and_then(Value::as_f64)
+                .unwrap_or_default(),
+            output: cost
+                .get("output")
+                .and_then(Value::as_f64)
+                .unwrap_or_default(),
+            cache_read: cost
+                .get("cacheRead")
+                .and_then(Value::as_f64)
+                .unwrap_or_default(),
+            cache_write: cost
+                .get("cacheWrite")
+                .and_then(Value::as_f64)
+                .unwrap_or_default(),
+            total: cost
+                .get("total")
+                .and_then(Value::as_f64)
+                .unwrap_or_default(),
+            total_from_provider: cost.get("totalFromProvider").and_then(Value::as_bool),
+        }),
+        cache_write_1h_tokens: usage_optional_u64(usage.get("cacheWrite1h")),
+        reasoning_tokens: usage_optional_u64(usage.get("reasoning")),
+        total_tokens: usage_u64(usage.get("totalTokens")),
+    })
+}
+
+fn merge_provider_usage(current: Option<ProviderUsage>, next: ProviderUsage) -> ProviderUsage {
+    let mut current = current.unwrap_or_default();
+    current.input_tokens = current.input_tokens.saturating_add(next.input_tokens);
+    current.output_tokens = current.output_tokens.saturating_add(next.output_tokens);
+    current.cache_read_tokens = current
+        .cache_read_tokens
+        .saturating_add(next.cache_read_tokens);
+    current.cache_write_tokens = current
+        .cache_write_tokens
+        .saturating_add(next.cache_write_tokens);
+    current.total_tokens = current.total_tokens.saturating_add(next.total_tokens);
+    current.cache_write_1h_tokens =
+        add_optional_u64(current.cache_write_1h_tokens, next.cache_write_1h_tokens);
+    current.reasoning_tokens = add_optional_u64(current.reasoning_tokens, next.reasoning_tokens);
+    current.cost = match (current.cost, next.cost) {
+        (None, None) => None,
+        (Some(mut current), Some(next)) => {
+            current.input += next.input;
+            current.output += next.output;
+            current.cache_read += next.cache_read;
+            current.cache_write += next.cache_write;
+            current.total += next.total;
+            current.total_from_provider = current.total_from_provider.or(next.total_from_provider);
+            Some(current)
+        }
+        (Some(current), None) => Some(current),
+        (None, Some(next)) => Some(next),
+    };
+    current
+}
+
+fn add_optional_u64(current: Option<u64>, next: Option<u64>) -> Option<u64> {
+    match (current, next) {
+        (Some(current), Some(next)) => Some(current.saturating_add(next)),
+        (current, None) => current,
+        (None, next) => next,
+    }
+}
+
 impl CodeModeModelRuntime {
-    fn new(cancellation: &CancellationToken) -> Self {
+    fn new(cancellation: &CancellationToken, subagent_config: &SubagentConfig) -> Self {
+        let active_api_key = subagent_config.api_key_override.clone().or_else(|| {
+            (!subagent_config.api_key.is_empty()).then(|| subagent_config.api_key.clone())
+        });
+        let active_base_url = subagent_config
+            .base_url_override
+            .clone()
+            .or_else(|| subagent_config.base_url.clone());
         Self {
             config: ModelConfig::load_default().unwrap_or_default(),
             cancellation: cancellation.clone(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MODEL_CALLS)),
+            active_kind: subagent_config.provider.clone(),
+            active_provider: subagent_config.provider.id().to_owned(),
+            active_api_key,
+            active_base_url,
+            request_options: subagent_config.request_options.clone(),
         }
+    }
+
+    async fn resolve_auth(
+        &self,
+        provider: &str,
+        kind: ProviderKind,
+    ) -> Result<crate::provider::ResolvedProviderAuth, String> {
+        let active = provider == self.active_provider;
+        let explicit_key = active.then(|| self.active_api_key.clone()).flatten();
+        let base_url = active.then_some(self.active_base_url.as_deref()).flatten();
+        let mut auth = resolve_provider_auth(kind, explicit_key, base_url, active)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        if let Some(env) = &self.request_options.env {
+            let target = auth.request_options.env.get_or_insert_with(BTreeMap::new);
+            for (key, value) in env {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(headers) = &self.request_options.headers {
+            let target = auth
+                .request_options
+                .headers
+                .get_or_insert_with(BTreeMap::new);
+            for (key, value) in headers {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        if self.request_options.timeout_ms.is_some() {
+            auth.request_options.timeout_ms = self.request_options.timeout_ms;
+        }
+        if self.request_options.max_retries.is_some() {
+            auth.request_options.max_retries = self.request_options.max_retries;
+        }
+        if self.request_options.max_retry_delay_ms.is_some() {
+            auth.request_options.max_retry_delay_ms = self.request_options.max_retry_delay_ms;
+        }
+        if self.request_options.temperature.is_some() {
+            auth.request_options.temperature = self.request_options.temperature;
+        }
+        Ok(auth)
     }
 
     fn provider_ids(&self) -> Vec<String> {
@@ -693,15 +856,41 @@ impl CodeModeModelRuntime {
                     },
                     None => None,
                 };
-                let configured = configured_chat_models_with_config(
+                let active = provider == Some(self.active_provider.as_str());
+                let explicit_key = active.then(|| self.active_api_key.clone()).flatten();
+                let base_url = active.then_some(self.active_base_url.as_deref()).flatten();
+                let mut configured = configured_chat_models_with_config(
                     filter,
                     None,
-                    None,
-                    None,
+                    explicit_key,
+                    base_url,
                     Some(&self.config),
                 )
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+                if provider.is_none()
+                    && (self.active_api_key.is_some() || self.active_base_url.is_some())
+                    && let Ok(extra) = configured_chat_models_with_config(
+                        Some(self.active_kind.clone()),
+                        None,
+                        self.active_api_key.clone(),
+                        self.active_base_url.as_deref(),
+                        Some(&self.config),
+                    )
+                    .await
+                    && let Some(entry) = extra
+                        .into_iter()
+                        .find(|entry| entry.provider.id() == self.active_provider)
+                {
+                    if let Some(existing) = configured
+                        .iter_mut()
+                        .find(|existing| existing.provider.id() == self.active_provider)
+                    {
+                        *existing = entry;
+                    } else {
+                        configured.push(entry);
+                    }
+                }
                 let models = configured
                     .into_iter()
                     .flat_map(|provider| provider.models)
@@ -737,9 +926,7 @@ impl CodeModeModelRuntime {
                     else {
                         continue;
                     };
-                    let auth = resolve_provider_auth(kind, None, None, false)
-                        .await
-                        .map_err(|error| format!("{error:#}"))?;
+                    let auth = self.resolve_auth(&provider, kind).await?;
                     if !auth.configured {
                         continue;
                     }
@@ -804,9 +991,7 @@ impl CodeModeModelRuntime {
             .provider_kind(provider)
             .map_err(|error| format!("{error:#}"))?
             .ok_or_else(|| format!("Unknown provider: {provider}"))?;
-        let auth = resolve_provider_auth(kind, None, None, false)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        let auth = self.resolve_auth(provider, kind).await?;
         if !auth.configured {
             return Err(format!("Provider is not configured: {provider}"));
         }
@@ -863,9 +1048,7 @@ impl CodeModeModelRuntime {
             .provider_kind(provider)
             .map_err(|error| format!("{error:#}"))?
             .ok_or_else(|| format!("Unknown provider: {provider}"))?;
-        let auth = resolve_provider_auth(kind, None, None, false)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        let auth = self.resolve_auth(provider, kind).await?;
         if !auth.configured {
             return Err(format!("Provider is not configured: {provider}"));
         }
@@ -931,6 +1114,7 @@ impl CodeModeModelRuntime {
                     status: "ok",
                     error: None,
                     cost: None,
+                    usage: None,
                 })
             }
             "classify" => {
@@ -1116,9 +1300,10 @@ pub(crate) async fn execute(
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
-    let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation));
+    let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation, subagent_config));
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
     let mut model_call_count = 0usize;
+    let mut model_usage: Option<ProviderUsage> = None;
 
     let response = loop {
         tokio::select! {
@@ -1217,6 +1402,9 @@ pub(crate) async fn execute(
                         record.status = outcome.status.to_owned();
                         record.error = outcome.error.map(|error| truncate_chars(&error, 500));
                         record.cost = outcome.cost;
+                    }
+                    if let Some(usage) = outcome.usage {
+                        model_usage = Some(merge_provider_usage(model_usage, usage));
                     }
                     let _ = reply_sender.send(outcome.reply);
                 }
@@ -1486,35 +1674,17 @@ pub(crate) async fn execute(
 
     let wall_time = started_at.elapsed().as_secs_f64();
     let mut succeeded = false;
-    let mut text_items = Vec::new();
-    let mut console_items = Vec::new();
-    let mut images = Vec::new();
+    let mut output_items = Vec::new();
     let error;
 
     match response {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(response) => {
                 succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
-                text_items = response
-                    .get("output")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                console_items = response
-                    .get("consoleOutput")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                match response_images(&response) {
-                    Ok(parsed_images) => images = parsed_images,
+                output_items = match response_output_items(&response) {
+                    Ok(items) => items,
                     Err(message) => return error_result(message),
-                }
+                };
                 error = response
                     .get("error")
                     .and_then(Value::as_str)
@@ -1524,7 +1694,10 @@ pub(crate) async fn execute(
                         Value::String(text) => text.clone(),
                         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
                     };
-                    text_items.push(rendered.clone());
+                    output_items.push(CodeModeOutputItem::Text {
+                        text: rendered.clone(),
+                        console: false,
+                    });
                     if let Err(error) = output_events.push(&format!("{rendered}\n"), emit_event) {
                         return error_result(format!("could not emit CodeMode output: {error:#}"));
                     }
@@ -1593,8 +1766,11 @@ pub(crate) async fn execute(
         }
     }
 
-    if !succeeded && text_items.is_empty() && !streamed_output.is_empty() {
-        text_items.push(streamed_output);
+    if !succeeded && output_items.is_empty() && !streamed_output.is_empty() {
+        output_items.push(CodeModeOutputItem::Text {
+            text: streamed_output,
+            console: false,
+        });
     }
 
     if let Err(error) = output_events.finish(emit_event) {
@@ -1604,10 +1780,9 @@ pub(crate) async fn execute(
     finish_codemode_result(
         succeeded,
         wall_time,
-        text_items,
-        console_items,
-        images,
+        output_items,
         error,
+        model_usage,
         &calls,
         parsed.max_output_tokens,
     )
@@ -1693,37 +1868,87 @@ fn worker_admission_result(started_at: StdInstant, error: String) -> ToolResult 
         is_error: true,
         content_blocks: Vec::new(),
         details: Some(serde_json::json!({"calls": []})),
+        usage: None,
+        ordered_content: None,
         codemode_value: None,
     }
 }
 
-fn response_images(response: &Value) -> std::result::Result<Vec<PiImageContent>, String> {
-    let Some(images) = response.get("imageOutput").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    let mut result = Vec::with_capacity(images.len());
-    for image in images {
-        match serde_json::from_value::<PiInputContent>(image.clone()) {
-            Ok(PiInputContent::Image(image)) => result.push(image),
-            Ok(PiInputContent::Text(_)) => {
-                return Err("codemode returned text in its image output".to_owned());
-            }
-            Err(error) => {
-                return Err(format!("codemode returned an invalid image block: {error}"));
+fn response_output_items(response: &Value) -> std::result::Result<Vec<CodeModeOutputItem>, String> {
+    if let Some(items) = response.get("outputItems").and_then(Value::as_array) {
+        let mut output = Vec::with_capacity(items.len());
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = item.get("text").and_then(Value::as_str).ok_or_else(|| {
+                        "codemode returned a text output item without text".to_owned()
+                    })?;
+                    let console = item
+                        .get("console")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    output.push(CodeModeOutputItem::Text {
+                        text: text.to_owned(),
+                        console,
+                    });
+                }
+                Some("image") => {
+                    let image = serde_json::from_value::<PiImageContent>(item.clone()).map_err(
+                        |error| format!("codemode returned an invalid image block: {error}"),
+                    )?;
+                    output.push(CodeModeOutputItem::Image(image));
+                }
+                _ => return Err("codemode returned an unknown output item".to_owned()),
             }
         }
+        return Ok(output);
     }
-    Ok(result)
+
+    let mut output = Vec::new();
+    for text in response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        output.push(CodeModeOutputItem::Text {
+            text: text.to_owned(),
+            console: false,
+        });
+    }
+    for text in response
+        .get("consoleOutput")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        output.push(CodeModeOutputItem::Text {
+            text: text.to_owned(),
+            console: true,
+        });
+    }
+    for image in response
+        .get("imageOutput")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let image = serde_json::from_value::<PiImageContent>(image.clone())
+            .map_err(|error| format!("codemode returned an invalid image block: {error}"))?;
+        output.push(CodeModeOutputItem::Image(image));
+    }
+    Ok(output)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_codemode_result(
     succeeded: bool,
     wall_time_seconds: f64,
-    text_items: Vec<String>,
-    console_items: Vec<String>,
-    images: Vec<PiImageContent>,
+    output_items: Vec<CodeModeOutputItem>,
     error: Option<String>,
+    usage: Option<ProviderUsage>,
     calls: &[CodeModeNestedCall],
     max_output_tokens: usize,
 ) -> ToolResult {
@@ -1735,32 +1960,121 @@ fn finish_codemode_result(
             "Script failed"
         }
     );
+    let text_count = output_items
+        .iter()
+        .filter(|item| matches!(item, CodeModeOutputItem::Text { console: false, .. }))
+        .count();
     let mut body = String::new();
-    let total = text_items.len();
-    for (index, text) in text_items.into_iter().enumerate() {
-        if total > 1 {
-            body.push_str(&format!("==> text {}/{total} <==\n", index + 1));
+    let mut ordered_items = Vec::new();
+    let mut image_blocks = Vec::new();
+    let mut console_lines = Vec::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    let mut text_index = 0usize;
+
+    for item in output_items {
+        match item {
+            CodeModeOutputItem::Text {
+                text,
+                console: false,
+            } => {
+                text_index += 1;
+                let prefix = if text_count > 1 {
+                    format!("==> text {text_index}/{text_count} <==\n")
+                } else {
+                    String::new()
+                };
+                body.push_str(&prefix);
+                push_body_line(&mut body, &text);
+                ordered_items.push(PiInputContent::Text(PiTextContent {
+                    text: format!("{prefix}{text}"),
+                    text_signature: None,
+                }));
+            }
+            CodeModeOutputItem::Text {
+                text,
+                console: true,
+            } => {
+                console_lines.push(text);
+            }
+            CodeModeOutputItem::Image(image) => {
+                let label = if let Some(label) = labels.get(&image.data) {
+                    label.clone()
+                } else {
+                    let label = save_image_label(&image);
+                    labels.insert(image.data.clone(), label.clone());
+                    label
+                };
+                image_blocks.push(PiInputContent::Text(PiTextContent {
+                    text: label.clone(),
+                    text_signature: None,
+                }));
+                image_blocks.push(PiInputContent::Image(image.clone()));
+                ordered_items.push(PiInputContent::Text(PiTextContent {
+                    text: label,
+                    text_signature: None,
+                }));
+                ordered_items.push(PiInputContent::Image(image));
+            }
         }
-        push_body_line(&mut body, &text);
-    }
-    if !console_items.is_empty() {
-        push_body_line(&mut body, "<console_output>");
-        for line in console_items {
-            body.push_str(&line);
-            body.push('\n');
-        }
-        push_body_line(&mut body, "</console_output>");
-    }
-    if let Some(error) = error {
-        push_body_line(&mut body, "Script error:");
-        push_body_line(&mut body, &error);
-        body.push('\n');
-        push_body_line(&mut body, &format_call_summary(calls));
     }
 
-    let (body, full_output_path) = truncate_codemode_output(body, max_output_tokens);
+    if !console_lines.is_empty() {
+        let mut console_text = String::from("<console_output>\n");
+        push_body_line(&mut body, "<console_output>");
+        for line in &console_lines {
+            body.push_str(line);
+            body.push('\n');
+            console_text.push_str(line);
+            console_text.push('\n');
+        }
+        push_body_line(&mut body, "</console_output>");
+        console_text.push_str("</console_output>\n");
+        ordered_items.push(PiInputContent::Text(PiTextContent {
+            text: console_text,
+            text_signature: None,
+        }));
+    }
+
+    if let Some(error) = &error {
+        push_body_line(&mut body, "Script error:");
+        push_body_line(&mut body, error);
+        body.push('\n');
+        let summary = format_call_summary(calls);
+        push_body_line(&mut body, &summary);
+        let mut error_text = String::from("Script error:\n");
+        error_text.push_str(error);
+        error_text.push_str("\n\n");
+        error_text.push_str(&summary);
+        error_text.push('\n');
+        ordered_items.push(PiInputContent::Text(PiTextContent {
+            text: error_text,
+            text_signature: None,
+        }));
+    }
+
+    let (body, full_output_path, truncated) = truncate_codemode_output(body, max_output_tokens);
     let content = format!("{header}{body}");
-    let content_blocks = save_images(images);
+    let ordered_content = if truncated {
+        let mut ordered = Vec::with_capacity(image_blocks.len() + 2);
+        ordered.push(PiInputContent::Text(PiTextContent {
+            text: header,
+            text_signature: None,
+        }));
+        ordered.push(PiInputContent::Text(PiTextContent {
+            text: body,
+            text_signature: None,
+        }));
+        ordered.extend(image_blocks);
+        ordered
+    } else {
+        let mut ordered = Vec::with_capacity(ordered_items.len() + 1);
+        ordered.push(PiInputContent::Text(PiTextContent {
+            text: header,
+            text_signature: None,
+        }));
+        ordered.extend(ordered_items);
+        ordered
+    };
     let mut details = serde_json::json!({"calls": calls});
     if let Some(path) = full_output_path {
         details["fullOutputPath"] = Value::String(path);
@@ -1768,8 +2082,10 @@ fn finish_codemode_result(
     ToolResult {
         content,
         is_error: !succeeded,
-        content_blocks,
+        content_blocks: Vec::new(),
         details: Some(details),
+        usage,
+        ordered_content: Some(ordered_content),
         codemode_value: None,
     }
 }
@@ -1798,11 +2114,14 @@ fn format_call_summary(calls: &[CodeModeNestedCall]) -> String {
     )
 }
 
-fn truncate_codemode_output(text: String, max_output_tokens: usize) -> (String, Option<String>) {
+fn truncate_codemode_output(
+    text: String,
+    max_output_tokens: usize,
+) -> (String, Option<String>, bool) {
     let budget = max_output_tokens.saturating_mul(CHARS_PER_TOKEN);
     let total = text.encode_utf16().count();
     if total <= budget {
-        return (text, None);
+        return (text, None, false);
     }
     let head_chars = budget / 2;
     let tail_chars = budget - head_chars;
@@ -1822,11 +2141,11 @@ fn truncate_codemode_output(text: String, max_output_tokens: usize) -> (String, 
             truncated.push_str(&format!(
                 "\n\n[Full output: {path} (read with offset/limit)]"
             ));
-            (truncated, Some(path))
+            (truncated, Some(path), true)
         }
         Err(error) => {
             truncated.push_str(&format!("\n\n[Could not save the full output: {error}]"));
-            (truncated, None)
+            (truncated, None, true)
         }
     }
 }
@@ -1863,26 +2182,6 @@ fn write_codemode_output_file(text: &str) -> std::io::Result<String> {
     let (file, path) = file.keep().map_err(|error| error.error)?;
     drop(file);
     Ok(path.to_string_lossy().into_owned())
-}
-
-fn save_images(images: Vec<PiImageContent>) -> Vec<PiInputContent> {
-    let mut blocks = Vec::with_capacity(images.len() * 2);
-    let mut labels: HashMap<String, String> = HashMap::new();
-    for image in images {
-        let label = if let Some(label) = labels.get(&image.data) {
-            label.clone()
-        } else {
-            let label = save_image_label(&image);
-            labels.insert(image.data.clone(), label.clone());
-            label
-        };
-        blocks.push(PiInputContent::Text(PiTextContent {
-            text: label,
-            text_signature: None,
-        }));
-        blocks.push(PiInputContent::Image(image));
-    }
-    blocks
 }
 
 fn save_image_label(image: &PiImageContent) -> String {
