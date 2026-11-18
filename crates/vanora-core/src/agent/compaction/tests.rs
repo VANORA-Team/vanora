@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent::CompactionSettings;
-use crate::model::ToolCall;
+use crate::model::{CODEX_SERVER_COMPACTION_STOP_REASON, ToolCall};
 use serde_json::json;
 
 const LOCAL_IDENTITY: (&str, &str, &str) = ("openai", "openai-responses", "gpt-5.4");
@@ -247,6 +247,89 @@ fn summary_request_options_match_pis_standalone_request_shape() {
     assert_eq!(summary.tool_choice, None);
     // Other request settings are inherited except the ones Pi replaces.
     assert_eq!(summary.temperature, Some(0.7));
+}
+
+#[test]
+fn local_compaction_entry_round_trips_the_exact_checkpoint() {
+    let entry_ids = [crate::EntryId::new(), crate::EntryId::new()];
+    let message = local_checkpoint(1, Some(1));
+
+    let data = compaction_entry_data(&message, &entry_ids).expect("compaction payload");
+
+    assert_eq!(data["summary"], json!(SUMMARY));
+    assert_eq!(data["tokensBefore"], json!(50_000));
+    assert_eq!(data["firstKeptEntryId"], json!(entry_ids[1].to_string()));
+    assert_eq!(data["fromHook"], json!(false));
+    assert_eq!(
+        data["details"]["kind"],
+        json!(COMPACTION_CHECKPOINT_STOP_REASON)
+    );
+
+    let decoded = compaction_entry_message(&data).expect("decode compaction entry");
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::to_value(message).unwrap()
+    );
+}
+
+#[test]
+fn compaction_entry_omits_the_retained_id_when_the_boundary_is_unknown() {
+    let entry_ids = [crate::EntryId::new()];
+    let message = local_checkpoint(1, None);
+
+    let data = compaction_entry_data(&message, &entry_ids).expect("compaction payload");
+
+    assert!(data.get("firstKeptEntryId").is_none());
+    let decoded = compaction_entry_message(&data).expect("decode compaction entry");
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::to_value(message).unwrap()
+    );
+}
+
+#[test]
+fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
+    let entry_ids = [crate::EntryId::new(), crate::EntryId::new()];
+    let checkpoint = CodexServerCompactionCheckpoint {
+        version: 1,
+        provider: CODEX_IDENTITY.0.to_owned(),
+        api: CODEX_IDENTITY.1.to_owned(),
+        model: CODEX_IDENTITY.2.to_owned(),
+        compaction_item: json!({"type": "compaction", "encrypted_content": "opaque-fixture"}),
+        retained_messages: 1,
+        retained_source_start: Some(1),
+        tokens_before: 50_000,
+        response_id: Some("resp-codex".to_owned()),
+        compacted_tokens: Some(25),
+        usage: Some(crate::ProviderUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            total_tokens: 120,
+            ..Default::default()
+        }),
+    };
+    let message = codex_server_compaction_checkpoint_message(&checkpoint).unwrap();
+
+    let data = compaction_entry_data(&message, &entry_ids).expect("compaction payload");
+
+    assert_eq!(data["summary"], json!(""));
+    assert_eq!(data["tokensBefore"], json!(50_000));
+    assert_eq!(data["firstKeptEntryId"], json!(entry_ids[1].to_string()));
+    assert_eq!(
+        data["details"]["kind"],
+        json!(CODEX_SERVER_COMPACTION_STOP_REASON)
+    );
+    assert_eq!(
+        data["details"]["checkpoint"]["compactionItem"]["encrypted_content"],
+        json!("opaque-fixture")
+    );
+    assert_eq!(data["usage"]["input_tokens"], json!(100));
+
+    let decoded = compaction_entry_message(&data).expect("decode compaction entry");
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::to_value(message).unwrap()
+    );
 }
 
 #[test]

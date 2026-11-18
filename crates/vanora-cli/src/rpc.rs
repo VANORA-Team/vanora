@@ -2333,8 +2333,45 @@ fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
             };
             summary
         }
+        "compaction" => {
+            let Some(compaction) = pi_compaction_fields(data, base, id) else {
+                return entry.clone();
+            };
+            compaction
+        }
         _ => entry.clone(),
     }
+}
+
+/// Map a stored compaction entry to Pi's `CompactionEntry` fields.
+fn pi_compaction_fields(
+    data: &serde_json::Value,
+    base: impl FnOnce() -> serde_json::Value,
+    id: &str,
+) -> Option<serde_json::Value> {
+    let summary = data.get("summary")?.as_str()?;
+    let tokens_before = data.get("tokensBefore")?.as_u64()?;
+    let mut mapped = base();
+    mapped["type"] = json!("compaction");
+    mapped["summary"] = json!(summary);
+    mapped["firstKeptEntryId"] = data
+        .get("firstKeptEntryId")
+        .cloned()
+        .unwrap_or_else(|| json!(id));
+    mapped["tokensBefore"] = json!(tokens_before);
+    if let Some(details) = data.get("details") {
+        mapped["details"] = details.clone();
+    }
+    if let Some(usage) = data.get("usage") {
+        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
+            .map(|usage| pi_usage(&usage))
+            .unwrap_or_else(|_| usage.clone());
+        mapped["usage"] = usage;
+    }
+    if let Some(from_hook) = data.get("fromHook") {
+        mapped["fromHook"] = from_hook.clone();
+    }
+    Some(mapped)
 }
 
 /// Map a stored branch summary to Pi's `BranchSummaryEntry` fields.
@@ -2729,6 +2766,61 @@ mod tests {
         assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
         assert!(mapped.get("kind").is_none());
         assert!(mapped.get("data").is_none());
+    }
+
+    #[test]
+    fn session_entries_map_pi_compaction_entries() {
+        let id = vanora_core::EntryId::new();
+        let first_kept = vanora_core::EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": first_kept.to_string(),
+            "created_at_ms": 0,
+            "kind": "compaction",
+            "data": {
+                "summary": "compacted context",
+                "firstKeptEntryId": first_kept.to_string(),
+                "tokensBefore": 50_000,
+                "details": {"kind": "vanora_compaction_checkpoint"},
+                "fromHook": false,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+            },
+        });
+
+        let mapped = pi_session_entry(&entry);
+        assert_eq!(mapped["type"], json!("compaction"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["summary"], json!("compacted context"));
+        assert_eq!(mapped["firstKeptEntryId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["tokensBefore"], json!(50_000));
+        assert_eq!(
+            mapped["details"]["kind"],
+            json!("vanora_compaction_checkpoint")
+        );
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(false));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+        assert!(mapped.get("kind").is_none());
+        assert!(mapped.get("data").is_none());
+
+        let without_boundary = json!({
+            "id": id.to_string(),
+            "parent_id": null,
+            "created_at_ms": 0,
+            "kind": "compaction",
+            "data": {"summary": "", "tokensBefore": 7, "fromHook": false},
+        });
+        let mapped = pi_session_entry(&without_boundary);
+        assert_eq!(mapped["type"], json!("compaction"));
+        assert_eq!(mapped["firstKeptEntryId"], json!(id.to_string()));
     }
 
     #[test]

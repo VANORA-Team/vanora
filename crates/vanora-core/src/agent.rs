@@ -2130,6 +2130,19 @@ pub(crate) fn context_checkpoint_index(
     compaction::context_checkpoint_index(messages, identity)
 }
 
+/// Pi-shaped compaction entry payload for a checkpoint message, if any.
+pub(crate) fn compaction_entry_data(
+    message: &Message,
+    message_entry_ids: &[crate::EntryId],
+) -> Option<Value> {
+    compaction::compaction_entry_data(message, message_entry_ids)
+}
+
+/// Reconstruct the checkpoint message encoded by a persisted compaction entry.
+pub(crate) fn compaction_entry_message(data: &Value) -> Result<Message> {
+    compaction::compaction_entry_message(data)
+}
+
 pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,

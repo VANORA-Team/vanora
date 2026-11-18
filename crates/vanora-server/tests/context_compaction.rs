@@ -545,9 +545,13 @@ fn assert_compaction_settled(
 }
 
 fn checkpoint(snapshot: &SessionSnapshotResponse) -> Value {
-    let payload = snapshot
-        .entries
-        .entries
+    let entries = &snapshot.entries.entries;
+    if let Some(entry) = entries.iter().find(|entry| entry["kind"] == "compaction") {
+        return entry["data"]["details"]["checkpoint"].clone();
+    }
+    // Sessions written before Pi-shaped compaction entries stored the
+    // checkpoint as a synthetic assistant message.
+    let payload = entries
         .iter()
         .map(|entry| &entry["data"]["payload"])
         .find(|payload| payload["stop_reason"] == "vanora_compaction_checkpoint")

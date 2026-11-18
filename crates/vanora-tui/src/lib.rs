@@ -63,12 +63,13 @@ use vanora_client::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
-    BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
-    ModelConfig, ModelCycleDirection, NavigateTreeOptions, PermissionMode, PromptTemplateCommand,
-    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
-    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
-    SkillCatalog, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
-    ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
+    BashExecutionResult, COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData, EntryId,
+    GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
+    NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates, ProviderApi,
+    ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
+    SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
+    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
+    ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -3523,6 +3524,26 @@ fn session_tree_entry_text(
             }
             "agent_settings_change" => "[settings]".to_owned(),
             "context_edit" => "[context edit]".to_owned(),
+            COMPACTION_ENTRY_KIND => {
+                let summary = data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line)
+                    .unwrap_or_default();
+                let tokens_before = data
+                    .get("tokensBefore")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                if summary.trim().is_empty() {
+                    if tokens_before > 0 {
+                        format!("[compaction: ~{tokens_before} tokens before]")
+                    } else {
+                        "[compaction]".to_owned()
+                    }
+                } else {
+                    format!("compaction: {summary}")
+                }
+            }
             "goal_state" => "[goal]".to_owned(),
             "todo_state" => "[todos]".to_owned(),
             "codemode_store" => "[codemode]".to_owned(),
@@ -12876,6 +12897,10 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
     let mut transcript = Transcript::default();
     let mut tool_names = std::collections::HashMap::new();
     for entry in snapshot.active_branch()? {
+        if entry.kind == COMPACTION_ENTRY_KIND {
+            append_compaction_summary(&mut transcript, entry);
+            continue;
+        }
         if entry.kind != "message" {
             continue;
         }
@@ -12990,6 +13015,37 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
         }
     }
     Ok(transcript)
+}
+
+fn append_compaction_summary(transcript: &mut Transcript, entry: &vanora_core::SessionEntry) {
+    let Some(data) = CompactionEntryData::from_entry(entry) else {
+        return;
+    };
+    if !transcript.is_empty() && !transcript.ends_with('\n') {
+        transcript.push('\n');
+    }
+    transcript.push('\n');
+    transcript.begin_theme_style("warning", None);
+    transcript.push_str("[compaction summary]");
+    if data.tokens_before > 0 {
+        transcript.push_str(&format!(
+            " · estimated context before compaction: {} tokens",
+            data.tokens_before
+        ));
+    }
+    transcript.end_theme_style();
+    transcript.push('\n');
+    if data.summary.trim().is_empty() {
+        transcript.begin_theme_style("muted", None);
+        transcript.push_str("Provider-native compaction with no text summary.");
+        transcript.end_theme_style();
+        transcript.push('\n');
+    } else {
+        transcript.begin_markdown();
+        transcript.push_str(&sanitize_terminal_text(&data.summary));
+        transcript.end_markdown();
+        transcript.push('\n');
+    }
 }
 
 fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::Value) {
@@ -24891,6 +24947,53 @@ mod tests {
             "$ cat src/main.rs"
         );
         assert!(bash.input.get("command").and_then(Value::as_str).is_some());
+    }
+
+    #[test]
+    fn compaction_entries_render_in_transcripts_and_session_trees() {
+        let user = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: None,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({"type": "user", "payload": "earlier prompt"}),
+        };
+        let compaction = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: Some(user.id),
+            created_at_ms: 1,
+            kind: COMPACTION_ENTRY_KIND.to_owned(),
+            data: json!({
+                "summary": "checkpoint summary text",
+                "firstKeptEntryId": user.id.to_string(),
+                "tokensBefore": 12_345,
+                "details": {"kind": "vanora_compaction_checkpoint"},
+                "fromHook": false
+            }),
+        };
+        let snapshot = vanora_core::SessionSnapshot {
+            id: vanora_core::SessionId::new(),
+            created_at_ms: 0,
+            metadata: vanora_core::SessionMetadata::empty(),
+            active_leaf: Some(compaction.id),
+            entries: vec![user, compaction],
+        };
+
+        let transcript = transcript_from_snapshot(&snapshot).unwrap();
+        assert!(transcript.text.contains("[compaction summary]"));
+        assert!(
+            transcript
+                .text
+                .contains("estimated context before compaction: 12345 tokens")
+        );
+        assert!(transcript.text.contains("checkpoint summary text"));
+
+        let (text, _) = session_tree_entry_text(
+            COMPACTION_ENTRY_KIND,
+            &json!({"summary": "checkpoint summary text", "tokensBefore": 12_345}),
+            &HashMap::new(),
+        );
+        assert_eq!(text, "compaction: checkpoint summary text");
     }
 
     #[test]

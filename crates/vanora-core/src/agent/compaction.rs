@@ -11,9 +11,9 @@ use std::sync::atomic::AtomicBool;
 use crate::{
     CancellationToken, CompactionActivityGuard, CompactionReason, ProviderRequestOptions,
     model::{
-        COMPACTION_CHECKPOINT_STOP_REASON, CodexServerCompactionCheckpoint, Message,
-        PiAssistantContent, codex_server_compaction_checkpoint,
-        codex_server_compaction_checkpoint_message,
+        CODEX_SERVER_COMPACTION_STOP_REASON, COMPACTION_CHECKPOINT_STOP_REASON,
+        CodexServerCompactionCheckpoint, Message, PiAssistantContent,
+        codex_server_compaction_checkpoint, codex_server_compaction_checkpoint_message,
     },
     model_catalog,
     provider::ProviderClient,
@@ -1163,6 +1163,99 @@ fn checkpoint_from_message(message: &Message) -> Option<CompactionCheckpoint> {
     }
     let checkpoint = serde_json::from_str::<CompactionCheckpoint>(response_id).ok()?;
     (checkpoint.version == 1 && !checkpoint.summary.trim().is_empty()).then_some(checkpoint)
+}
+
+/// Build Pi's `CompactionEntry` payload for a checkpoint message.
+///
+/// The runtime still projects checkpoint messages internally. Persisting them
+/// as Pi-shaped compaction entries keeps summaries addressable by clients and
+/// exports; `details` carries the exact Vanora checkpoint so resume can
+/// reconstruct the same message envelope.
+pub(super) fn compaction_entry_data(
+    message: &Message,
+    message_entry_ids: &[crate::EntryId],
+) -> Option<serde_json::Value> {
+    let (kind, summary, tokens_before, retained_source_start, usage, checkpoint) =
+        if let Some(checkpoint) = checkpoint_from_message(message) {
+            let encoded = serde_json::to_value(&checkpoint).ok()?;
+            (
+                COMPACTION_CHECKPOINT_STOP_REASON,
+                checkpoint.summary,
+                checkpoint.tokens_before,
+                checkpoint.retained_source_start,
+                checkpoint.usage,
+                encoded,
+            )
+        } else {
+            let checkpoint = codex_server_compaction_checkpoint(message)?;
+            let encoded = serde_json::to_value(&checkpoint).ok()?;
+            (
+                CODEX_SERVER_COMPACTION_STOP_REASON,
+                String::new(),
+                checkpoint.tokens_before,
+                checkpoint.retained_source_start,
+                checkpoint.usage,
+                encoded,
+            )
+        };
+    let first_kept_entry_id = retained_source_start
+        .and_then(|index| message_entry_ids.get(index))
+        .map(ToString::to_string);
+    let entry = crate::CompactionEntryData {
+        summary,
+        first_kept_entry_id,
+        tokens_before,
+        details: Some(serde_json::json!({
+            "kind": kind,
+            "checkpoint": checkpoint,
+        })),
+        from_hook: false,
+        usage: usage.and_then(|usage| serde_json::to_value(usage).ok()),
+    };
+    serde_json::to_value(entry).ok()
+}
+
+/// Reconstruct the checkpoint message a persisted compaction entry encodes.
+///
+/// The newest local checkpoint projects a summary user message; the newest
+/// Codex checkpoint projects its opaque replay item. Both must retain the
+/// exact retained boundary and usage that were present before the restart.
+pub(super) fn compaction_entry_message(data: &serde_json::Value) -> Result<Message> {
+    let entry: crate::CompactionEntryData =
+        serde_json::from_value(data.clone()).context("decode persisted compaction entry")?;
+    let details = entry
+        .details
+        .as_ref()
+        .context("compaction entry has no Vanora checkpoint details")?;
+    let kind = details
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .context("compaction entry details have no checkpoint kind")?;
+    let checkpoint = details
+        .get("checkpoint")
+        .context("compaction entry details have no checkpoint payload")?;
+    match kind {
+        COMPACTION_CHECKPOINT_STOP_REASON => {
+            let checkpoint: CompactionCheckpoint = serde_json::from_value(checkpoint.clone())
+                .context("decode local compaction checkpoint")?;
+            checkpoint_message(
+                checkpoint.summary,
+                checkpoint.tokens_before,
+                checkpoint.retained_messages,
+                checkpoint.retained_source_start,
+                checkpoint.usage,
+            )
+            .context("encode local compaction checkpoint")
+        }
+        CODEX_SERVER_COMPACTION_STOP_REASON => {
+            let checkpoint: CodexServerCompactionCheckpoint =
+                serde_json::from_value(checkpoint.clone())
+                    .context("decode Codex server compaction checkpoint")?;
+            codex_server_compaction_checkpoint_message(&checkpoint)
+                .context("encode Codex server compaction checkpoint")
+        }
+        other => anyhow::bail!("unsupported compaction checkpoint kind {other}"),
+    }
 }
 
 pub(super) enum SummaryResult {

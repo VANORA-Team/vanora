@@ -177,6 +177,9 @@ const LABEL_ENTRY_KIND: &str = "label";
 /// Session entry kind for a summary of an abandoned conversation branch.
 pub const BRANCH_SUMMARY_ENTRY_KIND: &str = "branch_summary";
 
+/// Session entry kind for a Pi-shaped context compaction record.
+pub const COMPACTION_ENTRY_KIND: &str = "compaction";
+
 /// Pi-compatible payload for a [`BRANCH_SUMMARY_ENTRY_KIND`] entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +203,42 @@ impl BranchSummaryData {
     /// Decode a branch summary payload from a stored entry.
     pub fn from_entry(entry: &SessionEntry) -> Option<Self> {
         if entry.kind != BRANCH_SUMMARY_ENTRY_KIND {
+            return None;
+        }
+        serde_json::from_value(entry.data.clone()).ok()
+    }
+}
+
+/// Pi-compatible payload for a [`COMPACTION_ENTRY_KIND`] entry.
+///
+/// Vanora keeps the runtime checkpoint discriminator and its exact retained
+/// boundary in `details`, so a decoded session projects the same context as
+/// the live one. `summary`, `tokensBefore`, and `usage` mirror Pi's
+/// `CompactionEntry` for clients and exports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionEntryData {
+    pub summary: String,
+    /// First retained session entry, when the checkpoint kept a message tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_kept_entry_id: Option<String>,
+    pub tokens_before: u64,
+    /// Extension-specific data containing the Vanora checkpoint payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    /// True when an extension produced the summary instead of the built-in
+    /// compactor.
+    #[serde(default)]
+    pub from_hook: bool,
+    /// Usage from the model call(s) that produced the summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}
+
+impl CompactionEntryData {
+    /// Decode a compaction payload from a stored entry.
+    pub fn from_entry(entry: &SessionEntry) -> Option<Self> {
+        if entry.kind != COMPACTION_ENTRY_KIND {
             return None;
         }
         serde_json::from_value(entry.data.clone()).ok()

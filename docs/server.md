@@ -1164,6 +1164,14 @@ for incremental reads, or the HTTP snapshot for full flat history at an event
 cursor. These queries expose persisted state. The in-memory journal covers
 transient stream and lifecycle events only while retained.
 
+Context compaction is persisted as a Pi-shaped `compaction` entry with
+`summary`, `firstKeptEntryId`, `tokensBefore`, optional `details` and `usage`,
+and `fromHook`. A provider-native Codex checkpoint keeps its opaque payload in
+`details`; `get_messages` reconstructs the corresponding checkpoint record on
+the active branch so resume and projection behave exactly as they did before
+the restart. Sessions written with the older synthetic assistant checkpoint
+message continue to load unchanged.
+
 ## Current boundary
 
 Remote listeners terminate TLS directly in Vanora using the configured

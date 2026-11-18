@@ -142,8 +142,9 @@ pub use tool_fs::{
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{
-    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, EntryId, SessionEntry, SessionEntryLabel,
-    SessionError, SessionId, SessionMetadata, SessionSnapshot, SessionStore,
+    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND, CompactionEntryData,
+    EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId, SessionMetadata,
+    SessionSnapshot, SessionStore,
 };
 
 /// Parse bounded Pi-style RPC image content while retaining the original
@@ -3093,6 +3094,26 @@ fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_session::SessionS
     }
 }
 
+/// Append a conversation message to the active branch. Compaction checkpoint
+/// envelopes become Pi-shaped `compaction` entries; everything else stays a
+/// `message` entry.
+fn append_conversation_message(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    message: &model::Message,
+    message_entry_ids: &[EntryId],
+) -> Result<vanora_session::SessionEntry> {
+    if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
+        return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
+    }
+    append_session_entry(
+        persistence,
+        read_snapshot,
+        "message",
+        serde_json::to_value(message)?,
+    )
+}
+
 fn append_session_entry(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
@@ -3122,6 +3143,18 @@ fn append_session_entry(
     Ok(entry)
 }
 
+/// Entry IDs that decode to one runtime message, in conversation order.
+/// Checkpoints and non-empty branch summaries are part of the transcript that
+/// compaction indices address, so they keep the message-index mapping aligned.
+fn is_projected_message_entry(entry: &SessionEntry) -> bool {
+    match entry.kind.as_str() {
+        "message" | COMPACTION_ENTRY_KIND => true,
+        BRANCH_SUMMARY_ENTRY_KIND => BranchSummaryData::from_entry(entry)
+            .is_some_and(|summary| !summary.summary.trim().is_empty()),
+        _ => false,
+    }
+}
+
 fn active_message_entry_ids(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
@@ -3131,7 +3164,7 @@ fn active_message_entry_ids(
         snapshot
             .active_branch()?
             .into_iter()
-            .filter(|entry| entry.kind == "message")
+            .filter(|entry| is_projected_message_entry(entry))
             .map(|entry| entry.id)
             .collect()
     } else {
@@ -3141,7 +3174,7 @@ fn active_message_entry_ids(
         snapshot
             .active_branch()?
             .into_iter()
-            .filter(|entry| entry.kind == "message")
+            .filter(|entry| is_projected_message_entry(entry))
             .map(|entry| entry.id)
             .collect()
     };
@@ -3302,6 +3335,14 @@ fn decode_persisted_session(
                 messages.push(serde_json::from_value(entry.data.clone()).with_context(|| {
                     format!("decode persisted conversation entry {}", entry.id)
                 })?);
+                message_entry_ids.push(entry.id);
+            }
+            COMPACTION_ENTRY_KIND => {
+                messages.push(
+                    agent::compaction_entry_message(&entry.data).with_context(|| {
+                        format!("decode persisted compaction entry {}", entry.id)
+                    })?,
+                );
                 message_entry_ids.push(entry.id);
             }
             "context_edit" => {
@@ -3537,6 +3578,15 @@ fn compute_session_stats(
             if let Some(summary) = BranchSummaryData::from_entry(entry)
                 && let Some(usage) = summary.usage.as_ref()
             {
+                add_session_usage(&mut stats, usage);
+            }
+            continue;
+        }
+        if entry.kind == COMPACTION_ENTRY_KIND {
+            // The summary request was billed, but a compaction record is not a
+            // conversation message. Read usage only from the Pi-shaped field so
+            // the copy embedded in `details` cannot be counted twice.
+            if let Some(usage) = entry.data.get("usage").filter(|usage| usage.is_object()) {
                 add_session_usage(&mut stats, usage);
             }
             continue;
@@ -3853,6 +3903,17 @@ impl SessionReadHandle {
                         "type": "branch_summary",
                         "payload": serde_json::to_value(summary)?,
                     }));
+                }
+                COMPACTION_ENTRY_KIND => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
+                    let message =
+                        agent::compaction_entry_message(&entry.data).with_context(|| {
+                            format!("decode persisted compaction entry {}", entry.id)
+                        })?;
+                    messages.push(serde_json::to_value(message)?);
                 }
                 "message" => {
                     message_count += 1;
@@ -5955,16 +6016,16 @@ impl AgentSession {
             let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
             let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
             let mut persist = |message: &model::Message| -> Result<()> {
-                let entry = append_session_entry(
+                let mut entry_ids = session_message_entry_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = append_conversation_message(
                     persistence,
                     read_snapshot,
-                    "message",
-                    serde_json::to_value(message)?,
+                    message,
+                    &entry_ids,
                 )?;
-                session_message_entry_ids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(entry.id);
+                entry_ids.push(entry.id);
                 Ok(())
             };
             let mut persist_retry_exclusion =
@@ -6330,11 +6391,11 @@ impl AgentSession {
             let read_snapshot = &self.read_snapshot;
             let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
             let mut persist = |message: &model::Message| -> Result<()> {
-                append_session_entry(
+                append_conversation_message(
                     persistence,
                     read_snapshot,
-                    "message",
-                    serde_json::to_value(message)?,
+                    message,
+                    &message_entry_ids,
                 )?;
                 Ok(())
             };
@@ -7285,6 +7346,58 @@ mod session_initialization_tests {
         assert_eq!(stats.tokens.output, 25);
         assert_eq!(stats.tokens.cache_read, 3);
         assert_eq!(stats.tokens.total, 138);
+    }
+
+    #[test]
+    fn compaction_entry_usage_is_counted_once() {
+        let entries = vec![
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "user_at",
+                    "payload": {"text": "hello", "timestamp": 1}
+                }),
+            },
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: COMPACTION_ENTRY_KIND.to_owned(),
+                data: json!({
+                    "summary": "Earlier work",
+                    "tokensBefore": 50_000,
+                    "details": {
+                        "kind": crate::model::COMPACTION_CHECKPOINT_STOP_REASON,
+                        "checkpoint": {
+                            "version": 1,
+                            "summary": "Earlier work",
+                            "tokensBefore": 50_000,
+                            "retainedMessages": 0,
+                            "usage": {"input_tokens": 999, "output_tokens": 999}
+                        }
+                    },
+                    "fromHook": false,
+                    "usage": {"input_tokens": 100, "output_tokens": 20}
+                }),
+            },
+        ];
+        let snapshot = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries,
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&snapshot, None);
+
+        assert_eq!(stats.total_messages, 1);
+        assert_eq!(stats.tokens.input, 100);
+        assert_eq!(stats.tokens.output, 20);
+        assert_eq!(stats.tokens.total, 120);
     }
 
     #[test]
@@ -8273,5 +8386,171 @@ mod branch_navigation_tests {
             "{error:#}"
         );
         session.compaction_active.store(false, Ordering::Release);
+    }
+    #[tokio::test]
+    async fn manual_compaction_persists_a_pi_compaction_entry_and_resumes_identically() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let transport = Arc::new(SummaryTransport::new("## Goal\nKeep the checkpoint"));
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport);
+        let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let first = append_message(&mut session, user("first prompt", 1));
+        let second = append_message(&mut session, assistant("answer", 2));
+        // Retain only the final assistant message so the checkpoint exercises
+        // both the summarized prefix and the entry-ID boundary mapping.
+        session.compaction_settings.keep_recent_tokens = 1;
+
+        let result = session.compact(None).await.unwrap();
+
+        let snapshot = store.load(id).unwrap();
+        let branch = snapshot.active_branch().unwrap();
+        let compaction = branch
+            .iter()
+            .find(|entry| entry.kind == COMPACTION_ENTRY_KIND)
+            .expect("persisted compaction entry");
+        let expected_summary = result.summary.clone().expect("local summary");
+        assert_eq!(compaction.data["summary"], json!(expected_summary));
+        assert_eq!(compaction.data["tokensBefore"], json!(result.tokens_before));
+        assert_eq!(
+            compaction.data["firstKeptEntryId"],
+            json!(second.id.to_string())
+        );
+        assert_eq!(compaction.data["fromHook"], json!(false));
+        assert_eq!(
+            compaction.data["usage"],
+            serde_json::to_value(result.usage.clone().expect("summary usage")).unwrap()
+        );
+        assert_eq!(compaction.parent_id, Some(second.id));
+        assert!(!branch.iter().any(|entry| {
+            entry.kind == "message"
+                && entry
+                    .data
+                    .get("payload")
+                    .and_then(|payload| payload.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| reason.starts_with("vanora_"))
+        }));
+        assert_ne!(first.id, second.id);
+
+        let expected_messages = serde_json::to_value(&session.messages).unwrap();
+        let identity = session.provider.history_identity();
+        let expected_checkpoint = agent::context_checkpoint_index(&session.messages, identity);
+        let expected_context = serde_json::to_value(agent::context_projection(
+            &session.messages,
+            identity,
+            &session.retry_excluded_messages,
+        ))
+        .unwrap();
+        drop(session);
+
+        let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+        assert_eq!(resumed.messages.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&resumed.messages).unwrap(),
+            expected_messages
+        );
+        let identity = resumed.provider.history_identity();
+        assert_eq!(
+            agent::context_checkpoint_index(&resumed.messages, identity),
+            expected_checkpoint
+        );
+        assert_eq!(
+            serde_json::to_value(agent::context_projection(
+                &resumed.messages,
+                identity,
+                &resumed.retry_excluded_messages,
+            ))
+            .unwrap(),
+            expected_context
+        );
+
+        let view = resumed.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(view.message_count, 3);
+        assert_eq!(view.messages.len(), 3);
+        assert_eq!(
+            view.messages[2]["payload"]["stop_reason"],
+            json!(crate::model::COMPACTION_CHECKPOINT_STOP_REASON)
+        );
+        assert_eq!(view.fork_messages.len(), 1);
+        assert_eq!(view.fork_messages[0]["text"], json!("first prompt"));
+    }
+
+    #[tokio::test]
+    async fn legacy_checkpoint_message_entries_still_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let config = run_config(directory.path());
+        let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        store
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "earlier prompt"}),
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                "message",
+                json!({"type": "assistant", "payload": {"text": "earlier answer", "tool_calls": []}}),
+            )
+            .unwrap();
+        let checkpoint = json!({
+            "version": 1,
+            "summary": "Legacy checkpoint summary",
+            "tokensBefore": 12_345,
+            "retainedMessages": 1,
+            "retainedSourceStart": 1,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 15
+            }
+        })
+        .to_string();
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "",
+                        "tool_calls": [],
+                        "stop_reason": crate::model::COMPACTION_CHECKPOINT_STOP_REASON,
+                        "response_id": checkpoint
+                    }
+                }),
+            )
+            .unwrap();
+        drop(session);
+
+        let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+
+        assert_eq!(resumed.messages.len(), 3);
+        let identity = resumed.provider.history_identity();
+        assert_eq!(
+            agent::context_checkpoint_index(&resumed.messages, identity),
+            Some(2)
+        );
+        let context = agent::context_projection(
+            &resumed.messages,
+            identity,
+            &resumed.retry_excluded_messages,
+        );
+        let [
+            model::Message::User(summary),
+            model::Message::Assistant { text, .. },
+        ] = context.as_slice()
+        else {
+            panic!("expected compaction summary and retained assistant: {context:?}");
+        };
+        assert!(summary.contains("Legacy checkpoint summary"));
+        assert_eq!(text, "earlier answer");
     }
 }

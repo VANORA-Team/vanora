@@ -6573,6 +6573,7 @@ fn pi_compatible_session_entry(entry: &serde_json::Value) -> serde_json::Value {
     match kind {
         Some("label") => pi_compatible_label_entry(entry),
         Some("branch_summary") => pi_compatible_branch_summary_entry(entry),
+        Some("compaction") => pi_compatible_compaction_entry(entry),
         _ => entry.clone(),
     }
 }
@@ -6612,6 +6613,45 @@ fn pi_compatible_label_entry(entry: &serde_json::Value) -> serde_json::Value {
         .and_then(serde_json::Value::as_str)
     {
         object.insert("label".to_owned(), json!(label));
+    }
+    mapped
+}
+
+fn pi_compatible_compaction_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let Some(data) = entry.get("data") else {
+        return entry.clone();
+    };
+    let Some(summary) = data.get("summary").and_then(serde_json::Value::as_str) else {
+        return entry.clone();
+    };
+    let Some(tokens_before) = data.get("tokensBefore").and_then(serde_json::Value::as_u64) else {
+        return entry.clone();
+    };
+    let Some(mut mapped) = pi_compatible_entry_base(entry, "compaction") else {
+        return entry.clone();
+    };
+    let Some(object) = mapped.as_object_mut() else {
+        return entry.clone();
+    };
+    object.insert("summary".to_owned(), json!(summary));
+    object.insert(
+        "firstKeptEntryId".to_owned(),
+        data.get("firstKeptEntryId")
+            .cloned()
+            .unwrap_or_else(|| entry.get("id").cloned().unwrap_or(serde_json::Value::Null)),
+    );
+    object.insert("tokensBefore".to_owned(), json!(tokens_before));
+    if let Some(details) = data.get("details") {
+        object.insert("details".to_owned(), details.clone());
+    }
+    if let Some(usage) = data.get("usage") {
+        let usage = serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
+            .map(|usage| pi_usage_value(&usage))
+            .unwrap_or_else(|_| usage.clone());
+        object.insert("usage".to_owned(), usage);
+    }
+    if let Some(from_hook) = data.get("fromHook") {
+        object.insert("fromHook".to_owned(), from_hook.clone());
     }
     mapped
 }
@@ -6878,6 +6918,49 @@ mod tests {
         assert_eq!(mapped["usage"]["input"], json!(100));
         assert_eq!(mapped["usage"]["totalTokens"], json!(120));
         assert_eq!(mapped["fromHook"], json!(true));
+        assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn compaction_entries_keep_server_fields_and_add_pi_shape() {
+        let id = EntryId::new();
+        let first_kept = EntryId::new();
+        let entry = json!({
+            "id": id.to_string(),
+            "parent_id": first_kept.to_string(),
+            "created_at_ms": 0,
+            "kind": "compaction",
+            "data": {
+                "summary": "compacted context",
+                "firstKeptEntryId": first_kept.to_string(),
+                "tokensBefore": 50_000,
+                "details": {"kind": "vanora_compaction_checkpoint"},
+                "fromHook": false,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 120,
+                },
+            },
+        });
+
+        let mapped = pi_compatible_session_entry(&entry);
+        assert_eq!(mapped["kind"], json!("compaction"));
+        assert_eq!(mapped["type"], json!("compaction"));
+        assert_eq!(mapped["id"], json!(id.to_string()));
+        assert_eq!(mapped["parentId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["summary"], json!("compacted context"));
+        assert_eq!(mapped["firstKeptEntryId"], json!(first_kept.to_string()));
+        assert_eq!(mapped["tokensBefore"], json!(50_000));
+        assert_eq!(
+            mapped["details"]["kind"],
+            json!("vanora_compaction_checkpoint")
+        );
+        assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["totalTokens"], json!(120));
+        assert_eq!(mapped["fromHook"], json!(false));
         assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
     }
 }

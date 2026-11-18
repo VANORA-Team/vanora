@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use vanora_session::{
-    BRANCH_SUMMARY_ENTRY_KIND, SessionEntry, SessionId, SessionSnapshot, SessionStore,
+    BRANCH_SUMMARY_ENTRY_KIND, COMPACTION_ENTRY_KIND, CompactionEntryData, SessionEntry, SessionId,
+    SessionSnapshot, SessionStore,
 };
 
 use crate::model::user_entry_content;
@@ -272,6 +273,15 @@ fn normalize_preview(text: &str) -> String {
 
 fn entry_preview(entry: &SessionEntry) -> String {
     let data = &entry.data;
+    if entry.kind == COMPACTION_ENTRY_KIND {
+        let summary = data
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(normalize_preview)
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or_else(|| "compaction summary".to_owned());
+        return truncate_chars(&summary, 90);
+    }
     if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
         let summary = data
             .get("summary")
@@ -377,6 +387,7 @@ fn render_entry(
         "agent_settings_change" => render_json_details(html, "Agent settings", &entry.data),
         "label" => render_label(html, &entry.data),
         "branch_summary" => render_branch_summary(html, entry),
+        COMPACTION_ENTRY_KIND => render_compaction(html, entry),
         _ => render_json_details(html, "Entry data", &entry.data),
     }
 
@@ -409,6 +420,52 @@ fn render_branch_summary(html: &mut String, entry: &SessionEntry) {
         .filter(|details| !details.is_null())
     {
         render_json_details(html, "Branch summary details", details);
+    }
+}
+
+fn render_compaction(html: &mut String, entry: &SessionEntry) {
+    let data = CompactionEntryData::from_entry(entry).unwrap_or_else(|| CompactionEntryData {
+        summary: entry
+            .data
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        first_kept_entry_id: entry
+            .data
+            .get("firstKeptEntryId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tokens_before: entry
+            .data
+            .get("tokensBefore")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        details: entry.data.get("details").cloned(),
+        from_hook: false,
+        usage: entry.data.get("usage").cloned(),
+    });
+    html.push_str("<p><strong>Compaction summary</strong>");
+    if data.tokens_before > 0 {
+        let _ = write!(
+            html,
+            " · estimated context before compaction: {} tokens",
+            data.tokens_before
+        );
+    }
+    html.push_str("</p>");
+    if let Some(first_kept_entry_id) = data.first_kept_entry_id.as_deref() {
+        html.push_str("<p>First kept entry: ");
+        render_entry_link_or_root(html, first_kept_entry_id);
+        html.push_str("</p>");
+    }
+    if data.summary.trim().is_empty() {
+        html.push_str("<p class=\"empty\">Provider-native compaction with no text summary.</p>");
+    } else {
+        render_text(html, &data.summary);
+    }
+    if let Some(details) = data.details.filter(|details| !details.is_null()) {
+        render_json_details(html, "Compaction details", &details);
     }
 }
 
@@ -1698,6 +1755,30 @@ mod tests {
         assert!(html.contains("plain"));
         assert!(!html.contains("secret-title"));
         assert!(html.contains("<pre class=\"tool-output shell-output\">"));
+    }
+
+    #[test]
+    fn compaction_entries_render_the_summary_and_token_estimate() {
+        let root = user_entry(None, "history");
+        let compaction = SessionEntry {
+            id: EntryId::new(),
+            parent_id: Some(root.id),
+            created_at_ms: 0,
+            kind: COMPACTION_ENTRY_KIND.to_owned(),
+            data: json!({
+                "summary": "The checkpoint keeps <this> summary",
+                "firstKeptEntryId": root.id.to_string(),
+                "tokensBefore": 50_000,
+                "details": {"kind": "vanora_compaction_checkpoint"},
+                "fromHook": false
+            }),
+        };
+        let html = render_snapshot(vec![root, compaction]);
+
+        assert!(html.contains("Compaction summary"));
+        assert!(html.contains("estimated context before compaction: 50000 tokens"));
+        assert!(html.contains("The checkpoint keeps &lt;this&gt; summary"));
+        assert!(!html.contains("<div class=\"content\"><div class=\"content\">"));
     }
 
     #[test]
