@@ -249,7 +249,14 @@ impl DurableManager {
                 }
                 .into());
             }
-            return self.submission_dispatch(submission).map(Some);
+            let dispatch = self.submission_dispatch(submission)?;
+            if dispatch.task.abandon_on_restart != Some(abandon_on_restart) {
+                return Err(vanora_durable::TaskRequestConflict {
+                    request_id: request_id.to_owned(),
+                }
+                .into());
+            }
+            return Ok(Some(dispatch));
         }
         let Some(task) = self
             .harness

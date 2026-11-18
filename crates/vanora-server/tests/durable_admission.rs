@@ -154,6 +154,21 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         "{error:#}"
     );
 
+    let mut restart_conflict = submission.clone();
+    restart_conflict.abandon_on_restart = true;
+    let error = client
+        .submit_durable_task(&restart_conflict)
+        .await
+        .expect_err("different abandonOnRestart must conflict");
+    assert_eq!(
+        error
+            .downcast_ref::<RemoteServerHttpError>()
+            .expect("HTTP error")
+            .status(),
+        409,
+        "{error:#}"
+    );
+
     let task = timeout(Duration::from_secs(10), async {
         loop {
             let task = client
