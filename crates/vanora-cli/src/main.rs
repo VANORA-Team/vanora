@@ -148,8 +148,8 @@ struct RuntimeArgs {
 #[command(
     name = "vanora",
     version,
-    about = "Headless Rust coding agent",
-    after_help = "Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]",
+    about = "Rust coding agent: TUI by default, headless CLI and server available",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --server <url>, --server-token <token>, --session <id>, --new-session, --use-theme <name>.\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
