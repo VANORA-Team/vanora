@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1088,12 +1088,19 @@ impl SessionStore {
             if line.trim().is_empty() {
                 continue;
             }
-            let record: DiskRecord =
-                serde_json::from_str(&line).map_err(|source| SessionError::InvalidJsonLine {
-                    path: path.to_path_buf(),
-                    line: line_number,
-                    source,
-                })?;
+            let record: DiskRecord = match serde_json::from_str(&line) {
+                Ok(record) => record,
+                // A crash during an append can leave a partial final record.
+                // Ignore that tail and use the last complete checkpoint.
+                Err(_) if !line.ends_with('\n') => break,
+                Err(source) => {
+                    return Err(SessionError::InvalidJsonLine {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        source,
+                    });
+                }
+            };
             let version = record.version();
             if version != SESSION_SCHEMA_VERSION {
                 return Err(SessionError::UnsupportedVersion {
@@ -1143,13 +1150,6 @@ impl SessionStore {
                                 line: line_number,
                                 message: "entry appears before header".into(),
                             })?;
-                    if saw_head {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: "entry appears after active-leaf record".into(),
-                        });
-                    }
                     if seen_entry_ids.contains(&entry.id) {
                         return Err(SessionError::InvalidRecordSequence {
                             path: path.to_path_buf(),
@@ -1180,13 +1180,6 @@ impl SessionStore {
                                 line: line_number,
                                 message: "active-leaf record appears before header".into(),
                             })?;
-                    if saw_head {
-                        return Err(SessionError::InvalidRecordSequence {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            message: "duplicate active-leaf record".into(),
-                        });
-                    }
                     if let Some(entry_id) = entry_id
                         && !seen_entry_ids.contains(&entry_id)
                     {
@@ -1221,6 +1214,9 @@ impl SessionStore {
         fs::create_dir_all(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         let path = self.session_path(snapshot.id);
+        if self.try_append(snapshot, &path)? {
+            return Ok(());
+        }
         let mut temp = NamedTempFile::new_in(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
 
@@ -1269,6 +1265,77 @@ impl SessionStore {
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         Ok(())
+    }
+
+    /// Append new entries and the leaf cursor to an existing log instead of
+    /// rewriting the whole session. Falls back to a rewrite when the header or
+    /// entry prefix changed, or when the file has a partial tail.
+    fn try_append(&self, snapshot: &SessionSnapshot, path: &Path) -> Result<bool, SessionError> {
+        let existing = match Self::load_file(path, Some(snapshot.id)) {
+            Ok(existing) => existing,
+            Err(_) => return Ok(false),
+        };
+        if existing.created_at_ms != snapshot.created_at_ms
+            || existing.metadata != snapshot.metadata
+            || existing.entries.len() > snapshot.entries.len()
+            || existing
+                .entries
+                .iter()
+                .zip(&snapshot.entries)
+                .any(|(old, new)| old != new)
+        {
+            return Ok(false);
+        }
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        let len = file
+            .metadata()
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?
+            .len();
+        if len == 0 {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::End(-1))
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        if last[0] != b'\n' {
+            return Ok(false);
+        }
+
+        let mut buffer = Vec::new();
+        for entry in &snapshot.entries[existing.entries.len()..] {
+            serde_json::to_writer(
+                &mut buffer,
+                &DiskRecord::Entry {
+                    version: SESSION_SCHEMA_VERSION,
+                    entry: entry.clone(),
+                },
+            )
+            .map_err(SessionError::Serialize)?;
+            buffer.push(b'\n');
+        }
+        serde_json::to_writer(
+            &mut buffer,
+            &DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: snapshot.active_leaf,
+            },
+        )
+        .map_err(SessionError::Serialize)?;
+        buffer.push(b'\n');
+        file.write_all(&buffer)
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        file.sync_all()
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        sync_directory(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        Ok(true)
     }
 
     fn lock(&self, id: SessionId, kind: LockKind) -> Result<SessionLock, SessionError> {
@@ -1628,8 +1695,9 @@ mod tests {
         file.write_all(b"bad transcript").unwrap();
         drop(file);
         assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
-        assert!(store.load(session.id).is_err());
-        assert!(store.list_sessions().unwrap().is_empty());
+        let loaded = store.load(session.id).unwrap();
+        assert!(loaded.entries.is_empty());
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
     }
 
     #[test]
@@ -1981,6 +2049,90 @@ mod tests {
         assert!(
             matches!(error, SessionError::InvalidJsonLine { .. }),
             "unexpected foreign-format error: {error}"
+        );
+    }
+
+    #[test]
+    fn appends_preserve_the_existing_log_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let first = store.append(session.id, "message", json!("first")).unwrap();
+        let path = store.session_path(session.id);
+        let prefix = fs::read(&path).unwrap();
+
+        store
+            .append(session.id, "message", json!("second"))
+            .unwrap();
+        let log = fs::read(&path).unwrap();
+        assert!(log.starts_with(&prefix));
+        assert!(log.len() > prefix.len());
+
+        let snapshot = store.load(session.id).unwrap();
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].id, first.id);
+        assert_eq!(snapshot.active_leaf, Some(snapshot.entries[1].id));
+    }
+
+    #[test]
+    fn multiple_active_leaf_records_are_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        for value in ["a", "b", "c"] {
+            store.append(session.id, "message", json!(value)).unwrap();
+        }
+
+        let log = fs::read_to_string(store.session_path(session.id)).unwrap();
+        assert_eq!(log.matches("\"type\":\"active_leaf\"").count(), 4);
+        let snapshot = store.load(session.id).unwrap();
+        assert_eq!(snapshot.entries.len(), 3);
+        assert_eq!(snapshot.active_leaf, Some(snapshot.entries[2].id));
+    }
+
+    #[test]
+    fn torn_tail_is_ignored_and_repaired_on_the_next_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        store.append(session.id, "message", json!("first")).unwrap();
+
+        let path = store.session_path(session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"entry\",\"version\":1")
+            .unwrap();
+        drop(file);
+
+        let loaded = store.load(session.id).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+
+        store
+            .append(session.id, "message", json!("second"))
+            .unwrap();
+        let log = fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("\"type\":\"header\"").count(), 1);
+        assert_eq!(log.matches("\"type\":\"active_leaf\"").count(), 1);
+        let snapshot = store.load(session.id).unwrap();
+        assert_eq!(snapshot.entries.len(), 2);
+    }
+
+    #[test]
+    fn metadata_change_rewrites_the_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({"name": "first"})))
+            .unwrap();
+        store.append(session.id, "message", json!("entry")).unwrap();
+
+        store.set_display_name(session.id, "second").unwrap();
+        let log = fs::read_to_string(store.session_path(session.id)).unwrap();
+        assert_eq!(log.matches("\"type\":\"header\"").count(), 1);
+        assert!(log.contains("\"second\""));
+        assert!(!log.contains("\"first\""));
+        assert_eq!(
+            store.load(session.id).unwrap().display_name(),
+            Some("second")
         );
     }
 }
