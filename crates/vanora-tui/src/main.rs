@@ -3076,6 +3076,79 @@ fn render_tool_call_details(detail: &ToolCallDetails, show_details: bool, focuse
 
 fn render_tool_result_details(details: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(calls) = details.get("calls").and_then(Value::as_array) {
+        let start = calls.len().saturating_sub(8);
+        if start > 0 {
+            lines.push(theme::foreground(
+                "muted",
+                &format!("… {start} earlier call(s)"),
+            ));
+        }
+        let mut total_cost = 0.0;
+        let mut priced_calls = 0usize;
+        for call in calls.iter().skip(start) {
+            let status = call
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let (icon, color) = match status {
+                "ok" => ("✓", "success"),
+                "error" => ("✗", "error"),
+                "cancelled" => ("⊘", "muted"),
+                _ => ("…", "warning"),
+            };
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("?");
+            let args = call.get("args").and_then(Value::as_str).unwrap_or("");
+            let duration = call
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .map(|ms| format!(" · {ms} ms"))
+                .unwrap_or_default();
+            let cost = call.get("cost").and_then(Value::as_f64);
+            if let Some(cost) = cost {
+                total_cost += cost;
+                priced_calls += 1;
+            }
+            let mut line = format!(
+                "{} {}{}{}",
+                theme::foreground(color, icon),
+                theme::foreground("toolTitle", name),
+                if args.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " {}",
+                        theme::foreground("muted", &sanitize_single_line(args))
+                    )
+                },
+                duration,
+            );
+            if let Some(cost) = cost {
+                line.push_str(&theme::foreground("dim", &format!(" · ${cost:.4}")));
+            }
+            lines.push(line);
+            if let Some(error) = call.get("error").and_then(Value::as_str) {
+                for line in error.lines() {
+                    lines.push(format!(
+                        "    {}",
+                        theme::foreground("error", &sanitize_terminal_text(line))
+                    ));
+                }
+            }
+        }
+        if priced_calls > 1 {
+            lines.push(theme::foreground(
+                "muted",
+                &format!("Model calls: ${total_cost:.4}"),
+            ));
+        }
+    }
+    if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
+        lines.push(theme::foreground(
+            "muted",
+            &format!("[Full output: {}]", sanitize_single_line(path)),
+        ));
+    }
     if let Some(truncation) = details.get("truncation")
         && truncation
             .get("truncated")
