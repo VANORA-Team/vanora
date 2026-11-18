@@ -202,7 +202,8 @@ lazily when first opened through their WebSocket route. New sessions use the
 provider, model, tool directory, and other runtime configuration supplied at
 server startup.
 
-Sessions are stored under `~/.vanora/sessions/`. Share grants are stored in
+Sessions are stored under `~/.vanora/sessions/` unless the `sessionDir`
+setting names a different directory. Share grants are stored in
 `~/.vanora/grants.sqlite`; the database stores token hashes rather than bearer
 tokens. The SQLite database `~/.vanora/rpc-requests.sqlite` stores RPC
 idempotency metadata, HTTP session request reservations, prompt run state, and

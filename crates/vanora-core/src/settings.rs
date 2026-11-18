@@ -1,6 +1,7 @@
 //! User and project defaults for Vanora sessions.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, ThinkingLevel,
+    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, SessionStore, ThinkingLevel,
     ThinkingSelection,
 };
 
@@ -41,12 +42,34 @@ impl ProviderRetrySettings {
     }
 }
 
+/// Per-model compaction token overrides from `compaction.modelOverrides`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompactionModelOverride {
+    pub reserve_tokens: Option<u64>,
+    pub keep_recent_tokens: Option<u64>,
+}
+
+impl CompactionModelOverride {
+    fn merge(&mut self, next: Self) {
+        self.reserve_tokens = next.reserve_tokens.or(self.reserve_tokens);
+        self.keep_recent_tokens = next.keep_recent_tokens.or(self.keep_recent_tokens);
+    }
+}
+
 /// Defaults loaded from Vanora's user and project settings files.
 #[derive(Clone, Debug, Default)]
 pub struct VanoraSettings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingSelection>,
+    /// Per-model thinking levels from `modelThinkingLevels`, keyed by
+    /// `provider/modelId`.
+    pub model_thinking_levels: BTreeMap<String, ThinkingSelection>,
+    /// Custom session storage directory from `sessionDir`. The directory
+    /// directly contains session JSONL files.
+    pub session_dir: Option<PathBuf>,
+    /// Per-model compaction token overrides from `compaction.modelOverrides`.
+    pub compaction_model_overrides: BTreeMap<String, CompactionModelOverride>,
     /// Model patterns for cycling, in the same format as `--models`.
     /// `None` leaves every authenticated model in the cycle.
     pub enabled_models: Option<Vec<String>>,
@@ -88,6 +111,70 @@ impl VanoraSettings {
         settings.load_layer(&user_config_dir.join("settings.json"), None);
         settings.load_layer(&workspace.join(".vanora/settings.json"), Some(workspace));
         settings
+    }
+
+    /// Resolve the thinking selection for a model. A per-model
+    /// `modelThinkingLevels` entry takes precedence over the global
+    /// `defaultThinkingLevel`.
+    pub fn default_thinking_selection_for_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<ThinkingSelection> {
+        self.model_thinking_levels
+            .get(&model_key(provider_id, model_id))
+            .copied()
+            .or(self.default_thinking_level)
+    }
+
+    /// Resolve compaction token limits for a model. A matching
+    /// `compaction.modelOverrides` entry takes precedence over the global
+    /// `compaction.reserveTokens` and `compaction.keepRecentTokens` values.
+    pub fn compaction_tokens_for_model(&self, provider_id: &str, model_id: &str) -> (u64, u64) {
+        let override_tokens = self
+            .compaction_model_overrides
+            .get(&model_key(provider_id, model_id));
+        (
+            override_tokens
+                .and_then(|entry| entry.reserve_tokens)
+                .unwrap_or(self.session_defaults.compaction_reserve_tokens),
+            override_tokens
+                .and_then(|entry| entry.keep_recent_tokens)
+                .unwrap_or(self.session_defaults.compaction_keep_recent_tokens),
+        )
+    }
+
+    /// Capture runtime defaults for a newly created session using the
+    /// selected model's compaction overrides.
+    pub fn session_defaults_for_model(&self, provider_id: &str, model_id: &str) -> SessionDefaults {
+        let (reserve_tokens, keep_recent_tokens) =
+            self.compaction_tokens_for_model(provider_id, model_id);
+        SessionDefaults {
+            compaction_reserve_tokens: reserve_tokens,
+            compaction_keep_recent_tokens: keep_recent_tokens,
+            ..self.session_defaults
+        }
+    }
+
+    /// Open the configured session store. `sessionDir` is used directly as the
+    /// directory containing session JSONL files; without it the user-wide
+    /// `~/.vanora/sessions/` store is used.
+    pub fn session_store(&self) -> Result<SessionStore> {
+        let current_dir = std::env::current_dir()
+            .context("resolve the working directory for the sessionDir setting")?;
+        self.session_store_from(&current_dir)
+    }
+
+    /// Testable form of [`Self::session_store`] with an explicit base directory
+    /// for relative `sessionDir` paths.
+    pub fn session_store_from(&self, working_directory: &Path) -> Result<SessionStore> {
+        match self.session_dir.as_deref() {
+            Some(directory) => Ok(SessionStore::from_sessions_dir(resolve_session_dir(
+                directory,
+                working_directory,
+            )?)),
+            None => SessionStore::user().context("locate ~/.vanora/sessions"),
+        }
     }
 
     /// Apply configured provider HTTP retry and timeout values to request options.
@@ -132,6 +219,30 @@ impl VanoraSettings {
             read_thinking_level,
         ) {
             self.default_thinking_level = Some(level);
+        }
+        if let Some(levels) = fields.get("modelThinkingLevels") {
+            match levels.as_object() {
+                Some(levels) => {
+                    for (model, value) in levels {
+                        if let Some(level) = read_setting(
+                            path,
+                            &format!("modelThinkingLevels[{model}]"),
+                            Some(value),
+                            "off, minimal, low, medium, high, xhigh, or max",
+                            read_thinking_level,
+                        ) {
+                            self.model_thinking_levels.insert(model.clone(), level);
+                        }
+                    }
+                }
+                None => eprintln!(
+                    "vanora: invalid setting modelThinkingLevels in {}. Expected an object keyed by provider/model.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(directory) = read_nonempty_string(path, &fields, "sessionDir") {
+            self.session_dir = Some(PathBuf::from(directory));
         }
         if let Some(patterns) = read_setting(
             path,
@@ -223,6 +334,26 @@ impl VanoraSettings {
             ) {
                 self.session_defaults.compaction_keep_recent_tokens = keep_recent_tokens;
             }
+            if let Some(overrides) = compaction.get("modelOverrides") {
+                match overrides.as_object() {
+                    Some(overrides) => {
+                        for (model, value) in overrides {
+                            if let Some(override_tokens) =
+                                read_compaction_model_override(path, model, value)
+                            {
+                                self.compaction_model_overrides
+                                    .entry(model.clone())
+                                    .or_default()
+                                    .merge(override_tokens);
+                            }
+                        }
+                    }
+                    None => eprintln!(
+                        "vanora: invalid setting compaction.modelOverrides in {}. Expected an object keyed by provider/model.",
+                        path.display()
+                    ),
+                }
+            }
         }
         if let Some(provider_retry) = read_provider_retry(path, &fields) {
             self.provider_retry.merge(provider_retry);
@@ -252,6 +383,71 @@ impl VanoraSettings {
             }
         }
     }
+}
+
+fn model_key(provider_id: &str, model_id: &str) -> String {
+    format!("{provider_id}/{model_id}")
+}
+
+fn read_compaction_model_override(
+    path: &Path,
+    model: &str,
+    value: &Value,
+) -> Option<CompactionModelOverride> {
+    let entry = read_setting(
+        path,
+        &format!("compaction.modelOverrides[{model}]"),
+        Some(value),
+        "an object",
+        Value::as_object,
+    )?;
+    let mut override_tokens = CompactionModelOverride::default();
+    if let Some(reserve_tokens) = read_setting(
+        path,
+        &format!("compaction.modelOverrides[{model}].reserveTokens"),
+        entry.get("reserveTokens"),
+        "a non-negative integer",
+        read_safe_non_negative_integer,
+    ) {
+        override_tokens.reserve_tokens = Some(reserve_tokens);
+    }
+    if let Some(keep_recent_tokens) = read_setting(
+        path,
+        &format!("compaction.modelOverrides[{model}].keepRecentTokens"),
+        entry.get("keepRecentTokens"),
+        "a non-negative integer",
+        read_safe_non_negative_integer,
+    ) {
+        override_tokens.keep_recent_tokens = Some(keep_recent_tokens);
+    }
+    Some(override_tokens)
+}
+
+fn resolve_session_dir(directory: &Path, working_directory: &Path) -> Result<PathBuf> {
+    let directory = expand_home_directory(directory)?;
+    Ok(if directory.is_absolute() {
+        directory
+    } else {
+        working_directory.join(directory)
+    })
+}
+
+fn expand_home_directory(directory: &Path) -> Result<PathBuf> {
+    let Some(text) = directory.to_str() else {
+        return Ok(directory.to_path_buf());
+    };
+    if text != "~" && !text.starts_with("~/") && !text.starts_with("~\\") {
+        return Ok(directory.to_path_buf());
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .context("cannot expand `~` in sessionDir because the home directory is unknown")?;
+    if text == "~" {
+        return Ok(home);
+    }
+    Ok(home.join(&text[2..]))
 }
 
 fn read_settings(path: &Path, workspace: Option<&Path>) -> Result<Option<Map<String, Value>>> {
@@ -909,6 +1105,9 @@ mod tests {
         assert_eq!(settings.default_provider, None);
         assert_eq!(settings.default_model, None);
         assert_eq!(settings.default_thinking_level, None);
+        assert!(settings.model_thinking_levels.is_empty());
+        assert_eq!(settings.session_dir, None);
+        assert!(settings.compaction_model_overrides.is_empty());
         assert_eq!(settings.enabled_models, None);
         assert_eq!(settings.skills, None);
         assert_eq!(settings.prompts, None);
@@ -1139,6 +1338,241 @@ mod tests {
         assert_eq!(settings.session_defaults.retry_max_retries, 5);
         assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
         assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);
+        Ok(())
+    }
+
+    #[test]
+    fn model_thinking_levels_load_and_project_entries_override_by_key() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "defaultThinkingLevel": "low",
+                "modelThinkingLevels": {
+                    "anthropic/claude": "high",
+                    "openai/gpt": "minimal"
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "modelThinkingLevels": {
+                    "openai/gpt": "max",
+                    "google/gemini": "off"
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.default_thinking_selection_for_model("anthropic", "claude"),
+            Some(ThinkingSelection::Level(ThinkingLevel::High))
+        );
+        assert_eq!(
+            settings.default_thinking_selection_for_model("openai", "gpt"),
+            Some(ThinkingSelection::Level(ThinkingLevel::Max))
+        );
+        assert_eq!(
+            settings.default_thinking_selection_for_model("google", "gemini"),
+            Some(ThinkingSelection::Off)
+        );
+        assert_eq!(
+            settings.default_thinking_selection_for_model("unknown", "model"),
+            Some(ThinkingSelection::Level(ThinkingLevel::Low))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_model_thinking_levels_keep_the_previous_layer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"modelThinkingLevels":{"anthropic/claude":"high"}}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"modelThinkingLevels":{"anthropic/claude":"turbo","openai/gpt":7}}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.default_thinking_selection_for_model("anthropic", "claude"),
+            Some(ThinkingSelection::Level(ThinkingLevel::High))
+        );
+        assert!(!settings.model_thinking_levels.contains_key("openai/gpt"));
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"modelThinkingLevels":["anthropic/claude"]}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.default_thinking_selection_for_model("anthropic", "claude"),
+            Some(ThinkingSelection::Level(ThinkingLevel::High))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_model_overrides_merge_by_model_and_field() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "compaction": {
+                    "reserveTokens": 12000,
+                    "keepRecentTokens": 8000,
+                    "modelOverrides": {
+                        "anthropic/claude": {"reserveTokens": 2000}
+                    }
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "compaction": {
+                    "modelOverrides": {
+                        "anthropic/claude": {"keepRecentTokens": 3000},
+                        "openai/gpt": {"reserveTokens": 4000, "keepRecentTokens": 5000}
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.compaction_tokens_for_model("anthropic", "claude"),
+            (2000, 3000)
+        );
+        assert_eq!(
+            settings.compaction_tokens_for_model("openai", "gpt"),
+            (4000, 5000)
+        );
+        assert_eq!(
+            settings.compaction_tokens_for_model("google", "gemini"),
+            (12000, 8000)
+        );
+        let defaults = settings.session_defaults_for_model("anthropic", "claude");
+        assert_eq!(defaults.compaction_reserve_tokens, 2000);
+        assert_eq!(defaults.compaction_keep_recent_tokens, 3000);
+        assert_eq!(
+            settings
+                .session_defaults_for_model("google", "gemini")
+                .compaction_reserve_tokens,
+            12000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_compaction_model_overrides_keep_the_previous_layer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "compaction": {
+                    "reserveTokens": 12000,
+                    "keepRecentTokens": 8000,
+                    "modelOverrides": {
+                        "anthropic/claude": {"reserveTokens": 2000, "keepRecentTokens": 3000}
+                    }
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "compaction": {
+                    "modelOverrides": {
+                        "anthropic/claude": {"reserveTokens": "2000", "keepRecentTokens": -1},
+                        "openai/gpt": "invalid"
+                    }
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.compaction_tokens_for_model("anthropic", "claude"),
+            (2000, 3000)
+        );
+        assert!(
+            !settings
+                .compaction_model_overrides
+                .contains_key("openai/gpt")
+        );
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"compaction":{"modelOverrides":[]}}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.compaction_tokens_for_model("anthropic", "claude"),
+            (2000, 3000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_dir_layers_and_resolves_relative_and_home_paths() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"sessionDir":"~/user-sessions"}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"sessionDir":"project-sessions"}"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.session_dir,
+            Some(PathBuf::from("project-sessions"))
+        );
+        assert_eq!(
+            settings.session_store_from(&workspace)?.sessions_dir(),
+            workspace.join("project-sessions")
+        );
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"sessionDir":" "}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.session_dir, Some(PathBuf::from("~/user-sessions")));
+        Ok(())
+    }
+
+    #[test]
+    fn session_dir_expands_home_against_the_explicit_home_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let home = directory.path().join("home");
+        let cwd = directory.path().join("cwd");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&cwd)?;
+
+        let resolved = resolve_session_dir(Path::new("~/sessions"), &cwd)?;
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("sessions"));
+        assert_eq!(
+            resolve_session_dir(Path::new("relative/sessions"), &cwd)?,
+            cwd.join("relative/sessions")
+        );
         Ok(())
     }
 

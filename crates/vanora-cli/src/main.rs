@@ -302,7 +302,11 @@ async fn run_cli() -> Result<ExitCode> {
 
     let args = Args::parse_from(argv);
     let tool_dir = args.runtime.tool_dir();
-    let store = SessionStore::user().context("locate ~/.vanora/sessions")?;
+    let user_config_dir = user_config_dir()?;
+    let startup_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+    let store = startup_settings
+        .session_store()
+        .context("locate the session store")?;
     if args.list_sessions {
         let mut output = io::stdout().lock();
         for session in store.list_sessions().context("list saved sessions")? {
@@ -396,6 +400,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
     let config = build_run_config(&args.runtime, &settings, &user_config_dir).await?;
     refresh_model_catalog_for_run_config(&config).await;
+    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let templates =
         runtime_prompt_templates(&args.runtime, &settings, Some(&config.agent_user_dir));
     let skills = runtime_skill_catalog(&args.runtime, &settings, Some(&config.agent_user_dir));
@@ -405,7 +410,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         skill_catalog: Arc::clone(&skills),
     };
     let mut agent = if args.runtime.no_session {
-        AgentSession::new(config.with_session_defaults(settings.session_defaults))?
+        AgentSession::new(config.with_session_defaults(session_defaults))?
     } else if let Some(id) = session_id {
         if explicit_tool_dir {
             AgentSession::resume_with_tool_dir(config, session_store.clone(), id)?
@@ -414,7 +419,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         }
     } else {
         AgentSession::create(
-            config.with_session_defaults(settings.session_defaults),
+            config.with_session_defaults(session_defaults),
             session_store.clone(),
         )?
     };
@@ -699,7 +704,11 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
 
-    let mut store = SessionStore::user().context("locate ~/.vanora/sessions")?;
+    let user_config_dir = user_config_dir()?;
+    let startup_settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
+    let mut store = startup_settings
+        .session_store()
+        .context("locate the session store")?;
     let mut startup_session_id = None;
     if let Some(selection) = args.runtime.session.as_deref() {
         let selection = resolve_session_selection(&store, selection)?;
@@ -716,7 +725,6 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
             restore_session_model_selection(&mut args.runtime, &store, id)?;
         }
     }
-    let user_config_dir = user_config_dir()?;
     fs::create_dir_all(&user_config_dir)
         .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
     let settings = VanoraSettings::load(&args.runtime.tool_dir(), &user_config_dir);
@@ -725,7 +733,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let resume_config =
         (explicit_model_selection || args.runtime.thinking.is_some()).then(|| config.clone());
     if config.thinking_selection == ThinkingSelection::Unspecified
-        && let Some(selection) = settings.default_thinking_level
+        && let Some(selection) =
+            settings.default_thinking_selection_for_model(config.provider.id(), &config.model)
     {
         config.thinking_selection = selection;
     }
@@ -748,6 +757,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
     let templates = runtime_prompt_templates(&args.runtime, &settings, None);
     let skills = runtime_skill_catalog(&args.runtime, &settings, None);
+    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let sessions = vanora_server::SessionManager::with_prompt_resources_at(
         store,
         user_config_dir.clone(),
@@ -755,7 +765,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         templates,
         skills,
     )
-    .with_session_defaults(settings.session_defaults);
+    .with_session_defaults(session_defaults);
     if let Some(id) = startup_session_id
         && !sessions.session_ids()?.contains(&id)
     {
@@ -1023,6 +1033,15 @@ async fn build_run_config(
     let project_root = tool_dir
         .canonicalize()
         .with_context(|| format!("resolve tool directory {}", tool_dir.display()))?;
+    let thinking_selection = args
+        .thinking
+        .map(ThinkingArg::selection)
+        .or_else(|| {
+            args.session
+                .is_none()
+                .then(|| settings.default_thinking_selection_for_model(provider.id(), &model))?
+        })
+        .unwrap_or(ThinkingSelection::Unspecified);
     Ok(RunConfig {
         provider,
         api: args.api,
@@ -1047,13 +1066,7 @@ async fn build_run_config(
         agent_user_dir: user_config_dir.join("agents"),
         agent_project_dir: project_root.join(".vanora/agents"),
         request_options,
-        thinking_selection: args
-            .thinking
-            .map(ThinkingArg::selection)
-            .or(settings
-                .default_thinking_level
-                .filter(|_| args.session.is_none()))
-            .unwrap_or(ThinkingSelection::Unspecified),
+        thinking_selection,
         permission_mode: args.permission_mode,
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,

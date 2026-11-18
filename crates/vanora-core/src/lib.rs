@@ -110,8 +110,8 @@ pub use provider::{
 };
 pub use session_history::{SessionHistoryPage, session_history_page};
 pub use settings::{
-    ProviderRetrySettings, VanoraSettings, clear_enabled_models, clear_enabled_models_at,
-    persist_enabled_models, persist_enabled_models_at, user_settings_path,
+    CompactionModelOverride, ProviderRetrySettings, VanoraSettings, clear_enabled_models,
+    clear_enabled_models_at, persist_enabled_models, persist_enabled_models_at, user_settings_path,
 };
 pub use skills::{Skill, SkillCatalog};
 pub use subagent_request::{

@@ -51,9 +51,9 @@ or a session file path. Pass a listed ID to resume a specific session, or to
 `Exported to: <path>`.
 
 `--continue` (`-c`) resumes the most recently modified session in
-`~/.vanora/sessions`. It starts a fresh session if there is no saved session
-to continue. `--tool-dir` still selects the project directory for tools and
-project configuration.
+`~/.vanora/sessions`, or in the directory configured by `sessionDir`. It starts
+a fresh session if there is no saved session to continue. `--tool-dir` still
+selects the project directory for tools and project configuration.
 
 New sessions store their resolved working directory in session metadata.
 Resuming a session restores that directory for file tools, shell commands,
@@ -61,12 +61,12 @@ project settings, MCP configuration, and resource discovery. Pass `--tool-dir`
 explicitly to override the recorded directory. Sessions written before the
 working directory was recorded keep the current directory and print a warning.
 
-Listing and exporting read `~/.vanora/sessions/` and work without provider
-credentials or a network connection. An export writes the complete session
-tree as standalone HTML and prints `Exported to: <path>`. Relative output
-paths are resolved under `--tool-dir`; the default is
-`vanora-session-<session-id>.html` in `<tool-dir>`. An existing export is
-replaced after rendering completes.
+Listing and exporting read `~/.vanora/sessions/` (or the configured
+`sessionDir`) and work without provider credentials or a network connection.
+An export writes the complete session tree as standalone HTML and prints
+`Exported to: <path>`. Relative output paths are resolved under `--tool-dir`;
+the default is `vanora-session-<session-id>.html` in `<tool-dir>`. An existing
+export is replaced after rendering completes.
 
 ## Pi event mapping
 
@@ -192,9 +192,25 @@ fields. If a file contains malformed JSON, Vanora uses the other layer.
   "defaultProvider": "work",
   "defaultModel": "team-model",
   "defaultThinkingLevel": "low",
+  "modelThinkingLevels": {
+    "openai/gpt-6.1-sol": "high",
+    "anthropic/claude-sonnet": "medium"
+  },
+  "sessionDir": "~/team-sessions",
   "steeringMode": "all",
   "followUpMode": "one-at-a-time",
-  "compaction": { "enabled": true },
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "openai/gpt-6.1-sol": { "reserveTokens": 32768 },
+      "anthropic/claude-sonnet": {
+        "reserveTokens": 24000,
+        "keepRecentTokens": 12000
+      }
+    }
+  },
   "retry": {
     "enabled": false,
     "provider": {
@@ -214,7 +230,22 @@ Vanora checks that pair against the authenticated models available at startup
 and falls back to automatic selection when the pair is unavailable.
 `--provider` or `VANORA_PROVIDER` limits model selection to that provider.
 `--model` selects a model explicitly. `--thinking` overrides the configured
-thinking level, which otherwise applies to new sessions.
+thinking level, which otherwise applies to new sessions. `modelThinkingLevels`
+sets a per-model default keyed by `provider/modelId`; a matching entry takes
+precedence over `defaultThinkingLevel`. `defaultThinkingLevel` accepts `off`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
+
+`compaction.modelOverrides` sets per-model reserve and keep-recent token limits
+keyed by `provider/modelId`. Each entry may set `reserveTokens`,
+`keepRecentTokens`, or both; an absent field falls back to the global
+`compaction` value, then the built-in default. Project settings override user
+entries per model and field. New sessions capture the resolved limits for their
+selected model.
+
+`sessionDir` selects the directory that directly contains session JSONL files,
+for the CLI, TUI, and `serve` mode. `~/` is expanded; relative paths are
+resolved from the process working directory. When it is absent, the user-wide
+`~/.vanora/sessions/` store is used.
 
 Queue modes accept `all` or `one-at-a-time`. The `compaction.enabled` and
 `retry.enabled` switches are booleans. New sessions capture these four values at

@@ -59,9 +59,9 @@ use vanora_core::{
     BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
     ModelConfig, ModelCycleDirection, PermissionMode, PromptTemplateCommand, PromptTemplates,
     ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
-    ScopedModel, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel,
-    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath, VanoraSettings,
+    ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
+    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
+    ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision,
@@ -265,6 +265,7 @@ struct SessionSettings {
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
     scoped_models: Vec<vanora_core::ScopedModel>,
+    session_defaults: SessionDefaults,
 }
 
 impl SessionSettings {
@@ -295,7 +296,11 @@ impl SessionSettings {
     }
 
     fn create_session(&self) -> Result<AgentSession> {
-        let mut session = AgentSession::create(self.run_config(), self.store.clone())?;
+        let mut session = AgentSession::create(
+            self.run_config()
+                .with_session_defaults(self.session_defaults),
+            self.store.clone(),
+        )?;
         session.set_prompt_templates(Arc::clone(&self.prompt_templates));
         session.set_skill_catalog(Arc::clone(&self.skills));
         Ok(session)
@@ -10953,7 +10958,11 @@ pub async fn run() -> Result<()> {
         }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
-        let store = SessionStore::user().context("locate ~/.vanora/sessions")?;
+        let user_config_dir = user_config_dir()?;
+        let mut vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+        let store = vanora_settings
+            .session_store()
+            .context("locate the session store")?;
         if let Some(id) = args.resume {
             if !explicit_tool_dir {
                 let snapshot = store
@@ -10962,11 +10971,11 @@ pub async fn run() -> Result<()> {
                 if let Some(cwd) = vanora_core::session_working_directory(&snapshot) {
                     tool_dir = cwd;
                     args.tool_dir = Some(tool_dir.clone());
+                    vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
                 }
             }
             restore_session_model_selection(&mut args, &store, id)?;
         }
-        let vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir()?);
         let provider_name = args
             .provider
             .clone()
@@ -11119,7 +11128,13 @@ pub async fn run() -> Result<()> {
         let thinking_selection = args
             .thinking
             .map(ThinkingArg::selection)
+            .or_else(|| {
+                args.resume.is_none().then(|| {
+                    vanora_settings.default_thinking_selection_for_model(provider.id(), &model)
+                })?
+            })
             .unwrap_or(ThinkingSelection::Unspecified);
+        let session_defaults = vanora_settings.session_defaults_for_model(provider.id(), &model);
         let project_agent_dir = tool_dir.join(".vanora").join("agents");
         let agent_user_dir = user_agent_dir()?;
         let settings_prompt_paths = vanora_settings.prompt_paths();
@@ -11225,6 +11240,7 @@ pub async fn run() -> Result<()> {
             prompt_templates,
             skills,
             scoped_models,
+            session_defaults,
         };
         let display_api = args
             .api
