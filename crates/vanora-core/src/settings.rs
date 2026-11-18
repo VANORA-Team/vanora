@@ -1,9 +1,11 @@
 //! User and project defaults for Vanora sessions.
 
 use std::{
-    fs::File,
-    io::{ErrorKind, Read},
-    path::Path,
+    ffi::OsString,
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,6 +18,9 @@ use crate::{
 };
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+const SETTINGS_BOM: &str = "\u{feff}";
+const TEMP_FILE_ATTEMPTS: usize = 16;
+static SETTINGS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Provider HTTP retry and timeout overrides from `retry.provider`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -257,6 +262,490 @@ fn read_enabled(path: &Path, fields: &Map<String, Value>, key: &str) -> Option<b
         "a boolean",
         Value::as_bool,
     )
+}
+
+/// Resolve the global user settings file (`~/.vanora/settings.json`).
+///
+/// The location matches the reader: `HOME`, falling back to `USERPROFILE`.
+pub fn user_settings_path() -> Result<PathBuf> {
+    user_settings_path_from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")))
+}
+
+fn user_settings_path_from(home: Option<OsString>) -> Result<PathBuf> {
+    let home = home
+        .filter(|home| !home.is_empty())
+        .context("cannot locate the home directory for Vanora settings")?;
+    Ok(PathBuf::from(home).join(".vanora").join("settings.json"))
+}
+
+/// Persist `enabledModels` in the global user settings file.
+///
+/// Other keys, unknown keys, and their original formatting are preserved. The
+/// file is replaced atomically only after the complete new document validates.
+pub fn persist_enabled_models(models: &[String]) -> Result<()> {
+    persist_enabled_models_at(&user_settings_path()?, models)
+}
+
+/// Persist `enabledModels` in an explicit settings file.
+///
+/// This is the testable form of [`persist_enabled_models`]. Missing parent
+/// directories are created with owner-only permissions on Unix.
+pub fn persist_enabled_models_at(path: &Path, models: &[String]) -> Result<()> {
+    edit_enabled_models(path, Some(models))
+        .with_context(|| format!("save enabledModels in {}", path.display()))
+}
+
+/// Remove `enabledModels` from the global user settings file. A missing file is
+/// already clear and is not created.
+pub fn clear_enabled_models() -> Result<()> {
+    clear_enabled_models_at(&user_settings_path()?)
+}
+
+/// Remove `enabledModels` from an explicit settings file. A missing file is a
+/// no-op; malformed JSON is reported without modifying the file.
+pub fn clear_enabled_models_at(path: &Path) -> Result<()> {
+    edit_enabled_models(path, None)
+        .with_context(|| format!("clear enabledModels in {}", path.display()))
+}
+
+fn edit_enabled_models(path: &Path, models: Option<&[String]>) -> Result<()> {
+    let existing = read_settings_text(path)?;
+    let (bom, body) = match existing.as_deref() {
+        Some(text) => split_settings_bom(text),
+        None => {
+            if models.is_none() {
+                return Ok(());
+            }
+            ("", "{\n}\n")
+        }
+    };
+    validate_settings_object(body, path)?;
+
+    let edited = match models {
+        Some(models) => {
+            let encoded = serde_json::to_string(models).context("serialize enabledModels")?;
+            Some(set_enabled_models(body, &encoded)?)
+        }
+        None => remove_enabled_models(body)?,
+    };
+    let Some(edited) = edited else {
+        return Ok(());
+    };
+    validate_settings_object(&edited, path).context("validate updated settings")?;
+
+    let mut content = String::with_capacity(bom.len() + edited.len());
+    content.push_str(bom);
+    content.push_str(&edited);
+    write_settings_file(path, &content)
+}
+
+fn split_settings_bom(text: &str) -> (&str, &str) {
+    match text.strip_prefix(SETTINGS_BOM) {
+        Some(body) => (SETTINGS_BOM, body),
+        None => ("", text),
+    }
+}
+
+fn read_settings_text(path: &Path) -> Result<Option<String>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", path.display()));
+        }
+    };
+    ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        metadata.len() <= MAX_SETTINGS_BYTES,
+        "{} exceeds the 1 MiB settings limit",
+        path.display()
+    );
+
+    let mut text = String::new();
+    File::open(path)
+        .with_context(|| format!("read {}", path.display()))?
+        .take(MAX_SETTINGS_BYTES + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        text.len() as u64 <= MAX_SETTINGS_BYTES,
+        "{} exceeds the 1 MiB settings limit",
+        path.display()
+    );
+    Ok(Some(text))
+}
+
+fn validate_settings_object(body: &str, path: &Path) -> Result<()> {
+    let value: Value =
+        serde_json::from_str(body).with_context(|| format!("parse {} as JSON", path.display()))?;
+    ensure!(
+        value.is_object(),
+        "{} must contain a JSON object",
+        path.display()
+    );
+    Ok(())
+}
+
+fn set_enabled_models(body: &str, encoded: &str) -> Result<String> {
+    let object = scan_top_level_object(body)?;
+    if let Some(member) = object
+        .members
+        .iter()
+        .rev()
+        .find(|member| member.key == "enabledModels")
+    {
+        let mut updated = String::with_capacity(body.len() + encoded.len());
+        updated.push_str(&body[..member.value_start]);
+        updated.push_str(encoded);
+        updated.push_str(&body[member.value_end..]);
+        return Ok(updated);
+    }
+
+    let mut updated = String::with_capacity(body.len() + encoded.len() + 32);
+    if object.members.is_empty() {
+        let multiline = body[..object.close_brace].contains('\n');
+        updated.push_str(&body[..=object.open_brace]);
+        if multiline {
+            updated.push_str("\n  \"enabledModels\": ");
+            updated.push_str(encoded);
+            updated.push('\n');
+        } else {
+            updated.push_str("\"enabledModels\": ");
+            updated.push_str(encoded);
+        }
+        updated.push_str(&body[object.close_brace..]);
+        return Ok(updated);
+    }
+
+    let last = object.members.last().expect("checked non-empty object");
+    let multiline = body[..object.close_brace].contains('\n');
+    updated.push_str(&body[..last.value_end]);
+    if multiline {
+        updated.push(',');
+        updated.push('\n');
+        updated.push_str(member_indent(body, last.key_start));
+    } else {
+        updated.push_str(", ");
+    }
+    updated.push_str("\"enabledModels\": ");
+    updated.push_str(encoded);
+    updated.push_str(&body[last.value_end..]);
+    Ok(updated)
+}
+
+fn remove_enabled_models(body: &str) -> Result<Option<String>> {
+    let object = scan_top_level_object(body)?;
+    let targets = object
+        .members
+        .iter()
+        .filter(|member| member.key == "enabledModels")
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+
+    let mut updated = body.to_owned();
+    for member in targets.into_iter().rev() {
+        let (start, end) = member_removal_range(body, &object, member);
+        updated.replace_range(start..end, "");
+    }
+    Ok(Some(updated))
+}
+
+fn member_indent(body: &str, key_start: usize) -> &str {
+    let line_start = body[..key_start].rfind('\n').map_or(0, |index| index + 1);
+    let prefix = &body[line_start..key_start];
+    let indent_len = prefix
+        .bytes()
+        .take_while(|byte| matches!(*byte, b' ' | b'\t'))
+        .count();
+    &prefix[..indent_len]
+}
+
+fn member_removal_range(
+    body: &str,
+    object: &TopLevelObject,
+    member: &TopLevelMember,
+) -> (usize, usize) {
+    let bytes = body.as_bytes();
+    let after = skip_json_whitespace(bytes, member.value_end);
+    if matches!(bytes.get(after), Some(&b',')) {
+        let start = if object.members.first().map(|first| first.key_start) == Some(member.key_start)
+        {
+            object.open_brace + 1
+        } else {
+            member_removal_start(body, member)
+        };
+        return (start, after + 1);
+    }
+
+    let previous_end = object
+        .members
+        .iter()
+        .take_while(|candidate| candidate.key_start < member.key_start)
+        .last()
+        .map(|candidate| candidate.value_end);
+    if let Some(previous_end) = previous_end {
+        let comma = skip_json_whitespace(bytes, previous_end);
+        if matches!(bytes.get(comma), Some(&b',')) {
+            return (comma, member.value_end);
+        }
+    }
+    (object.open_brace + 1, member.value_end)
+}
+
+fn member_removal_start(body: &str, member: &TopLevelMember) -> usize {
+    let line_start = body[..member.key_start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let prefix = &body[line_start..member.key_start];
+    if prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+        line_start
+    } else {
+        member.key_start
+    }
+}
+
+#[derive(Debug)]
+struct TopLevelMember {
+    key: String,
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+#[derive(Debug)]
+struct TopLevelObject {
+    open_brace: usize,
+    close_brace: usize,
+    members: Vec<TopLevelMember>,
+}
+
+fn scan_top_level_object(text: &str) -> Result<TopLevelObject> {
+    let bytes = text.as_bytes();
+    let mut index = skip_json_whitespace(bytes, 0);
+    ensure!(
+        matches!(bytes.get(index), Some(&b'{')),
+        "settings JSON must be an object"
+    );
+    let open_brace = index;
+    index += 1;
+    let mut members = Vec::new();
+    loop {
+        index = skip_json_whitespace(bytes, index);
+        match bytes.get(index) {
+            Some(&b'}') => {
+                let close_brace = index;
+                index = skip_json_whitespace(bytes, index + 1);
+                ensure!(
+                    index == bytes.len(),
+                    "unexpected content after settings object"
+                );
+                return Ok(TopLevelObject {
+                    open_brace,
+                    close_brace,
+                    members,
+                });
+            }
+            Some(&b'"') => {}
+            _ => anyhow::bail!("expected a settings key"),
+        }
+
+        let key_start = index;
+        let (key, after_key) = scan_json_string(text, index)?;
+        index = skip_json_whitespace(bytes, after_key);
+        ensure!(
+            matches!(bytes.get(index), Some(&b':')),
+            "expected ':' after settings key"
+        );
+        index = skip_json_whitespace(bytes, index + 1);
+        let value_start = index;
+        index = scan_json_value_end(text, value_start)?;
+        members.push(TopLevelMember {
+            key,
+            key_start,
+            value_start,
+            value_end: index,
+        });
+
+        index = skip_json_whitespace(bytes, index);
+        match bytes.get(index) {
+            Some(&b',') => index += 1,
+            Some(&b'}') => {}
+            _ => anyhow::bail!("expected ',' or '}}' after settings value"),
+        }
+    }
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while let Some(byte) = bytes.get(index) {
+        if !matches!(*byte, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn scan_json_string(text: &str, start: usize) -> Result<(String, usize)> {
+    let bytes = text.as_bytes();
+    ensure!(
+        matches!(bytes.get(start), Some(&b'"')),
+        "expected a JSON string"
+    );
+    let mut index = start + 1;
+    loop {
+        match bytes.get(index) {
+            None => anyhow::bail!("unterminated JSON string"),
+            Some(&b'\\') => index += 2,
+            Some(&b'"') => {
+                let end = index + 1;
+                let value =
+                    serde_json::from_str(&text[start..end]).context("decode settings key")?;
+                return Ok((value, end));
+            }
+            Some(_) => index += 1,
+        }
+    }
+}
+
+fn scan_json_value_end(text: &str, start: usize) -> Result<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(start) {
+        Some(&b'"') => Ok(scan_json_string(text, start)?.1),
+        Some(&b'{') | Some(&b'[') => {
+            let mut depth = 0_usize;
+            let mut index = start;
+            while let Some(&byte) = bytes.get(index) {
+                match byte {
+                    b'"' => index = scan_json_string(text, index)?.1,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        index += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        index += 1;
+                        if depth == 0 {
+                            return Ok(index);
+                        }
+                    }
+                    _ => index += 1,
+                }
+            }
+            anyhow::bail!("unterminated JSON value")
+        }
+        Some(_) => {
+            let mut index = start;
+            while let Some(&byte) = bytes.get(index) {
+                if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    break;
+                }
+                index += 1;
+            }
+            ensure!(index > start, "invalid JSON value");
+            Ok(index)
+        }
+        None => anyhow::bail!("missing JSON value"),
+    }
+}
+
+fn create_settings_directory(parent: &Path) -> Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::metadata(parent) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "{} is not a directory", parent.display());
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", parent.display()));
+        }
+    }
+
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .with_context(|| format!("create {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restrict permissions on {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn write_settings_file(path: &Path, content: &str) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    create_settings_directory(parent)?;
+    let file_name = path.file_name().context("settings path has no file name")?;
+
+    let mut staged = None;
+    let mut temporary_path = PathBuf::new();
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let sequence = SETTINGS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".vanora-{}-{sequence}.tmp", std::process::id()));
+        temporary_path = parent.join(name);
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary_path) {
+            Ok(file) => {
+                staged = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "create temporary settings file {}",
+                        temporary_path.display()
+                    )
+                });
+            }
+        }
+    }
+    let mut staged = staged.context("could not allocate a temporary settings file")?;
+    let write_result = staged
+        .write_all(content.as_bytes())
+        .and_then(|()| staged.sync_all())
+        .with_context(|| format!("write temporary settings file {}", temporary_path.display()));
+    drop(staged);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary_path, path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error).with_context(|| format!("replace settings file {}", path.display()));
+    }
+    #[cfg(unix)]
+    if !parent.as_os_str().is_empty() {
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| format!("sync settings directory {}", parent.display()))?;
+    }
+    Ok(())
 }
 
 fn read_provider_retry(path: &Path, fields: &Map<String, Value>) -> Option<ProviderRetrySettings> {
@@ -675,6 +1164,276 @@ mod tests {
 
         let settings = VanoraSettings::load(&workspace, &user);
         assert_eq!(settings.default_model.as_deref(), Some("project-model"));
+        Ok(())
+    }
+
+    fn read_json(path: &Path) -> Result<Value> {
+        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+    }
+
+    #[test]
+    fn persisting_enabled_models_preserves_other_keys_and_formatting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            concat!(
+                "{\n",
+                "  \"theme\":\"dark\",\n",
+                "  \"defaultProvider\":\"work\",\n",
+                "  \"defaultModel\":\"team-model\",\n",
+                "  \"defaultThinkingLevel\":\"low\",\n",
+                "  \"steeringMode\":\"all\",\n",
+                "  \"followUpMode\":\"one-at-a-time\",\n",
+                "  \"compaction\":{\"enabled\":false,\"reserveTokens\":16384},\n",
+                "  \"retry\":{\"enabled\":false,\"provider\":{\"maxRetries\":3,\"maxRetryDelayMs\":60000,\"timeoutMs\":120000}},\n",
+                "  \"codemode\":{\"mode\":\"only\",\"inlineBudget\":4096},\n",
+                "  \"unknown\":{\"nested\":[1,2,{\"keep\":true}]}\n",
+                "}\n",
+            ),
+        )?;
+
+        persist_enabled_models_at(
+            &path,
+            &[
+                "anthropic/*".to_owned(),
+                "openai/gpt-6.1-sol:high".to_owned(),
+            ],
+        )?;
+
+        let saved = fs::read_to_string(&path)?;
+        for preserved in [
+            r#""theme":"dark""#,
+            r#""defaultProvider":"work""#,
+            r#""defaultModel":"team-model""#,
+            r#""defaultThinkingLevel":"low""#,
+            r#""steeringMode":"all""#,
+            r#""followUpMode":"one-at-a-time""#,
+            r#""compaction":{"enabled":false,"reserveTokens":16384}"#,
+            r#""provider":{"maxRetries":3,"maxRetryDelayMs":60000,"timeoutMs":120000}"#,
+            r#""codemode":{"mode":"only","inlineBudget":4096}"#,
+            r#""unknown":{"nested":[1,2,{"keep":true}]}"#,
+        ] {
+            assert!(saved.contains(preserved), "missing {preserved} in {saved}");
+        }
+
+        let value = read_json(&path)?;
+        assert_eq!(
+            value["enabledModels"],
+            serde_json::json!(["anthropic/*", "openai/gpt-6.1-sol:high"])
+        );
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["unknown"]["nested"][2]["keep"], true);
+
+        let settings = VanoraSettings::load(&workspace, directory.path());
+        assert_eq!(settings.default_provider.as_deref(), Some("work"));
+        assert_eq!(settings.default_model.as_deref(), Some("team-model"));
+        assert_eq!(
+            settings.enabled_models.as_deref(),
+            Some(
+                &[
+                    "anthropic/*".to_owned(),
+                    "openai/gpt-6.1-sol:high".to_owned()
+                ][..]
+            )
+        );
+        assert_eq!(settings.session_defaults.steering_mode, QueueMode::All);
+        assert_eq!(
+            settings.session_defaults.follow_up_mode,
+            QueueMode::OneAtATime
+        );
+        assert!(!settings.session_defaults.auto_compaction_enabled);
+        assert!(!settings.session_defaults.auto_retry_enabled);
+        assert_eq!(settings.session_defaults.codemode_mode, CodeModeMode::Only);
+        assert_eq!(settings.session_defaults.codemode_inline_budget, Some(4096));
+        assert_eq!(
+            settings.provider_retry,
+            ProviderRetrySettings {
+                max_retries: Some(3),
+                max_retry_delay_ms: Some(60000),
+                timeout_ms: Some(120000),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persisting_enabled_models_replaces_an_existing_array() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            r#"{"enabledModels":["old/*"],"theme":"light"}"#,
+        )?;
+
+        persist_enabled_models_at(&path, &["new/*".to_owned()])?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            r#"{"enabledModels":["new/*"],"theme":"light"}"#
+        );
+        let value = read_json(&path)?;
+        assert_eq!(value["enabledModels"], serde_json::json!(["new/*"]));
+        assert_eq!(value["theme"], "light");
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_enabled_models_removes_only_that_key() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for (input, expected) in [
+            (
+                r#"{"enabledModels":["a"],"theme":"dark"}"#,
+                r#"{"theme":"dark"}"#,
+            ),
+            (
+                r#"{"theme":"dark","enabledModels":["a"],"defaultModel":"m"}"#,
+                r#"{"theme":"dark","defaultModel":"m"}"#,
+            ),
+            (
+                r#"{"theme":"dark","enabledModels":["a"]}"#,
+                r#"{"theme":"dark"}"#,
+            ),
+            (r#"{"enabledModels":["a"]}"#, "{}"),
+            (
+                "{\n  \"enabledModels\": [\"a\"],\n  \"theme\": \"dark\"\n}\n",
+                "{\n  \"theme\": \"dark\"\n}\n",
+            ),
+            (
+                "{\n  \"theme\": \"dark\",\n  \"enabledModels\": [\"a\"]\n}\n",
+                "{\n  \"theme\": \"dark\"\n}\n",
+            ),
+        ] {
+            let path = directory.path().join("settings.json");
+            write_settings(path.clone(), input)?;
+            clear_enabled_models_at(&path)?;
+            assert_eq!(fs::read_to_string(&path)?, expected, "input: {input}");
+            assert!(
+                read_json(&path)?.get("enabledModels").is_none(),
+                "input: {input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_missing_enabled_models_does_not_rewrite_the_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        let original = "{\n  \"theme\": \"dark\"\n}\n";
+        write_settings(path.clone(), original)?;
+
+        clear_enabled_models_at(&path)?;
+
+        assert_eq!(fs::read_to_string(&path)?, original);
+        let missing = directory.path().join("missing/settings.json");
+        clear_enabled_models_at(&missing)?;
+        assert!(!missing.exists());
+        assert!(!missing.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_settings_are_reported_and_left_untouched() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        for original in [
+            r#"{"theme":"dark","enabledModels":["a""#,
+            r#"["not","an","object"]"#,
+            "",
+        ] {
+            write_settings(path.clone(), original)?;
+
+            let error = persist_enabled_models_at(&path, &["new/*".to_owned()])
+                .expect_err("malformed settings must be rejected");
+            assert!(
+                format!("{error:#}").contains("parse")
+                    || format!("{error:#}").contains("JSON object"),
+                "unexpected error: {error:#}"
+            );
+            assert_eq!(fs::read_to_string(&path)?, original);
+
+            let error =
+                clear_enabled_models_at(&path).expect_err("malformed settings must be rejected");
+            assert!(
+                format!("{error:#}").contains("parse")
+                    || format!("{error:#}").contains("JSON object"),
+                "unexpected error: {error:#}"
+            );
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persisting_enabled_models_creates_missing_parent_directories() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("nested/user/settings.json");
+
+        persist_enabled_models_at(&path, &["anthropic/*".to_owned()])?;
+
+        assert_eq!(
+            read_json(&path)?["enabledModels"],
+            serde_json::json!(["anthropic/*"])
+        );
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "{\n  \"enabledModels\": [\"anthropic/*\"]\n}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path.parent().unwrap())?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let file_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enabled_models_round_trip_through_a_unicode_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("用户 配置/日本語");
+        let workspace = directory.path().join("工作区");
+        let path = config.join("settings.json");
+        let models = vec!["openrouter/模型-*".to_owned(), "anthropic/*".to_owned()];
+
+        persist_enabled_models_at(&path, &models)?;
+
+        let settings = VanoraSettings::load(&workspace, &config);
+        assert_eq!(settings.enabled_models.as_deref(), Some(&models[..]));
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.contains("模型-*"), "missing Unicode model in {saved}");
+        Ok(())
+    }
+
+    #[test]
+    fn persisting_enabled_models_preserves_a_byte_order_mark() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(path.clone(), concat!("\u{feff}", r#"{"theme":"dark"}"#))?;
+
+        persist_enabled_models_at(&path, &["anthropic/*".to_owned()])?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            concat!(
+                "\u{feff}",
+                r#"{"theme":"dark", "enabledModels": ["anthropic/*"]}"#
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn user_settings_path_uses_the_home_directory() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = user_settings_path_from(Some(home.path().as_os_str().to_owned()))?;
+        assert_eq!(path, home.path().join(".vanora/settings.json"));
+        assert!(user_settings_path_from(Some(OsString::new())).is_err());
+        assert!(user_settings_path_from(None).is_err());
         Ok(())
     }
 }
