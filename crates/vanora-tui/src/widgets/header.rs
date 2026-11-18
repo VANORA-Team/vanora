@@ -1,4 +1,4 @@
-//! The top chrome row: app name, version, and the global key hints.
+//! The row that opens the transcript document: app name, version, and the global key hints.
 
 use ratatui::text::Line;
 

@@ -12657,7 +12657,8 @@ pub async fn run() -> Result<()> {
                         // Every press drops the previous drag; a press in the transcript starts a
                         // new one, and a press without motion keeps today's click behaviour.
                         tabs[active_tab].app.transcript_selection = None;
-                        if mouse.row == 1
+                        // The tab strip is the pinned row above the transcript document.
+                        if mouse.row == 0
                             && let Some((index, close)) = tab_hits
                                 .iter()
                                 .find(|hit| mouse.column >= hit.start && mouse.column <= hit.end)
@@ -20705,6 +20706,10 @@ struct TranscriptRows {
     width: u16,
     /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
     rows: Vec<String>,
+    /// Blank columns in front of each entry of `rows`, indexed from `first_row`. A row without an
+    /// entry here is padded like the whole window; the document's opening rows carry their own
+    /// margins instead.
+    pads: Vec<u16>,
 }
 
 impl TranscriptRows {
@@ -20718,7 +20723,7 @@ impl TranscriptRows {
             .saturating_add(self.rows.len().saturating_sub(1) as u16);
         (row <= last_row).then(|| TranscriptCell {
             row,
-            column: self.column(column),
+            column: self.column(row, column),
         })
     }
 
@@ -20731,15 +20736,25 @@ impl TranscriptRows {
         let last_row = self
             .first_row
             .saturating_add(self.rows.len().saturating_sub(1) as u16);
+        let row = row.clamp(self.first_row, last_row);
         Some(TranscriptCell {
-            row: row.clamp(self.first_row, last_row),
-            column: self.column(column),
+            row,
+            column: self.column(row, column),
         })
     }
 
-    fn column(&self, column: u16) -> u16 {
-        let last_column = self.left_pad.saturating_add(self.width.saturating_sub(1));
-        column.clamp(self.left_pad, last_column)
+    fn column(&self, row: u16, column: u16) -> u16 {
+        let pad = self.pad(row);
+        column.clamp(pad, pad.saturating_add(self.width.saturating_sub(1)))
+    }
+
+    /// The blank columns in front of the row painted on screen row `row`.
+    fn pad(&self, row: u16) -> u16 {
+        self.pad_at(usize::from(row.saturating_sub(self.first_row)))
+    }
+
+    fn pad_at(&self, index: usize) -> u16 {
+        self.pads.get(index).copied().unwrap_or(self.left_pad)
     }
 
     /// The selected text: each covered row sliced to the selected columns, trailing spaces
@@ -20754,13 +20769,14 @@ impl TranscriptRows {
         if last_index >= self.rows.len() {
             return None;
         }
-        let last_column = usize::from(self.left_pad) + usize::from(self.width).saturating_sub(1);
+        let last_pad = usize::from(self.pad_at(last_index));
+        let last_column = last_pad + usize::from(self.width).saturating_sub(1);
         let mut selected = Vec::with_capacity(last_index - first_index + 1);
         for index in first_index..=last_index {
             let start = if index == first_index {
                 usize::from(first.column)
             } else {
-                usize::from(self.left_pad)
+                usize::from(self.pad_at(index))
             };
             let end = if index == last_index {
                 usize::from(last.column)
@@ -20908,33 +20924,64 @@ fn rule_row(width: usize) -> Line<'static> {
     )])
 }
 
-/// Wrapped transcript rows for the chat area: cached transcript lines plus the text appended after
-/// them (streamed tool calls, interaction prompts, pickers, the login panel).
+/// Wrapped transcript rows for the chat area: the rows that open the document (the header line and
+/// the progress summary), the cached transcript lines, and the text appended after them (streamed
+/// tool calls, interaction prompts, pickers, the login panel).
+///
+/// The three parts scroll as one document, so the opening rows count towards the line count that
+/// the transcript window, the scrollbar, and the scroll state work with.
 struct TranscriptLines<'a> {
+    prefix: Vec<Line<'static>>,
     cached: Option<&'a RenderedTranscript<'a>>,
     extra: Vec<Line<'static>>,
 }
 
 impl<'a> TranscriptLines<'a> {
-    fn from_text(lines: Vec<Line<'static>>) -> Self {
+    fn from_text(prefix: Vec<Line<'static>>, lines: Vec<Line<'static>>) -> Self {
         Self {
+            prefix,
             cached: None,
             extra: lines,
         }
     }
 
-    fn with_cached(cached: &'a RenderedTranscript<'a>, extra: Vec<Line<'static>>) -> Self {
+    fn with_cached(
+        prefix: Vec<Line<'static>>,
+        cached: &'a RenderedTranscript<'a>,
+        extra: Vec<Line<'static>>,
+    ) -> Self {
         Self {
+            prefix,
             cached: Some(cached),
             extra,
         }
     }
 
     fn line_count(&self) -> usize {
-        self.cached.map_or(0, RenderedTranscript::line_count) + self.extra.len()
+        self.prefix.len() + self.cached.map_or(0, RenderedTranscript::line_count) + self.extra.len()
+    }
+
+    /// The document row of a cached transcript line, which the rendered transcript reports in its
+    /// own line numbers.
+    fn document_line(&self, cached_line: usize) -> usize {
+        self.prefix.len().saturating_add(cached_line)
+    }
+
+    /// The blank columns in front of a document row: the output padding, except for the opening
+    /// rows, whose own margins already align them with the padded body.
+    fn row_pad(&self, index: usize, left_pad: usize) -> usize {
+        if index < self.prefix.len() {
+            0
+        } else {
+            left_pad
+        }
     }
 
     fn line(&self, index: usize) -> &Line<'static> {
+        if let Some(line) = self.prefix.get(index) {
+            return line;
+        }
+        let index = index.saturating_sub(self.prefix.len());
         let cached_lines = self.cached.map_or(0, RenderedTranscript::line_count);
         if let Some(cached) = self.cached
             && index < cached_lines
@@ -21143,7 +21190,9 @@ fn draw_transcript_lines(
     let mut end = total.saturating_sub(scroll_from_bottom);
     let mut start = end.saturating_sub(output_rows);
     if app.reveal_focused_tool_detail
-        && let Some(focused_line) = rendered.and_then(|rendered| rendered.focused_line())
+        && let Some(focused_line) = rendered
+            .and_then(|rendered| rendered.focused_line())
+            .map(|line| lines.document_line(line))
         && (focused_line < start || focused_line >= end)
     {
         start = focused_line;
@@ -21164,14 +21213,16 @@ fn draw_transcript_lines(
     }
     if let Some(rendered) = rendered {
         for (detail_id, line) in rendered.tool_detail_lines() {
-            if *line >= start && *line < end {
+            let line = lines.document_line(*line);
+            if line >= start && line < end {
                 let row = transcript_start.saturating_add(line.saturating_sub(start));
                 hits.tool_details
                     .push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
             }
         }
         for (run, line) in rendered.thinking_hit_lines() {
-            if *line >= start && *line < end {
+            let line = lines.document_line(*line);
+            if line >= start && line < end {
                 let row = transcript_start.saturating_add(line.saturating_sub(start));
                 hits.thinking_runs
                     .push((*run, row.min(usize::from(u16::MAX)) as u16));
@@ -21209,17 +21260,19 @@ fn draw_transcript_lines(
             row += run.rows;
             continue;
         }
-        let mut line = lines.line(start + row).clone();
-        if left_pad > 0 {
+        let document_line = start + row;
+        let pad = lines.row_pad(document_line, left_pad);
+        let mut line = lines.line(document_line).clone();
+        if pad > 0 {
             line.spans
-                .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
+                .insert(0, text::span(Style::default(), " ".repeat(pad)));
         }
         let screen_row = transcript_start + row;
         if let Some(selection) = selection
             && let Some((start_column, end_column)) = selection_columns(
                 &selection,
                 screen_row.min(usize::from(u16::MAX)) as u16,
-                left_pad,
+                pad,
                 usize::from(hits.transcript.width),
             )
         {
@@ -21227,6 +21280,9 @@ fn draw_transcript_lines(
         }
         if selectable {
             hits.transcript.rows.push(line_text(&line));
+            hits.transcript
+                .pads
+                .push(pad.min(usize::from(u16::MAX)) as u16);
         }
         paint_line(frame, screen_row, line);
         row += 1;
@@ -21360,26 +21416,22 @@ fn draw(
     let editor_content_start = editor_top_row.saturating_add(1);
     let status_row = pending_start_row.saturating_sub(1);
     let chat_bottom_row = status_row.saturating_sub(1);
-    let mut transcript_start = 4usize;
+    // The tab strip is the only pinned row. Everything between it and the dock is one document
+    // that scrolls, so the header line and the progress summary scroll away with the history.
+    let transcript_start = 1usize;
     let keymap = app.keymap.current();
-    paint_line(frame, 0, widgets::header::header(app));
     let (tab_strip, tab_hits) =
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
-    paint_line(frame, 1, tab_strip);
-    paint_line(frame, 2, widgets::progress::progress_summary(app));
-    paint_line(frame, 3, rule_row(safe_width));
-
+    paint_line(frame, 0, tab_strip);
+    let mut document_prefix = vec![
+        widgets::header::header(app),
+        widgets::progress::progress_summary(app),
+    ];
     if app.show_progress_details && !app.show_todos && !app.show_goal {
         let panel_lines = widgets::progress::progress_panel(app);
-        let available_rows = status_row.saturating_sub(transcript_start + 2);
-        let visible_lines = panel_lines.len().min(available_rows);
-        for (index, line) in panel_lines.into_iter().take(visible_lines).enumerate() {
-            paint_line(frame, transcript_start + index, line);
-        }
-        transcript_start += visible_lines;
-        if visible_lines > 0 && transcript_start < status_row {
-            paint_line(frame, transcript_start, rule_row(safe_width));
-            transcript_start += 1;
+        if !panel_lines.is_empty() {
+            document_prefix.extend(panel_lines);
+            document_prefix.push(rule_row(safe_width));
         }
     }
     let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
@@ -21398,7 +21450,10 @@ fn draw(
     let hits = if let Some(base_lines) = base_lines {
         let mut content = base_lines;
         widgets::text::append_rows(&mut content, &overlay);
-        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(&content, output_width));
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&content, output_width),
+        );
         draw_transcript_lines(
             frame,
             app,
@@ -21413,10 +21468,10 @@ fn draw(
             },
         )
     } else if todos_body {
-        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(
-            &render_todos_panel(app),
-            output_width,
-        ));
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&render_todos_panel(app), output_width),
+        );
         draw_transcript_lines(
             frame,
             app,
@@ -21431,10 +21486,10 @@ fn draw(
             },
         )
     } else if goal_body {
-        let lines = TranscriptLines::from_text(widgets::text::wrap_lines(
-            &render_goal_panel(app),
-            output_width,
-        ));
+        let lines = TranscriptLines::from_text(
+            document_prefix,
+            widgets::text::wrap_lines(&render_goal_panel(app), output_width),
+        );
         draw_transcript_lines(
             frame,
             app,
@@ -21462,7 +21517,7 @@ fn draw(
         let mut rows = TranscriptHitRows::default();
         app.transcript.with_rendered(&request, |rendered| {
             let overlay_lines = overlay_lines(&overlay, output_width);
-            let lines = TranscriptLines::with_cached(rendered, overlay_lines);
+            let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,
                 app,
@@ -24194,8 +24249,11 @@ mod tests {
                         widgets::text::from_ansi(overlay)
                     };
                     transcript.with_rendered(&request, |cached| {
-                        let view =
-                            TranscriptLines::with_cached(cached, overlay_lines(&rows, width));
+                        let view = TranscriptLines::with_cached(
+                            Vec::new(),
+                            cached,
+                            overlay_lines(&rows, width),
+                        );
                         let lines = (0..view.line_count())
                             .map(|index| view.line(index).clone())
                             .collect::<Vec<_>>();
@@ -27412,10 +27470,10 @@ mod tests {
         selectable: bool,
         image_protocol: ImageProtocol,
     ) -> (ratatui::buffer::Buffer, TranscriptHitRows) {
-        let lines = TranscriptLines::from_text(text::wrap_lines(
-            body,
-            usize::from(width).saturating_sub(output_pad * 2),
-        ));
+        let lines = TranscriptLines::from_text(
+            Vec::new(),
+            text::wrap_lines(body, usize::from(width).saturating_sub(output_pad * 2)),
+        );
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .expect("test terminal");
         let mut frame = terminal.get_frame();
@@ -27433,6 +27491,79 @@ mod tests {
             },
         );
         (frame.buffer_mut().clone(), hits)
+    }
+
+    /// Paints a document whose opening rows are `opening` and whose body is `body`, in a window of
+    /// `rows` rows that starts on screen row 1 below a pinned row 0, with the hit rows it reported.
+    fn draw_document_opening(
+        app: &App,
+        opening: Vec<Line<'static>>,
+        body: &[Line<'static>],
+        width: u16,
+        rows: usize,
+    ) -> (ratatui::buffer::Buffer, TranscriptHitRows) {
+        let lines = TranscriptLines::from_text(opening, text::wrap_lines(body, usize::from(width)));
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, 6)).expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let hits = draw_transcript_lines(
+            &mut frame,
+            app,
+            &lines,
+            None,
+            TranscriptWindow {
+                start_row: 1,
+                rows,
+                left_pad: 0,
+                image_protocol: ImageProtocol::Off,
+                selectable: true,
+            },
+        );
+        (frame.buffer_mut().clone(), hits)
+    }
+
+    #[test]
+    fn the_document_opening_scrolls_away_with_the_transcript() {
+        init_test_theme();
+        let width = 20u16;
+        let opening = text::wrap_lines(
+            &[
+                text::line(vec![text::plain(" Vanora header")]),
+                text::line(vec![text::plain(" Plan 0/0")]),
+            ],
+            usize::from(width),
+        );
+        // Four body rows under two opening rows: a window of four rows bottom-anchors on the body
+        // and leaves the opening above the window, so scrolling up is what shows it.
+        let body = text::wrap_lines(
+            &[
+                text::line(vec![text::plain(" row a")]),
+                text::line(vec![text::plain(" row b")]),
+                text::line(vec![text::plain(" row c")]),
+                text::line(vec![text::plain(" row d")]),
+            ],
+            usize::from(width),
+        );
+        let mut app = test_app();
+        let (bottom, hits) = draw_document_opening(&app, opening.clone(), &body, width, 4);
+
+        assert_eq!(row_symbols(&bottom, 1), format!("{:<20}", " row a"));
+        assert_eq!(row_symbols(&bottom, 4), format!("{:<20}", " row d"));
+        assert_eq!(
+            hits.transcript.first_row, 1,
+            "the document starts under the pinned row"
+        );
+
+        app.scroll_from_bottom = 2;
+        let (scrolled, _) = draw_document_opening(&app, opening, &body, width, 4);
+
+        assert_eq!(
+            row_symbols(&scrolled, 1),
+            format!("{:<20}", " Vanora header"),
+            "the opening rows count as document rows, so scrolling up brings them back"
+        );
+        assert_eq!(row_symbols(&scrolled, 2), format!("{:<20}", " Plan 0/0"));
+        assert_eq!(row_symbols(&scrolled, 3), format!("{:<20}", " row a"));
     }
 
     fn drag_selection(anchor: (u16, u16), cursor: (u16, u16)) -> TranscriptSelection {
@@ -27458,6 +27589,7 @@ mod tests {
             left_pad: 1,
             width: 6,
             rows: vec![" one   ".to_owned(), " two   ".to_owned()],
+            pads: Vec::new(),
         };
 
         let forward = rows.selected_text(&drag_selection((4, 1), (5, 3)));
@@ -27475,6 +27607,7 @@ mod tests {
             left_pad: 1,
             width: 5,
             rows: vec![" abc ".to_owned(), " def ".to_owned()],
+            pads: Vec::new(),
         };
 
         assert_eq!(

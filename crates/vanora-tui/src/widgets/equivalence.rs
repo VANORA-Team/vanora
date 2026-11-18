@@ -390,9 +390,11 @@ mod tests {
         let buffer = terminal.backend().buffer().clone();
         let (ansi_tabs, _) = legacy_tab_strip(&tabs, 0, usize::from(width), 0);
         let footer = legacy_footer_lines(&app, &tabs, 0, usize::from(width));
+        // The tab strip is the pinned row; the header line and the progress summary open the
+        // scrolling document below it.
         for (row, label, ansi) in [
-            (0u16, "header", legacy_header(&app)),
-            (1, "tab strip", ansi_tabs),
+            (0u16, "tab strip", ansi_tabs),
+            (1, "header", legacy_header(&app)),
             (2, "progress summary", legacy_progress_summary(&app)),
             (height - 2, "footer pwd", footer[0].clone()),
             (height - 1, "footer stats", footer[1].clone()),
