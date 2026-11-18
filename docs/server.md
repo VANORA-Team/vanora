@@ -447,12 +447,12 @@ change which session the connection is attached to.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `goal`, `todos`, `isBusy`, `isBashRunning`, `isCompacting`, and
-`pendingMessageCount`. For a live worker, `isBusy` is true from prompt
-preparation through settlement, during direct Bash or manual compaction, and
-while queued work remains. `isCompacting` identifies active manual or
-automatic compaction.
+`pendingMessageCount`. `pendingSteeringCount` and `pendingFollowUpCount`
+show the breakdown of the pending total. For a live worker, `isBusy` is true
+from prompt preparation through settlement, during direct Bash or manual
+compaction, and while queued work remains. `isCompacting` identifies active
+manual or automatic compaction.
 `isBashRunning` identifies the direct Bash operation.
-`pendingMessageCount` counts queued steering and follow-up messages.
 Snapshot-only readers may omit live worker fields.
 
 ## Downloading a session
@@ -548,6 +548,8 @@ The command records are:
 - `bash` to run one direct shell command while the session is idle, and
   `abort_bash` to stop that command;
 - `compact` to summarize the model context of an idle session;
+- `set_steering_mode` and `set_follow_up_mode` to select queue delivery modes;
+- `set_auto_compaction` and `set_auto_retry` to change automatic runtime behavior;
 - `set_session_name` to set the display name for the session;
 - `export_html` to write a standalone HTML copy of a persisted session;
 - `new_session` for replacing the session attached to this connection;
@@ -802,6 +804,36 @@ tail. Each worker starts from a randomized cursor base rather than zero, so a
 reconnected client can detect a replacement worker even when the old stream had
 not emitted any cursor-bearing events. Treat cursor values as opaque. A
 `server_event_stream_ready` envelope announces the starting cursor.
+
+### Shared settings and pending queues
+
+Successful changes to queue modes, automatic compaction, and automatic retry
+produce `session_settings_changed` events. The `setting` is `steeringMode`,
+`followUpMode`, `autoCompactionEnabled`, or `autoRetryEnabled`, and `value`
+carries the applied mode or boolean. The worker records each change before
+it can capture a later snapshot. Automatic compaction and retry changes are
+saved on the active branch. Queue mode overrides apply during the worker's
+lifetime, and a new worker loads the session's captured defaults.
+
+Changes to pending counts produce `session_queue_changed` with
+`steeringCount`, `followUpCount`, and the `isBusy` state at that point.
+An interrupted run can leave pending items for the next run or for an explicit
+`clear_queue`. Queue events report counts, and the transcript exposes
+messages once they are delivered. Use the regular prompt, Bash, and compaction
+lifecycle events for busy transitions between queue changes.
+
+```jsonl
+{"type":"session_settings_changed","setting":"autoRetryEnabled","value":false}
+{"type":"session_queue_changed","steeringCount":1,"followUpCount":0,"isBusy":true}
+```
+
+These are the payloads inside cursor-bearing `session_event` envelopes.
+Authorized owner, `view`, and `full` clients receive them. In Rust,
+`SessionEventEnvelope::state_change()` decodes the payload, and
+`SessionStateChange::apply_to` updates the affected fields of the last
+snapshot in event order.
+
+### Session snapshots
 
 For a fresh view, `GET /v2/sessions/{session_id}/snapshot` returns
 `protocolVersion`, `cursor`, `state` (the `get_state` shape), `entries`, and
