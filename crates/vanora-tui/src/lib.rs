@@ -1289,6 +1289,14 @@ const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
 const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TUI_RPC_CORRELATION_ID_BYTES: usize = 128;
 
+/// The row a collapsed reasoning run occupies: the italic `Thinking…` label, newline-terminated so
+/// the block holding it closes on that single row.
+fn collapsed_thinking_row() -> String {
+    let mut row = crate::widgets::text::to_ansi(&[crate::widgets::text::thinking_label()]);
+    row.push('\n');
+    row
+}
+
 impl Transcript {
     fn push_str(&mut self, value: &str) {
         let escaped = Self::escape_reserved_markers(value);
@@ -1630,7 +1638,10 @@ impl Transcript {
         }
     }
 
+    /// Test-only mirror of `with_rendered` returning the concatenated render, the focused detail
+    /// offset and the tool detail offsets; it takes the `RenderKey` inputs one by one.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &self,
         expanded_details: &HashSet<u64>,
@@ -1638,6 +1649,7 @@ impl Transcript {
         width: usize,
         workspace_root: Option<&Path>,
         hide_thinking: bool,
+        toggled_thinking: &HashSet<usize>,
         tool_details_key: &str,
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let key = RenderKey::new(
@@ -1646,6 +1658,7 @@ impl Transcript {
             width,
             workspace_root,
             hide_thinking,
+            toggled_thinking,
             tool_details_key,
         );
         self.refresh_render_cache(&key);
@@ -1681,6 +1694,7 @@ impl Transcript {
             request.width,
             request.workspace_root,
             request.hide_thinking,
+            request.toggled_thinking,
             request.tool_details_key,
         );
         self.refresh_render_cache(&key);
@@ -1690,6 +1704,7 @@ impl Transcript {
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
             tool_detail_lines: &cache.tool_detail_lines,
+            thinking_hit_lines: &cache.thinking_hit_lines,
             focused_line: cache.focused_line,
         })
     }
@@ -1747,11 +1762,13 @@ impl Transcript {
             markdown: MarkdownLayout::default(),
             in_markdown: false,
             tracker: AnsiStyleTracker::default(),
+            thinking: ThinkingParsePoint::default(),
             blocks,
             text_len: self.text.len(),
             text_revision: self.text_revision,
             line_starts: Vec::new(),
             tool_detail_lines: Vec::new(),
+            thinking_hit_lines: Vec::new(),
             focused_line: None,
         };
         cache.adopt_tail_state();
@@ -1769,6 +1786,7 @@ impl Transcript {
             markdown: cache.markdown.clone(),
             in_markdown: cache.in_markdown,
             tracker: cache.tracker.clone(),
+            thinking: cache.thinking,
             accumulated_ends_with_newline: cache
                 .blocks
                 .last()
@@ -1840,6 +1858,7 @@ impl Transcript {
             markdown: block.markdown_before.clone(),
             in_markdown: block.in_markdown_before,
             tracker: AnsiStyleTracker::from_codes(&block.style_before),
+            thinking: block.thinking_before,
             accumulated_ends_with_newline,
         };
         let blocks = self.parse_transcript_blocks(
@@ -1934,6 +1953,8 @@ impl Deref for Transcript {
 struct RenderKey {
     width: usize,
     hide_thinking: bool,
+    /// Thinking runs whose visibility is flipped from `hide_thinking`, sorted.
+    toggled_thinking: Vec<usize>,
     tool_details_key: String,
     workspace_root: Option<PathBuf>,
     expanded: Vec<u64>,
@@ -1947,13 +1968,17 @@ impl RenderKey {
         width: usize,
         workspace_root: Option<&Path>,
         hide_thinking: bool,
+        toggled_thinking: &HashSet<usize>,
         tool_details_key: &str,
     ) -> Self {
         let mut expanded = expanded_details.iter().copied().collect::<Vec<_>>();
         expanded.sort_unstable();
+        let mut toggled = toggled_thinking.iter().copied().collect::<Vec<_>>();
+        toggled.sort_unstable();
         Self {
             width,
             hide_thinking,
+            toggled_thinking: toggled,
             tool_details_key: tool_details_key.to_owned(),
             workspace_root: workspace_root.map(Path::to_path_buf),
             expanded,
@@ -1964,6 +1989,23 @@ impl RenderKey {
     fn is_expanded(&self, detail_id: u64) -> bool {
         self.expanded.binary_search(&detail_id).is_ok()
     }
+
+    /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.
+    fn shows_thinking_content(&self, run: usize) -> bool {
+        !self.hide_thinking != self.toggled_thinking.binary_search(&run).is_ok()
+    }
+}
+
+/// Where the block parser stands relative to the transcript's thinking runs.
+///
+/// Blocks close on line boundaries, so a run spans several blocks and a re-parse can start in the
+/// middle of one; every block keeps the point it started at, the way it keeps its style prefix.
+#[derive(Clone, Copy, Debug, Default)]
+struct ThinkingParsePoint {
+    /// Runs whose start marker the parser has consumed.
+    runs: usize,
+    /// The run the parser is inside, if any.
+    current: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1995,6 +2037,9 @@ struct CachedBlock {
     expanded: bool,
     focused: bool,
     hide_thinking: bool,
+    thinking_before: ThinkingParsePoint,
+    /// The thinking run this block's rows belong to, when they belong to one.
+    thinking_run: Option<usize>,
 }
 
 /// The block currently being accumulated by the parser. Blocks close on rendered line boundaries,
@@ -2008,6 +2053,8 @@ struct OpenBlock {
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     style_before: String,
+    thinking_before: ThinkingParsePoint,
+    thinking_run: Option<usize>,
 }
 
 impl OpenBlock {
@@ -2026,6 +2073,8 @@ impl OpenBlock {
             expanded: self.tools.iter().any(|tool| key.is_expanded(tool.id)),
             focused: self.tools.iter().any(|tool| key.focused == Some(tool.id)),
             hide_thinking: key.hide_thinking,
+            thinking_before: self.thinking_before,
+            thinking_run: self.thinking_run,
             tools: self.tools,
         }
     }
@@ -2036,6 +2085,7 @@ struct TranscriptBlockStart {
     markdown: MarkdownLayout,
     in_markdown: bool,
     style_before: String,
+    thinking: ThinkingParsePoint,
 }
 
 struct TranscriptAtom {
@@ -2044,6 +2094,7 @@ struct TranscriptAtom {
     kind: TranscriptBlockKind,
     rendered: String,
     tools: Vec<CachedToolDetail>,
+    thinking_run: Option<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -2051,6 +2102,7 @@ struct TranscriptParseState {
     markdown: MarkdownLayout,
     in_markdown: bool,
     tracker: AnsiStyleTracker,
+    thinking: ThinkingParsePoint,
     /// Whether the rendered output emitted so far ends with a newline. Closing an open code fence
     /// depends on the accumulated output, not on the fragment being built.
     accumulated_ends_with_newline: bool,
@@ -2064,11 +2116,14 @@ struct RenderCache {
     markdown: MarkdownLayout,
     in_markdown: bool,
     tracker: AnsiStyleTracker,
+    thinking: ThinkingParsePoint,
     text_len: usize,
     text_revision: u64,
     /// `line_starts[i]` is the first line index of block `i`; the last entry is the total.
     line_starts: Vec<usize>,
     tool_detail_lines: Vec<(u64, usize)>,
+    /// Every transcript line a thinking run occupies, so a click anywhere on the run toggles it.
+    thinking_hit_lines: Vec<(usize, usize)>,
     focused_line: Option<usize>,
 }
 
@@ -2081,12 +2136,14 @@ impl RenderCache {
                 self.markdown = block.markdown_before.clone();
                 self.in_markdown = block.in_markdown_before;
                 self.tracker = AnsiStyleTracker::from_codes(&block.style_before);
+                self.thinking = block.thinking_before;
             }
             None => {
                 self.consumed = self.text_len;
                 self.markdown = MarkdownLayout::default();
                 self.in_markdown = false;
                 self.tracker = AnsiStyleTracker::default();
+                self.thinking = ThinkingParsePoint::default();
             }
         }
     }
@@ -2095,17 +2152,19 @@ impl RenderCache {
         self.refresh_summaries_from(0);
     }
 
-    /// Recomputes the line prefix sums and tool line indexes from `from` onwards.
+    /// Recomputes the line prefix sums and the tool and thinking line indexes from `from` onwards.
     fn refresh_summaries_from(&mut self, from: usize) {
         let from = from.min(self.blocks.len());
         let mut line_starts = std::mem::take(&mut self.line_starts);
         let mut tool_detail_lines = std::mem::take(&mut self.tool_detail_lines);
+        let mut thinking_hit_lines = std::mem::take(&mut self.thinking_hit_lines);
         line_starts.truncate(from + 1);
         if line_starts.is_empty() {
             line_starts.push(0);
         }
         let mut line = *line_starts.last().expect("line starts has the first entry");
         tool_detail_lines.retain(|(_, tool_line)| *tool_line < line);
+        thinking_hit_lines.retain(|(_, hit_line)| *hit_line < line);
         if self.focused_line.is_some_and(|focused| focused >= line) {
             self.focused_line = None;
         }
@@ -2116,11 +2175,16 @@ impl RenderCache {
                     self.focused_line = Some(line);
                 }
             }
+            if let Some(run) = self.blocks[index].thinking_run {
+                let rows = self.blocks[index].lines.len();
+                thinking_hit_lines.extend((line..line.saturating_add(rows)).map(|row| (run, row)));
+            }
             line = line.saturating_add(self.blocks[index].lines.len());
             line_starts.push(line);
         }
         self.line_starts = line_starts;
         self.tool_detail_lines = tool_detail_lines;
+        self.thinking_hit_lines = thinking_hit_lines;
     }
 }
 
@@ -2131,6 +2195,7 @@ pub(crate) struct TranscriptRenderRequest<'a> {
     pub(crate) width: usize,
     pub(crate) workspace_root: Option<&'a Path>,
     pub(crate) hide_thinking: bool,
+    pub(crate) toggled_thinking: &'a HashSet<usize>,
     pub(crate) tool_details_key: &'a str,
 }
 
@@ -2139,6 +2204,7 @@ pub(crate) struct RenderedTranscript<'a> {
     blocks: &'a [CachedBlock],
     line_starts: &'a [usize],
     tool_detail_lines: &'a [(u64, usize)],
+    thinking_hit_lines: &'a [(usize, usize)],
     focused_line: Option<usize>,
 }
 
@@ -2166,6 +2232,11 @@ impl RenderedTranscript<'_> {
     /// Transcript line where each visible tool block starts, in transcript order.
     pub(crate) fn tool_detail_lines(&self) -> &[(u64, usize)] {
         self.tool_detail_lines
+    }
+
+    /// Transcript lines each thinking run occupies, in transcript order.
+    pub(crate) fn thinking_hit_lines(&self) -> &[(usize, usize)] {
+        self.thinking_hit_lines
     }
 
     pub(crate) fn focused_line(&self) -> Option<usize> {
@@ -2220,6 +2291,7 @@ impl Transcript {
                         kind,
                         rendered,
                         tools: Vec::new(),
+                        thinking_run: state.thinking.current,
                     },
                     state,
                     key,
@@ -2243,6 +2315,7 @@ impl Transcript {
                 },
                 rendered: String::new(),
                 tools: Vec::new(),
+                thinking_run: state.thinking.current,
             };
             match marker_kind {
                 TranscriptMarkerKind::MarkdownStart => {
@@ -2319,24 +2392,32 @@ impl Transcript {
                 }
                 TranscriptMarkerKind::ThinkingStart => {
                     atom.kind = TranscriptBlockKind::Thinking;
-                    if key.hide_thinking {
-                        let after_start = &marker_rest[THINKING_START_MARKER.len()..];
-                        let Some(end) = after_start.find(THINKING_END_MARKER) else {
-                            atom.text_end = limit;
-                            push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
-                            offset = limit;
-                            continue;
-                        };
-                        atom.text_end = marker_start
-                            + THINKING_START_MARKER.len()
-                            + end
-                            + THINKING_END_MARKER.len();
-                    } else {
+                    let run = state.thinking.runs;
+                    state.thinking.runs += 1;
+                    atom.thinking_run = Some(run);
+                    if key.shows_thinking_content(run) {
+                        state.thinking.current = Some(run);
                         atom.text_end = marker_start + THINKING_START_MARKER.len();
+                    } else {
+                        // A collapsed run renders as one row, so the whole run is consumed here.
+                        atom.rendered = collapsed_thinking_row();
+                        let after_start = &marker_rest[THINKING_START_MARKER.len()..];
+                        atom.text_end = match after_start.find(THINKING_END_MARKER) {
+                            Some(end) => {
+                                marker_start
+                                    + THINKING_START_MARKER.len()
+                                    + end
+                                    + THINKING_END_MARKER.len()
+                            }
+                            // Still streaming: the row stands in for the run received so far.
+                            None => limit,
+                        };
                     }
                 }
                 TranscriptMarkerKind::ThinkingEnd => {
                     atom.kind = TranscriptBlockKind::Thinking;
+                    state.thinking.current = None;
+                    atom.thinking_run = None;
                     atom.text_end = marker_start + THINKING_END_MARKER.len();
                 }
                 TranscriptMarkerKind::ThemeStyle => {
@@ -2399,6 +2480,7 @@ impl Transcript {
                         kind: TranscriptBlockKind::Markdown,
                         rendered,
                         tools: Vec::new(),
+                        thinking_run: state.thinking.current,
                     },
                     state,
                     key,
@@ -2432,6 +2514,7 @@ fn transcript_block_start(
         markdown: state.markdown.clone(),
         in_markdown: state.in_markdown,
         style_before: state.tracker.active_codes(),
+        thinking: state.thinking,
     })
 }
 
@@ -2459,6 +2542,8 @@ fn push_transcript_atom(
                 markdown_before: start.markdown,
                 in_markdown_before: start.in_markdown,
                 style_before: start.style_before,
+                thinking_before: start.thinking,
+                thinking_run: atom.thinking_run,
             });
         }
         Some(block) => {
@@ -2471,6 +2556,7 @@ fn push_transcript_atom(
                 }));
             block.rendered.push_str(&atom.rendered);
             block.text_end = atom.text_end;
+            block.thinking_run = block.thinking_run.or(atom.thinking_run);
         }
     }
     if open
@@ -6424,6 +6510,8 @@ struct App {
     editor_padding_x: usize,
     output_pad: usize,
     autocomplete_max_visible: usize,
+    /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
+    toggled_thinking_runs: HashSet<usize>,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
     prompt_undo: Vec<PromptSnapshot>,
@@ -7017,6 +7105,7 @@ impl App {
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,
             autocomplete_max_visible: tui_preferences.autocomplete_max_visible,
+            toggled_thinking_runs: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -8879,6 +8968,7 @@ impl App {
                     .unwrap_or_default();
                 self.transcript.replace_history(session_header, history);
                 self.expanded_tool_details.clear();
+                self.toggled_thinking_runs.clear();
                 self.tool_detail_focus = None;
                 self.reveal_focused_tool_detail = false;
                 if let Some(prompt) = self.pending_remote_prompt.as_ref() {
@@ -9333,6 +9423,19 @@ impl App {
         } else {
             self.status = "Tool details hidden · Click or Enter to show".to_owned();
         }
+    }
+
+    /// Flips one thinking run against the global `show_thinking_blocks` default.
+    fn toggle_thinking_run(&mut self, run: usize) {
+        let flipped = !self.toggled_thinking_runs.remove(&run);
+        if flipped {
+            self.toggled_thinking_runs.insert(run);
+        }
+        self.status = if flipped != self.show_thinking_blocks {
+            "Thinking shown · Click to hide".to_owned()
+        } else {
+            "Thinking hidden · Click to show".to_owned()
+        };
     }
 
     fn set_focused_tool_detail_expanded(&mut self, expanded: bool) {
@@ -10930,7 +11033,7 @@ pub async fn run() -> Result<()> {
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     let mut clock = FrameClock::new();
     let mut dirty = true;
-    let mut last_rows: DrawnRows = (Vec::new(), Vec::new());
+    let mut last_rows = DrawnRows::default();
     let mut seen_generation = terminal_io.generation();
     // Input polling and the spinner share the old 50 ms ticker cadence.
     const TICK: Duration = Duration::from_millis(50);
@@ -11061,7 +11164,9 @@ pub async fn run() -> Result<()> {
         if let Some(terminal_event) = next_terminal_event(&mut deferred_terminal_events)? {
             changed = true;
             // Hit rows are the ones the terminal is currently showing.
-            let (tool_detail_rows, tab_hits) = (&last_rows.0, &last_rows.1);
+            let tool_detail_rows = &last_rows.tool_details;
+            let thinking_run_rows = &last_rows.thinking_runs;
+            let tab_hits = &last_rows.tabs;
             match terminal_event {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -11884,6 +11989,7 @@ pub async fn run() -> Result<()> {
                         Action::ToggleThinkingBlocks => {
                             let app = &mut tabs[active_tab].app;
                             app.show_thinking_blocks = !app.show_thinking_blocks;
+                            app.toggled_thinking_runs.clear();
                             let key = app.keymap.current().display_keys(keymap::THINKING_TOGGLE);
                             app.status = if app.show_thinking_blocks {
                                 format!("Thinking blocks shown · {key} to hide")
@@ -12137,6 +12243,10 @@ pub async fn run() -> Result<()> {
                             tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
                         {
                             tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
+                        } else if let Some((run, _)) =
+                            thinking_run_rows.iter().find(|(_, row)| *row == mouse.row)
+                        {
+                            tabs[active_tab].app.toggle_thinking_run(*run);
                         }
                     }
                     MouseEventKind::ScrollUp => {
@@ -19819,7 +19929,22 @@ async fn close_tab_at(
     Ok(false)
 }
 
-type DrawnRows = (Vec<(u64, u16)>, Vec<TabHit>);
+/// The screen rows a painted frame reports as click targets.
+#[derive(Default)]
+struct DrawnRows {
+    /// Screen row of every visible tool block, with its detail id.
+    tool_details: Vec<(u64, u16)>,
+    /// Screen row of every visible thinking-run row, with its run index.
+    thinking_runs: Vec<(usize, u16)>,
+    tabs: Vec<TabHit>,
+}
+
+/// The click targets one transcript paint reports: tool blocks and thinking runs.
+#[derive(Default)]
+struct TranscriptHitRows {
+    tool_details: Vec<(u64, u16)>,
+    thinking_runs: Vec<(usize, u16)>,
+}
 
 /// Paints one screen row of styled text into the frame buffer.
 fn paint_row(frame: &mut Frame, row: usize, text: &str) {
@@ -19897,7 +20022,8 @@ fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
     widgets::text::wrap_ansi(&widgets::text::to_ansi(body), width)
 }
 
-/// Paints the visible transcript window and reports the screen row of every visible tool block.
+/// Paints the visible transcript window and reports the screen row of every visible tool block and
+/// every visible row of a thinking run.
 fn draw_transcript_lines(
     frame: &mut Frame,
     app: &App,
@@ -19906,7 +20032,7 @@ fn draw_transcript_lines(
     transcript_start: usize,
     output_rows: usize,
     left_pad: usize,
-) -> Vec<(u64, u16)> {
+) -> TranscriptHitRows {
     let total = lines.line_count();
     let scroll_from_bottom = if app.durable_panel.is_some() {
         app.scroll_from_bottom
@@ -19928,12 +20054,20 @@ fn draw_transcript_lines(
         start = focused_line;
         end = (start + output_rows).min(total);
     }
-    let mut tool_detail_rows = Vec::new();
+    let mut hits = TranscriptHitRows::default();
     if let Some(rendered) = rendered {
         for (detail_id, line) in rendered.tool_detail_lines() {
             if *line >= start && *line < end {
                 let row = transcript_start.saturating_add(line.saturating_sub(start));
-                tool_detail_rows.push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
+                hits.tool_details
+                    .push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
+            }
+        }
+        for (run, line) in rendered.thinking_hit_lines() {
+            if *line >= start && *line < end {
+                let row = transcript_start.saturating_add(line.saturating_sub(start));
+                hits.thinking_runs
+                    .push((*run, row.min(usize::from(u16::MAX)) as u16));
             }
         }
     }
@@ -19948,7 +20082,7 @@ fn draw_transcript_lines(
         }
         paint_line(frame, transcript_start + row, line);
     }
-    tool_detail_rows
+    hits
 }
 
 fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnRows {
@@ -20092,9 +20226,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
-    let tool_detail_rows = if let Some(base_lines) = base_lines {
-        // The panel body and the overlay are still joined as strings only to reuse `wrap_text`: the
-        // two row lists are concatenated in that order before wrapping.
+    let hits = if let Some(base_lines) = base_lines {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
             &format!(
                 "{}{}",
@@ -20148,9 +20280,10 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             width: output_width,
             workspace_root: app.workspace_root.as_deref(),
             hide_thinking: !app.show_thinking_blocks,
+            toggled_thinking: &app.toggled_thinking_runs,
             tool_details_key: &tool_details_key,
         };
-        let mut rows = Vec::new();
+        let mut rows = TranscriptHitRows::default();
         app.transcript.with_rendered(&request, |rendered| {
             let overlay_lines = overlay_lines(&overlay, output_width);
             let lines = TranscriptLines::with_cached(rendered, overlay_lines);
@@ -20166,6 +20299,8 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         });
         rows
     };
+    let tool_detail_rows = hits.tool_details;
+    let thinking_run_rows = hits.thinking_runs;
     if chat_bottom_row > transcript_start {
         paint_row(
             frame,
@@ -20250,7 +20385,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             paint_line(frame, footer_start_row.saturating_add(offset), line);
         }
     }
-    (tool_detail_rows, tab_hits)
+    DrawnRows {
+        tool_details: tool_detail_rows,
+        thinking_runs: thinking_run_rows,
+        tabs: tab_hits,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -21810,16 +21949,116 @@ mod tests {
         transcript.push_str("after\n");
 
         let expanded = HashSet::new();
-        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, "Ctrl+O");
+        let toggled = HashSet::new();
+        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
         assert!(shown.contains("private reasoning"));
+        assert!(!shown.contains("Thinking…"));
         assert!(shown.contains("before"));
         assert!(shown.contains("after"));
 
-        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, "Ctrl+O");
+        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
         assert!(!hidden.contains("private reasoning"));
         assert!(!hidden.contains("[thinking]"));
+        assert!(hidden.contains("Thinking…"));
         assert!(hidden.contains("before"));
         assert!(hidden.contains("after"));
+    }
+
+    fn push_thinking_run(transcript: &mut Transcript, reasoning: &str) {
+        transcript.begin_theme_style("thinkingText", None);
+        transcript.begin_thinking();
+        transcript.push_str("[thinking]\n");
+        transcript.push_str(reasoning);
+        transcript.push_str("\n[/thinking]\n\n");
+        transcript.end_thinking();
+        transcript.end_theme_style();
+    }
+
+    #[test]
+    fn clicking_a_thinking_run_flips_it_against_the_global_default() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.push_str("before\n");
+        push_thinking_run(&mut transcript, "first reasoning");
+        push_thinking_run(&mut transcript, "second reasoning");
+        transcript.push_str("after\n");
+
+        let expanded = HashSet::new();
+        let mut toggled = HashSet::new();
+        toggled.insert(0usize);
+
+        // Shown by default: the toggled run is the only collapsed one.
+        let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
+        assert_eq!(shown.matches("Thinking…").count(), 1);
+        assert!(!shown.contains("first reasoning"));
+        assert!(shown.contains("second reasoning"));
+        let (rows, collapsed_hits) = thinking_rows(&transcript, false, &toggled);
+        assert_eq!(
+            collapsed_hits.iter().filter(|(run, _)| *run == 0).count(),
+            1,
+            "a collapsed run is one clickable row"
+        );
+        assert_eq!(
+            collapsed_hits.iter().filter(|(run, _)| *run == 1).count(),
+            4,
+            "an expanded run reports its bracket, content and closer rows plus the blank row the \
+             previous theme reset joins it to"
+        );
+        let label = rows
+            .iter()
+            .find(|row| {
+                row.spans
+                    .iter()
+                    .any(|span| span.content.as_ref() == "Thinking…")
+            })
+            .expect("the collapsed run paints its label");
+        let label_style = label
+            .spans
+            .last()
+            .expect("the collapsed row carries its label span")
+            .style;
+        assert!(
+            label_style
+                .add_modifier
+                .contains(ratatui::style::Modifier::ITALIC),
+            "the collapsed label is italic"
+        );
+        assert_eq!(
+            label_style.fg,
+            crate::theme::style(Some("thinkingText"), None).fg,
+            "the collapsed label keeps the thinkingText colour"
+        );
+
+        // Hidden by default: the same toggle expands the run instead.
+        let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
+        assert_eq!(hidden.matches("Thinking…").count(), 1);
+        assert!(hidden.contains("first reasoning"));
+        assert!(!hidden.contains("second reasoning"));
+    }
+
+    /// The painted rows and the thinking click targets of `transcript` for one thinking key.
+    fn thinking_rows(
+        transcript: &Transcript,
+        hide_thinking: bool,
+        toggled: &HashSet<usize>,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        transcript.with_rendered(
+            &TranscriptRenderRequest {
+                expanded: &HashSet::new(),
+                focused: None,
+                width: 80,
+                workspace_root: None,
+                hide_thinking,
+                toggled_thinking: toggled,
+                tool_details_key: "Ctrl+O",
+            },
+            |rendered| {
+                let rows = (0..rendered.line_count())
+                    .map(|index| rendered.line(index).clone())
+                    .collect::<Vec<_>>();
+                (rows, rendered.thinking_hit_lines().to_vec())
+            },
+        )
     }
 
     /// The pre-cache single-pass renderer, kept as the reference the block cache must match.
@@ -21926,6 +22165,7 @@ mod tests {
                 }
                 TranscriptMarkerKind::ThinkingStart => {
                     if hide_thinking {
+                        rendered.push_str(&collapsed_thinking_row());
                         let after_start = &rest[THINKING_START_MARKER.len()..];
                         let Some(end) = after_start.find(THINKING_END_MARKER) else {
                             break;
@@ -21991,7 +22231,15 @@ mod tests {
             hide_thinking,
             "Ctrl+O",
         );
-        let cached = transcript.render(expanded, focused, width, None, hide_thinking, "Ctrl+O");
+        let cached = transcript.render(
+            expanded,
+            focused,
+            width,
+            None,
+            hide_thinking,
+            &HashSet::new(),
+            "Ctrl+O",
+        );
         assert_eq!(
             cached, legacy,
             "cached render differs from the legacy renderer"
@@ -22004,6 +22252,7 @@ mod tests {
                 width,
                 workspace_root: None,
                 hide_thinking,
+                toggled_thinking: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             },
             |rendered| {
@@ -22165,6 +22414,7 @@ mod tests {
                                 width,
                                 None,
                                 hide_thinking,
+                                &HashSet::new(),
                                 "Ctrl+O",
                             );
                             assert_eq!(
@@ -22179,6 +22429,7 @@ mod tests {
                                     width,
                                     workspace_root: None,
                                     hide_thinking,
+                                    toggled_thinking: &HashSet::new(),
                                     tool_details_key: "Ctrl+O",
                                 },
                                 |rendered| {
@@ -22229,6 +22480,7 @@ mod tests {
                                     width,
                                     workspace_root: None,
                                     hide_thinking,
+                                    toggled_thinking: &HashSet::new(),
                                     tool_details_key: "Ctrl+O",
                                 },
                                 |rendered| {
@@ -22402,14 +22654,22 @@ mod tests {
         for (label, transcript) in render_cache_fixtures() {
             for width in [40usize, 80, 120] {
                 let expanded = HashSet::new();
-                let (rendered, _, _) =
-                    transcript.render(&expanded, None, width, None, false, "Ctrl+O");
+                let (rendered, _, _) = transcript.render(
+                    &expanded,
+                    None,
+                    width,
+                    None,
+                    false,
+                    &HashSet::new(),
+                    "Ctrl+O",
+                );
                 let request = TranscriptRenderRequest {
                     expanded: &expanded,
                     focused: None,
                     width,
                     workspace_root: None,
                     hide_thinking: false,
+                    toggled_thinking: &HashSet::new(),
                     tool_details_key: "Ctrl+O",
                 };
                 for overlay in &overlays {
@@ -22481,6 +22741,7 @@ mod tests {
                 width,
                 workspace_root: None,
                 hide_thinking: false,
+                toggled_thinking: &HashSet::new(),
                 tool_details_key: "Ctrl+O",
             },
             |rendered| {

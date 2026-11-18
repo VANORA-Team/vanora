@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use ratatui::{
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -32,6 +32,14 @@ pub(crate) fn span(style: Style, text: impl Into<Cow<'static, str>>) -> Span<'st
 
 pub(crate) fn line(spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
+}
+
+/// The collapsed reasoning run: one italic row in the `thinkingText` colour.
+pub(crate) fn thinking_label() -> Line<'static> {
+    line(vec![span(
+        crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC),
+        "Thinking…",
+    )])
 }
 
 /// Splits an ANSI-styled string into one `Line` per newline, mapping SGR/OSC8 to span styles.
@@ -312,6 +320,18 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn thinking_label_is_italic_in_the_thinking_colour() {
+        init_test_theme();
+        let label = thinking_label();
+
+        assert_eq!(text_of_line(&label), "Thinking…");
+        assert_eq!(
+            label.spans[0].style,
+            crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC)
+        );
     }
 
     #[test]
