@@ -45,7 +45,7 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     let overflow = json!({"error": {
         "type": "invalid_request_error",
         "code": "context_length_exceeded",
-        "message": "This request exceeds the maximum context length."
+        "message": "Your input exceeds the context window of this model."
     }});
     let failed_reply = format!("{}data: {overflow}\n\n", text_chunk(FAILED_TEXT));
     let model = ModelStub::start([failed_reply, completion(SUMMARY), completion(FINAL_TEXT)]).await;
