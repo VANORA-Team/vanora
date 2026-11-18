@@ -17,6 +17,58 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
+pub(crate) const APP_INTERRUPT: &str = "app.interrupt";
+pub(crate) const APP_CLEAR: &str = "app.clear";
+pub(crate) const APP_EXIT: &str = "app.exit";
+pub(crate) const SESSION_NEW: &str = "app.session.new";
+pub(crate) const SESSION_TREE: &str = "app.session.tree";
+pub(crate) const SESSION_FORK: &str = "app.session.fork";
+pub(crate) const SESSION_RESUME: &str = "app.session.resume";
+pub(crate) const TREE_FOLD_OR_UP: &str = "app.tree.foldOrUp";
+pub(crate) const TREE_UNFOLD_OR_DOWN: &str = "app.tree.unfoldOrDown";
+pub(crate) const TREE_FILTER_DEFAULT: &str = "app.tree.filter.default";
+pub(crate) const TREE_FILTER_NO_TOOLS: &str = "app.tree.filter.noTools";
+pub(crate) const TREE_FILTER_USER_ONLY: &str = "app.tree.filter.userOnly";
+pub(crate) const TREE_FILTER_LABELED_ONLY: &str = "app.tree.filter.labeledOnly";
+pub(crate) const TREE_FILTER_ALL: &str = "app.tree.filter.all";
+pub(crate) const TREE_FILTER_CYCLE_FORWARD: &str = "app.tree.filter.cycleForward";
+pub(crate) const TREE_FILTER_CYCLE_BACKWARD: &str = "app.tree.filter.cycleBackward";
+pub(crate) const EDITOR_CURSOR_UP: &str = "tui.editor.cursorUp";
+pub(crate) const EDITOR_CURSOR_DOWN: &str = "tui.editor.cursorDown";
+pub(crate) const EDITOR_HISTORY_PREVIOUS: &str = "tui.editor.historyPrevious";
+pub(crate) const EDITOR_HISTORY_NEXT: &str = "tui.editor.historyNext";
+pub(crate) const EDITOR_CURSOR_LEFT: &str = "tui.editor.cursorLeft";
+pub(crate) const EDITOR_CURSOR_RIGHT: &str = "tui.editor.cursorRight";
+pub(crate) const EDITOR_CURSOR_WORD_LEFT: &str = "tui.editor.cursorWordLeft";
+pub(crate) const EDITOR_CURSOR_WORD_RIGHT: &str = "tui.editor.cursorWordRight";
+pub(crate) const EDITOR_CURSOR_LINE_START: &str = "tui.editor.cursorLineStart";
+pub(crate) const EDITOR_CURSOR_LINE_END: &str = "tui.editor.cursorLineEnd";
+pub(crate) const EDITOR_JUMP_FORWARD: &str = "tui.editor.jumpForward";
+pub(crate) const EDITOR_JUMP_BACKWARD: &str = "tui.editor.jumpBackward";
+pub(crate) const EDITOR_PAGE_UP: &str = "tui.editor.pageUp";
+pub(crate) const EDITOR_PAGE_DOWN: &str = "tui.editor.pageDown";
+pub(crate) const EDITOR_DELETE_CHAR_BACKWARD: &str = "tui.editor.deleteCharBackward";
+pub(crate) const EDITOR_DELETE_CHAR_FORWARD: &str = "tui.editor.deleteCharForward";
+pub(crate) const EDITOR_DELETE_WORD_BACKWARD: &str = "tui.editor.deleteWordBackward";
+pub(crate) const EDITOR_DELETE_WORD_FORWARD: &str = "tui.editor.deleteWordForward";
+pub(crate) const EDITOR_DELETE_TO_LINE_START: &str = "tui.editor.deleteToLineStart";
+pub(crate) const EDITOR_DELETE_TO_LINE_END: &str = "tui.editor.deleteToLineEnd";
+pub(crate) const EDITOR_YANK: &str = "tui.editor.yank";
+pub(crate) const EDITOR_YANK_POP: &str = "tui.editor.yankPop";
+pub(crate) const EDITOR_UNDO: &str = "tui.editor.undo";
+// Pi has no redo action yet; Vanora exposes its redo stack under the same
+// namespace so Pi-style configs can remap it without losing the feature.
+pub(crate) const EDITOR_REDO: &str = "tui.editor.redo";
+pub(crate) const INPUT_NEW_LINE: &str = "tui.input.newLine";
+pub(crate) const INPUT_SUBMIT: &str = "tui.input.submit";
+pub(crate) const INPUT_TAB: &str = "tui.input.tab";
+pub(crate) const SELECT_UP: &str = "tui.select.up";
+pub(crate) const SELECT_DOWN: &str = "tui.select.down";
+pub(crate) const SELECT_PAGE_UP: &str = "tui.select.pageUp";
+pub(crate) const SELECT_PAGE_DOWN: &str = "tui.select.pageDown";
+pub(crate) const SELECT_CONFIRM: &str = "tui.select.confirm";
+pub(crate) const SELECT_CANCEL: &str = "tui.select.cancel";
+
 pub(crate) const MODEL_CYCLE_FORWARD: &str = "app.model.cycleForward";
 pub(crate) const MODEL_CYCLE_BACKWARD: &str = "app.model.cycleBackward";
 pub(crate) const MODEL_SELECT: &str = "app.model.select";
@@ -121,7 +173,210 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
     };
     // Windows terminals reserve Ctrl+Z for undo, so Pi does not bind suspend.
     let suspend = if windows { Vec::new() } else { vec!["ctrl+z"] };
+    let undo = if windows {
+        vec!["ctrl+z"]
+    } else {
+        vec!["ctrl+-"]
+    };
+    let tree_fold = vec!["alt+left", "ctrl+left"];
+    let tree_unfold = vec!["alt+right", "ctrl+right"];
     vec![
+        KeyBindingDefinition {
+            action: APP_INTERRUPT,
+            default_keys: vec!["escape"],
+        },
+        KeyBindingDefinition {
+            action: APP_CLEAR,
+            default_keys: vec!["ctrl+c"],
+        },
+        KeyBindingDefinition {
+            action: APP_EXIT,
+            default_keys: vec!["ctrl+d"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_NEW,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: SESSION_TREE,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: SESSION_FORK,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: SESSION_RESUME,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: TREE_FOLD_OR_UP,
+            default_keys: tree_fold,
+        },
+        KeyBindingDefinition {
+            action: TREE_UNFOLD_OR_DOWN,
+            default_keys: tree_unfold,
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_DEFAULT,
+            default_keys: vec!["ctrl+d"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_NO_TOOLS,
+            default_keys: vec!["ctrl+t"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_USER_ONLY,
+            default_keys: vec!["ctrl+u"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_LABELED_ONLY,
+            default_keys: vec!["ctrl+l"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_ALL,
+            default_keys: vec!["ctrl+a"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_CYCLE_FORWARD,
+            default_keys: vec!["ctrl+o"],
+        },
+        KeyBindingDefinition {
+            action: TREE_FILTER_CYCLE_BACKWARD,
+            default_keys: vec!["shift+ctrl+o"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_UP,
+            default_keys: vec!["up"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_DOWN,
+            default_keys: vec!["down"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_HISTORY_PREVIOUS,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: EDITOR_HISTORY_NEXT,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_LEFT,
+            default_keys: vec!["left", "ctrl+b"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_RIGHT,
+            default_keys: vec!["right", "ctrl+f"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_WORD_LEFT,
+            default_keys: vec!["alt+left", "ctrl+left", "alt+b"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_WORD_RIGHT,
+            default_keys: vec!["alt+right", "ctrl+right", "alt+f"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_LINE_START,
+            default_keys: vec!["home", "ctrl+a"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_CURSOR_LINE_END,
+            default_keys: vec!["end", "ctrl+e"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_JUMP_FORWARD,
+            default_keys: vec!["ctrl+]"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_JUMP_BACKWARD,
+            default_keys: vec!["ctrl+alt+]"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_PAGE_UP,
+            default_keys: vec!["pageUp", "ctrl+pageUp"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_PAGE_DOWN,
+            default_keys: vec!["pageDown", "ctrl+pageDown"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_CHAR_BACKWARD,
+            default_keys: vec!["backspace"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_CHAR_FORWARD,
+            default_keys: vec!["delete", "ctrl+d"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_WORD_BACKWARD,
+            default_keys: vec!["ctrl+w", "alt+backspace"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_WORD_FORWARD,
+            default_keys: vec!["alt+d", "alt+delete"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_TO_LINE_START,
+            default_keys: vec!["ctrl+u"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_DELETE_TO_LINE_END,
+            default_keys: vec!["ctrl+k"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_YANK,
+            default_keys: vec!["ctrl+y"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_YANK_POP,
+            default_keys: vec!["alt+y"],
+        },
+        KeyBindingDefinition {
+            action: EDITOR_UNDO,
+            default_keys: undo,
+        },
+        KeyBindingDefinition {
+            action: EDITOR_REDO,
+            default_keys: vec!["ctrl+shift+z"],
+        },
+        KeyBindingDefinition {
+            action: INPUT_NEW_LINE,
+            default_keys: vec!["shift+enter", "ctrl+j"],
+        },
+        KeyBindingDefinition {
+            action: INPUT_SUBMIT,
+            default_keys: vec!["enter"],
+        },
+        KeyBindingDefinition {
+            action: INPUT_TAB,
+            default_keys: vec!["tab"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_UP,
+            default_keys: vec!["up"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_DOWN,
+            default_keys: vec!["down"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_PAGE_UP,
+            default_keys: vec!["pageUp"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_PAGE_DOWN,
+            default_keys: vec!["pageDown"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_CONFIRM,
+            default_keys: vec!["enter"],
+        },
+        KeyBindingDefinition {
+            action: SELECT_CANCEL,
+            default_keys: vec!["escape", "ctrl+c"],
+        },
         KeyBindingDefinition {
             action: MODEL_CYCLE_FORWARD,
             default_keys: vec!["ctrl+p"],
@@ -199,6 +454,67 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             default_keys: vec!["ctrl+shift+a"],
         },
     ]
+}
+
+/// Pi migrated these short names to namespaced ids. Keep loading configs written
+/// for older Pi releases, and use the same precedence when both names exist.
+fn legacy_action_alias(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "cursorUp" => EDITOR_CURSOR_UP,
+        "cursorDown" => EDITOR_CURSOR_DOWN,
+        "historyPrevious" => EDITOR_HISTORY_PREVIOUS,
+        "historyNext" => EDITOR_HISTORY_NEXT,
+        "cursorLeft" => EDITOR_CURSOR_LEFT,
+        "cursorRight" => EDITOR_CURSOR_RIGHT,
+        "cursorWordLeft" => EDITOR_CURSOR_WORD_LEFT,
+        "cursorWordRight" => EDITOR_CURSOR_WORD_RIGHT,
+        "cursorLineStart" => EDITOR_CURSOR_LINE_START,
+        "cursorLineEnd" => EDITOR_CURSOR_LINE_END,
+        "jumpForward" => EDITOR_JUMP_FORWARD,
+        "jumpBackward" => EDITOR_JUMP_BACKWARD,
+        "pageUp" => EDITOR_PAGE_UP,
+        "pageDown" => EDITOR_PAGE_DOWN,
+        "deleteCharBackward" => EDITOR_DELETE_CHAR_BACKWARD,
+        "deleteCharForward" => EDITOR_DELETE_CHAR_FORWARD,
+        "deleteWordBackward" => EDITOR_DELETE_WORD_BACKWARD,
+        "deleteWordForward" => EDITOR_DELETE_WORD_FORWARD,
+        "deleteToLineStart" => EDITOR_DELETE_TO_LINE_START,
+        "deleteToLineEnd" => EDITOR_DELETE_TO_LINE_END,
+        "yank" => EDITOR_YANK,
+        "yankPop" => EDITOR_YANK_POP,
+        "undo" => EDITOR_UNDO,
+        "redo" => EDITOR_REDO,
+        "newLine" => INPUT_NEW_LINE,
+        "submit" => INPUT_SUBMIT,
+        "tab" => INPUT_TAB,
+        "selectUp" => SELECT_UP,
+        "selectDown" => SELECT_DOWN,
+        "selectPageUp" => SELECT_PAGE_UP,
+        "selectPageDown" => SELECT_PAGE_DOWN,
+        "selectConfirm" => SELECT_CONFIRM,
+        "selectCancel" => SELECT_CANCEL,
+        "interrupt" => APP_INTERRUPT,
+        "clear" => APP_CLEAR,
+        "exit" => APP_EXIT,
+        "suspend" => SUSPEND,
+        "cycleThinkingLevel" => THINKING_CYCLE,
+        "cycleModelForward" => MODEL_CYCLE_FORWARD,
+        "cycleModelBackward" => MODEL_CYCLE_BACKWARD,
+        "selectModel" => MODEL_SELECT,
+        "expandTools" => TOOLS_EXPAND,
+        "toggleThinking" => THINKING_TOGGLE,
+        "externalEditor" => EDITOR_EXTERNAL,
+        "followUp" => MESSAGE_FOLLOW_UP,
+        "dequeue" => MESSAGE_DEQUEUE,
+        "pasteImage" => CLIPBOARD_PASTE_IMAGE,
+        "newSession" => SESSION_NEW,
+        "tree" => SESSION_TREE,
+        "fork" => SESSION_FORK,
+        "resume" => SESSION_RESUME,
+        "treeFoldOrUp" => TREE_FOLD_OR_UP,
+        "treeUnfoldOrDown" => TREE_UNFOLD_OR_DOWN,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -485,19 +801,39 @@ impl Keymap {
 
         let known_actions = keymap.bindings.keys().cloned().collect::<BTreeSet<_>>();
         let mut user_keys = BTreeMap::<String, Vec<KeyChord>>::new();
+        // Canonical Pi ids are applied first so a config that contains both an
+        // old alias and its replacement follows Pi's migration precedence.
         for (action, value) in entries {
-            if action == "$schema" {
-                continue;
-            }
-            if !known_actions.contains(action) {
-                keymap
-                    .diagnostics
-                    .push(format!("unknown keybinding action {action:?} ignored"));
+            if action == "$schema" || !known_actions.contains(action) {
                 continue;
             }
             match parse_override(value) {
                 Ok(keys) => {
                     user_keys.insert(action.clone(), keys);
+                }
+                Err(error) => {
+                    keymap
+                        .diagnostics
+                        .push(format!("keybinding {action:?} ignored: {error}"));
+                }
+            }
+        }
+        for (action, value) in entries {
+            if action == "$schema" || known_actions.contains(action) {
+                continue;
+            }
+            let Some(canonical) = legacy_action_alias(action) else {
+                keymap
+                    .diagnostics
+                    .push(format!("unknown keybinding action {action:?} ignored"));
+                continue;
+            };
+            if entries.contains_key(canonical) {
+                continue;
+            }
+            match parse_override(value) {
+                Ok(keys) => {
+                    user_keys.insert(canonical.to_owned(), keys);
                 }
                 Err(error) => {
                     keymap
@@ -526,6 +862,7 @@ impl Keymap {
             }
         }
 
+        let user_overridden = user_keys.keys().cloned().collect::<BTreeSet<_>>();
         for (action, keys) in user_keys {
             keymap.bindings.insert(action, keys);
         }
@@ -540,7 +877,14 @@ impl Keymap {
             }
         }
         for (key, actions) in effective_claims {
-            if actions.len() > 1 {
+            // Pi intentionally reuses keys in different contexts (editor vs.
+            // selector vs. tree). Only surface effective conflicts when the
+            // user override contributes to the collision.
+            if actions.len() > 1
+                && actions
+                    .iter()
+                    .any(|action| user_overridden.contains(action))
+            {
                 let description = format!(
                     "conflicting effective keybindings for {}: {}",
                     key.format(),
@@ -751,6 +1095,129 @@ mod tests {
         assert_eq!(keymap.action_keys(PROGRESS_TOGGLE), ["Alt+O"]);
         assert_eq!(keymap.action_keys(ACCESS_TOGGLE), ["Ctrl+Shift+A"]);
         assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn pi_namespace_defaults_cover_editor_input_select_and_tree_actions() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        assert_eq!(keymap.action_keys(APP_INTERRUPT), ["Esc"]);
+        assert_eq!(keymap.action_keys(APP_CLEAR), ["Ctrl+C"]);
+        assert_eq!(keymap.action_keys(APP_EXIT), ["Ctrl+D"]);
+        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["Enter"]);
+        assert_eq!(
+            keymap.action_keys(INPUT_NEW_LINE),
+            ["Shift+Enter", "Ctrl+J"]
+        );
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+-"]);
+        assert_eq!(keymap.action_keys(EDITOR_REDO), ["Ctrl+Shift+Z"]);
+        assert_eq!(
+            keymap.action_keys(EDITOR_CURSOR_WORD_LEFT),
+            ["Alt+Left", "Ctrl+Left", "Alt+B"]
+        );
+        assert_eq!(
+            keymap.action_keys(EDITOR_DELETE_WORD_BACKWARD),
+            ["Ctrl+W", "Alt+Backspace"]
+        );
+        assert_eq!(keymap.action_keys(SELECT_UP), ["Up"]);
+        assert_eq!(keymap.action_keys(SELECT_CONFIRM), ["Enter"]);
+        assert_eq!(keymap.action_keys(SELECT_CANCEL), ["Esc", "Ctrl+C"]);
+        assert!(keymap.action_keys(SESSION_TREE).is_empty());
+        assert!(keymap.action_keys(SESSION_FORK).is_empty());
+        assert!(keymap.action_keys(SESSION_RESUME).is_empty());
+        assert_eq!(
+            keymap.action_keys(TREE_FOLD_OR_UP),
+            ["Alt+Left", "Ctrl+Left"]
+        );
+        assert_eq!(
+            keymap.action_keys(TREE_UNFOLD_OR_DOWN),
+            ["Alt+Right", "Ctrl+Right"]
+        );
+        assert_eq!(keymap.action_keys(TREE_FILTER_NO_TOOLS), ["Ctrl+T"]);
+        assert_eq!(keymap.action_keys(TREE_FILTER_USER_ONLY), ["Ctrl+U"]);
+        assert_eq!(keymap.action_keys(TREE_FILTER_ALL), ["Ctrl+A"]);
+        assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn legacy_pi_action_aliases_map_to_namespaced_ids() {
+        let path = temp_keybindings_path("aliases");
+        let text = r#"{
+            "submit": "f2",
+            "cursorWordLeft": ["ctrl+alt+b"],
+            "clear": "ctrl+q",
+            "tree": "f6",
+            "treeFoldOrUp": "f7",
+            "interrupt": "f8"
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F2"]);
+        assert_eq!(keymap.action_keys(EDITOR_CURSOR_WORD_LEFT), ["Ctrl+Alt+B"]);
+        assert_eq!(keymap.action_keys(APP_CLEAR), ["Ctrl+Q"]);
+        assert_eq!(keymap.action_keys(SESSION_TREE), ["F6"]);
+        assert_eq!(keymap.action_keys(TREE_FOLD_OR_UP), ["F7"]);
+        assert_eq!(keymap.action_keys(APP_INTERRUPT), ["F8"]);
+        assert!(
+            keymap.diagnostics().is_empty(),
+            "{:?}",
+            keymap.diagnostics()
+        );
+    }
+
+    #[test]
+    fn canonical_pi_ids_take_precedence_over_legacy_aliases() {
+        let path = temp_keybindings_path("alias-precedence");
+        let text = r#"{
+            "submit": "f2",
+            "tui.input.submit": "f3",
+            "undo": "f4"
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F3"]);
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
+    }
+
+    #[test]
+    fn unmappable_pi_actions_are_still_warned_and_ignored() {
+        let path = temp_keybindings_path("unmappable");
+        let text = r#"{
+            "app.tree.editLabel": "f2",
+            "treeEditLabel": "f3",
+            "app.session.rename": "f4"
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(
+            keymap
+                .diagnostics()
+                .iter()
+                .filter(|warning| warning.contains("unknown keybinding action"))
+                .count(),
+            3,
+            "{:?}",
+            keymap.diagnostics()
+        );
+        assert!(
+            keymap
+                .action_keys(EDITOR_UNDO)
+                .contains(&"Ctrl+-".to_owned())
+        );
+    }
+
+    #[test]
+    fn pi_namespace_overrides_replace_defaults() {
+        let path = temp_keybindings_path("pi-overrides");
+        let text = r#"{
+            "app.clear": "f2",
+            "app.exit": ["f3"],
+            "tui.editor.undo": "f4",
+            "tui.select.confirm": "f5",
+            "tui.input.submit": "f6"
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(APP_CLEAR), ["F2"]);
+        assert_eq!(keymap.action_keys(APP_EXIT), ["F3"]);
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
+        assert_eq!(keymap.action_keys(SELECT_CONFIRM), ["F5"]);
+        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F6"]);
     }
 
     #[test]

@@ -145,6 +145,13 @@ impl Appearance {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ThemeReload {
+    pub loaded: usize,
+    pub fell_back_to_system: bool,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Clone)]
 struct ThemeManager {
     themes: BTreeMap<String, Theme>,
@@ -205,7 +212,9 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
         SYSTEM_THEME_NAME.to_owned(),
         system_theme(Appearance::from_color_fgbg()),
     );
-    load_custom_themes(&custom_dir, &mut themes, true);
+    for warning in load_custom_themes(&custom_dir, &mut themes, true) {
+        eprintln!("{warning}");
+    }
 
     let requested_setting = theme_override.unwrap_or(&persisted_setting);
     let (active, active_setting) = match resolve_setting(requested_setting, &themes) {
@@ -306,7 +315,7 @@ pub fn save_setting(setting: &str) -> Result<String> {
     Ok(name)
 }
 
-pub fn reload_custom_themes() -> Result<(usize, bool)> {
+pub fn reload_custom_themes() -> Result<ThemeReload> {
     let mut manager = manager_write();
     let old_custom_names = manager
         .themes
@@ -319,12 +328,16 @@ pub fn reload_custom_themes() -> Result<(usize, bool)> {
     }
     let before = manager.themes.len();
     let custom_dir = manager.custom_dir.clone();
-    load_custom_themes(&custom_dir, &mut manager.themes, true);
+    let warnings = load_custom_themes(&custom_dir, &mut manager.themes, true);
     let loaded = manager.themes.len().saturating_sub(before);
     match resolve_setting(&manager.active_setting, &manager.themes) {
         Ok(active) => {
             manager.active = active;
-            Ok((loaded, false))
+            Ok(ThemeReload {
+                loaded,
+                fell_back_to_system: false,
+                warnings,
+            })
         }
         Err(_) => {
             let system = resolve_setting(SYSTEM_THEME_NAME, &manager.themes)?;
@@ -333,7 +346,11 @@ pub fn reload_custom_themes() -> Result<(usize, bool)> {
             persist_theme_setting(&manager.settings_path, SYSTEM_THEME_NAME).context(
                 "the selected theme is unavailable; switched to system theme but could not save the fallback preference",
             )?;
-            Ok((loaded, true))
+            Ok(ThemeReload {
+                loaded,
+                fell_back_to_system: true,
+                warnings,
+            })
         }
     }
 }
@@ -521,6 +538,34 @@ fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
 }
 
 fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {
+    // Unix rename replaces atomically. Windows cannot replace an existing
+    // destination with std::fs::rename, so remove the conflicting file and
+    // retry there; the cfg! guard keeps the Unix path strictly atomic.
+    match fs::rename(source, destination) {
+        Ok(()) => return Ok(()),
+        Err(error)
+            if cfg!(windows)
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            fs::remove_file(destination).with_context(|| {
+                format!(
+                    "remove previous settings file {} before replacement",
+                    destination.display()
+                )
+            })?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "replace settings file {} without removing the previous file",
+                    destination.display()
+                )
+            });
+        }
+    }
     fs::rename(source, destination).with_context(|| {
         format!(
             "replace settings file {} without removing the previous file",
@@ -533,9 +578,10 @@ fn load_custom_themes(
     custom_dir: &Path,
     themes: &mut BTreeMap<String, Theme>,
     report_errors: bool,
-) {
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let Ok(entries) = fs::read_dir(custom_dir) else {
-        return;
+        return warnings;
     };
     let mut paths = entries
         .filter_map(std::result::Result::ok)
@@ -567,18 +613,25 @@ fn load_custom_themes(
             Ok(theme) => {
                 if themes.contains_key(&theme.name) {
                     if report_errors {
-                        eprintln!("Vanora theme collision ignored: {}", path.display());
+                        warnings.push(format!(
+                            "Vanora theme collision ignored: {}",
+                            path.display()
+                        ));
                     }
                     continue;
                 }
                 themes.insert(theme.name.clone(), theme);
             }
             Err(error) if report_errors => {
-                eprintln!("Vanora theme ignored at {}: {error:#}", path.display());
+                warnings.push(format!(
+                    "Vanora theme ignored at {}: {error:#}",
+                    path.display()
+                ));
             }
             Err(_) => {}
         }
     }
+    warnings
 }
 
 fn read_theme_file(path: &Path) -> Result<Theme> {
@@ -970,5 +1023,32 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("accent"), "{message}");
         assert!(message.contains("ASCII hexadecimal"), "{message}");
+    }
+    #[test]
+    fn replacing_settings_file_overwrites_an_existing_destination() {
+        // On Windows this exercises the remove-then-rename fallback because
+        // std::fs::rename cannot replace an existing file there.
+        let sequence = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "vanora-theme-replace-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("settings.pending");
+        let destination = directory.join("settings.json");
+        fs::write(&source, br#"{"theme":"dark"}"#).unwrap();
+        fs::write(&destination, br#"{"theme":"light"}"#).unwrap();
+
+        replace_settings_file(&source, &destination).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            r#"{"theme":"dark"}"#
+        );
+        assert!(!source.exists(), "staged settings file should be moved");
+        let _ = fs::remove_dir_all(directory);
     }
 }

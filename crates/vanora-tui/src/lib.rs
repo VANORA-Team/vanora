@@ -1042,6 +1042,60 @@ struct SessionTreeState {
     active_path: HashSet<EntryId>,
     folded: HashSet<EntryId>,
     leaf: Option<EntryId>,
+    filter: SessionTreeFilter,
+    search_query: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SessionTreeFilter {
+    #[default]
+    Default,
+    NoTools,
+    UserOnly,
+    LabeledOnly,
+    All,
+}
+
+impl SessionTreeFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::NoTools => "no-tools",
+            Self::UserOnly => "user-only",
+            Self::LabeledOnly => "labeled-only",
+            Self::All => "all",
+        }
+    }
+
+    fn status_label(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::NoTools => " [no-tools]",
+            Self::UserOnly => " [user]",
+            Self::LabeledOnly => " [labeled]",
+            Self::All => " [all]",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Default => Self::NoTools,
+            Self::NoTools => Self::UserOnly,
+            Self::UserOnly => Self::LabeledOnly,
+            Self::LabeledOnly => Self::All,
+            Self::All => Self::Default,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Default => Self::All,
+            Self::NoTools => Self::Default,
+            Self::UserOnly => Self::NoTools,
+            Self::LabeledOnly => Self::UserOnly,
+            Self::All => Self::LabeledOnly,
+        }
+    }
 }
 
 struct SettingsPicker {
@@ -2117,9 +2171,46 @@ fn session_tree_entry_text(
 }
 
 fn session_tree_text_is_bookkeeping(text: &str) -> bool {
-    ["[model:", "[thinking:", "[settings]", "[goal]", "[todos]"]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    [
+        "[model:",
+        "[thinking:",
+        "[settings]",
+        "[context edit]",
+        "[goal]",
+        "[todos]",
+        "[codemode]",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
+fn session_tree_node_matches_filter(node: &SessionTreeNode, filter: SessionTreeFilter) -> bool {
+    match filter {
+        SessionTreeFilter::Default => !session_tree_text_is_bookkeeping(&node.text),
+        SessionTreeFilter::NoTools => {
+            !session_tree_text_is_bookkeeping(&node.text) && !node.text.starts_with("tool_result ")
+        }
+        SessionTreeFilter::UserOnly => node.text.starts_with("user: "),
+        SessionTreeFilter::LabeledOnly => node.label.is_some(),
+        SessionTreeFilter::All => true,
+    }
+}
+
+fn session_tree_node_matches_search(node: &SessionTreeNode, query: &str) -> bool {
+    let searchable = format!(
+        "{} {}",
+        node.text,
+        node.label.as_deref().unwrap_or_default()
+    )
+    .to_lowercase();
+    query
+        .split_whitespace()
+        .all(|token| searchable.contains(&token.to_lowercase()))
+}
+
+fn session_tree_node_is_visible(tree: &SessionTreeState, node: &SessionTreeNode) -> bool {
+    session_tree_node_matches_filter(node, tree.filter)
+        && session_tree_node_matches_search(node, &tree.search_query)
 }
 
 fn session_tree_sort_active_first(ids: &mut [EntryId], active_path: &HashSet<EntryId>) {
@@ -2139,7 +2230,7 @@ fn flatten_session_tree_node(
     let Some(node) = tree.nodes.get(&id) else {
         return;
     };
-    if session_tree_text_is_bookkeeping(&node.text) {
+    if !session_tree_node_is_visible(tree, node) {
         if tree.folded.contains(&id) {
             return;
         }
@@ -2410,6 +2501,8 @@ fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Opt
         active_path,
         folded: HashSet::new(),
         leaf: snapshot.active_leaf,
+        filter: SessionTreeFilter::Default,
+        search_query: String::new(),
     };
     let items = flatten_session_tree(&tree);
     if items.is_empty() {
@@ -2427,9 +2520,8 @@ fn open_branch_tree(app: &mut App, store: Option<&SessionStore>, session_id: Opt
         selected,
         tree: Some(tree),
     });
-    app.status =
-        "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
-            .to_owned();
+    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
+        .to_owned();
 }
 
 fn handle_tui_tree_command(
@@ -2909,13 +3001,23 @@ fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
             clear_submitted_command(app, prompt);
         }
         Ok(ThemeCommand::Reload) => match theme::reload_custom_themes() {
-            Ok((count, fell_back_to_system)) => {
-                app.status = if fell_back_to_system {
+            Ok(reload) => {
+                let warnings = if reload.warnings.is_empty() {
+                    String::new()
+                } else {
                     format!(
-                        "Reloaded {count} custom theme(s) · selected theme unavailable; switched to system and saved preference"
+                        " · {} warning(s): {}",
+                        reload.warnings.len(),
+                        reload.warnings.join("; ")
+                    )
+                };
+                app.status = if reload.fell_back_to_system {
+                    format!(
+                        "Reloaded {} custom theme(s) · selected theme unavailable; switched to system and saved preference{warnings}",
+                        reload.loaded
                     )
                 } else {
-                    format!("Reloaded {count} custom theme(s)")
+                    format!("Reloaded {} custom theme(s){warnings}", reload.loaded)
                 };
                 clear_submitted_command(app, prompt);
             }
@@ -3585,6 +3687,35 @@ fn discover_prompt_resources(
     )
 }
 
+fn reload_block_reason(app: &App) -> Option<&'static str> {
+    if app.manual_compaction_pending {
+        Some("Reload is unavailable while compaction is active")
+    } else if matches!(
+        app.state,
+        RunState::Running
+            | RunState::AwaitingInteraction
+            | RunState::Cancelling
+            | RunState::Uncertain
+            | RunState::Connecting
+    ) {
+        Some("Reload is unavailable while a run is active")
+    } else if app.bash_running {
+        Some("Reload is unavailable while a bash command is running")
+    } else if app.has_pending_session_operation() {
+        Some("Reload is unavailable while a session operation is pending")
+    } else {
+        None
+    }
+}
+
+fn reload_warning_summary(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} warning(s): {}", warnings.len(), warnings.join("; "))
+    }
+}
+
 fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/reload") else {
@@ -3598,17 +3729,21 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
         clear_submitted_command(&mut tab.app, prompt);
         return true;
     }
-    let reloaded_keymap = tab.app.keymap.reload();
-    for warning in reloaded_keymap.diagnostics() {
-        eprintln!("vanora-tui: warning: {warning}");
+    // Refuse before touching any resource so a busy session never observes a
+    // partial reload (for example keybindings without their matching theme).
+    if let Some(reason) = reload_block_reason(&tab.app) {
+        tab.app.status = reason.to_owned();
+        clear_submitted_command(&mut tab.app, prompt);
+        return true;
     }
+    let reloaded_keymap = tab.app.keymap.reload();
+    let mut warnings = reloaded_keymap.diagnostics().to_vec();
     let keymap_summary = if reloaded_keymap.diagnostics().is_empty() {
         "keybindings reloaded".to_owned()
     } else {
         format!(
-            "keybindings reloaded with {} warning(s): {}",
-            reloaded_keymap.diagnostics().len(),
-            reloaded_keymap.diagnostics().join("; ")
+            "keybindings reloaded with {} warning(s)",
+            reloaded_keymap.diagnostics().len()
         )
     };
     let app = &mut tab.app;
@@ -3630,10 +3765,17 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 .send(SessionSettingRequest::ReloadResources { templates, skills })
                 .is_ok();
             let theme_summary = match theme_result {
-                Ok((count, fell_back_to_system)) if fell_back_to_system => {
-                    format!("{count} custom theme(s); selected theme unavailable, using system")
+                Ok(reload) => {
+                    warnings.extend(reload.warnings.iter().cloned());
+                    if reload.fell_back_to_system {
+                        format!(
+                            "{} custom theme(s); selected theme unavailable, using system",
+                            reload.loaded
+                        )
+                    } else {
+                        format!("{} custom theme(s)", reload.loaded)
+                    }
                 }
-                Ok((count, _)) => format!("{count} custom theme(s)"),
                 Err(error) => format!(
                     "theme reload failed: {}",
                     sanitize_terminal_text(&format!("{error:#}"))
@@ -3649,7 +3791,8 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 "session unavailable; autocomplete refreshed only"
             };
             app.status = format!(
-                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · context files require a new session"
+                "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {theme_summary} · {keymap_summary} · {session_summary} · settings and context/instruction files require a new session{}",
+                reload_warning_summary(&warnings)
             );
         }
         SessionMode::Remote(_) => {
@@ -3658,7 +3801,10 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
                 .send(SessionSettingRequest::PromptCommandsRefresh)
             {
                 Ok(()) => {
-                    app.status = format!("Refreshing remote slash commands… · {keymap_summary}");
+                    app.status = format!(
+                        "Refreshing remote slash commands… · {keymap_summary}{} · context/instruction files require a new session",
+                        reload_warning_summary(&warnings)
+                    );
                 }
                 Err(_) => {
                     app.status =
@@ -9856,8 +10002,11 @@ pub async fn run() -> Result<()> {
                     let autocomplete_handled = autocomplete_action.is_some();
                     let explicit_tab_autocomplete = !login_handled
                         && autocomplete_action.is_none()
-                        && key.code == KeyCode::Tab
-                        && key.modifiers.is_empty()
+                        && tabs[active_tab]
+                            .app
+                            .keymap
+                            .current()
+                            .matches(&key, keymap::INPUT_TAB)
                         && prompt_editor_active(&tabs[active_tab].app)
                         && tabs[active_tab].app.theme_picker.is_none()
                         && extract_prompt_tab_autocomplete_key(
@@ -10292,6 +10441,28 @@ pub async fn run() -> Result<()> {
                                     SessionMode::Remote(_) => None,
                                 },
                                 session_id,
+                            );
+                        }
+                        Action::OpenFork => {
+                            let session_id = tabs[active_tab].session_id;
+                            handle_tui_fork_command(
+                                &mut tabs[active_tab].app,
+                                match &mode {
+                                    SessionMode::Local(local) => Some(&local.settings.store),
+                                    SessionMode::Remote(_) => None,
+                                },
+                                session_id,
+                                "/fork",
+                            );
+                        }
+                        Action::OpenResume => {
+                            handle_tui_resume_command(
+                                &mut tabs[active_tab].app,
+                                match &mode {
+                                    SessionMode::Local(local) => Some(&local.settings.store),
+                                    SessionMode::Remote(_) => None,
+                                },
+                                "/resume",
                             );
                         }
                         Action::CloseTab => {
@@ -14960,6 +15131,8 @@ enum Action {
     NewTab,
     ResumeTab(SessionId),
     OpenTree,
+    OpenFork,
+    OpenResume,
     CopyLastMessage,
     Suspend,
     CloseTab,
@@ -15150,14 +15323,49 @@ fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
-fn prompt_jump_direction(key: &KeyEvent) -> Option<PromptJumpDirection> {
-    if key.code != KeyCode::Char(']') || !key.modifiers.contains(KeyModifiers::CONTROL) {
-        return None;
+/// Translate configured Pi selection actions to the canonical keys handled by
+/// pickers. Canonical selection keys that were remapped away become no-ops so a
+/// user override fully replaces the old key instead of shadowing it.
+fn remap_selection_key(keymap: &keymap::Keymap, key: &KeyEvent) -> KeyEvent {
+    let canonical = if keymap.matches(key, keymap::SELECT_UP) {
+        Some(KeyCode::Up)
+    } else if keymap.matches(key, keymap::SELECT_DOWN) {
+        Some(KeyCode::Down)
+    } else if keymap.matches(key, keymap::SELECT_PAGE_UP) {
+        Some(KeyCode::PageUp)
+    } else if keymap.matches(key, keymap::SELECT_PAGE_DOWN) {
+        Some(KeyCode::PageDown)
+    } else if keymap.matches(key, keymap::SELECT_CONFIRM) {
+        Some(KeyCode::Enter)
+    } else if keymap.matches(key, keymap::SELECT_CANCEL) {
+        Some(KeyCode::Esc)
+    } else {
+        None
+    };
+    if let Some(canonical) = canonical {
+        return KeyEvent::new(canonical, KeyModifiers::NONE);
     }
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Enter
+            | KeyCode::Esc
+    ) {
+        return KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+    }
+    *key
+}
+
+fn prompt_jump_direction(key: &KeyEvent, keymap: &keymap::Keymap) -> Option<PromptJumpDirection> {
+    if keymap.matches(key, keymap::EDITOR_JUMP_FORWARD) {
+        Some(PromptJumpDirection::Forward)
+    } else if keymap.matches(key, keymap::EDITOR_JUMP_BACKWARD) {
         Some(PromptJumpDirection::Backward)
     } else {
-        Some(PromptJumpDirection::Forward)
+        None
     }
 }
 
@@ -15987,6 +16195,20 @@ fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Option<Action
         return None;
     }
     app.prompt_autocomplete_menu.as_ref()?;
+    let keymap = app.keymap.current();
+    let tab = keymap.matches(&key, keymap::INPUT_TAB);
+    let key = remap_selection_key(&keymap, &key);
+    let key = if key.code == KeyCode::Tab {
+        if tab {
+            key
+        } else {
+            KeyEvent::new(KeyCode::Null, KeyModifiers::NONE)
+        }
+    } else if tab {
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+    } else {
+        key
+    };
     match key.code {
         KeyCode::Esc if key.modifiers.is_empty() => {
             app.cancel_prompt_autocomplete();
@@ -16101,7 +16323,49 @@ fn apply_prompt_autocomplete(
     app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
 }
 
+fn submit_prompt_action(app: &mut App) -> Action {
+    if replace_backslash_enter_with_newline(app) {
+        return Action::None;
+    }
+    let prompt = app.expanded_prompt().trim().to_owned();
+    if app.state == RunState::Editing
+        && let Some(bash) = parse_bash_prompt(&prompt)
+    {
+        if app.remote_access.is_some() {
+            app.status = "Bash mode is available for local tabs".to_owned();
+            return Action::None;
+        }
+        if app.bash_running {
+            app.status = "Wait for the running command to finish".to_owned();
+            return Action::None;
+        }
+        return match bash {
+            Ok((command, exclude_from_context)) => Action::SubmitBash {
+                command,
+                exclude_from_context,
+            },
+            Err(message) => {
+                app.status = message;
+                Action::None
+            }
+        };
+    }
+    if prompt == "/quit" {
+        Action::Quit
+    } else if prompt == "/new" {
+        Action::NewTab
+    } else if app.state == RunState::Running {
+        Action::Submit(prompt)
+    } else if prompt.is_empty() && app.pending_images.is_empty() {
+        app.status = "Enter a prompt before sending".to_owned();
+        Action::None
+    } else {
+        Action::Submit(prompt)
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
+    let keymap = app.keymap.current();
     if app.show_todos {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -16132,6 +16396,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut editor) = app.scoped_models_editor.take() {
+        let key = remap_selection_key(&keymap, &key);
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -16222,6 +16487,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut panel) = app.durable_panel.take() {
+        let key = remap_selection_key(&keymap, &key);
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -16328,6 +16594,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.model_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -16384,6 +16651,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.settings_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
         let len = picker.items.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
@@ -16433,6 +16701,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.theme_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
         let changed = match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 picker.selected = picker.selected.saturating_sub(1);
@@ -16507,6 +16776,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.thinking_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 picker.selected = picker.selected.saturating_sub(1);
@@ -16539,6 +16809,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.session_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 picker.selected = picker.selected.saturating_sub(1);
@@ -16568,79 +16839,176 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if let Some(mut picker) = app.branch_picker.take() {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                picker.selected = picker.selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
-            }
-            KeyCode::PageUp => {
-                picker.selected = picker.selected.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
-            }
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
-            KeyCode::Left
-                if matches!(picker.kind, BranchPickerKind::Tree)
-                    && key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                session_tree_fold_or_up(&mut picker);
-            }
-            KeyCode::Right
-                if matches!(picker.kind, BranchPickerKind::Tree)
-                    && key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                session_tree_unfold_or_down(&mut picker);
-            }
-            KeyCode::Tab if matches!(picker.kind, BranchPickerKind::Tree) => {
-                if let Some(id) = picker
-                    .items
-                    .get(picker.selected)
-                    .and_then(|item| item.entry_id)
-                    && let Some(tree) = picker.tree.as_mut()
-                {
-                    if !tree.folded.remove(&id) {
-                        tree.folded.insert(id);
-                    }
-                    refresh_branch_picker_tree(&mut picker);
+        let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
+        if is_tree {
+            let filter = if keymap.matches(&key, keymap::TREE_FILTER_DEFAULT) {
+                Some(SessionTreeFilter::Default)
+            } else if keymap.matches(&key, keymap::TREE_FILTER_NO_TOOLS) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::NoTools) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::NoTools
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_USER_ONLY) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::UserOnly) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::UserOnly
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_LABELED_ONLY) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::LabeledOnly) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::LabeledOnly
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_ALL) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::All) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::All
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_CYCLE_FORWARD) {
+                picker.tree.as_ref().map(|tree| tree.filter.next())
+            } else if keymap.matches(&key, keymap::TREE_FILTER_CYCLE_BACKWARD) {
+                picker.tree.as_ref().map(|tree| tree.filter.previous())
+            } else {
+                None
+            };
+            if let Some(filter) = filter {
+                if let Some(tree) = picker.tree.as_mut() {
+                    tree.filter = filter;
+                    tree.folded.clear();
                 }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = format!(
+                    "Session tree · filter: {}{}{}",
+                    filter.label(),
+                    if picker
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| !tree.search_query.is_empty())
+                    {
+                        " · search: "
+                    } else {
+                        ""
+                    },
+                    picker
+                        .tree
+                        .as_ref()
+                        .map(|tree| sanitize_single_line(&tree.search_query))
+                        .unwrap_or_default()
+                );
+                app.branch_picker = Some(picker);
+                return Action::None;
             }
-            KeyCode::Enter => {
-                if let Some(item) = picker.items.get(picker.selected) {
-                    let is_current_leaf = matches!(picker.kind, BranchPickerKind::Tree)
-                        && picker
-                            .tree
-                            .as_ref()
-                            .is_some_and(|tree| tree.leaf == item.entry_id);
-                    if is_current_leaf {
-                        app.status =
-                            "Already at the current session leaf · choose another entry to branch"
-                                .to_owned();
-                        app.branch_picker = Some(picker);
-                        return Action::None;
-                    }
-                    app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
-                    app.status = "Opening branch…".to_owned();
+            if keymap.matches(&key, keymap::TREE_FOLD_OR_UP) {
+                session_tree_fold_or_up(&mut picker);
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_UNFOLD_OR_DOWN) {
+                session_tree_unfold_or_down(&mut picker);
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+        }
+
+        let cancelled = keymap.matches(&key, keymap::SELECT_CANCEL)
+            || (key.code == KeyCode::Char('q')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT));
+        if cancelled {
+            let has_query = picker
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.search_query.is_empty());
+            if is_tree && has_query {
+                if let Some(tree) = picker.tree.as_mut() {
+                    tree.search_query.clear();
+                    tree.folded.clear();
+                }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = "Session tree search cleared".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            app.status = "Branch selection cancelled".to_owned();
+            return Action::None;
+        }
+
+        if keymap.matches(&key, keymap::SELECT_UP) || (!is_tree && key.code == KeyCode::Char('k')) {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else if keymap.matches(&key, keymap::SELECT_DOWN)
+            || (!is_tree && key.code == KeyCode::Char('j'))
+        {
+            picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_UP) {
+            picker.selected = picker.selected.saturating_sub(10);
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_DOWN) {
+            picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
+        } else if key.code == KeyCode::Home {
+            picker.selected = 0;
+        } else if key.code == KeyCode::End {
+            picker.selected = picker.items.len().saturating_sub(1);
+        } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
+            if let Some(item) = picker.items.get(picker.selected) {
+                let is_current_leaf = matches!(picker.kind, BranchPickerKind::Tree)
+                    && picker
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.leaf == item.entry_id);
+                if is_current_leaf {
+                    app.status =
+                        "Already at the current session leaf · choose another entry to branch"
+                            .to_owned();
+                    app.branch_picker = Some(picker);
                     return Action::None;
                 }
-                app.branch_picker = Some(picker);
+                app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
+                app.status = "Opening branch…".to_owned();
                 return Action::None;
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                app.status = "Branch selection cancelled".to_owned();
-                return Action::None;
+            app.branch_picker = Some(picker);
+            return Action::None;
+        } else if is_tree && key.code == KeyCode::Tab {
+            if let Some(id) = picker
+                .items
+                .get(picker.selected)
+                .and_then(|item| item.entry_id)
+                && let Some(tree) = picker.tree.as_mut()
+            {
+                if !tree.folded.remove(&id) {
+                    tree.folded.insert(id);
+                }
+                refresh_branch_picker_tree(&mut picker);
             }
-            _ => {
-                app.branch_picker = Some(picker);
-                return Action::None;
+        } else if is_tree && key.code == KeyCode::Backspace {
+            let changed = picker.tree.as_mut().is_some_and(|tree| {
+                let changed = tree.search_query.pop().is_some();
+                if changed {
+                    tree.folded.clear();
+                }
+                changed
+            });
+            if changed {
+                refresh_branch_picker_tree(&mut picker);
             }
+        } else if is_tree
+            && let KeyCode::Char(character) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            if let Some(tree) = picker.tree.as_mut() {
+                tree.search_query.push(character);
+                tree.folded.clear();
+            }
+            refresh_branch_picker_tree(&mut picker);
         }
         app.branch_picker = Some(picker);
         return Action::None;
@@ -16649,7 +17017,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if let Some(direction) = app.prompt_jump {
         if !prompt_editor_active(app) {
             app.prompt_jump = None;
-        } else if prompt_jump_direction(&key).is_some() {
+        } else if prompt_jump_direction(&key, &keymap).is_some() {
             app.prompt_jump = None;
             return Action::None;
         } else if let KeyCode::Char(character) = key.code
@@ -16665,7 +17033,6 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         }
     }
 
-    let keymap = app.keymap.current();
     // Tab and global shortcuts only apply to the base prompt editor. Panels,
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
@@ -16722,6 +17089,18 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             } else {
                 Action::ToggleAccess
             };
+        }
+        if keymap.matches(&key, keymap::SESSION_NEW) {
+            return Action::NewTab;
+        }
+        if keymap.matches(&key, keymap::SESSION_TREE) {
+            return Action::OpenTree;
+        }
+        if keymap.matches(&key, keymap::SESSION_FORK) {
+            return Action::OpenFork;
+        }
+        if keymap.matches(&key, keymap::SESSION_RESUME) {
+            return Action::OpenResume;
         }
     }
 
@@ -16785,7 +17164,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if prompt_editor_active(app)
-        && let Some(direction) = prompt_jump_direction(&key)
+        && let Some(direction) = prompt_jump_direction(&key, &keymap)
     {
         app.prompt_jump = Some(direction);
         return Action::None;
@@ -16866,7 +17245,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         };
     }
 
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if keymap.matches(&key, keymap::APP_CLEAR) {
         return match app.state {
             // Pi routes Ctrl+C to the active selection; a pending interaction
             // is the closest equivalent and keeps Esc's cancel path.
@@ -16911,217 +17290,121 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     }
 
     if app.state == RunState::Running && app.has_pending_session_operation() {
-        return match key.code {
-            KeyCode::Esc => Action::Cancel,
-            KeyCode::PageUp => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                Action::None
-            }
-            KeyCode::PageDown => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                Action::None
-            }
-            _ => Action::None,
-        };
+        if keymap.matches(&key, keymap::APP_INTERRUPT) {
+            return Action::Cancel;
+        }
+        if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+        } else if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+        }
+        return Action::None;
     }
 
     match app.state {
-        RunState::Editing | RunState::Running => match key.code {
-            KeyCode::Enter
-                if key.modifiers.contains(KeyModifiers::SHIFT)
-                    || (key.modifiers.contains(KeyModifiers::CONTROL)
-                        && keymap::ctrl_enter_inserts_newline()) =>
+        RunState::Editing | RunState::Running => {
+            if keymap.matches(&key, keymap::APP_INTERRUPT)
+                && (app.state == RunState::Running || app.bash_running)
+            {
+                return Action::Cancel;
+            }
+            if keymap.matches(&key, keymap::INPUT_NEW_LINE)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && keymap::ctrl_enter_inserts_newline())
             {
                 app.insert_char('\n');
-                Action::None
+                return Action::None;
             }
-            KeyCode::Enter => {
-                if replace_backslash_enter_with_newline(app) {
-                    Action::None
-                } else {
-                    let prompt = app.expanded_prompt().trim().to_owned();
-                    if app.state == RunState::Editing
-                        && let Some(bash) = parse_bash_prompt(&prompt)
-                    {
-                        if app.remote_access.is_some() {
-                            app.status = "Bash mode is available for local tabs".to_owned();
-                            return Action::None;
-                        }
-                        if app.bash_running {
-                            app.status = "Wait for the running command to finish".to_owned();
-                            return Action::None;
-                        }
-                        return match bash {
-                            Ok((command, exclude_from_context)) => Action::SubmitBash {
-                                command,
-                                exclude_from_context,
-                            },
-                            Err(message) => {
-                                app.status = message;
-                                Action::None
-                            }
-                        };
-                    }
-                    if prompt == "/quit" {
-                        Action::Quit
-                    } else if prompt == "/new" {
-                        Action::NewTab
-                    } else if app.state == RunState::Running {
-                        Action::Submit(prompt)
-                    } else if prompt.is_empty() && app.pending_images.is_empty() {
-                        app.status = "Enter a prompt before sending".to_owned();
-                        Action::None
-                    } else {
-                        Action::Submit(prompt)
-                    }
-                }
+            if keymap.matches(&key, keymap::INPUT_SUBMIT) {
+                return submit_prompt_action(app);
             }
-            KeyCode::Char('-') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.undo_prompt();
-                Action::None
-            }
-            KeyCode::Char('Z' | 'z')
-                if key
-                    .modifiers
-                    .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+            if keymap.matches(&key, keymap::APP_EXIT)
+                && app.prompt.is_empty()
+                && app.pending_images.is_empty()
             {
+                return Action::Quit;
+            }
+            if keymap.matches(&key, keymap::EDITOR_UNDO) {
+                app.undo_prompt();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_REDO) {
                 app.redo_prompt();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Char('z')
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && keymap::use_windows_keybindings() =>
-            {
-                app.undo_prompt();
-                Action::None
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_TO_LINE_START) {
                 app.delete_prompt_to_line_start();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_TO_LINE_END) {
                 app.delete_prompt_to_line_end();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if keymap.matches(&key, keymap::EDITOR_YANK) {
                 app.yank_prompt_kill();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Char('y')
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
+            if keymap.matches(&key, keymap::EDITOR_YANK_POP) {
                 app.yank_pop_prompt_kill();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if app.prompt.is_empty() && app.pending_images.is_empty() {
-                    Action::Quit
-                } else {
-                    app.delete_at_cursor();
-                    Action::None
-                }
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.move_prompt_cursor_to_line_start();
-                Action::None
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.move_prompt_cursor_to_line_end();
-                Action::None
-            }
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.move_prompt_cursor_left();
-                Action::None
-            }
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.move_prompt_cursor_right();
-                Action::None
-            }
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.insert_char('\n');
-                Action::None
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_WORD_BACKWARD) {
                 app.delete_prompt_word_before_cursor();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Backspace
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
-                app.delete_prompt_word_before_cursor();
-                Action::None
-            }
-            KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_WORD_FORWARD) {
                 app.delete_prompt_word_after_cursor();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Delete
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
-                app.delete_prompt_word_after_cursor();
-                Action::None
-            }
-            KeyCode::Left
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
-                    && prompt_editor_active(app) =>
-            {
-                app.move_prompt_cursor_word_left();
-                Action::None
-            }
-            KeyCode::Right
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
-                    && prompt_editor_active(app) =>
-            {
-                app.move_prompt_cursor_word_right();
-                Action::None
-            }
-            KeyCode::Char('b')
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
-                app.move_prompt_cursor_word_left();
-                Action::None
-            }
-            KeyCode::Char('f')
-                if key.modifiers.contains(KeyModifiers::ALT) && prompt_editor_active(app) =>
-            {
-                app.move_prompt_cursor_word_right();
-                Action::None
-            }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.insert_char(ch);
-                Action::None
-            }
-            KeyCode::Backspace => {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_BACKWARD) {
                 app.delete_before_cursor();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Delete => {
+            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_FORWARD) {
                 app.delete_at_cursor();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Left => {
-                app.move_prompt_cursor_left();
-                Action::None
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_WORD_LEFT) {
+                app.move_prompt_cursor_word_left();
+                return Action::None;
             }
-            KeyCode::Right => {
-                app.move_prompt_cursor_right();
-                Action::None
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_WORD_RIGHT) {
+                app.move_prompt_cursor_word_right();
+                return Action::None;
             }
-            KeyCode::Home => {
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LINE_START) {
                 app.move_prompt_cursor_to_line_start();
-                Action::None
+                return Action::None;
             }
-            KeyCode::End => {
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LINE_END) {
                 app.move_prompt_cursor_to_line_end();
-                Action::None
+                return Action::None;
             }
-            KeyCode::Up => {
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LEFT) {
+                app.move_prompt_cursor_left();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_RIGHT) {
+                app.move_prompt_cursor_right();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_HISTORY_PREVIOUS) {
+                app.navigate_prompt_history(-1);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_HISTORY_NEXT) {
+                app.navigate_prompt_history(1);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_UP) {
                 let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
                 if layout.cursor_row == 0 {
                     if app.prompt_history_index.is_some()
@@ -17143,9 +17426,9 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, -1);
                 }
-                Action::None
+                return Action::None;
             }
-            KeyCode::Down => {
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_DOWN) {
                 let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
                 if layout.cursor_row + 1 >= layout.lines.len() {
                     if app.prompt_history_index.is_some() {
@@ -17166,33 +17449,32 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 } else {
                     app.move_prompt_cursor_to_visual_row(&layout, 1);
                 }
-                Action::None
+                return Action::None;
             }
-            KeyCode::Esc if app.state == RunState::Running || app.bash_running => Action::Cancel,
-            KeyCode::Esc => {
-                if app.prompt.is_empty() && app.pending_images.is_empty() {
-                    let now = Instant::now();
-                    if app
-                        .last_escape
-                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
-                    {
-                        app.last_escape = None;
-                        return Action::OpenTree;
-                    }
-                    app.last_escape = Some(now);
+            match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.insert_char(ch);
+                    Action::None
                 }
-                Action::None
+                KeyCode::Esc => {
+                    if app.state == RunState::Running || app.bash_running {
+                        return Action::None;
+                    }
+                    if app.prompt.is_empty() && app.pending_images.is_empty() {
+                        let now = Instant::now();
+                        if app.last_escape.is_some_and(|last| {
+                            now.duration_since(last) < Duration::from_millis(500)
+                        }) {
+                            app.last_escape = None;
+                            return Action::OpenTree;
+                        }
+                        app.last_escape = Some(now);
+                    }
+                    Action::None
+                }
+                _ => Action::None,
             }
-            KeyCode::PageUp => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                Action::None
-            }
-            KeyCode::PageDown => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                Action::None
-            }
-            _ => Action::None,
-        },
+        }
         RunState::Uncertain => match key.code {
             KeyCode::Esc => Action::CloseTab,
             KeyCode::PageUp => {
@@ -17206,12 +17488,16 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             _ => Action::None,
         },
         RunState::AwaitingInteraction => {
+            if keymap.matches(&key, keymap::SELECT_CANCEL)
+                || keymap.matches(&key, keymap::APP_INTERRUPT)
+            {
+                return Action::Cancel;
+            }
             let kind = app.current_interaction().map(UiInteractionRequest::kind);
             match kind {
                 Some(InteractionKind::Question { choices, .. }) => match key.code {
-                    KeyCode::Esc => Action::Cancel,
                     KeyCode::Enter
-                        if key.modifiers.contains(KeyModifiers::SHIFT)
+                        if keymap.matches(&key, keymap::INPUT_NEW_LINE)
                             || (key.modifiers.contains(KeyModifiers::CONTROL)
                                 && keymap::ctrl_enter_inserts_newline()) =>
                     {
@@ -17334,7 +17620,6 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                                 _ => PermissionDecision::Deny,
                             },
                         )),
-                        KeyCode::Esc => Action::Cancel,
                         KeyCode::PageUp => {
                             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                             Action::None
@@ -17565,6 +17850,46 @@ fn format_session_integer(value: u64) -> String {
         .collect::<Vec<_>>();
     groups.reverse();
     groups.join(",")
+}
+
+fn available_provider_count(app: &App) -> usize {
+    app.model_autocomplete_items
+        .iter()
+        .filter_map(|item| item.value.split_once('/').map(|(provider, _)| provider))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn current_model_provider(app: &App) -> Option<&str> {
+    app.current_model_value
+        .as_deref()
+        .and_then(|value| value.split_once('/'))
+        .map(|(provider, _)| provider)
+        .or_else(|| {
+            (!app.provider_label.is_empty() && app.provider_label != "Remote server")
+                .then_some(app.provider_label.as_str())
+        })
+}
+
+/// Match Pi's footer: qualify the model with its provider only when more than
+/// one provider is available and the qualified label still fits.
+fn footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
+    let thinking = match app.thinking_selection {
+        ThinkingSelection::Unspecified => String::new(),
+        ThinkingSelection::Off => " • thinking off".to_owned(),
+        selection => format!(" • {}", thinking_selection_label(selection)),
+    };
+    let right_side_without_provider =
+        format!("{}{thinking}", sanitize_single_line(&app.model_label));
+    if available_provider_count(app) > 1
+        && let Some(provider) = current_model_provider(app)
+    {
+        let qualified = format!("({provider}) {right_side_without_provider}");
+        if stats_left_width + 2 + display_width(&qualified) <= width {
+            return qualified;
+        }
+    }
+    right_side_without_provider
 }
 
 fn format_token_count(count: u64) -> String {
@@ -18281,10 +18606,30 @@ fn draw(
     }
     if let Some(picker) = &app.branch_picker {
         let title = match picker.kind {
-            BranchPickerKind::Fork => "Fork session",
-            BranchPickerKind::Tree => "Session tree",
+            BranchPickerKind::Fork => "Fork session".to_owned(),
+            BranchPickerKind::Tree => {
+                let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
+                    format!(" · filter: {}", tree.filter.label())
+                });
+                format!("Session tree{suffix}")
+            }
         };
         display_text.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
+        if let Some(tree) = &picker.tree
+            && !tree.search_query.is_empty()
+        {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!(
+                    "  search: {}{}\n",
+                    sanitize_single_line(&tree.search_query),
+                    tree.filter.status_label()
+                ),
+            ));
+        }
+        if picker.items.is_empty() {
+            display_text.push_str(&theme::foreground("muted", "  No matching entries\n"));
+        }
         const VISIBLE_PICKER_ITEMS: usize = 10;
         let start = picker
             .selected
@@ -19127,12 +19472,7 @@ fn draw(
             stats_left = truncate_to_width(&stats_left, safe_width, "...", false);
             stats_left_width = display_width(&stats_left);
         }
-        let thinking = match app.thinking_selection {
-            ThinkingSelection::Unspecified => String::new(),
-            ThinkingSelection::Off => " • thinking off".to_owned(),
-            selection => format!(" • {}", thinking_selection_label(selection)),
-        };
-        let model_right = format!("{}{thinking}", sanitize_single_line(&app.model_label));
+        let model_right = footer_model_right(app, stats_left_width, safe_width);
         let model_width = display_width(&model_right);
         let min_padding = 2;
         let remainder = if stats_left_width + min_padding + model_width <= safe_width {
@@ -23839,6 +24179,8 @@ mod tests {
             active_path,
             folded: HashSet::new(),
             leaf: Some(assistant),
+            filter: SessionTreeFilter::Default,
+            search_query: String::new(),
         };
         let items = flatten_session_tree(&tree);
         assert_eq!(items.len(), 2);
@@ -23917,6 +24259,8 @@ mod tests {
             active_path,
             folded: HashSet::new(),
             leaf: Some(assistant),
+            filter: SessionTreeFilter::Default,
+            search_query: String::new(),
         };
         (tree, root, assistant, sibling)
     }
@@ -24146,5 +24490,328 @@ mod tests {
         assert!(items.iter().any(|item| item.value == "skill:ship"));
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+    fn filtered_tree_fixture() -> (SessionTreeState, EntryId, EntryId, EntryId, EntryId) {
+        let root = EntryId::new();
+        let model = EntryId::new();
+        let assistant = EntryId::new();
+        let tool = EntryId::new();
+        let mut nodes = HashMap::new();
+        nodes.insert(root, tree_node(root, None, "user: hello"));
+        nodes.insert(model, tree_node(model, Some(root), "[model: claude]"));
+        nodes.insert(
+            assistant,
+            tree_node(assistant, Some(root), "assistant: done"),
+        );
+        nodes.insert(tool, tree_node(tool, Some(root), "tool_result read: file"));
+        nodes.get_mut(&root).unwrap().children = vec![model, assistant, tool];
+        nodes.get_mut(&assistant).unwrap().label = Some("answer".to_owned());
+        let mut active_path = HashSet::new();
+        active_path.insert(root);
+        let tree = SessionTreeState {
+            nodes,
+            roots: vec![root],
+            active_path,
+            folded: HashSet::new(),
+            leaf: Some(assistant),
+            filter: SessionTreeFilter::Default,
+            search_query: String::new(),
+        };
+        (tree, root, model, assistant, tool)
+    }
+
+    #[test]
+    fn session_tree_filters_and_search_control_flattened_items() {
+        let (mut tree, root, model, assistant, tool) = filtered_tree_fixture();
+        let ids = |items: &[BranchPickerItem]| {
+            items
+                .iter()
+                .filter_map(|item| item.entry_id)
+                .collect::<Vec<_>>()
+        };
+
+        let default = flatten_session_tree(&tree);
+        assert!(ids(&default).contains(&root));
+        assert!(!ids(&default).contains(&model));
+        assert!(ids(&default).contains(&assistant));
+        assert!(ids(&default).contains(&tool));
+
+        tree.filter = SessionTreeFilter::NoTools;
+        let no_tools = flatten_session_tree(&tree);
+        assert!(!ids(&no_tools).contains(&tool));
+        assert!(ids(&no_tools).contains(&assistant));
+
+        tree.filter = SessionTreeFilter::UserOnly;
+        let user_only = flatten_session_tree(&tree);
+        assert_eq!(ids(&user_only), vec![root]);
+
+        tree.filter = SessionTreeFilter::LabeledOnly;
+        let labeled = flatten_session_tree(&tree);
+        assert_eq!(ids(&labeled), vec![assistant]);
+
+        tree.filter = SessionTreeFilter::All;
+        assert_eq!(
+            flatten_session_tree(&tree).len(),
+            4,
+            "all should show bookkeeping entries"
+        );
+
+        tree.filter = SessionTreeFilter::Default;
+        tree.search_query = "done".to_owned();
+        let searched = flatten_session_tree(&tree);
+        assert_eq!(ids(&searched), vec![assistant]);
+
+        tree.search_query = "user hello".to_owned();
+        let searched = flatten_session_tree(&tree);
+        assert_eq!(ids(&searched), vec![root]);
+    }
+
+    #[test]
+    fn session_tree_filter_keys_and_typing_update_the_picker() {
+        let (tree, _root, _model, assistant, tool) = filtered_tree_fixture();
+        let item_ids = |picker: &BranchPicker| {
+            picker
+                .items
+                .iter()
+                .filter_map(|item| item.entry_id)
+                .collect::<Vec<_>>()
+        };
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: 0,
+            tree: Some(tree),
+        });
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80);
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert_eq!(
+            picker.tree.as_ref().unwrap().filter,
+            SessionTreeFilter::NoTools
+        );
+        assert!(!item_ids(picker).contains(&tool));
+
+        handle_key(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL), 80);
+        assert_eq!(
+            app.branch_picker
+                .as_ref()
+                .unwrap()
+                .tree
+                .as_ref()
+                .unwrap()
+                .filter,
+            SessionTreeFilter::UserOnly
+        );
+        assert_eq!(
+            item_ids(app.branch_picker.as_ref().unwrap()).len(),
+            1,
+            "user-only tree should expose just the user entry"
+        );
+
+        handle_key(&mut app, key(KeyCode::Char('d'), KeyModifiers::CONTROL), 80);
+        for character in "done".chars() {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert_eq!(
+            picker.tree.as_ref().unwrap().search_query,
+            "done".to_owned()
+        );
+        assert_eq!(item_ids(picker), vec![assistant]);
+
+        handle_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert!(picker.tree.as_ref().unwrap().search_query.is_empty());
+        assert_eq!(
+            picker.tree.as_ref().unwrap().filter,
+            SessionTreeFilter::Default
+        );
+    }
+
+    #[test]
+    fn pi_select_actions_route_picker_navigation_and_confirmation() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-pi-select-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+                "tui.select.down": "f2",
+                "tui.select.pageDown": "f3",
+                "tui.select.confirm": "f4",
+                "tui.select.cancel": "f5"
+            }"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+        app.model_picker = Some(ModelPicker {
+            items: vec![
+                prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+                prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+            ],
+            query: String::new(),
+            selected: 0,
+        });
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        handle_key(&mut app, key(KeyCode::F(2)), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
+        handle_key(&mut app, key(KeyCode::Down), 80);
+        assert_eq!(
+            app.model_picker.as_ref().unwrap().selected,
+            1,
+            "the remapped-away Down key must not still move the selection"
+        );
+        handle_key(&mut app, key(KeyCode::F(3)), 80);
+        assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::F(4)), 80),
+            Action::SelectModel(value) if value == "openai/gpt-5"
+        ));
+
+        app.model_picker = Some(ModelPicker {
+            items: vec![prompt_model_autocomplete_item("openai", "gpt-5", None)],
+            query: String::new(),
+            selected: 0,
+        });
+        handle_key(&mut app, key(KeyCode::F(5)), 80);
+        assert!(app.model_picker.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn footer_qualifies_the_model_only_for_multiple_providers_that_fit() {
+        let mut app = test_app();
+        app.model_label = "gpt-5".to_owned();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.thinking_selection = ThinkingSelection::Off;
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        assert_eq!(
+            footer_model_right(&app, 10, 80),
+            "(openai) gpt-5 • thinking off"
+        );
+        assert_eq!(
+            footer_model_right(&app, 75, 80),
+            "gpt-5 • thinking off",
+            "the qualifier must drop before truncating the model"
+        );
+
+        app.model_autocomplete_items.truncate(1);
+        assert_eq!(footer_model_right(&app, 10, 80), "gpt-5 • thinking off");
+    }
+
+    #[test]
+    fn reload_refuses_active_runs_and_compaction() {
+        let mut app = test_app();
+        assert_eq!(reload_block_reason(&app), None);
+
+        app.state = RunState::Running;
+        assert_eq!(
+            reload_block_reason(&app),
+            Some("Reload is unavailable while a run is active")
+        );
+
+        app.state = RunState::Editing;
+        app.manual_compaction_pending = true;
+        assert_eq!(
+            reload_block_reason(&app),
+            Some("Reload is unavailable while compaction is active")
+        );
+
+        app.manual_compaction_pending = false;
+        app.bash_running = true;
+        assert_eq!(
+            reload_block_reason(&app),
+            Some("Reload is unavailable while a bash command is running")
+        );
+        app.bash_running = false;
+
+        assert_eq!(reload_warning_summary(&[]), "");
+        assert_eq!(
+            reload_warning_summary(&["theme bad".to_owned(), "key bad".to_owned()]),
+            " · 2 warning(s): theme bad; key bad"
+        );
+    }
+
+    #[test]
+    fn pi_editor_actions_dispatch_through_keymap_overrides() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-pi-actions-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+                "app.clear": "f2",
+                "app.exit": "f3",
+                "app.interrupt": "f7",
+                "tui.input.submit": "f5",
+                "tui.editor.deleteWordBackward": "f6",
+                "tui.editor.undo": "f8",
+                "tui.editor.redo": "f9"
+            }"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        app.prompt = "draft".to_owned();
+        app.cursor = 5;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::F(2), KeyModifiers::NONE), 80),
+            Action::None
+        ));
+        assert!(app.prompt.is_empty());
+
+        app.prompt = "alpha beta".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        handle_key(&mut app, key(KeyCode::F(6), KeyModifiers::NONE), 80);
+        assert_eq!(app.prompt, "alpha ");
+
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::NONE), 80);
+        assert_eq!(app.prompt, "alpha x");
+        handle_key(&mut app, key(KeyCode::F(8), KeyModifiers::NONE), 80);
+        assert_eq!(app.prompt, "alpha ");
+        handle_key(&mut app, key(KeyCode::F(9), KeyModifiers::NONE), 80);
+        assert_eq!(app.prompt, "alpha x");
+
+        app.prompt.clear();
+        app.cursor = 0;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::F(3), KeyModifiers::NONE), 80),
+            Action::Quit
+        ));
+
+        app.state = RunState::Running;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::F(7), KeyModifiers::NONE), 80),
+            Action::Cancel
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE), 80),
+            Action::None
+        ));
+
+        app.state = RunState::Editing;
+        app.prompt = "hello".to_owned();
+        app.cursor = 5;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::F(5), KeyModifiers::NONE), 80),
+            Action::Submit(prompt) if prompt == "hello"
+        ));
+        let _ = std::fs::remove_file(path);
     }
 }
