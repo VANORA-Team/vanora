@@ -258,7 +258,7 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool) -> bool {
     }) {
         return false;
     }
-    let has_server = tokens.iter().any(|token| *token == "--server");
+    let has_server = tokens.contains(&"--server");
     if !has_server
         && tokens
             .iter()
