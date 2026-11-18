@@ -35,8 +35,14 @@ pub(crate) fn line(spans: Vec<Span<'static>>) -> Line<'static> {
 }
 
 /// Splits an ANSI-styled string into one `Line` per newline, mapping SGR/OSC8 to span styles.
+///
+/// The SGR state carries across the newlines: a styled segment can wrap a line break, the way the
+/// pickers and the login panel style their header together with the separator newline before it.
 pub(crate) fn from_ansi(text: &str) -> Vec<Line<'static>> {
-    text.split('\n').map(line_from_ansi).collect()
+    let mut sgr = SgrState::default();
+    text.split('\n')
+        .map(|row| line_from_ansi(row, &mut sgr))
+        .collect()
 }
 
 /// The styled equivalent of `wrap_text`: the same rows, carried as spans.
@@ -54,7 +60,6 @@ pub(crate) fn wrap_ansi(text: &str, width: usize) -> Vec<Line<'static>> {
 ///
 /// Temporary bridge for the producer conversion slices: their renderers return lines, while the
 /// transcript block assembly still concatenates strings. Spans must not contain newlines.
-#[allow(dead_code)] // Consumed by the producer conversion slices; removed with the bridge.
 pub(crate) fn to_ansi(lines: &[Line<'static>]) -> String {
     let mut out = String::new();
     for (index, line) in lines.iter().enumerate() {
@@ -75,8 +80,7 @@ pub(crate) fn to_ansi(lines: &[Line<'static>]) -> String {
     out
 }
 
-fn line_from_ansi(text: &str) -> Line<'static> {
-    let mut sgr = SgrState::default();
+fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
     let mut spans = Vec::new();
     let mut run = String::new();
     let mut rest = text;
@@ -329,6 +333,22 @@ mod tests {
                 .add_modifier(ratatui::style::Modifier::BOLD)
                 .add_modifier(ratatui::style::Modifier::UNDERLINED)
         );
+    }
+
+    #[test]
+    fn from_ansi_carries_the_style_across_a_newline() {
+        init_test_theme();
+        let lines = from_ansi("\x1b[38;5;6m\n── Login ──\n\x1b[0m");
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].spans.is_empty(), "the prefix row carries no text");
+        assert_eq!(text_of_line(&lines[1]), "── Login ──");
+        assert_eq!(
+            lines[1].spans[0].style,
+            crate::theme::style(None, None).fg(ratatui::style::Color::Indexed(6)),
+            "the header keeps the color its prefix set before the newline"
+        );
+        assert!(lines[2].spans.is_empty(), "the reset closes the segment");
     }
 
     #[test]

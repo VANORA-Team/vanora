@@ -8,6 +8,7 @@ pub(crate) mod ansi;
 pub(crate) mod composer;
 pub(crate) mod footer;
 pub(crate) mod header;
+pub(crate) mod overlays;
 pub(crate) mod progress;
 pub(crate) mod status;
 pub(crate) mod tab_strip;

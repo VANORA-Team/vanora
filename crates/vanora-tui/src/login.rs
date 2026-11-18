@@ -1102,6 +1102,37 @@ fn write_settings(path: &std::path::Path, data: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Opens a login panel with a fixed set of auth options, so a test can cover the panel without
+/// reading the stored credentials of the machine it runs on.
+#[cfg(test)]
+pub(super) fn open_test_auth_type_panel(app: &mut App) {
+    app.login = Some(LoginUi {
+        phase: Phase::AuthType {
+            options: vec![
+                AuthOption {
+                    auth_type: LoginAuthType::OAuth,
+                    label: "Sign in with an account".to_owned(),
+                    description: "Use a provider subscription account".to_owned(),
+                },
+                AuthOption {
+                    auth_type: LoginAuthType::ApiKey,
+                    label: "Sign in with an API key".to_owned(),
+                    description: "Store a provider API key in the auth store".to_owned(),
+                },
+                AuthOption {
+                    auth_type: LoginAuthType::ApiKey,
+                    label: "Sign in with a device code".to_owned(),
+                    description: "Finish the login in a browser".to_owned(),
+                },
+            ],
+            selected: 1,
+            filter: None,
+        },
+        provider: String::new(),
+        worker: None,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Once;

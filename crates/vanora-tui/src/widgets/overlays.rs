@@ -1,0 +1,1700 @@
+//! The rows appended after the transcript body.
+//!
+//! Streamed tool calls, the agent interaction prompt, the pickers and the login panel used to be
+//! concatenated into one ANSI string and wrapped together with the cached transcript rows. These
+//! builders return the same rows as ratatui lines.
+//!
+//! Every block keeps the shape its string form had: a separator blank row first, then the content
+//! rows, then the blank row its trailing newline left. A blank separator row therefore only has to
+//! separate a block from the rows before it, which the previous block's trailing newline already
+//! did.
+
+use std::{borrow::Cow, iter};
+
+use ratatui::text::Line;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{
+    App, BranchPickerKind, InteractionKind, ThinkingSelection, display_width,
+    filtered_model_picker_items, keymap, login, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, scoped_selection_label, settings_row_value,
+    streaming_arguments_preview, theme, thinking_selection_label, widgets::text,
+};
+
+/// The rows appended after the transcript body, in the order the ANSI string appended them.
+pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    // An open access or durable panel replaces the transcript body and takes over the rows below
+    // it, so the streamed calls and the interaction prompt are not shown with it.
+    if app.access_panel.is_none() && app.durable_panel.is_none() {
+        push_block(&mut lines, streaming_tool_calls(app));
+        push_block(&mut lines, interaction(app));
+    }
+    push_block(&mut lines, thinking_picker(app, width));
+    push_block(&mut lines, theme_picker(app, width));
+    push_block(&mut lines, session_picker(app, width));
+    push_block(&mut lines, branch_picker(app, width));
+    push_block(&mut lines, settings_picker(app, width));
+    push_block(&mut lines, model_picker(app, width));
+    push_block(&mut lines, scoped_models_editor(app, width));
+    push_block(&mut lines, login_panel(app));
+    lines
+}
+
+/// Appends the rows of one block, leaving out its leading separator blank row once rows are
+/// already present.
+fn push_block(lines: &mut Vec<Line<'static>>, block: Vec<Line<'static>>) {
+    let skip = usize::from(!lines.is_empty());
+    lines.extend(block.into_iter().skip(skip));
+}
+
+/// `rows` framed by the separator blank row and the blank row of the block's trailing newline.
+fn block(rows: impl IntoIterator<Item = Line<'static>>) -> Vec<Line<'static>> {
+    let rows = rows.into_iter().collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    iter::once(blank_row())
+        .chain(rows)
+        .chain(iter::once(blank_row()))
+        .collect()
+}
+
+/// A row that paints nothing, like the empty lines the overlay newlines wrapped into.
+fn blank_row() -> Line<'static> {
+    text::line(Vec::new())
+}
+
+/// The picker header row over a block title.
+fn header_row(title: impl Into<Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("accent"), title)])
+}
+
+/// A row in the theme's muted foreground.
+fn muted_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("muted"), content)])
+}
+
+/// The row of the selected picker item.
+///
+/// The selected background covers the padding up to `width`, because the ANSI builder padded
+/// inside the styled segment.
+fn selected_row(content: impl Into<Cow<'static, str>>, width: u16) -> Line<'static> {
+    text::pad(
+        text::line(vec![text::span(
+            theme::style(Some("text"), Some("selectedBg")),
+            content,
+        )]),
+        width.max(1),
+    )
+}
+
+/// `content` as one row per newline, each row carrying `style`; a span never carries a line break.
+fn styled_rows(style: ratatui::style::Style, content: &str) -> Vec<Line<'static>> {
+    content
+        .split('\n')
+        .map(|row| text::line(vec![text::span(style, row.to_owned())]))
+        .collect()
+}
+
+/// Rows that carry no theme color, as the interaction prompt text was appended.
+fn plain_rows(content: &str) -> Vec<Line<'static>> {
+    styled_rows(theme::style(None, None), content)
+}
+
+fn streaming_tool_calls(app: &App) -> Vec<Line<'static>> {
+    let title_style = theme::style(Some("toolTitle"), Some("toolPendingBg"));
+    let details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+    let mut rows = Vec::new();
+    for call in app.streaming_tool_calls.values() {
+        if !rows.is_empty() {
+            rows.push(blank_row());
+        }
+        let name = sanitize_terminal_text(&call.name);
+        if app.show_streaming_tool_details {
+            rows.push(text::line(vec![text::span(
+                title_style,
+                format!("[preparing tool] {name} · Hide details ({details_key})"),
+            )]));
+            let arguments = streaming_arguments_preview(&call.arguments);
+            rows.extend(styled_rows(
+                theme::style(Some("toolOutput"), Some("toolPendingBg")),
+                &sanitize_terminal_text(&arguments),
+            ));
+        } else {
+            rows.push(text::line(vec![text::span(
+                title_style,
+                format!("[preparing tool] {name} · Show details ({details_key})"),
+            )]));
+        }
+    }
+    block(rows)
+}
+
+fn interaction(app: &App) -> Vec<Line<'static>> {
+    let Some(request) = app.current_interaction() else {
+        return Vec::new();
+    };
+    let mut rows = vec![text::line(vec![text::plain("── Agent interaction ──")])];
+    match request.kind() {
+        InteractionKind::Question { question, choices } => {
+            rows.extend(plain_rows(&sanitize_terminal_text(question)));
+            for (index, choice) in choices.iter().enumerate() {
+                let marker = if index == app.interaction_choice {
+                    "›"
+                } else {
+                    " "
+                };
+                rows.push(text::line(vec![text::plain(format!(
+                    " {marker} {}. {}",
+                    index + 1,
+                    sanitize_terminal_text(choice)
+                ))]));
+            }
+            rows.push(text::line(vec![text::plain(
+                "Type a custom answer · Shift+Enter for a new line · Enter to answer.",
+            )]));
+        }
+        InteractionKind::Permission { tool_name, input } => {
+            let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
+            rows.extend(plain_rows(&format!(
+                "Allow tool {} with input:",
+                sanitize_terminal_text(tool_name)
+            )));
+            rows.extend(plain_rows(&sanitize_terminal_text(&input)));
+            for (index, choice) in ["Allow once", "Allow session", "Deny"].iter().enumerate() {
+                let marker = if index == app.interaction_choice {
+                    "›"
+                } else {
+                    " "
+                };
+                rows.push(text::line(vec![text::plain(format!(" {marker} {choice}"))]));
+            }
+            rows.push(text::line(vec![text::plain(
+                "Press a/s/d or ↑/↓ and Enter.",
+            )]));
+        }
+    }
+    block(rows)
+}
+
+fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.thinking_picker else {
+        return Vec::new();
+    };
+    let mut rows = vec![header_row("── Thinking level ──")];
+    let current = match app.thinking_selection {
+        ThinkingSelection::Unspecified => None,
+        selection => Some(thinking_selection_label(selection)),
+    };
+    for (index, item) in picker.items.iter().enumerate() {
+        let marker = if index == picker.selected { "›" } else { " " };
+        let current_marker = if current == Some(item.value.as_str()) {
+            " · current"
+        } else {
+            ""
+        };
+        let content = format!("{marker} {}{current_marker}", item.value);
+        rows.push(if index == picker.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    block(rows)
+}
+
+fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.theme_picker else {
+        return Vec::new();
+    };
+    let mut rows = vec![header_row("── Theme ──")];
+    for (index, setting) in picker.items.iter().enumerate() {
+        let marker = if index == picker.selected { "›" } else { " " };
+        let current = if setting == &theme::active_setting() {
+            " · saved"
+        } else {
+            ""
+        };
+        let content = format!(
+            "{marker} {setting}{current} · {}",
+            theme::describe_setting(setting)
+        );
+        rows.push(if index == picker.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    block(rows)
+}
+
+fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.session_picker else {
+        return Vec::new();
+    };
+    let mut rows = vec![header_row("── Resume session ──")];
+    if let Some(rename) = &picker.rename {
+        let cursor = rename.cursor.min(rename.name.graphemes(true).count());
+        let (before, after) = rename
+            .name
+            .grapheme_indices(true)
+            .nth(cursor)
+            .map_or((rename.name.as_str(), ""), |(byte, _)| {
+                (&rename.name[..byte], &rename.name[byte..])
+            });
+        rows.push(muted_row(
+            "  Rename session · Enter save · Esc cancel · Ctrl+U clear",
+        ));
+        rows.push(text::line(vec![
+            text::plain("  "),
+            text::plain(sanitize_single_line(before)),
+            text::span(theme::fg("accent"), "▏"),
+            text::plain(sanitize_single_line(after)),
+        ]));
+    }
+    const VISIBLE_PICKER_ITEMS: usize = 10;
+    let start = picker
+        .selected
+        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    for (index, item) in picker
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_PICKER_ITEMS)
+    {
+        let marker = if index == picker.selected { "›" } else { " " };
+        let content = format!(
+            "{marker} {} · {} entries · {}",
+            sanitize_single_line(&item.name),
+            item.entries,
+            item.id
+        );
+        rows.push(if index == picker.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+        rows.push(muted_row(format!(
+            "  ({}/{})",
+            picker.selected + 1,
+            picker.items.len()
+        )));
+    }
+    block(rows)
+}
+
+fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.branch_picker else {
+        return Vec::new();
+    };
+    let title = match picker.kind {
+        BranchPickerKind::Fork => "Fork session".to_owned(),
+        BranchPickerKind::Tree => {
+            let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
+                format!(
+                    " · filter: {}{}",
+                    tree.filter.label(),
+                    if tree.show_label_timestamps {
+                        " · label times"
+                    } else {
+                        ""
+                    }
+                )
+            });
+            format!("Session tree{suffix}")
+        }
+    };
+    let mut rows = vec![header_row(format!("── {title} ──"))];
+    if let Some(editor) = &app.tree_label_edit {
+        let cursor = editor.cursor.min(editor.text.graphemes(true).count());
+        let (before, after) = editor
+            .text
+            .grapheme_indices(true)
+            .nth(cursor)
+            .map_or((editor.text.as_str(), ""), |(byte, _)| {
+                (&editor.text[..byte], &editor.text[byte..])
+            });
+        rows.push(muted_row(
+            "  Edit label · Enter save · empty clears · Esc cancel",
+        ));
+        rows.push(text::line(vec![
+            text::plain("  ["),
+            text::plain(sanitize_single_line(before)),
+            text::span(theme::fg("accent"), "▏"),
+            text::plain(sanitize_single_line(after)),
+            text::plain("]"),
+        ]));
+    }
+    if let Some(tree) = &picker.tree
+        && !tree.search_query.is_empty()
+    {
+        rows.push(muted_row(format!(
+            "  search: {}{}",
+            sanitize_single_line(&tree.search_query),
+            tree.filter.status_label()
+        )));
+    }
+    if picker.items.is_empty() {
+        rows.push(muted_row("  No matching entries"));
+    }
+    const VISIBLE_PICKER_ITEMS: usize = 10;
+    let start = picker
+        .selected
+        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    for (index, item) in picker
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_PICKER_ITEMS)
+    {
+        let marker = if index == picker.selected { "›" } else { " " };
+        let branch_hint = if item.has_children {
+            if item.folded {
+                " · folded"
+            } else {
+                " · expanded"
+            }
+        } else {
+            ""
+        };
+        let content = format!("{marker} {}{branch_hint}", item.label);
+        rows.push(if index == picker.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+        rows.push(muted_row(format!(
+            "  ({}/{})",
+            picker.selected + 1,
+            picker.items.len()
+        )));
+    }
+    block(rows)
+}
+
+fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.settings_picker else {
+        return Vec::new();
+    };
+    // The settings list never shows together with the pickers it opens.
+    if app.model_picker.is_some() || app.theme_picker.is_some() || app.thinking_picker.is_some() {
+        return Vec::new();
+    }
+    let mut rows = vec![header_row("── Settings ──")];
+    const VISIBLE_PICKER_ITEMS: usize = 10;
+    let start = picker
+        .selected
+        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    let label_width = picker
+        .items
+        .iter()
+        .map(|row| display_width(row.label()))
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    for (index, row) in picker
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_PICKER_ITEMS)
+    {
+        let marker = if index == picker.selected { "›" } else { " " };
+        let content = format!(
+            "{marker} {:<label_width$}  {}",
+            row.label(),
+            settings_row_value(app, *row),
+            label_width = label_width
+        );
+        rows.push(if index == picker.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    if let Some(row) = picker.items.get(picker.selected) {
+        rows.push(muted_row(format!("  {}", row.description())));
+    }
+    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+        rows.push(muted_row(format!(
+            "  ({}/{})",
+            picker.selected + 1,
+            picker.items.len()
+        )));
+    }
+    block(rows)
+}
+
+fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = &app.model_picker else {
+        return Vec::new();
+    };
+    let mut rows = vec![
+        header_row("── Select model ──"),
+        muted_row(format!("  filter: {}", sanitize_single_line(&picker.query))),
+    ];
+    let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+    if filtered.is_empty() {
+        rows.push(muted_row("  No matching models"));
+    } else {
+        const VISIBLE_PICKER_ITEMS: usize = 10;
+        let start = picker
+            .selected
+            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+            .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+        for (index, item) in filtered
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_PICKER_ITEMS)
+        {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let current = if app.current_model_value.as_deref() == Some(&item.value) {
+                "✓"
+            } else {
+                " "
+            };
+            let description = if item.description.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", sanitize_single_line(&item.description))
+            };
+            let content = format!("{marker}{current} {}{description}", item.value);
+            rows.push(if index == picker.selected {
+                selected_row(content, width)
+            } else {
+                muted_row(content)
+            });
+        }
+        if filtered.len() > VISIBLE_PICKER_ITEMS {
+            rows.push(muted_row(format!(
+                "  ({}/{})",
+                picker.selected + 1,
+                filtered.len()
+            )));
+        }
+    }
+    block(rows)
+}
+
+fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(editor) = &app.scoped_models_editor else {
+        return Vec::new();
+    };
+    let mut rows = vec![
+        header_row("── Model scope ──"),
+        muted_row(
+            "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close",
+        ),
+    ];
+    const VISIBLE_MODELS: usize = 10;
+    let start = editor
+        .selected
+        .saturating_sub(VISIBLE_MODELS / 2)
+        .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
+    for (index, item) in editor
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_MODELS)
+    {
+        let marker = if index == editor.selected { "›" } else { " " };
+        let checked = if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
+            "✓"
+        } else {
+            " "
+        };
+        let current = if item.current { " · current" } else { "" };
+        let name = if item.name.is_empty() || item.name == item.model_id {
+            String::new()
+        } else {
+            format!(" ({})", sanitize_single_line(&item.name))
+        };
+        let content = format!(
+            "{marker}{checked} {}{name} [{}]{current}",
+            item.model_id, item.provider
+        );
+        rows.push(if index == editor.selected {
+            selected_row(content, width)
+        } else {
+            muted_row(content)
+        });
+    }
+    if editor.items.len() > VISIBLE_MODELS {
+        rows.push(muted_row(format!(
+            "  ({}/{})",
+            editor.selected + 1,
+            editor.items.len()
+        )));
+    }
+    rows.push(muted_row(format!(
+        "  {}",
+        scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
+    )));
+    block(rows)
+}
+
+fn login_panel(app: &App) -> Vec<Line<'static>> {
+    let Some(panel) = login::render_panel(app) else {
+        return Vec::new();
+    };
+    text::from_ansi(&panel)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use ratatui::text::Line;
+
+    use super::*;
+    use crate::widgets::{equivalence, init_test_theme, text};
+    use crate::{
+        BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
+        ModelPicker, PromptAutocompleteItem, RunState, ScopedModelsEditor, ScopedModelsEditorItem,
+        SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor, SessionTreeFilter,
+        SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker,
+        ThinkingLevel, ThinkingPicker, TreeLabelEditor, UiInteractionRequest, overlay_lines,
+        scoped_model_key, wrap_text,
+    };
+
+    /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
+    /// partial line that the overlay's separator newline terminates.
+    const BODIES: [&str; 2] = ["alpha\nbeta\n", "alpha\nbeta\npartial"];
+
+    /// The list positions every picker case covers.
+    const SELECTIONS: [(&str, usize); 3] = [("first", 0), ("middle", 1), ("last", 2)];
+
+    const WIDTHS: [usize; 3] = [40, 80, 120];
+
+    fn frame_width(width: usize) -> u16 {
+        u16::try_from(width).expect("test widths fit a frame width")
+    }
+
+    fn test_app() -> App {
+        init_test_theme();
+        App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    fn app_with(build: impl FnOnce(&mut App)) -> App {
+        let mut app = test_app();
+        build(&mut app);
+        app
+    }
+
+    fn model_item(value: &str, description: &str) -> PromptAutocompleteItem {
+        PromptAutocompleteItem {
+            value: value.to_owned(),
+            label: value.to_owned(),
+            description: description.to_owned(),
+            is_directory: false,
+        }
+    }
+
+    fn thinking_picker() -> ThinkingPicker {
+        ThinkingPicker {
+            items: ["low", "medium", "high"]
+                .into_iter()
+                .map(|level| model_item(level, ""))
+                .collect(),
+            selected: 0,
+        }
+    }
+
+    fn session_items(count: usize) -> Vec<SessionPickerItem> {
+        (0..count)
+            .map(|index| SessionPickerItem {
+                id: SessionId::new(),
+                name: format!("session {index}"),
+                entries: index + 3,
+            })
+            .collect()
+    }
+
+    fn branch_items(count: usize) -> Vec<BranchPickerItem> {
+        (0..count)
+            .map(|index| BranchPickerItem {
+                point: BranchPoint::Current,
+                label: format!("turn {index}"),
+                prompt: None,
+                entry_id: Some(EntryId::new()),
+                has_children: index % 2 == 0,
+                folded: index % 3 == 0,
+            })
+            .collect()
+    }
+
+    fn session_tree(
+        filter: SessionTreeFilter,
+        search_query: &str,
+        show_label_timestamps: bool,
+    ) -> SessionTreeState {
+        SessionTreeState {
+            nodes: HashMap::new(),
+            roots: Vec::new(),
+            active_path: HashSet::new(),
+            folded: HashSet::new(),
+            leaf: None,
+            filter,
+            search_query: search_query.to_owned(),
+            show_label_timestamps,
+        }
+    }
+
+    fn scoped_items(count: usize) -> Vec<ScopedModelsEditorItem> {
+        (0..count)
+            .map(|index| {
+                let provider = "test-provider".to_owned();
+                let model_id = format!("model-{index}");
+                ScopedModelsEditorItem {
+                    key: scoped_model_key(&provider, &model_id),
+                    provider,
+                    model_id,
+                    name: format!("Model {index}"),
+                    current: index == 0,
+                }
+            })
+            .collect()
+    }
+
+    fn model_items(count: usize) -> Vec<PromptAutocompleteItem> {
+        (0..count)
+            .map(|index| {
+                model_item(
+                    &format!("test-provider/model-{index}"),
+                    &format!("Model {index}"),
+                )
+            })
+            .collect()
+    }
+
+    fn streaming_call(id: &str, name: &str, arguments: &str) -> StreamingToolCall {
+        StreamingToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        }
+    }
+
+    /// Every overlay state the oracle covers, one app per state.
+    fn overlay_cases() -> Vec<(String, App)> {
+        let mut cases: Vec<(String, App)> = Vec::new();
+        let mut push = |label: String, app: App| cases.push((label, app));
+
+        let streamed = |expanded: bool| {
+            app_with(|app| {
+                app.show_streaming_tool_details = expanded;
+                app.streaming_tool_calls.insert(
+                    0,
+                    streaming_call("call-1", "write_file", "{\n  \"path\": \"src/main.rs\"\n}"),
+                );
+                app.streaming_tool_calls.insert(
+                    1,
+                    streaming_call(
+                        "call-2",
+                        "bash",
+                        "{\n  \"command\": \"cargo test --locked\"\n}",
+                    ),
+                );
+            })
+        };
+        push("streamed tool call collapsed".to_owned(), streamed(false));
+        push("streamed tool call expanded".to_owned(), streamed(true));
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("thinking picker selected {label}"),
+                app_with(|app| {
+                    app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Medium);
+                    app.thinking_picker = Some(ThinkingPicker {
+                        selected,
+                        ..thinking_picker()
+                    });
+                }),
+            );
+        }
+        push(
+            "thinking picker with no items".to_owned(),
+            app_with(|app| {
+                app.thinking_picker = Some(ThinkingPicker {
+                    items: Vec::new(),
+                    selected: 0,
+                })
+            }),
+        );
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("theme picker selected {label}"),
+                app_with(|app| {
+                    app.theme_picker = Some(ThemePicker {
+                        items: vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
+                        selected,
+                    });
+                }),
+            );
+        }
+        push(
+            "theme picker with no items".to_owned(),
+            app_with(|app| {
+                app.theme_picker = Some(ThemePicker {
+                    items: Vec::new(),
+                    selected: 0,
+                })
+            }),
+        );
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("session picker selected {label}"),
+                app_with(|app| {
+                    app.session_picker = Some(SessionPicker {
+                        items: session_items(3),
+                        selected,
+                        rename: None,
+                    });
+                }),
+            );
+        }
+        push(
+            "session picker scrolled".to_owned(),
+            app_with(|app| {
+                app.session_picker = Some(SessionPicker {
+                    items: session_items(11),
+                    selected: 10,
+                    rename: None,
+                });
+            }),
+        );
+        push(
+            "session picker with no items".to_owned(),
+            app_with(|app| {
+                app.session_picker = Some(SessionPicker {
+                    items: Vec::new(),
+                    selected: 0,
+                    rename: None,
+                });
+            }),
+        );
+        push(
+            "session picker rename editor".to_owned(),
+            app_with(|app| {
+                app.session_picker = Some(SessionPicker {
+                    items: session_items(3),
+                    selected: 1,
+                    rename: Some(SessionRenameEditor {
+                        session_id: SessionId::new(),
+                        name: "release notes".to_owned(),
+                        cursor: 7,
+                    }),
+                });
+            }),
+        );
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("tree picker selected {label}"),
+                app_with(|app| {
+                    app.branch_picker = Some(BranchPicker {
+                        session_id: SessionId::new(),
+                        kind: BranchPickerKind::Tree,
+                        items: branch_items(3),
+                        selected,
+                        tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
+                    });
+                }),
+            );
+        }
+        push(
+            "tree picker filtered with no items".to_owned(),
+            app_with(|app| {
+                app.branch_picker = Some(BranchPicker {
+                    session_id: SessionId::new(),
+                    kind: BranchPickerKind::Tree,
+                    items: Vec::new(),
+                    selected: 0,
+                    tree: Some(session_tree(SessionTreeFilter::UserOnly, "fix", true)),
+                });
+            }),
+        );
+        push(
+            "tree picker scrolled".to_owned(),
+            app_with(|app| {
+                app.branch_picker = Some(BranchPicker {
+                    session_id: SessionId::new(),
+                    kind: BranchPickerKind::Tree,
+                    items: branch_items(13),
+                    selected: 12,
+                    tree: Some(session_tree(SessionTreeFilter::All, "", false)),
+                });
+            }),
+        );
+        push(
+            "tree picker label editor".to_owned(),
+            app_with(|app| {
+                app.branch_picker = Some(BranchPicker {
+                    session_id: SessionId::new(),
+                    kind: BranchPickerKind::Tree,
+                    items: branch_items(3),
+                    selected: 2,
+                    tree: Some(session_tree(SessionTreeFilter::LabeledOnly, "", false)),
+                });
+                app.tree_label_edit = Some(TreeLabelEditor {
+                    target: EntryId::new(),
+                    text: "checkpoint".to_owned(),
+                    cursor: 4,
+                });
+            }),
+        );
+        push(
+            "fork picker".to_owned(),
+            app_with(|app| {
+                app.branch_picker = Some(BranchPicker {
+                    session_id: SessionId::new(),
+                    kind: BranchPickerKind::Fork,
+                    items: branch_items(3),
+                    selected: 1,
+                    tree: None,
+                });
+            }),
+        );
+
+        for (label, selected) in [("first", 0usize), ("middle", 3), ("last", 6)] {
+            push(
+                format!("settings picker selected {label}"),
+                app_with(|app| {
+                    app.settings_picker = Some(SettingsPicker {
+                        items: vec![
+                            SettingsRow::Model,
+                            SettingsRow::ThinkingLevel,
+                            SettingsRow::Theme,
+                            SettingsRow::AutoCompaction,
+                            SettingsRow::AutoRetry,
+                            SettingsRow::SteeringMode,
+                            SettingsRow::FollowUpMode,
+                        ],
+                        selected,
+                    });
+                }),
+            );
+        }
+        push(
+            "settings picker with no items".to_owned(),
+            app_with(|app| {
+                app.settings_picker = Some(SettingsPicker {
+                    items: Vec::new(),
+                    selected: 0,
+                })
+            }),
+        );
+        push(
+            "settings picker hidden behind the theme picker".to_owned(),
+            app_with(|app| {
+                app.settings_picker = Some(SettingsPicker {
+                    items: vec![SettingsRow::Model, SettingsRow::Theme],
+                    selected: 1,
+                });
+                app.theme_picker = Some(ThemePicker {
+                    items: vec!["dark".to_owned(), "light".to_owned()],
+                    selected: 0,
+                });
+            }),
+        );
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("model picker selected {label}"),
+                app_with(|app| {
+                    app.current_model_value = Some("test-provider/model-1".to_owned());
+                    app.model_picker = Some(ModelPicker {
+                        items: model_items(3),
+                        query: String::new(),
+                        selected,
+                    });
+                }),
+            );
+        }
+        push(
+            "model picker with no matches".to_owned(),
+            app_with(|app| {
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(3),
+                    query: "zzzz".to_owned(),
+                    selected: 0,
+                });
+            }),
+        );
+        push(
+            "model picker scrolled".to_owned(),
+            app_with(|app| {
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(11),
+                    query: String::new(),
+                    selected: 10,
+                });
+            }),
+        );
+        push(
+            "model picker without descriptions".to_owned(),
+            app_with(|app| {
+                app.model_picker = Some(ModelPicker {
+                    items: vec![model_item("test-provider/model-0", "")],
+                    query: String::new(),
+                    selected: 0,
+                });
+            }),
+        );
+
+        for (label, selected) in SELECTIONS {
+            push(
+                format!("scoped models editor selected {label}"),
+                app_with(|app| {
+                    let items = scoped_items(3);
+                    let enabled = items
+                        .iter()
+                        .filter(|item| item.key.ends_with("model-1"))
+                        .map(|item| item.key.clone())
+                        .collect();
+                    app.scoped_models_editor = Some(ScopedModelsEditor {
+                        items,
+                        selected,
+                        enabled_ids: Some(enabled),
+                        dirty: false,
+                    });
+                }),
+            );
+        }
+        push(
+            "scoped models editor with no items".to_owned(),
+            app_with(|app| {
+                app.scoped_models_editor = Some(ScopedModelsEditor {
+                    items: Vec::new(),
+                    selected: 0,
+                    enabled_ids: None,
+                    dirty: false,
+                });
+            }),
+        );
+        push(
+            "scoped models editor scrolled".to_owned(),
+            app_with(|app| {
+                app.scoped_models_editor = Some(ScopedModelsEditor {
+                    items: scoped_items(11),
+                    selected: 10,
+                    enabled_ids: None,
+                    dirty: true,
+                });
+            }),
+        );
+
+        push(
+            "question interaction".to_owned(),
+            app_with(|app| {
+                app.state = RunState::AwaitingInteraction;
+                app.interaction_choice = 1;
+                app.interaction_input = "a custom answer\nwith a second line".to_owned();
+                app.pending_interactions
+                    .push_back(UiInteractionRequest::Remote {
+                        id: 1,
+                        kind: InteractionKind::Question {
+                            question: "Which file should I edit?\nIt has two candidates."
+                                .to_owned(),
+                            choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+                        },
+                    });
+            }),
+        );
+        push(
+            "question interaction without choices".to_owned(),
+            app_with(|app| {
+                app.state = RunState::AwaitingInteraction;
+                app.pending_interactions
+                    .push_back(UiInteractionRequest::Remote {
+                        id: 2,
+                        kind: InteractionKind::Question {
+                            question: "What next?".to_owned(),
+                            choices: Vec::new(),
+                        },
+                    });
+            }),
+        );
+        push(
+            "permission interaction".to_owned(),
+            app_with(|app| {
+                app.state = RunState::AwaitingInteraction;
+                app.interaction_choice = 2;
+                app.pending_interactions
+                    .push_back(UiInteractionRequest::Remote {
+                        id: 3,
+                        kind: InteractionKind::Permission {
+                            tool_name: "write_file".to_owned(),
+                            input: serde_json::json!({
+                                "path": "src/main.rs",
+                                "content": "fn main() {}\n"
+                            }),
+                        },
+                    });
+            }),
+        );
+
+        push(
+            "login panel".to_owned(),
+            app_with(login::open_test_auth_type_panel),
+        );
+
+        push(
+            "every block at once".to_owned(),
+            app_with(|app| {
+                app.show_streaming_tool_details = true;
+                app.streaming_tool_calls.insert(
+                    0,
+                    streaming_call("call-1", "write_file", "{ \"path\": \"a\" }"),
+                );
+                app.state = RunState::AwaitingInteraction;
+                app.pending_interactions
+                    .push_back(UiInteractionRequest::Remote {
+                        id: 4,
+                        kind: InteractionKind::Question {
+                            question: "Continue?".to_owned(),
+                            choices: vec!["yes".to_owned(), "no".to_owned()],
+                        },
+                    });
+                app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
+                app.thinking_picker = Some(thinking_picker());
+                app.theme_picker = Some(ThemePicker {
+                    items: vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
+                    selected: 2,
+                });
+                app.session_picker = Some(SessionPicker {
+                    items: session_items(12),
+                    selected: 11,
+                    rename: Some(SessionRenameEditor {
+                        session_id: SessionId::new(),
+                        name: "renamed".to_owned(),
+                        cursor: 3,
+                    }),
+                });
+                app.branch_picker = Some(BranchPicker {
+                    session_id: SessionId::new(),
+                    kind: BranchPickerKind::Tree,
+                    items: branch_items(12),
+                    selected: 11,
+                    tree: Some(session_tree(SessionTreeFilter::NoTools, "refactor", true)),
+                });
+                app.tree_label_edit = Some(TreeLabelEditor {
+                    target: EntryId::new(),
+                    text: "label".to_owned(),
+                    cursor: 5,
+                });
+                app.settings_picker = Some(SettingsPicker {
+                    items: vec![SettingsRow::Model, SettingsRow::Theme],
+                    selected: 0,
+                });
+                app.current_model_value = Some("test-provider/model-1".to_owned());
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(4),
+                    query: "model".to_owned(),
+                    selected: 3,
+                });
+                app.scoped_models_editor = Some(ScopedModelsEditor {
+                    items: scoped_items(12),
+                    selected: 11,
+                    enabled_ids: Some(Vec::new()),
+                    dirty: false,
+                });
+                login::open_test_auth_type_panel(app);
+            }),
+        );
+        push(
+            "settings picker beside the other blocks".to_owned(),
+            app_with(|app| {
+                app.streaming_tool_calls
+                    .insert(0, streaming_call("call-1", "bash", "{}"));
+                app.state = RunState::AwaitingInteraction;
+                app.pending_interactions
+                    .push_back(UiInteractionRequest::Remote {
+                        id: 5,
+                        kind: InteractionKind::Permission {
+                            tool_name: "bash".to_owned(),
+                            input: serde_json::json!({ "command": "cargo test" }),
+                        },
+                    });
+                app.settings_picker = Some(SettingsPicker {
+                    items: vec![
+                        SettingsRow::Theme,
+                        SettingsRow::AutoRetry,
+                        SettingsRow::FollowUpMode,
+                    ],
+                    selected: 2,
+                });
+                app.session_picker = Some(SessionPicker {
+                    items: session_items(2),
+                    selected: 0,
+                    rename: None,
+                });
+                login::open_test_auth_type_panel(app);
+            }),
+        );
+
+        cases
+    }
+
+    #[test]
+    fn overlay_rows_match_the_frozen_ansi_overlay() {
+        let cases = overlay_cases();
+        assert_eq!(cases.len(), 45, "every overlay state stays covered");
+        for (label, app) in cases {
+            for width in WIDTHS {
+                let legacy = legacy_transcript_overlay(&app, frame_width(width));
+                let rows = overlay_lines(&transcript_overlay(&app, frame_width(width)), width);
+                for body in BODIES {
+                    let expected = wrap_text(&format!("{body}{legacy}"), width);
+                    let mut lines = text::wrap_ansi(body, width);
+                    lines.extend(rows.iter().cloned());
+                    equivalence::assert_same_rows(
+                        &format!("{label} · body {body:?} · width {width}"),
+                        &lines,
+                        &expected,
+                        frame_width(width),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_lines_drops_the_separator_blank_row() {
+        let app = app_with(|app| {
+            app.thinking_picker = Some(ThinkingPicker {
+                items: ["low", "medium", "high"]
+                    .into_iter()
+                    .map(|level| model_item(level, ""))
+                    .collect(),
+                selected: 1,
+            });
+        });
+
+        let overlay = transcript_overlay(&app, 80);
+        assert_eq!(
+            text::line_width(&overlay[0]),
+            0,
+            "the overlay opens with the separator blank row"
+        );
+
+        let rows = overlay_lines(&overlay, 80);
+        assert_eq!(rows.len(), overlay.len() - 1);
+        assert_eq!(
+            row_text(&rows[0]),
+            "── Thinking level ──",
+            "the header starts the wrapped rows"
+        );
+    }
+
+    #[test]
+    fn overlay_lines_of_an_empty_overlay_has_no_rows() {
+        assert!(overlay_lines(&[], 80).is_empty());
+    }
+
+    fn row_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// The ANSI overlay string the row builders replaced, frozen as the oracle's expectation.
+    ///
+    /// Copied verbatim from `draw` before the conversion: it concatenates the same blocks, in the
+    /// same order, into one string.
+    fn legacy_transcript_overlay(app: &App, width: u16) -> String {
+        let safe_width = usize::from(width.max(1));
+        let mut overlay = String::new();
+        if app.access_panel.is_none() && app.durable_panel.is_none() {
+            for call in app.streaming_tool_calls.values() {
+                if app.show_streaming_tool_details {
+                    let arguments = streaming_arguments_preview(&call.arguments);
+                    overlay.push_str(&format!(
+                        "\n{}\n{}\n",
+                        theme::styled(
+                            Some("toolTitle"),
+                            Some("toolPendingBg"),
+                            &format!(
+                                "[preparing tool] {} · Hide details ({})",
+                                sanitize_terminal_text(&call.name),
+                                app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
+                            )
+                        ),
+                        theme::styled(
+                            Some("toolOutput"),
+                            Some("toolPendingBg"),
+                            &sanitize_terminal_text(&arguments)
+                        )
+                    ));
+                } else {
+                    overlay.push_str(&format!(
+                        "\n{}\n",
+                        theme::styled(
+                            Some("toolTitle"),
+                            Some("toolPendingBg"),
+                            &format!(
+                                "[preparing tool] {} · Show details ({})",
+                                sanitize_terminal_text(&call.name),
+                                app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
+                            )
+                        )
+                    ));
+                }
+            }
+        }
+        if app.access_panel.is_none()
+            && app.durable_panel.is_none()
+            && let Some(request) = app.current_interaction()
+        {
+            overlay.push_str("\n── Agent interaction ──\n");
+            match request.kind() {
+                InteractionKind::Question { question, choices } => {
+                    overlay.push_str(&sanitize_terminal_text(question));
+                    overlay.push('\n');
+                    for (index, choice) in choices.iter().enumerate() {
+                        let marker = if index == app.interaction_choice {
+                            "›"
+                        } else {
+                            " "
+                        };
+                        overlay.push_str(&format!(
+                            " {marker} {}. {}\n",
+                            index + 1,
+                            sanitize_terminal_text(choice)
+                        ));
+                    }
+                    overlay.push_str(
+                        "Type a custom answer · Shift+Enter for a new line · Enter to answer.\n",
+                    );
+                }
+                InteractionKind::Permission { tool_name, input } => {
+                    let input =
+                        serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
+                    overlay.push_str(&format!(
+                        "Allow tool {} with input:\n{}\n",
+                        sanitize_terminal_text(tool_name),
+                        sanitize_terminal_text(&input)
+                    ));
+                    for (index, choice) in
+                        ["Allow once", "Allow session", "Deny"].iter().enumerate()
+                    {
+                        let marker = if index == app.interaction_choice {
+                            "›"
+                        } else {
+                            " "
+                        };
+                        overlay.push_str(&format!(" {marker} {}\n", choice));
+                    }
+                    overlay.push_str("Press a/s/d or ↑/↓ and Enter.\n");
+                }
+            }
+        }
+        if let Some(picker) = &app.thinking_picker {
+            overlay.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
+            let current = match app.thinking_selection {
+                ThinkingSelection::Unspecified => None,
+                selection => Some(thinking_selection_label(selection)),
+            };
+            for (index, item) in picker.items.iter().enumerate() {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let current_marker = if current == Some(item.value.as_str()) {
+                    " · current"
+                } else {
+                    ""
+                };
+                let line = format!("{marker} {}{current_marker}", item.value);
+                if index == picker.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &line));
+                }
+                overlay.push('\n');
+            }
+        }
+        if let Some(picker) = &app.theme_picker {
+            overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
+            for (index, setting) in picker.items.iter().enumerate() {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let current = if setting == &theme::active_setting() {
+                    " · saved"
+                } else {
+                    ""
+                };
+                let item = format!(
+                    "{marker} {setting}{current} · {}",
+                    theme::describe_setting(setting)
+                );
+                if index == picker.selected {
+                    let item_width = display_width(&item);
+                    let item = format!(
+                        "{item}{}",
+                        " ".repeat(safe_width.saturating_sub(item_width))
+                    );
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &item),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &item));
+                }
+                overlay.push('\n');
+            }
+        }
+        if let Some(picker) = &app.session_picker {
+            overlay.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
+            if let Some(rename) = &picker.rename {
+                let cursor = rename.cursor.min(rename.name.graphemes(true).count());
+                let (before, after) = rename
+                    .name
+                    .grapheme_indices(true)
+                    .nth(cursor)
+                    .map_or((rename.name.as_str(), ""), |(byte, _)| {
+                        (&rename.name[..byte], &rename.name[byte..])
+                    });
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    "  Rename session · Enter save · Esc cancel · Ctrl+U clear\n",
+                ));
+                overlay.push_str(&format!(
+                    "  {}{}{}\n",
+                    sanitize_single_line(before),
+                    theme::foreground("accent", "▏"),
+                    sanitize_single_line(after)
+                ));
+            }
+            const VISIBLE_PICKER_ITEMS: usize = 10;
+            let start = picker
+                .selected
+                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+            for (index, item) in picker
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_PICKER_ITEMS)
+            {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let line = format!(
+                    "{marker} {} · {} entries · {}",
+                    sanitize_single_line(&item.name),
+                    item.entries,
+                    item.id
+                );
+                if index == picker.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &line));
+                }
+                overlay.push('\n');
+            }
+            if picker.items.len() > VISIBLE_PICKER_ITEMS {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+                ));
+                overlay.push('\n');
+            }
+        }
+        if let Some(picker) = &app.branch_picker {
+            let title = match picker.kind {
+                BranchPickerKind::Fork => "Fork session".to_owned(),
+                BranchPickerKind::Tree => {
+                    let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
+                        format!(
+                            " · filter: {}{}",
+                            tree.filter.label(),
+                            if tree.show_label_timestamps {
+                                " · label times"
+                            } else {
+                                ""
+                            }
+                        )
+                    });
+                    format!("Session tree{suffix}")
+                }
+            };
+            overlay.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
+            if let Some(editor) = &app.tree_label_edit {
+                let cursor = editor.cursor.min(editor.text.graphemes(true).count());
+                let (before, after) = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(cursor)
+                    .map_or((editor.text.as_str(), ""), |(byte, _)| {
+                        (&editor.text[..byte], &editor.text[byte..])
+                    });
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    "  Edit label · Enter save · empty clears · Esc cancel\n",
+                ));
+                overlay.push_str(&format!(
+                    "  [{}{}{}]\n",
+                    sanitize_single_line(before),
+                    theme::foreground("accent", "▏"),
+                    sanitize_single_line(after)
+                ));
+            }
+            if let Some(tree) = &picker.tree
+                && !tree.search_query.is_empty()
+            {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!(
+                        "  search: {}{}\n",
+                        sanitize_single_line(&tree.search_query),
+                        tree.filter.status_label()
+                    ),
+                ));
+            }
+            if picker.items.is_empty() {
+                overlay.push_str(&theme::foreground("muted", "  No matching entries\n"));
+            }
+            const VISIBLE_PICKER_ITEMS: usize = 10;
+            let start = picker
+                .selected
+                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+            for (index, item) in picker
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_PICKER_ITEMS)
+            {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let branch_hint = if item.has_children {
+                    if item.folded {
+                        " · folded"
+                    } else {
+                        " · expanded"
+                    }
+                } else {
+                    ""
+                };
+                let line = format!("{marker} {}{branch_hint}", item.label);
+                if index == picker.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &line));
+                }
+                overlay.push('\n');
+            }
+            if picker.items.len() > VISIBLE_PICKER_ITEMS {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+                ));
+                overlay.push('\n');
+            }
+        }
+        if let Some(picker) = &app.settings_picker
+            && app.model_picker.is_none()
+            && app.theme_picker.is_none()
+            && app.thinking_picker.is_none()
+        {
+            overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
+            const VISIBLE_PICKER_ITEMS: usize = 10;
+            let start = picker
+                .selected
+                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+            let label_width = picker
+                .items
+                .iter()
+                .map(|row| display_width(row.label()))
+                .max()
+                .unwrap_or(0)
+                .min(24);
+            for (index, row) in picker
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_PICKER_ITEMS)
+            {
+                let marker = if index == picker.selected { "›" } else { " " };
+                let value = settings_row_value(app, *row);
+                let line = format!(
+                    "{marker} {:<label_width$}  {}",
+                    row.label(),
+                    value,
+                    label_width = label_width
+                );
+                if index == picker.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &line));
+                }
+                overlay.push('\n');
+            }
+            if let Some(row) = picker.items.get(picker.selected) {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  {}\n", row.description()),
+                ));
+            }
+            if picker.items.len() > VISIBLE_PICKER_ITEMS {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+                ));
+                overlay.push('\n');
+            }
+        }
+        if let Some(picker) = &app.model_picker {
+            overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
+            overlay.push_str(&theme::foreground(
+                "muted",
+                &format!("  filter: {}\n", sanitize_single_line(&picker.query)),
+            ));
+            let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+            if filtered.is_empty() {
+                overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
+            } else {
+                const VISIBLE_PICKER_ITEMS: usize = 10;
+                let start = picker
+                    .selected
+                    .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                    .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+                for (index, item) in filtered
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(VISIBLE_PICKER_ITEMS)
+                {
+                    let marker = if index == picker.selected { "›" } else { " " };
+                    let current = if app.current_model_value.as_deref() == Some(&item.value) {
+                        "✓"
+                    } else {
+                        " "
+                    };
+                    let description = if item.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", sanitize_single_line(&item.description))
+                    };
+                    let line = format!("{marker}{current} {}{description}", item.value);
+                    if index == picker.selected {
+                        let padding = safe_width.saturating_sub(display_width(&line));
+                        let line = format!("{line}{}", " ".repeat(padding));
+                        overlay.push_str(&theme::foreground(
+                            "text",
+                            &theme::background("selectedBg", &line),
+                        ));
+                    } else {
+                        overlay.push_str(&theme::foreground("muted", &line));
+                    }
+                    overlay.push('\n');
+                }
+                if filtered.len() > VISIBLE_PICKER_ITEMS {
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        &format!("  ({}/{})", picker.selected + 1, filtered.len()),
+                    ));
+                    overlay.push('\n');
+                }
+            }
+        }
+        if let Some(editor) = &app.scoped_models_editor {
+            overlay.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
+            overlay.push_str(&theme::foreground(
+                "muted",
+                "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close\n",
+            ));
+            const VISIBLE_MODELS: usize = 10;
+            let start = editor
+                .selected
+                .saturating_sub(VISIBLE_MODELS / 2)
+                .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
+            for (index, item) in editor
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(VISIBLE_MODELS)
+            {
+                let marker = if index == editor.selected { "›" } else { " " };
+                let checked =
+                    if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
+                        "✓"
+                    } else {
+                        " "
+                    };
+                let current = if item.current { " · current" } else { "" };
+                let name = if item.name.is_empty() || item.name == item.model_id {
+                    String::new()
+                } else {
+                    format!(" ({})", sanitize_single_line(&item.name))
+                };
+                let line = format!(
+                    "{marker}{checked} {}{name} [{}]{current}",
+                    item.model_id, item.provider
+                );
+                if index == editor.selected {
+                    let padding = safe_width.saturating_sub(display_width(&line));
+                    let line = format!("{line}{}", " ".repeat(padding));
+                    overlay.push_str(&theme::foreground(
+                        "text",
+                        &theme::background("selectedBg", &line),
+                    ));
+                } else {
+                    overlay.push_str(&theme::foreground("muted", &line));
+                }
+                overlay.push('\n');
+            }
+            if editor.items.len() > VISIBLE_MODELS {
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!("  ({}/{})\n", editor.selected + 1, editor.items.len()),
+                ));
+            }
+            overlay.push_str(&theme::foreground(
+                "muted",
+                &format!(
+                    "  {}\n",
+                    scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
+                ),
+            ));
+        }
+        if let Some(panel) = login::render_panel(app) {
+            overlay.push_str(&panel);
+        }
+        overlay
+    }
+}

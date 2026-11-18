@@ -35,7 +35,6 @@ pub(crate) fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
 
 /// SGR prefix that reproduces `style` from the default state, or an empty string when `style`
 /// carries nothing. Used by the temporary `Line` → ANSI bridge.
-#[allow(dead_code)] // Consumed by the producer conversion slices; removed with the bridge.
 pub(crate) fn style_prefix(style: Style) -> String {
     let mut params = Vec::new();
     match style.fg {

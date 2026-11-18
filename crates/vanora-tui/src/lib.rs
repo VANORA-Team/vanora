@@ -19553,26 +19553,22 @@ impl<'a> TranscriptLines<'a> {
     }
 }
 
-/// Wraps the text appended after the transcript body so it joins the cached lines exactly as
+/// Wraps the rows appended after the transcript body so they join the cached lines exactly as
 /// wrapping the concatenation would.
 ///
 /// The cached transcript already ends on the line boundary where the overlay starts (including the
-/// phantom trailing line when it ends with a newline), so the separator newline is dropped and the
-/// rest wraps on its own. Overlay headers are styled spans, so their ANSI prefix sits before the
-/// separator; that prefix must be zero-width for this to be equivalent, which every producer
-/// satisfies today.
+/// phantom trailing line when it ends with a newline), so the separator blank row the overlay opens
+/// with is dropped and the rest wraps on its own.
 ///
 /// This is the one transcript row source that is wrapped and ingested on every frame, because the
 /// overlay is rebuilt from live state; the cached transcript rows are not re-parsed.
-fn transcript_overlay_lines(overlay: &str, width: usize) -> Vec<Line<'static>> {
-    if overlay.is_empty() {
-        return Vec::new();
-    }
-    let text = match overlay.split_once('\n') {
-        Some((prefix, rest)) if display_width(prefix) == 0 => format!("{prefix}{rest}"),
-        _ => overlay.to_owned(),
+fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+    let body = match lines.split_first() {
+        None => return Vec::new(),
+        Some((first, rest)) if widgets::text::line_width(first) == 0 => rest,
+        Some(_) => lines,
     };
-    widgets::text::wrap_ansi(&text, width)
+    widgets::text::wrap_ansi(&widgets::text::to_ansi(body), width)
 }
 
 /// Paints the visible transcript window and reports the screen row of every visible tool block.
@@ -19757,485 +19753,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     } else {
         app.access_panel.as_ref().map(render_access_panel)
     };
-    let mut overlay = String::new();
-    if app.access_panel.is_none() && app.durable_panel.is_none() {
-        for call in app.streaming_tool_calls.values() {
-            if app.show_streaming_tool_details {
-                let arguments = streaming_arguments_preview(&call.arguments);
-                overlay.push_str(&format!(
-                    "\n{}\n{}\n",
-                    theme::styled(
-                        Some("toolTitle"),
-                        Some("toolPendingBg"),
-                        &format!(
-                            "[preparing tool] {} · Hide details ({})",
-                            sanitize_terminal_text(&call.name),
-                            app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
-                        )
-                    ),
-                    theme::styled(
-                        Some("toolOutput"),
-                        Some("toolPendingBg"),
-                        &sanitize_terminal_text(&arguments)
-                    )
-                ));
-            } else {
-                overlay.push_str(&format!(
-                    "\n{}\n",
-                    theme::styled(
-                        Some("toolTitle"),
-                        Some("toolPendingBg"),
-                        &format!(
-                            "[preparing tool] {} · Show details ({})",
-                            sanitize_terminal_text(&call.name),
-                            app.keymap.current().display_keys(keymap::TOOLS_EXPAND)
-                        )
-                    )
-                ));
-            }
-        }
-    }
-    if app.access_panel.is_none()
-        && app.durable_panel.is_none()
-        && let Some(request) = app.current_interaction()
-    {
-        overlay.push_str("\n── Agent interaction ──\n");
-        match request.kind() {
-            InteractionKind::Question { question, choices } => {
-                overlay.push_str(&sanitize_terminal_text(question));
-                overlay.push('\n');
-                for (index, choice) in choices.iter().enumerate() {
-                    let marker = if index == app.interaction_choice {
-                        "›"
-                    } else {
-                        " "
-                    };
-                    overlay.push_str(&format!(
-                        " {marker} {}. {}\n",
-                        index + 1,
-                        sanitize_terminal_text(choice)
-                    ));
-                }
-                overlay.push_str(
-                    "Type a custom answer · Shift+Enter for a new line · Enter to answer.\n",
-                );
-            }
-            InteractionKind::Permission { tool_name, input } => {
-                let input = serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned());
-                overlay.push_str(&format!(
-                    "Allow tool {} with input:\n{}\n",
-                    sanitize_terminal_text(tool_name),
-                    sanitize_terminal_text(&input)
-                ));
-                for (index, choice) in ["Allow once", "Allow session", "Deny"].iter().enumerate() {
-                    let marker = if index == app.interaction_choice {
-                        "›"
-                    } else {
-                        " "
-                    };
-                    overlay.push_str(&format!(" {marker} {}\n", choice));
-                }
-                overlay.push_str("Press a/s/d or ↑/↓ and Enter.\n");
-            }
-        }
-    }
-    if let Some(picker) = &app.thinking_picker {
-        overlay.push_str(&theme::foreground("accent", "\n── Thinking level ──\n"));
-        let current = match app.thinking_selection {
-            ThinkingSelection::Unspecified => None,
-            selection => Some(thinking_selection_label(selection)),
-        };
-        for (index, item) in picker.items.iter().enumerate() {
-            let marker = if index == picker.selected { "›" } else { " " };
-            let current_marker = if current == Some(item.value.as_str()) {
-                " · current"
-            } else {
-                ""
-            };
-            let line = format!("{marker} {}{current_marker}", item.value);
-            if index == picker.selected {
-                let padding = safe_width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &line),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &line));
-            }
-            overlay.push('\n');
-        }
-    }
-    if let Some(picker) = &app.theme_picker {
-        overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
-        for (index, setting) in picker.items.iter().enumerate() {
-            let marker = if index == picker.selected { "›" } else { " " };
-            let current = if setting == &theme::active_setting() {
-                " · saved"
-            } else {
-                ""
-            };
-            let item = format!(
-                "{marker} {setting}{current} · {}",
-                theme::describe_setting(setting)
-            );
-            if index == picker.selected {
-                let item_width = display_width(&item);
-                let item = format!(
-                    "{item}{}",
-                    " ".repeat(safe_width.saturating_sub(item_width))
-                );
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &item),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &item));
-            }
-            overlay.push('\n');
-        }
-    }
-    if let Some(picker) = &app.session_picker {
-        overlay.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
-        if let Some(rename) = &picker.rename {
-            let cursor = rename.cursor.min(rename.name.graphemes(true).count());
-            let (before, after) = rename
-                .name
-                .grapheme_indices(true)
-                .nth(cursor)
-                .map_or((rename.name.as_str(), ""), |(byte, _)| {
-                    (&rename.name[..byte], &rename.name[byte..])
-                });
-            overlay.push_str(&theme::foreground(
-                "muted",
-                "  Rename session · Enter save · Esc cancel · Ctrl+U clear\n",
-            ));
-            overlay.push_str(&format!(
-                "  {}{}{}\n",
-                sanitize_single_line(before),
-                theme::foreground("accent", "▏"),
-                sanitize_single_line(after)
-            ));
-        }
-        const VISIBLE_PICKER_ITEMS: usize = 10;
-        let start = picker
-            .selected
-            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-        for (index, item) in picker
-            .items
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(VISIBLE_PICKER_ITEMS)
-        {
-            let marker = if index == picker.selected { "›" } else { " " };
-            let line = format!(
-                "{marker} {} · {} entries · {}",
-                sanitize_single_line(&item.name),
-                item.entries,
-                item.id
-            );
-            if index == picker.selected {
-                let padding = safe_width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &line),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &line));
-            }
-            overlay.push('\n');
-        }
-        if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-            ));
-            overlay.push('\n');
-        }
-    }
-    if let Some(picker) = &app.branch_picker {
-        let title = match picker.kind {
-            BranchPickerKind::Fork => "Fork session".to_owned(),
-            BranchPickerKind::Tree => {
-                let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
-                    format!(
-                        " · filter: {}{}",
-                        tree.filter.label(),
-                        if tree.show_label_timestamps {
-                            " · label times"
-                        } else {
-                            ""
-                        }
-                    )
-                });
-                format!("Session tree{suffix}")
-            }
-        };
-        overlay.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
-        if let Some(editor) = &app.tree_label_edit {
-            let cursor = editor.cursor.min(editor.text.graphemes(true).count());
-            let (before, after) = editor
-                .text
-                .grapheme_indices(true)
-                .nth(cursor)
-                .map_or((editor.text.as_str(), ""), |(byte, _)| {
-                    (&editor.text[..byte], &editor.text[byte..])
-                });
-            overlay.push_str(&theme::foreground(
-                "muted",
-                "  Edit label · Enter save · empty clears · Esc cancel\n",
-            ));
-            overlay.push_str(&format!(
-                "  [{}{}{}]\n",
-                sanitize_single_line(before),
-                theme::foreground("accent", "▏"),
-                sanitize_single_line(after)
-            ));
-        }
-        if let Some(tree) = &picker.tree
-            && !tree.search_query.is_empty()
-        {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!(
-                    "  search: {}{}\n",
-                    sanitize_single_line(&tree.search_query),
-                    tree.filter.status_label()
-                ),
-            ));
-        }
-        if picker.items.is_empty() {
-            overlay.push_str(&theme::foreground("muted", "  No matching entries\n"));
-        }
-        const VISIBLE_PICKER_ITEMS: usize = 10;
-        let start = picker
-            .selected
-            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-        for (index, item) in picker
-            .items
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(VISIBLE_PICKER_ITEMS)
-        {
-            let marker = if index == picker.selected { "›" } else { " " };
-            let branch_hint = if item.has_children {
-                if item.folded {
-                    " · folded"
-                } else {
-                    " · expanded"
-                }
-            } else {
-                ""
-            };
-            let line = format!("{marker} {}{branch_hint}", item.label);
-            if index == picker.selected {
-                let padding = safe_width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &line),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &line));
-            }
-            overlay.push('\n');
-        }
-        if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-            ));
-            overlay.push('\n');
-        }
-    }
-    if let Some(picker) = &app.settings_picker
-        && app.model_picker.is_none()
-        && app.theme_picker.is_none()
-        && app.thinking_picker.is_none()
-    {
-        overlay.push_str(&theme::foreground("accent", "\n── Settings ──\n"));
-        const VISIBLE_PICKER_ITEMS: usize = 10;
-        let start = picker
-            .selected
-            .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-            .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-        let label_width = picker
-            .items
-            .iter()
-            .map(|row| display_width(row.label()))
-            .max()
-            .unwrap_or(0)
-            .min(24);
-        for (index, row) in picker
-            .items
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(VISIBLE_PICKER_ITEMS)
-        {
-            let marker = if index == picker.selected { "›" } else { " " };
-            let value = settings_row_value(app, *row);
-            let line = format!(
-                "{marker} {:<label_width$}  {}",
-                row.label(),
-                value,
-                label_width = label_width
-            );
-            if index == picker.selected {
-                let padding = safe_width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &line),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &line));
-            }
-            overlay.push('\n');
-        }
-        if let Some(row) = picker.items.get(picker.selected) {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  {}\n", row.description()),
-            ));
-        }
-        if picker.items.len() > VISIBLE_PICKER_ITEMS {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-            ));
-            overlay.push('\n');
-        }
-    }
-    if let Some(picker) = &app.model_picker {
-        overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
-        overlay.push_str(&theme::foreground(
-            "muted",
-            &format!("  filter: {}\n", sanitize_single_line(&picker.query)),
-        ));
-        let filtered = filtered_model_picker_items(&picker.items, &picker.query);
-        if filtered.is_empty() {
-            overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
-        } else {
-            const VISIBLE_PICKER_ITEMS: usize = 10;
-            let start = picker
-                .selected
-                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            for (index, item) in filtered
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(VISIBLE_PICKER_ITEMS)
-            {
-                let marker = if index == picker.selected { "›" } else { " " };
-                let current = if app.current_model_value.as_deref() == Some(&item.value) {
-                    "✓"
-                } else {
-                    " "
-                };
-                let description = if item.description.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", sanitize_single_line(&item.description))
-                };
-                let line = format!("{marker}{current} {}{description}", item.value);
-                if index == picker.selected {
-                    let padding = safe_width.saturating_sub(display_width(&line));
-                    let line = format!("{line}{}", " ".repeat(padding));
-                    overlay.push_str(&theme::foreground(
-                        "text",
-                        &theme::background("selectedBg", &line),
-                    ));
-                } else {
-                    overlay.push_str(&theme::foreground("muted", &line));
-                }
-                overlay.push('\n');
-            }
-            if filtered.len() > VISIBLE_PICKER_ITEMS {
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!("  ({}/{})", picker.selected + 1, filtered.len()),
-                ));
-                overlay.push('\n');
-            }
-        }
-    }
-    if let Some(editor) = &app.scoped_models_editor {
-        overlay.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
-        overlay.push_str(&theme::foreground(
-            "muted",
-            "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close\n",
-        ));
-        const VISIBLE_MODELS: usize = 10;
-        let start = editor
-            .selected
-            .saturating_sub(VISIBLE_MODELS / 2)
-            .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
-        for (index, item) in editor
-            .items
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(VISIBLE_MODELS)
-        {
-            let marker = if index == editor.selected { "›" } else { " " };
-            let checked = if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
-                "✓"
-            } else {
-                " "
-            };
-            let current = if item.current { " · current" } else { "" };
-            let name = if item.name.is_empty() || item.name == item.model_id {
-                String::new()
-            } else {
-                format!(" ({})", sanitize_single_line(&item.name))
-            };
-            let line = format!(
-                "{marker}{checked} {}{name} [{}]{current}",
-                item.model_id, item.provider
-            );
-            if index == editor.selected {
-                let padding = safe_width.saturating_sub(display_width(&line));
-                let line = format!("{line}{}", " ".repeat(padding));
-                overlay.push_str(&theme::foreground(
-                    "text",
-                    &theme::background("selectedBg", &line),
-                ));
-            } else {
-                overlay.push_str(&theme::foreground("muted", &line));
-            }
-            overlay.push('\n');
-        }
-        if editor.items.len() > VISIBLE_MODELS {
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  ({}/{})\n", editor.selected + 1, editor.items.len()),
-            ));
-        }
-        overlay.push_str(&theme::foreground(
-            "muted",
-            &format!(
-                "  {}\n",
-                scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
-            ),
-        ));
-    }
-    if let Some(panel) = login::render_panel(app) {
-        overlay.push_str(&panel);
-    }
+    let overlay = widgets::overlays::transcript_overlay(app, width);
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let tool_detail_rows = if let Some(base_text) = base_text {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
-            &format!("{base_text}{overlay}"),
+            &format!("{base_text}{}", widgets::text::to_ansi(&overlay)),
             safe_width,
         ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
@@ -20263,7 +19788,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         };
         let mut rows = Vec::new();
         app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines = transcript_overlay_lines(&overlay, safe_width);
+            let overlay_lines = overlay_lines(&overlay, safe_width);
             let lines = TranscriptLines::with_cached(rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,
@@ -24795,11 +24320,15 @@ mod tests {
                 };
                 for overlay in &overlays {
                     let expected = wrap_text(&format!("{rendered}{overlay}"), width);
+                    // An empty overlay appended no rows at all, not the one blank row of empty text.
+                    let rows = if overlay.is_empty() {
+                        Vec::new()
+                    } else {
+                        widgets::text::from_ansi(overlay)
+                    };
                     transcript.with_rendered(&request, |cached| {
-                        let view = TranscriptLines::with_cached(
-                            cached,
-                            transcript_overlay_lines(overlay, width),
-                        );
+                        let view =
+                            TranscriptLines::with_cached(cached, overlay_lines(&rows, width));
                         let lines = (0..view.line_count())
                             .map(|index| view.line(index).clone())
                             .collect::<Vec<_>>();
