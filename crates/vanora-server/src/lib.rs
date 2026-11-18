@@ -1368,12 +1368,7 @@ impl SessionManager {
     /// Return persisted session IDs, including sessions whose workers have not
     /// been opened in this process yet.
     pub fn session_ids(&self) -> Result<Vec<SessionId>> {
-        Ok(self
-            .store
-            .list_sessions()?
-            .into_iter()
-            .map(|session| session.id)
-            .collect())
+        Ok(self.store.list_session_ids()?)
     }
 
     /// Return active session metadata in newest-first order.
@@ -1383,22 +1378,37 @@ impl SessionManager {
 
     fn session_summaries_for(&self, archived_only: bool) -> Result<Vec<SessionListItem>> {
         let archived = self.runtime_store()?.archived_sessions()?;
-        Ok(self
-            .store
-            .list_sessions()?
-            .into_iter()
-            .filter_map(|session| {
-                let archived_at_ms = archived.get(&session.id).copied();
-                (archived_only == archived_at_ms.is_some()).then(|| SessionListItem {
-                    session_id: session.id.to_string(),
-                    created_at_ms: session.created_at_ms,
-                    session_name: session.display_name,
-                    entry_count: session.entry_count,
-                    active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
-                    archived_at_ms,
-                })
-            })
-            .collect())
+        let mut summaries = Vec::new();
+        for session_id in self.store.list_session_ids()? {
+            let snapshot = match self.store.load(session_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!(
+                        "vanora: skip unreadable session {session_id} in session list: {error:#}"
+                    );
+                    continue;
+                }
+            };
+            let archived_at_ms = archived.get(&session_id).copied();
+            if archived_only != archived_at_ms.is_some() {
+                continue;
+            }
+            summaries.push(SessionListItem {
+                session_id: session_id.to_string(),
+                created_at_ms: snapshot.created_at_ms,
+                session_name: snapshot.display_name().map(str::to_owned),
+                entry_count: snapshot.entries.len(),
+                active_leaf: snapshot.active_leaf.map(|entry_id| entry_id.to_string()),
+                archived_at_ms,
+            });
+        }
+        summaries.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        Ok(summaries)
     }
 
     /// Return metadata for one persisted session without listing other sessions.

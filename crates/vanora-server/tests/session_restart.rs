@@ -224,3 +224,54 @@ async fn failed_restore_leaves_session_retryable() {
     assert_eq!(state["sessionName"], "retry-probe");
     manager.shutdown_workers().await.expect("shutdown workers");
 }
+
+#[tokio::test]
+async fn unreadable_session_does_not_hide_other_sessions() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let store = SessionStore::project(directory.path());
+    let manager = SessionManager::new(
+        store.clone(),
+        test_config(
+            directory.path(),
+            "chat-latest",
+            ThinkingSelection::Unspecified,
+        ),
+    );
+    let session = manager.create_session().expect("create session");
+    let valid_id = session.session_id();
+    manager.shutdown_workers().await.expect("shutdown workers");
+    drop(session);
+    drop(manager);
+
+    let corrupt_id = SessionId::new();
+    std::fs::write(
+        session_path(&store, corrupt_id),
+        b"{not a session record}\n",
+    )
+    .expect("write corrupt session");
+
+    let store = SessionStore::project(directory.path());
+    let manager = SessionManager::new(
+        store,
+        test_config(
+            directory.path(),
+            "chat-latest",
+            ThinkingSelection::Unspecified,
+        ),
+    );
+    let summaries = manager.session_summaries().expect("list session summaries");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].session_id, valid_id.to_string());
+
+    let ids = manager.session_ids().expect("list session ids");
+    assert!(ids.contains(&valid_id));
+    assert!(ids.contains(&corrupt_id));
+
+    let resumed = manager
+        .resume_session(valid_id)
+        .await
+        .expect("resume valid session");
+    assert_eq!(resumed.session_id(), valid_id);
+    assert!(manager.resume_session(corrupt_id).await.is_err());
+    manager.shutdown_workers().await.expect("shutdown workers");
+}

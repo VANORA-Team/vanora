@@ -462,9 +462,9 @@ impl SessionStore {
             .map(|(_, _, id)| id))
     }
 
-    /// List persisted sessions, newest first. A malformed session is returned
-    /// as an error rather than silently omitted from the listing.
-    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+    /// List persisted session IDs without loading or validating their
+    /// contents. Callers that need session metadata should load each ID.
+    pub fn list_session_ids(&self) -> Result<Vec<SessionId>, SessionError> {
         let Some(read_dir) = self.read_dir()? else {
             return Ok(Vec::new());
         };
@@ -482,8 +482,14 @@ impl SessionStore {
                 ids.push(id);
             }
         }
+        Ok(ids)
+    }
 
-        let mut sessions = ids
+    /// List persisted sessions, newest first. A malformed session is returned
+    /// as an error rather than silently omitted from the listing.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        let mut sessions = self
+            .list_session_ids()?
             .into_iter()
             .map(|id| {
                 let snapshot = self.load(id)?;
