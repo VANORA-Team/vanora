@@ -29,7 +29,7 @@ use vanora_protocol::{
     serialize_jsonl_record,
 };
 
-use crate::json_events::PiJsonEventMapper;
+use crate::json_events::{PiJsonEventMapper, pi_usage};
 
 // A 16 MiB source-image budget can expand to about 21.34 MiB of base64; leave
 // the remaining space for JSON fields and line framing.
@@ -51,6 +51,9 @@ struct JsonlRpcSessionState {
     /// Vanora's in-memory session has no persistent identifier; represent that
     /// honestly while retaining Pi's required field in the JSONL response.
     session_id: Option<String>,
+    /// Absolute JSONL path for a persistent session; omitted for in-memory ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_name: Option<String>,
     auto_compaction_enabled: bool,
@@ -71,6 +74,11 @@ struct PendingInteractionState {
 
 enum InputRecord {
     Record(RpcInputRecord),
+    /// A syntactically valid command object whose `type` is not supported.
+    UnknownCommand {
+        id: Option<String>,
+        command: String,
+    },
     BashFinished {
         id: Option<String>,
         result: std::result::Result<BashExecutionResult, String>,
@@ -94,6 +102,18 @@ struct PendingNewSession {
 struct PendingManualCompaction {
     id: Option<String>,
     custom_instructions: Option<String>,
+}
+
+fn reserve_pending_new_session(
+    pending: &mut Option<PendingNewSession>,
+    id: Option<String>,
+    parent_session: Option<String>,
+) -> std::result::Result<(), ()> {
+    if pending.is_some() {
+        return Err(());
+    }
+    *pending = Some(PendingNewSession { id, parent_session });
+    Ok(())
 }
 
 #[derive(Default)]
@@ -277,6 +297,17 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
                         }
                     }
                     Err(error) => {
+                        if let Some((id, command)) = unknown_command_record(&line)
+                            && !known_record_type(&command)
+                        {
+                            if sender
+                                .send(InputRecord::UnknownCommand { id, command })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         if sender
                             .send(InputRecord::ParseError(error.to_string()))
                             .is_err()
@@ -292,6 +323,61 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
             }
         }
     });
+}
+
+fn known_record_type(command: &str) -> bool {
+    matches!(
+        command,
+        "prompt"
+            | "steer"
+            | "follow_up"
+            | "abort"
+            | "clear_queue"
+            | "set_steering_mode"
+            | "set_follow_up_mode"
+            | "set_thinking_level"
+            | "set_model"
+            | "cycle_model"
+            | "get_available_models"
+            | "cycle_thinking_level"
+            | "get_available_thinking_levels"
+            | "set_auto_compaction"
+            | "set_auto_retry"
+            | "abort_retry"
+            | "reply_interaction"
+            | "bash"
+            | "abort_bash"
+            | "export_html"
+            | "set_session_name"
+            | "compact"
+            | "new_session"
+            | "fork"
+            | "clone"
+            | "get_state"
+            | "get_messages"
+            | "get_fork_messages"
+            | "get_entries"
+            | "get_tree"
+            | "get_last_assistant_text"
+            | "get_session_stats"
+            | "get_commands"
+            | "interaction_response"
+    )
+}
+
+/// Recover the correlation ID and command name from an unknown command object.
+/// This lets every well-formed request receive a correlated failure response.
+fn unknown_command_record(line: &[u8]) -> Option<(Option<String>, String)> {
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let command = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)?
+        .to_owned();
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some((id, command))
 }
 
 fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<LimitedLine> {
@@ -499,16 +585,41 @@ fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
 
 fn rpc_thinking_level(selection: ThinkingSelection) -> RpcThinkingLevel {
     match selection {
-        ThinkingSelection::Unspecified | ThinkingSelection::Level(ThinkingLevel::Medium) => {
-            RpcThinkingLevel::Medium
-        }
+        ThinkingSelection::Unspecified => RpcThinkingLevel::Medium,
         ThinkingSelection::Off => RpcThinkingLevel::Off,
         ThinkingSelection::Level(ThinkingLevel::Minimal) => RpcThinkingLevel::Minimal,
         ThinkingSelection::Level(ThinkingLevel::Low) => RpcThinkingLevel::Low,
+        ThinkingSelection::Level(ThinkingLevel::Medium) => RpcThinkingLevel::Medium,
         ThinkingSelection::Level(ThinkingLevel::High) => RpcThinkingLevel::High,
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => RpcThinkingLevel::Xhigh,
         ThinkingSelection::Level(ThinkingLevel::Max) => RpcThinkingLevel::Max,
     }
+}
+
+/// Resolve `Unspecified` to Pi's effective startup level for the selected
+/// model: the default medium level when it supports reasoning, otherwise off.
+fn rpc_effective_thinking_level(
+    selection: ThinkingSelection,
+    model: Option<&serde_json::Value>,
+) -> RpcThinkingLevel {
+    match selection {
+        ThinkingSelection::Unspecified => {
+            if model
+                .and_then(|model| model.get("reasoning"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                RpcThinkingLevel::Medium
+            } else {
+                RpcThinkingLevel::Off
+            }
+        }
+        selection => rpc_thinking_level(selection),
+    }
+}
+
+fn thinking_level_changed_event(level: RpcThinkingLevel) -> serde_json::Value {
+    json!({"type": "thinking_level_changed", "level": level})
 }
 
 fn write_thinking_level_change(
@@ -522,7 +633,7 @@ fn write_thinking_level_change(
     }
     write_record(
         output,
-        &RpcOutputRecord::Event(json!({"type": "thinking_level_changed", "level": level})),
+        &RpcOutputRecord::Event(thinking_level_changed_event(level)),
     )
 }
 
@@ -710,6 +821,14 @@ pub async fn run(agent: &mut AgentSession) -> Result<()> {
                 write_bash_result(&output, id, result)?;
                 session_reader = agent.session_read_handle();
             }
+            Some(InputRecord::UnknownCommand { id, command }) => {
+                write_failure(
+                    &output,
+                    id,
+                    command.clone(),
+                    format!("unsupported command: {command}"),
+                )?;
+            }
             Some(InputRecord::ParseError(error)) => {
                 write_failure(
                     &output,
@@ -892,6 +1011,14 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                     Some(InputRecord::BashFinished { id, result }) => {
                         write_bash_result(output, id, result)?;
                     }
+                    Some(InputRecord::UnknownCommand { id, command }) => {
+                        write_failure(
+                            output,
+                            id,
+                            command.clone(),
+                            format!("unsupported command: {command}"),
+                        )?;
+                    }
                     Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }))) => {
                         match session_name.set(&name) {
                             Ok(()) => {
@@ -974,18 +1101,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
 }
 
 fn compact_result_value(result: ManualCompactionResult) -> Result<serde_json::Value> {
-    let usage = result.usage.map(|usage| {
-        json!({
-            "inputTokens": usage.input_tokens,
-            "outputTokens": usage.output_tokens,
-            "cacheReadTokens": usage.cache_read_tokens,
-            "cacheWriteTokens": usage.cache_write_tokens,
-            "totalTokens": usage.total_tokens,
-            "cost": usage.cost,
-            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
-            "reasoningTokens": usage.reasoning_tokens,
-        })
-    });
+    let usage = result.usage.as_ref().map(pi_usage);
     Ok(serde_json::to_value(CompactResult {
         summary: result.summary,
         tokens_before: result.tokens_before,
@@ -1362,6 +1478,14 @@ async fn run_prompt(
                             Some(InputRecord::BashFinished { id, result }) => {
                                 write_bash_result(&output, id, result)?;
                             }
+                            Some(InputRecord::UnknownCommand { id, command }) => {
+                                write_failure(
+                                    &output,
+                                    id,
+                                    command.clone(),
+                                    format!("unsupported command: {command}"),
+                                )?;
+                            }
                             Some(InputRecord::ParseError(error)) => {
                                 write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
                             }
@@ -1591,6 +1715,10 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         }
         RpcCommand::SetThinkingLevel { id, level } => {
             pending_switch.request_thinking(core_thinking_selection(level));
+            write_record(
+                output,
+                &RpcOutputRecord::Event(thinking_level_changed_event(level)),
+            )?;
             write_response(output, RpcResponse::success(id, "set_thinking_level", None))
         }
         RpcCommand::CycleThinkingLevel { id } => write_failure(
@@ -1666,8 +1794,15 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                     "cannot start a new session while a manual compaction is pending",
                 );
             }
-            *pending_new_session = Some(PendingNewSession { id, parent_session });
-            Ok(())
+            match reserve_pending_new_session(pending_new_session, id.clone(), parent_session) {
+                Ok(()) => Ok(()),
+                Err(()) => write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "a new session is already pending; retry after it starts",
+                ),
+            }
         }
         RpcCommand::Fork { id, .. } => {
             write_failure(output, id, "fork", "fork requires an idle agent session")
@@ -1704,40 +1839,50 @@ fn session_read_response(
             "get_commands",
             Ok(queue.prompt_command_metadata(true)),
         ),
-        RpcCommand::GetState { id } => (
-            id.clone(),
-            "get_state",
-            session_read_value(reader, |snapshot| {
-                let queue = queue.snapshot();
-                let is_busy =
-                    queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
-                let pending_message_count =
-                    queue.steering.len().saturating_add(queue.follow_up.len());
-                Ok(serde_json::to_value(JsonlRpcSessionState {
-                    model: snapshot.model,
-                    thinking_level: rpc_thinking_level(snapshot.thinking_selection),
-                    is_streaming: queue.streaming,
-                    is_compacting,
-                    steering_mode: rpc_queue_mode(queue.steering_mode),
-                    follow_up_mode: rpc_queue_mode(queue.follow_up_mode),
-                    session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
-                    session_name: snapshot.session_name.clone(),
-                    auto_compaction_enabled: snapshot.auto_compaction_enabled,
-                    message_count: snapshot.message_count,
-                    pending_message_count,
-                    is_busy,
-                    auto_retry_enabled: snapshot.auto_retry_enabled,
-                    goal: snapshot.goal,
-                    todos: snapshot.todos,
-                })?)
-            }),
-        ),
+        RpcCommand::GetState { id } => {
+            let session_file = reader
+                .and_then(SessionReadHandle::session_file)
+                .map(|path| path.to_string_lossy().into_owned());
+            (
+                id.clone(),
+                "get_state",
+                session_read_value(reader, |snapshot| {
+                    let queue = queue.snapshot();
+                    let is_busy =
+                        queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
+                    let pending_message_count =
+                        queue.steering.len().saturating_add(queue.follow_up.len());
+                    let thinking_level = rpc_effective_thinking_level(
+                        snapshot.thinking_selection,
+                        snapshot.model.as_ref(),
+                    );
+                    Ok(serde_json::to_value(JsonlRpcSessionState {
+                        model: snapshot.model,
+                        thinking_level,
+                        is_streaming: queue.streaming,
+                        is_compacting,
+                        steering_mode: rpc_queue_mode(queue.steering_mode),
+                        follow_up_mode: rpc_queue_mode(queue.follow_up_mode),
+                        session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
+                        session_file,
+                        session_name: snapshot.session_name.clone(),
+                        auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                        message_count: snapshot.message_count,
+                        pending_message_count,
+                        is_busy,
+                        auto_retry_enabled: snapshot.auto_retry_enabled,
+                        goal: snapshot.goal,
+                        todos: snapshot.todos,
+                    })?)
+                }),
+            )
+        }
         RpcCommand::GetMessages { id } => (
             id.clone(),
             "get_messages",
             session_read_value(reader, |snapshot| {
                 Ok(serde_json::to_value(GetMessagesResult {
-                    messages: snapshot.messages,
+                    messages: pi_agent_messages(snapshot.messages)?,
                 })?)
             }),
         ),
@@ -1919,8 +2064,11 @@ fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Map Vanora's stored conversation envelope to Pi's AgentMessage only when
-/// the stored payload already contains the required information.
+/// Map Vanora's stored conversation envelope to Pi's AgentMessage.
+///
+/// Newer transcripts carry a Pi replay record for assistant and tool-result
+/// messages. Older records fall back to the legacy projections so RPC clients
+/// still receive a valid message shape instead of the internal envelope.
 fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_json::Value> {
     let kind = data.get("type")?.as_str()?;
     let payload = data.get("payload")?;
@@ -1930,6 +2078,17 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
             "content": payload.as_str()?,
             "timestamp": timestamp,
         })),
+        "user_at" => {
+            let payload = payload.as_object()?;
+            Some(json!({
+                "role": "user",
+                "content": payload.get("text")?.as_str()?,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
         "user_with_images" => {
             let payload = payload.as_object()?;
             let text = payload.get("text")?.as_str()?;
@@ -1943,18 +2102,133 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
                 if image.get("type").and_then(serde_json::Value::as_str) != Some("image") {
                     return None;
                 }
+                let mime_type = image
+                    .get("mimeType")
+                    .or_else(|| image.get("mime_type"))?
+                    .as_str()?;
                 content.push(json!({
                     "type": "image",
                     "data": image.get("data")?.as_str()?,
-                    "mimeType": image.get("mimeType")?.as_str()?,
+                    "mimeType": mime_type,
                 }));
             }
-            Some(json!({ "role": "user", "content": content, "timestamp": timestamp }))
+            Some(json!({
+                "role": "user",
+                "content": content,
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
         }
-        "assistant" => pi_message_with_role(payload.get("replay")?, "assistant"),
-        "tool_result" => pi_message_with_role(payload.get("replay")?, "toolResult"),
+        "assistant" => {
+            if let Some(replay) = payload.get("replay") {
+                return pi_message_with_role(replay, "assistant");
+            }
+            let mut message = json!({
+                "role": "assistant",
+                "content": [],
+                "api": "",
+                "provider": "",
+                "model": "",
+                "usage": pi_usage(&vanora_core::ProviderUsage::default()),
+                "stopReason": "stop",
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            });
+            let content = message.get_mut("content")?.as_array_mut()?;
+            if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+            {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            if let Some(tool_calls) = payload
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+            {
+                for call in tool_calls {
+                    content.push(json!({
+                        "type": "toolCall",
+                        "id": call.get("id")?.as_str()?,
+                        "name": call.get("name")?.as_str()?,
+                        "arguments": call.get("input").cloned().unwrap_or_else(|| json!({})),
+                    }));
+                }
+            }
+            if let Some(stop_reason) = payload
+                .get("stop_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                message["stopReason"] = json!(pi_stop_reason(stop_reason));
+            }
+            if let Some(response_id) = payload
+                .get("response_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                message["responseId"] = json!(response_id);
+            }
+            if let Some(usage) = payload.get("usage")
+                && let Ok(usage) =
+                    serde_json::from_value::<vanora_core::ProviderUsage>(usage.clone())
+            {
+                message["usage"] = pi_usage(&usage);
+            }
+            Some(message)
+        }
+        "tool_result" => {
+            if let Some(replay) = payload.get("replay") {
+                return pi_message_with_role(replay, "toolResult");
+            }
+            Some(json!({
+                "role": "toolResult",
+                "toolCallId": payload.get("id")?.as_str()?,
+                "toolName": payload
+                    .get("tool_name")
+                    .or_else(|| payload.get("toolName"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                "content": [{
+                    "type": "text",
+                    "text": payload.get("content")?.as_str()?,
+                }],
+                "isError": payload
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                "timestamp": payload
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(timestamp),
+            }))
+        }
         _ => None,
     }
+}
+
+fn pi_stop_reason(reason: &str) -> &str {
+    match reason {
+        "tool_use" => "toolUse",
+        "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred" => reason,
+        _ => reason,
+    }
+}
+
+/// Translate every internal message from `get_messages` into Pi's AgentMessage
+/// wire shape. A malformed internal envelope is reported instead of leaking it.
+fn pi_agent_messages(messages: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>> {
+    messages
+        .into_iter()
+        .map(|message| {
+            let kind = message
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            pi_session_message(&message, 0)
+                .with_context(|| format!("decode persisted {kind} message for RPC output"))
+        })
+        .collect()
 }
 
 fn pi_message_with_role(message: &serde_json::Value, role: &str) -> Option<serde_json::Value> {
@@ -2008,6 +2282,167 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_messages_converts_every_internal_message_kind() {
+        let messages = vec![
+            json!({"type": "user", "payload": "plain"}),
+            json!({
+                "type": "user_at",
+                "payload": {"text": "timestamped", "timestamp": 101},
+            }),
+            json!({
+                "type": "user_with_images",
+                "payload": {
+                    "text": "look",
+                    "images": [{
+                        "type": "image",
+                        "data": "YWJj",
+                        "mime_type": "image/png",
+                    }],
+                    "timestamp": 102,
+                },
+            }),
+            json!({
+                "type": "assistant",
+                "payload": {
+                    "text": "answer",
+                    "tool_calls": [],
+                    "replay": {
+                        "content": [{"type": "text", "text": "answer"}],
+                        "api": "openai-responses",
+                        "provider": "openai",
+                        "model": "fixture",
+                        "usage": {
+                            "input": 10,
+                            "output": 2,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "totalTokens": 12,
+                            "cost": {
+                                "input": 0.0,
+                                "output": 0.0,
+                                "cacheRead": 0.0,
+                                "cacheWrite": 0.0,
+                                "total": 0.0,
+                            },
+                        },
+                        "stopReason": "stop",
+                        "timestamp": 103,
+                    },
+                },
+            }),
+            json!({
+                "type": "tool_result",
+                "payload": {
+                    "id": "call-1",
+                    "content": "ok",
+                    "is_error": false,
+                    "replay": {
+                        "toolCallId": "call-1",
+                        "toolName": "read",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "isError": false,
+                        "timestamp": 104,
+                    },
+                },
+            }),
+        ];
+        let converted = pi_agent_messages(messages).unwrap();
+        assert_eq!(converted.len(), 5);
+        for message in &converted {
+            assert!(message.get("role").is_some());
+            assert!(message.get("type").is_none());
+            assert!(message.get("payload").is_none());
+        }
+        assert_eq!(converted[0]["role"], "user");
+        assert_eq!(converted[0]["content"], "plain");
+        assert_eq!(converted[1]["content"], "timestamped");
+        assert_eq!(converted[1]["timestamp"], 101);
+        assert_eq!(converted[2]["content"][1]["mimeType"], "image/png");
+        assert_eq!(converted[3]["role"], "assistant");
+        assert_eq!(converted[3]["content"][0]["text"], "answer");
+        assert_eq!(converted[4]["role"], "toolResult");
+        assert_eq!(converted[4]["toolCallId"], "call-1");
+    }
+
+    #[test]
+    fn compact_result_usage_uses_pi_token_names() {
+        let value = compact_result_value(ManualCompactionResult {
+            summary: Some("summary".to_owned()),
+            tokens_before: 100,
+            estimated_tokens_after: 20,
+            first_kept_entry_id: None,
+            retained_messages: 1,
+            usage: Some(vanora_core::ProviderUsage {
+                input_tokens: 100,
+                output_tokens: 5,
+                cache_read_tokens: 3,
+                cache_write_tokens: 2,
+                total_tokens: 110,
+                ..vanora_core::ProviderUsage::default()
+            }),
+        })
+        .unwrap();
+        assert_eq!(value["usage"]["input"], 100);
+        assert_eq!(value["usage"]["output"], 5);
+        assert_eq!(value["usage"]["cacheRead"], 3);
+        assert_eq!(value["usage"]["cacheWrite"], 2);
+        assert_eq!(value["usage"]["totalTokens"], 110);
+        assert!(value["usage"].get("inputTokens").is_none());
+    }
+
+    #[test]
+    fn unknown_commands_keep_their_request_id_and_name() {
+        let line = br#"{"type": "switch_session", "id": "req-1", "sessionPath": "x"}"#;
+        assert!(parse_input_record(line).is_err());
+        assert_eq!(
+            unknown_command_record(line),
+            Some((Some("req-1".to_owned()), "switch_session".to_owned()))
+        );
+        assert!(!known_record_type("switch_session"));
+        assert!(known_record_type("get_state"));
+        assert_eq!(unknown_command_record(b"not json"), None);
+    }
+
+    #[test]
+    fn unspecified_thinking_uses_the_model_effective_level() {
+        assert_eq!(
+            rpc_effective_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": false}))
+            ),
+            RpcThinkingLevel::Off
+        );
+        assert_eq!(
+            rpc_effective_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": true}))
+            ),
+            RpcThinkingLevel::Medium
+        );
+    }
+
+    #[test]
+    fn a_second_pending_new_session_is_rejected_without_losing_the_first() {
+        let mut pending = None;
+        reserve_pending_new_session(&mut pending, Some("first".to_owned()), None).unwrap();
+        assert!(
+            reserve_pending_new_session(&mut pending, Some("second".to_owned()), None).is_err()
+        );
+        assert_eq!(
+            pending.as_ref().and_then(|pending| pending.id.as_deref()),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn deferred_thinking_switch_emits_a_state_change_event() {
+        assert_eq!(
+            thinking_level_changed_event(RpcThinkingLevel::High),
+            json!({"type": "thinking_level_changed", "level": "high"})
+        );
+    }
 
     #[tokio::test]
     async fn wrong_kind_leaves_stdio_interaction_pending() {

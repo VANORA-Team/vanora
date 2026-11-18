@@ -65,7 +65,6 @@ impl StreamingToolUpdate {
 }
 
 /// Stateful Pi JSON event mapping shared by one-shot JSON and RPC output.
-#[derive(Default)]
 pub(crate) struct PiJsonEventMapper {
     messages: Vec<Value>,
     typed_stream_started: bool,
@@ -73,6 +72,25 @@ pub(crate) struct PiJsonEventMapper {
     fallback_text: String,
     content_indices: BTreeMap<usize, usize>,
     streaming_tools: BTreeMap<String, StreamingToolUpdate>,
+    /// Latest provider-reported usage for the current assistant response.
+    latest_usage: Value,
+    /// A terminal content-block update held until provider usage arrives.
+    deferred_assistant_update: Option<Value>,
+}
+
+impl Default for PiJsonEventMapper {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            typed_stream_started: false,
+            fallback_text_started: false,
+            fallback_text: String::new(),
+            content_indices: BTreeMap::new(),
+            streaming_tools: BTreeMap::new(),
+            latest_usage: empty_usage(),
+            deferred_assistant_update: None,
+        }
+    }
 }
 
 impl PiJsonEventMapper {
@@ -81,15 +99,18 @@ impl PiJsonEventMapper {
         let mut records = Vec::new();
         match event {
             AgentEvent::AgentStart => {
+                self.flush_deferred_assistant_update(&mut records);
                 self.messages.clear();
                 self.content_indices.clear();
                 self.streaming_tools.clear();
                 self.typed_stream_started = false;
                 self.fallback_text_started = false;
                 self.fallback_text.clear();
+                self.latest_usage = empty_usage();
                 records.push(json!({"type": "agent_start"}));
             }
             AgentEvent::TurnStart { .. } => {
+                self.flush_deferred_assistant_update(&mut records);
                 self.content_indices.clear();
                 self.typed_stream_started = false;
                 self.fallback_text_started = false;
@@ -98,18 +119,24 @@ impl PiJsonEventMapper {
             }
             AgentEvent::MessageStart { message } => {
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    self.flush_deferred_assistant_update(&mut records);
                     self.typed_stream_started = false;
                     self.fallback_text_started = false;
                     self.fallback_text.clear();
                     self.content_indices.clear();
+                    self.latest_usage = message.get("usage").cloned().unwrap_or_else(empty_usage);
                 }
                 records.push(json!({"type": "message_start", "message": message}));
             }
             AgentEvent::MessageEnd { message } => {
-                if message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && !self.typed_stream_started
-                {
-                    records.extend(self.final_assistant_text_end(&message));
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(usage) = message.get("usage") {
+                        self.latest_usage = usage.clone();
+                    }
+                    self.flush_deferred_assistant_update(&mut records);
+                    if !self.typed_stream_started {
+                        records.extend(self.final_assistant_text_end(&message));
+                    }
                 }
                 self.messages.push(message.clone());
                 records.push(json!({"type": "message_end", "message": message}));
@@ -119,7 +146,7 @@ impl PiJsonEventMapper {
                     if !self.fallback_text_started {
                         records.push(message_update(
                             json!({"type": "text_start", "contentIndex": 0}),
-                            empty_usage(),
+                            self.latest_usage.clone(),
                         ));
                         self.fallback_text_started = true;
                     }
@@ -130,16 +157,33 @@ impl PiJsonEventMapper {
                             "contentIndex": 0,
                             "delta": text,
                         }),
-                        empty_usage(),
+                        self.latest_usage.clone(),
                     ));
                 }
             }
             AgentEvent::AssistantStream { event } => {
-                if matches!(&event, AssistantStreamEvent::Start) {
-                    self.typed_stream_started = true;
-                }
-                if let Some(assistant_message_event) = self.assistant_message_event(&event) {
-                    records.push(message_update(assistant_message_event, empty_usage()));
+                if let AssistantStreamEvent::Done { usage, .. } = &event {
+                    if let Some(usage) = usage {
+                        self.latest_usage = pi_usage(usage);
+                    }
+                    self.flush_deferred_assistant_update(&mut records);
+                } else if matches!(&event, AssistantStreamEvent::Error { .. }) {
+                    self.flush_deferred_assistant_update(&mut records);
+                } else {
+                    self.flush_deferred_assistant_update(&mut records);
+                    if matches!(&event, AssistantStreamEvent::Start) {
+                        self.typed_stream_started = true;
+                    }
+                    if let Some(assistant_message_event) = self.assistant_message_event(&event) {
+                        if is_terminal_assistant_event(&event) {
+                            self.deferred_assistant_update = Some(assistant_message_event);
+                        } else {
+                            records.push(message_update(
+                                assistant_message_event,
+                                self.latest_usage.clone(),
+                            ));
+                        }
+                    }
                 }
             }
             AgentEvent::ToolCallStart {
@@ -267,6 +311,7 @@ impl PiJsonEventMapper {
                 tool_results,
                 ..
             } => {
+                self.flush_deferred_assistant_update(&mut records);
                 let mut record = json!({"type": "turn_end", "toolResults": tool_results});
                 if let Some(message) = message {
                     record["message"] = message;
@@ -274,9 +319,11 @@ impl PiJsonEventMapper {
                 records.push(record);
             }
             AgentEvent::AgentEnd => {
+                self.flush_deferred_assistant_update(&mut records);
                 records.push(self.agent_end_record(false));
             }
             AgentEvent::AgentError { message } => {
+                self.flush_deferred_assistant_update(&mut records);
                 records.push(serde_json::to_value(AgentEvent::AgentError { message })?);
             }
             AgentEvent::AutoRetryStart {
@@ -285,6 +332,7 @@ impl PiJsonEventMapper {
                 delay_ms,
                 error_message,
             } => {
+                self.flush_deferred_assistant_update(&mut records);
                 records.push(self.agent_end_record(true));
                 records.push(json!({
                     "type": "auto_retry_start",
@@ -312,6 +360,12 @@ impl PiJsonEventMapper {
             other => records.push(serde_json::to_value(other)?),
         }
         Ok(records)
+    }
+
+    fn flush_deferred_assistant_update(&mut self, records: &mut Vec<Value>) {
+        if let Some(event) = self.deferred_assistant_update.take() {
+            records.push(message_update(event, self.latest_usage.clone()));
+        }
     }
 
     fn assistant_message_event(&mut self, event: &AssistantStreamEvent) -> Option<Value> {
@@ -445,6 +499,15 @@ impl PiJsonEventMapper {
     }
 }
 
+fn is_terminal_assistant_event(event: &AssistantStreamEvent) -> bool {
+    matches!(
+        event,
+        AssistantStreamEvent::TextEnd { .. }
+            | AssistantStreamEvent::ThinkingEnd { .. }
+            | AssistantStreamEvent::ToolCallEnd { .. }
+    )
+}
+
 fn message_update(assistant_message_event: Value, usage: Value) -> Value {
     json!({
         "type": "message_update",
@@ -470,7 +533,7 @@ fn empty_usage() -> Value {
     })
 }
 
-fn pi_usage(usage: &vanora_core::ProviderUsage) -> Value {
+pub(crate) fn pi_usage(usage: &vanora_core::ProviderUsage) -> Value {
     let cost = usage.cost.as_ref().map_or_else(
         || json!({"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}),
         |cost| {
@@ -516,6 +579,55 @@ mod tests {
                 .unwrap(),
             vec![json!({"type": "agent_settled", "aborted": true})],
         );
+    }
+
+    #[test]
+    fn streaming_updates_carry_the_latest_provider_usage() {
+        let mut mapper = PiJsonEventMapper::default();
+        mapper.map(AgentEvent::AgentStart).unwrap();
+        for event in [
+            AssistantStreamEvent::Start,
+            AssistantStreamEvent::TextStart { content_index: 0 },
+            AssistantStreamEvent::TextDelta {
+                content_index: 0,
+                delta: "hello".to_owned(),
+            },
+        ] {
+            mapper.map(AgentEvent::AssistantStream { event }).unwrap();
+        }
+        assert!(
+            mapper
+                .map(AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::TextEnd {
+                        content_index: 0,
+                        content: "hello".to_owned(),
+                    },
+                })
+                .unwrap()
+                .is_empty()
+        );
+        let records = mapper
+            .map(AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::Done {
+                    stop_reason: Some("stop".to_owned()),
+                    usage: Some(vanora_core::ProviderUsage {
+                        input_tokens: 100,
+                        output_tokens: 5,
+                        cache_read_tokens: 3,
+                        cache_write_tokens: 2,
+                        total_tokens: 110,
+                        ..vanora_core::ProviderUsage::default()
+                    }),
+                },
+            })
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["assistantMessageEvent"]["type"], "text_end");
+        assert_eq!(records[0]["usage"]["input"], json!(100));
+        assert_eq!(records[0]["usage"]["output"], json!(5));
+        assert_eq!(records[0]["usage"]["cacheRead"], json!(3));
+        assert_eq!(records[0]["usage"]["cacheWrite"], json!(2));
+        assert_eq!(records[0]["usage"]["totalTokens"], json!(110));
     }
 
     #[test]

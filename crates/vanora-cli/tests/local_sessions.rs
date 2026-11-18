@@ -1,6 +1,8 @@
 use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -209,7 +211,7 @@ impl TestProject {
             .expect("run local session command")
     }
 
-    async fn rpc_state(&self, args: &[&str]) -> Value {
+    fn write_model_config(&self) -> PathBuf {
         let models = json!({
             "providers": {
                 (PROVIDER): {
@@ -222,6 +224,11 @@ impl TestProject {
         });
         let models_path = self.0.join("models.json");
         fs::write(&models_path, models.to_string()).expect("write loopback-only model config");
+        models_path
+    }
+
+    async fn rpc_response(&self, args: &[&str], input: &[u8]) -> Value {
+        let models_path = self.write_model_config();
         let mut child = tokio::process::Command::from(self.command())
             .env("USERPROFILE", &self.0)
             .env("VANORA_MODELS_PATH", models_path)
@@ -240,21 +247,29 @@ impl TestProject {
             .kill_on_drop(true)
             .spawn()
             .expect("start local JSONL RPC");
-        let input = b"{\"type\":\"get_state\",\"id\":\"session-test\"}\n";
         child
             .stdin
             .take()
             .expect("RPC stdin")
             .write_all(input)
             .await
-            .expect("send get_state and close RPC stdin");
+            .expect("send RPC input and close RPC stdin");
         let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
             .await
-            .expect("local get_state completes before timeout")
+            .expect("local RPC completes before timeout")
             .expect("collect RPC output");
         let output = successful_stdout(output);
-        let response: Value =
-            serde_json::from_str(&output).expect("decode single get_state response");
+        output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("decode RPC record"))
+            .find(|record| record["type"] == "response")
+            .expect("RPC response record")
+    }
+
+    async fn rpc_state(&self, args: &[&str]) -> Value {
+        let response = self
+            .rpc_response(args, b"{\"type\":\"get_state\",\"id\":\"session-test\"}\n")
+            .await;
         assert_eq!(response["id"], "session-test");
         assert_eq!(response["success"], true, "RPC response: {response}");
         response["data"].clone()
@@ -280,6 +295,296 @@ fn append_message(store: &SessionStore, id: SessionId, text: &str) -> EntryId {
         .append(id, "message", json!({"type": "user", "payload": text}))
         .expect("append test message")
         .id
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_stdin_with_redirected_stdout_uses_print_mode() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let project = TestProject::new();
+    let models_path = project.write_model_config();
+    let stdout_path = project.0.join("pty-stdout.txt");
+    let stderr_path = project.0.join("pty-stderr.txt");
+    let mut command = CommandBuilder::new("sh");
+    command.args([
+        "-c",
+        "exec \"$0\" --tool-dir \"$1\" --provider \"$2\" --model \"$3\" > \"$4\" 2> \"$5\"",
+        env!("CARGO_BIN_EXE_vanora"),
+        project.0.to_str().expect("UTF-8 test project path"),
+        PROVIDER,
+        MODEL,
+        stdout_path.to_str().expect("UTF-8 stdout path"),
+        stderr_path.to_str().expect("UTF-8 stderr path"),
+    ]);
+    command.env("USERPROFILE", project.0.to_str().unwrap());
+    command.env(
+        "VANORA_MODELS_PATH",
+        models_path.to_str().expect("UTF-8 model path"),
+    );
+    command.env("AWS_EC2_METADATA_DISABLED", "true");
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open PTY");
+    let mut child = pair.slave.spawn_command(command).expect("spawn under PTY");
+    drop(pair.slave);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll PTY child") {
+            assert!(status.success(), "PTY invocation failed");
+            break;
+        }
+        if Instant::now() > deadline {
+            child.kill().ok();
+            panic!(
+                "PTY child did not finish; the TUI was probably launched with redirected stdout"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(pair.master);
+    assert_eq!(
+        fs::read(&stdout_path).expect("read redirected stdout"),
+        b"",
+        "redirected stdout must stay free of TUI output"
+    );
+}
+
+#[test]
+fn empty_print_and_text_mode_noop_with_success() {
+    let project = TestProject::new();
+    let models_path = project.write_model_config();
+    for args in [
+        &["--print"][..],
+        &["--mode", "text"],
+        &["--mode", "text", "--print"],
+        &["--mode", "json"],
+    ] {
+        let output = project
+            .command()
+            .env("USERPROFILE", &project.0)
+            .env("VANORA_MODELS_PATH", &models_path)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args(args)
+            .args(["--provider", PROVIDER, "--model", MODEL])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run an empty one-shot invocation");
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args.contains(&"json") {
+            let header: Value = serde_json::from_slice(&output.stdout).expect("JSON header");
+            assert_eq!(header["type"], "session");
+        } else {
+            assert!(output.stdout.is_empty(), "{args:?} wrote unexpected text");
+        }
+    }
+}
+
+#[test]
+fn json_header_uses_resumed_session_metadata() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let session = store
+        .create(SessionMetadata::new(json!({
+            "provider": PROVIDER,
+            "model": MODEL,
+            "parentSession": "parent-session-id",
+        })))
+        .expect("create resumed fixture session");
+    let models_path = project.write_model_config();
+    let output = project
+        .command()
+        .env("USERPROFILE", &project.0)
+        .env("VANORA_MODELS_PATH", &models_path)
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .args(["--mode", "json", "--session", &session.id.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run JSON header invocation");
+    let stdout = successful_stdout(output);
+    let header: Value = serde_json::from_str(stdout.lines().next().unwrap()).expect("header");
+    assert_eq!(header["id"], session.id.to_string());
+    assert_eq!(header["parentSession"], "parent-session-id");
+    assert_eq!(
+        header["timestamp"],
+        vanora_cli_timestamp(session.created_at_ms)
+    );
+}
+
+fn vanora_cli_timestamp(timestamp_ms: u64) -> Value {
+    let seconds = timestamp_ms / 1_000;
+    let millis = timestamp_ms % 1_000;
+    let days = seconds / 86_400;
+    let time_of_day = seconds % 86_400;
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day / 60) % 60;
+    let second = time_of_day % 60;
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    json!(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+    ))
+}
+
+#[test]
+fn resolves_sessions_by_unique_prefix_and_file_path() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let session = create_session(&store, Some("Resolve fixture"));
+    let full_id = session.id.to_string();
+    let prefix = &full_id[..8];
+    let path = store
+        .sessions_dir()
+        .join(format!("{full_id}.jsonl"))
+        .to_string_lossy()
+        .into_owned();
+
+    let by_prefix = project.offline_output(&["--export", prefix]);
+    let stdout = successful_stdout(by_prefix);
+    assert!(stdout.starts_with("Exported to: "), "{stdout}");
+    assert!(
+        project
+            .0
+            .join(format!("vanora-session-{full_id}.html"))
+            .is_file()
+    );
+
+    let by_path = project.offline_output(&["--export", &path]);
+    let stdout = successful_stdout(by_path);
+    assert!(stdout.starts_with("Exported to: "), "{stdout}");
+    assert!(
+        store
+            .sessions_dir()
+            .join(format!("vanora-session-{full_id}.html"))
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn resumes_sessions_by_unique_prefix_and_file_path() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let session = create_session(&store, Some("Resume fixture"));
+    let full_id = session.id.to_string();
+    let prefix = full_id[..8].to_owned();
+    let path = store
+        .sessions_dir()
+        .join(format!("{full_id}.jsonl"))
+        .to_string_lossy()
+        .into_owned();
+
+    for selection in [prefix.as_str(), path.as_str()] {
+        let state = project.rpc_state(&["--session", selection]).await;
+        assert_eq!(state["sessionId"], full_id);
+    }
+}
+
+#[tokio::test]
+async fn rpc_get_state_reports_session_file_and_in_memory_identity() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let session = create_session(&store, None);
+    let state = project
+        .rpc_state(&["--session", &session.id.to_string()])
+        .await;
+    let expected = store.sessions_dir().join(format!("{}.jsonl", session.id));
+    assert_eq!(
+        state["sessionFile"],
+        expected.to_string_lossy().into_owned()
+    );
+    assert_eq!(state["thinkingLevel"], "off");
+
+    let memory = project.rpc_state(&["--no-session"]).await;
+    assert_eq!(memory["sessionId"], Value::Null);
+    assert!(
+        memory.get("sessionFile").is_none(),
+        "in-memory state must not claim a session file: {memory}"
+    );
+    assert_eq!(memory["thinkingLevel"], "off");
+}
+
+#[tokio::test]
+async fn rpc_get_messages_returns_pi_agent_messages() {
+    let project = TestProject::new();
+    let store = SessionStore::project(&project.0);
+    let session = create_session(&store, None);
+    for data in [
+        json!(["message", {"type": "user", "payload": "plain"}]),
+        json!(["message", {"type": "user_at", "payload": {"text": "at", "timestamp": 10}}]),
+        json!(["message", {"type": "assistant", "payload": {
+            "text": "answer",
+            "tool_calls": [],
+            "usage": null,
+            "stop_reason": "stop",
+        }}]),
+        json!(["message", {"type": "tool_result", "payload": {
+            "id": "call-1",
+            "content": "ok",
+            "is_error": false,
+        }}]),
+    ] {
+        let kind = data[0].as_str().unwrap();
+        let payload = data[1].clone();
+        store.append(session.id, kind, payload).unwrap();
+    }
+
+    let response = project
+        .rpc_response(
+            &["--session", &session.id.to_string()],
+            b"{\"type\":\"get_messages\",\"id\":\"messages\"}\n",
+        )
+        .await;
+    assert_eq!(response["id"], "messages");
+    assert_eq!(response["success"], true, "{response}");
+    let messages = response["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[3]["role"], "toolResult");
+    assert_eq!(messages[2]["content"][0]["text"], "answer");
+}
+
+#[tokio::test]
+async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
+    let project = TestProject::new();
+    let response = project
+        .rpc_response(
+            &["--no-session"],
+            b"{\"type\":\"switch_session\",\"id\":\"switch-1\",\"sessionPath\":\"x\"}\n",
+        )
+        .await;
+    assert_eq!(response["id"], "switch-1");
+    assert_eq!(response["command"], "switch_session");
+    assert_eq!(response["success"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unsupported command")),
+        "{response}"
+    );
 }
 
 fn successful_stdout(output: Output) -> String {

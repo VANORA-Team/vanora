@@ -35,6 +35,7 @@ mod rpc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum RunMode {
+    Text,
     Json,
     Rpc,
 }
@@ -108,9 +109,9 @@ struct RuntimeArgs {
     #[arg(long)]
     api_key: Option<String>,
 
-    /// Resume a Vanora session by ID. New sessions are created by default.
+    /// Resume a Vanora session by full ID, unique ID prefix, or session file path.
     #[arg(long)]
-    session: Option<SessionId>,
+    session: Option<String>,
 
     /// Run without saving a session.
     #[arg(long, conflicts_with = "session")]
@@ -189,8 +190,9 @@ struct Args {
     #[arg(short, long)]
     print: bool,
 
-    /// Run a long-lived JSONL RPC process over stdin/stdout.
-    #[arg(long, value_enum, conflicts_with = "print")]
+    /// Select text, JSON, or RPC output. JSON and RPC run one-shot/long-lived
+    /// headless processes; text uses the TUI when both streams are terminals.
+    #[arg(long, value_enum)]
     mode: Option<RunMode>,
 
     /// Initial prompt. If omitted, read it from stdin.
@@ -238,11 +240,17 @@ async fn main() -> ExitCode {
 
 /// `vanora` with no arguments opens the TUI; TUI-only options route there too.
 fn should_launch_tui(argv: &[OsString]) -> bool {
-    tui_requested(argv, io::stdin().is_terminal())
+    tui_requested(argv, io::stdin().is_terminal(), io::stdout().is_terminal())
 }
 
-fn tui_requested(argv: &[OsString], stdin_is_terminal: bool) -> bool {
-    if !stdin_is_terminal {
+/// Text output uses final-response-only print semantics whenever the run is
+/// non-interactive, even without an explicit `--print`.
+fn text_print_mode(print: bool, stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    print || !stdin_is_terminal || !stdout_is_terminal
+}
+
+fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    if !stdin_is_terminal || !stdout_is_terminal {
         return false;
     }
     let tokens = argv
@@ -309,29 +317,44 @@ async fn run_cli() -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(id_arg) = args.export.first() {
-        let id: SessionId = id_arg
+    if let Some(selection_arg) = args.export.first() {
+        let selection = selection_arg
             .to_str()
-            .context("session ID must be valid UTF-8")?
-            .parse()
-            .with_context(|| format!("invalid session ID {id_arg:?}"))?;
+            .context("session ID or path must be valid UTF-8")?;
+        let selection = resolve_session_selection(&store, selection)?;
         let output_path = args.export.get(1).map(Path::new);
+        let working_directory = if output_path.is_none() {
+            selection
+                .file
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&args.runtime.tool_dir)
+        } else {
+            &args.runtime.tool_dir
+        };
         let path = vanora_core::export_saved_session_html(
-            &store,
-            id,
-            &args.runtime.tool_dir,
+            &selection.store,
+            selection.id,
+            working_directory,
             output_path,
         )?;
-        writeln!(io::stdout().lock(), "{}", path.display()).context("report HTML export path")?;
+        writeln!(io::stdout().lock(), "Exported to: {}", path.display())
+            .context("report HTML export path")?;
         return Ok(ExitCode::SUCCESS);
     }
     run_agent(args, store).await
 }
 
-async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCode> {
+async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let print_mode = text_print_mode(args.print, stdin_is_terminal, stdout_is_terminal);
+    if rpc_mode && args.prompt.iter().any(|argument| argument.starts_with('@')) {
+        bail!("@file arguments are not supported in RPC mode");
+    }
     if rpc_mode && !args.prompt.is_empty() {
         bail!("--mode rpc reads commands from stdin and does not accept an initial prompt");
     }
@@ -340,22 +363,34 @@ async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCo
             "--image cannot be used with --mode rpc; include image blocks in RPC prompt commands"
         );
     }
-    let images = if rpc_mode {
+    let mut images = if rpc_mode {
         Vec::new()
     } else {
         load_cli_images(&args.images)?
     };
-    let prompt = if rpc_mode {
-        None
+    let prompt_input = if rpc_mode {
+        PromptInput::default()
     } else {
-        Some(read_prompt(args.prompt)?)
+        prepare_prompt_input(
+            std::mem::take(&mut args.prompt),
+            &mut images,
+            stdin_is_terminal,
+        )?
     };
+    let selection = match args.runtime.session.as_deref() {
+        Some(selection) => Some(resolve_session_selection(&session_store, selection)?),
+        None => None,
+    };
+    if let Some(selection) = &selection {
+        session_store = selection.store.clone();
+    }
+    let mut session_id = selection.as_ref().map(|selection| selection.id);
     if args.continue_recent {
-        args.runtime.session = session_store
+        session_id = session_store
             .most_recent_session_id()
             .context("find most recent project session")?;
     }
-    if let Some(id) = args.runtime.session {
+    if let Some(id) = session_id {
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
     let user_config_dir = user_config_dir()?;
@@ -365,12 +400,12 @@ async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCo
     let skills = runtime_skill_catalog(&args.runtime, Some(&config.agent_user_dir));
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(settings.session_defaults))?
-    } else if let Some(id) = args.runtime.session {
-        AgentSession::resume(config, session_store, id)?
+    } else if let Some(id) = session_id {
+        AgentSession::resume(config, session_store.clone(), id)?
     } else {
         AgentSession::create(
             config.with_session_defaults(settings.session_defaults),
-            session_store,
+            session_store.clone(),
         )?
     };
     agent.set_prompt_templates(templates);
@@ -395,26 +430,14 @@ async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCo
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut text_output = TextPromptOutput {
-        final_only: args.print,
+        final_only: print_mode,
         ..TextPromptOutput::default()
     };
     let mut json_event_mapper = json_events::PiJsonEventMapper::default();
     if json_mode {
-        let tool_dir = args
-            .runtime
-            .tool_dir
-            .canonicalize()
-            .context("canonicalize tool directory for session header")?;
         write_json_line(
             &mut stdout,
-            &serde_json::json!({
-                "type": "session",
-                "version": 3,
-                "id": agent.session_id().map(|id| id.to_string()),
-                "timestamp": rpc::pi_iso_timestamp(unix_timestamp_ms())
-                    .context("format JSON session header timestamp")?,
-                "cwd": tool_dir.to_string_lossy().into_owned(),
-            }),
+            &json_session_header(agent.session_id(), &session_store, &args.runtime.tool_dir)?,
         )?;
     }
     let mut sink = |event: AgentEvent| -> Result<()> {
@@ -426,13 +449,23 @@ async fn run_agent(mut args: Args, session_store: SessionStore) -> Result<ExitCo
         }
         text_output.on_event(event, &mut stdout, &mut stderr)
     };
-    let result = agent
-        .prompt_with_raw_images(
-            prompt.expect("non-RPC mode always reads a prompt"),
-            images,
-            &mut sink,
-        )
-        .await;
+    let mut prompts = prompt_input
+        .initial
+        .into_iter()
+        .chain(prompt_input.remaining)
+        .collect::<Vec<_>>()
+        .into_iter();
+    let mut result = Ok(());
+    let mut next_images = Some(images);
+    for prompt in prompts.by_ref() {
+        let images = next_images.take().unwrap_or_default();
+        result = agent
+            .prompt_with_raw_images(prompt, images, &mut sink)
+            .await;
+        if result.is_err() {
+            break;
+        }
+    }
     drop(agent);
     if let Some(worker) = interaction_worker
         && worker.join().is_err()
@@ -656,12 +689,18 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
 
-    let store = SessionStore::project(&args.runtime.tool_dir);
+    let mut store = SessionStore::project(&args.runtime.tool_dir);
+    let mut startup_session_id = None;
+    if let Some(selection) = args.runtime.session.as_deref() {
+        let selection = resolve_session_selection(&store, selection)?;
+        store = selection.store;
+        startup_session_id = Some(selection.id);
+    }
     let explicit_model_selection = args.runtime.provider.is_some()
         || args.runtime.model.is_some()
         || args.runtime.api.is_some()
         || env::var_os("VANORA_PROVIDER").is_some();
-    if !explicit_model_selection && let Some(id) = args.runtime.session {
+    if !explicit_model_selection && let Some(id) = startup_session_id {
         restore_session_model_selection(&mut args.runtime, &store, id)?;
     }
     let user_config_dir = user_config_dir()?;
@@ -686,7 +725,6 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let sessions =
         vanora_server::SessionManager::with_prompt_resources(store, config, templates, skills)
             .with_session_defaults(settings.session_defaults);
-    let startup_session_id = args.runtime.session;
     if let Some(id) = startup_session_id
         && !sessions.session_ids()?.contains(&id)
     {
@@ -1502,24 +1540,224 @@ fn sanitize_terminal_text(text: &str) -> String {
         .collect()
 }
 
-fn read_prompt(arguments: Vec<String>) -> Result<String> {
-    let argument_prompt = arguments.join(" ");
+#[derive(Default)]
+struct PromptInput {
+    initial: Option<String>,
+    remaining: Vec<String>,
+}
+
+/// Build Pi's one-shot prompt sequence: stdin, `@file` contents, then the
+/// first positional message as the initial prompt, followed by the rest.
+fn prepare_prompt_input(
+    arguments: Vec<String>,
+    images: &mut Vec<RawImageContent>,
+    stdin_is_terminal: bool,
+) -> Result<PromptInput> {
+    let mut file_arguments = Vec::new();
+    let mut messages = Vec::new();
+    for argument in arguments {
+        if let Some(path) = argument.strip_prefix('@') {
+            file_arguments.push(path.to_owned());
+        } else {
+            messages.push(argument);
+        }
+    }
+
+    let mut file_text = String::new();
+    for file_argument in file_arguments {
+        if file_argument.is_empty() {
+            bail!("@file requires a path");
+        }
+        let path = PathBuf::from(&file_argument);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            env::current_dir()
+                .context("resolve @file from the current directory")?
+                .join(path)
+        };
+        if !path.is_file() {
+            bail!("file not found for @{file_argument}: {}", path.display());
+        }
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("read @file {}", path.display()))?;
+        if bytes.is_empty() {
+            continue;
+        }
+        match String::from_utf8(bytes.clone()) {
+            Ok(contents) => {
+                let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+                file_text.push_str(&format!(
+                    "<file name=\"{}\">\n{contents}\n</file>\n",
+                    path.display()
+                ));
+            }
+            Err(_) => match RawImageContent::from_image_bytes(&bytes) {
+                Ok(image) => {
+                    file_text.push_str(&format!("<file name=\"{}\"></file>\n", path.display()));
+                    images.push(image);
+                }
+                Err(_) => bail!(
+                    "@{} is neither UTF-8 text nor a supported image",
+                    path.display()
+                ),
+            },
+        }
+    }
+
     let mut stdin_prompt = String::new();
-    if !io::stdin().is_terminal() {
+    if !stdin_is_terminal {
         io::stdin()
             .read_to_string(&mut stdin_prompt)
             .context("read prompt from stdin")?;
-    } else if argument_prompt.is_empty() {
-        bail!("provide a prompt or pipe one through stdin");
+        stdin_prompt = stdin_prompt.trim_end_matches(['\r', '\n']).to_owned();
     }
-    let stdin_prompt = stdin_prompt.trim_end_matches(['\r', '\n']);
-    let prompt = match (stdin_prompt.is_empty(), argument_prompt.is_empty()) {
-        (true, true) => bail!("prompt is empty"),
-        (true, false) => argument_prompt,
-        (false, true) => stdin_prompt.to_owned(),
-        (false, false) => format!("{stdin_prompt}\n{argument_prompt}"),
+
+    let mut parts = Vec::new();
+    if !stdin_prompt.is_empty() {
+        parts.push(stdin_prompt);
+    }
+    if !file_text.is_empty() {
+        parts.push(file_text);
+    }
+    let mut messages = messages.into_iter();
+    if let Some(first) = messages.next()
+        && (!first.is_empty() || !parts.is_empty())
+    {
+        parts.push(first);
+    }
+    Ok(PromptInput {
+        initial: (!parts.is_empty()).then(|| parts.join("")),
+        remaining: messages.collect(),
+    })
+}
+
+#[derive(Clone)]
+struct SessionSelection {
+    store: SessionStore,
+    id: SessionId,
+    /// Set only when the caller supplied a session file path.
+    file: Option<PathBuf>,
+}
+
+fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<SessionSelection> {
+    if selection.trim().is_empty() {
+        bail!("session ID or path cannot be empty");
+    }
+    let path_like = selection.contains('/')
+        || selection.contains('\\')
+        || selection.ends_with(".jsonl")
+        || Path::new(selection).is_file();
+    if path_like {
+        let path = Path::new(selection);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .context("resolve session file path")?
+                .join(path)
+        };
+        if !path.is_file() {
+            bail!("session file not found: {}", path.display());
+        }
+        let id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .with_context(|| format!("session file name must end in .jsonl: {}", path.display()))?
+            .parse::<SessionId>()
+            .with_context(|| {
+                format!(
+                    "session file name must be a full session ID: {}",
+                    path.display()
+                )
+            })?;
+        let sessions_dir = path
+            .parent()
+            .context("session file path has no parent directory")?;
+        let data_dir = sessions_dir
+            .parent()
+            .context("session file must live inside a sessions directory")?;
+        let store = SessionStore::from_data_dir(data_dir);
+        return Ok(SessionSelection {
+            store,
+            id,
+            file: Some(path),
+        });
+    }
+
+    if let Ok(id) = selection.parse::<SessionId>() {
+        return Ok(SessionSelection {
+            store: store.clone(),
+            id,
+            file: None,
+        });
+    }
+
+    let matches = store
+        .list_session_ids()
+        .context("list saved project sessions")?
+        .into_iter()
+        .filter(|id| id.to_string().starts_with(selection))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [id] => Ok(SessionSelection {
+            store: store.clone(),
+            id: *id,
+            file: None,
+        }),
+        [] => bail!("no session matches {selection:?}"),
+        _ => bail!(
+            "session ID prefix {selection:?} is ambiguous (matches {} sessions)",
+            matches.len()
+        ),
+    }
+}
+
+fn json_session_header(
+    session_id: Option<SessionId>,
+    store: &SessionStore,
+    tool_dir: &Path,
+) -> Result<serde_json::Value> {
+    let (timestamp_ms, parent_session, stored_cwd) = match session_id {
+        Some(id) => match store.load(id) {
+            Ok(snapshot) => (
+                snapshot.created_at_ms,
+                snapshot
+                    .metadata
+                    .0
+                    .get("parentSession")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                snapshot
+                    .metadata
+                    .0
+                    .get("cwd")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from),
+            ),
+            Err(_) => (unix_timestamp_ms(), None, None),
+        },
+        None => (unix_timestamp_ms(), None, None),
     };
-    Ok(prompt)
+    let cwd = match stored_cwd {
+        Some(cwd) => cwd,
+        None => tool_dir
+            .canonicalize()
+            .context("canonicalize tool directory for session header")?,
+    };
+    let mut header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": session_id.map(|id| id.to_string()),
+        "timestamp": rpc::pi_iso_timestamp(timestamp_ms)
+            .context("format JSON session header timestamp")?,
+        "cwd": cwd.to_string_lossy().into_owned(),
+    });
+    if let Some(parent_session) = parent_session {
+        header["parentSession"] = serde_json::json!(parent_session);
+    }
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -1531,9 +1769,19 @@ mod tests {
     }
 
     #[test]
-    fn plain_invocation_opens_the_tui() {
-        assert!(tui_requested(&argv(&["vanora"]), true));
-        assert!(!tui_requested(&argv(&["vanora"]), false));
+    fn plain_invocation_opens_the_tui_only_when_both_streams_are_terminals() {
+        assert!(tui_requested(&argv(&["vanora"]), true, true));
+        assert!(!tui_requested(&argv(&["vanora"]), false, true));
+        assert!(!tui_requested(&argv(&["vanora"]), true, false));
+        assert!(!tui_requested(&argv(&["vanora"]), false, false));
+    }
+
+    #[test]
+    fn non_interactive_text_output_uses_print_semantics() {
+        assert!(text_print_mode(false, false, true));
+        assert!(text_print_mode(false, true, false));
+        assert!(text_print_mode(true, true, true));
+        assert!(!text_print_mode(false, true, true));
     }
 
     #[test]
@@ -1550,7 +1798,7 @@ mod tests {
             &["vanora", "--session=id"],
             &["vanora", "hello"],
         ] {
-            assert!(!tui_requested(&argv(args), true), "{args:?}");
+            assert!(!tui_requested(&argv(args), true, true), "{args:?}");
         }
     }
 
@@ -1569,12 +1817,84 @@ mod tests {
             &["vanora", "--new-session", "--server", "http://127.0.0.1:1"],
             &["vanora", "--use-theme", "dark"],
         ] {
-            assert!(tui_requested(&argv(args), true), "{args:?}");
+            assert!(tui_requested(&argv(args), true, true), "{args:?}");
         }
         assert!(!tui_requested(
             &argv(&["vanora", "--resume", "00000000-0000-4000-8000-000000000000"]),
+            false,
             false
         ));
+        assert!(!tui_requested(
+            &argv(&["vanora", "--resume", "00000000-0000-4000-8000-000000000000"]),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn mode_text_is_accepted_and_print_no_longer_conflicts() {
+        let text = Args::try_parse_from(["vanora", "--mode", "text"]).unwrap();
+        assert_eq!(text.mode, Some(RunMode::Text));
+        let text_print = Args::try_parse_from(["vanora", "--print", "--mode", "text"]).unwrap();
+        assert!(text_print.print);
+        assert_eq!(text_print.mode, Some(RunMode::Text));
+        let json_print = Args::try_parse_from(["vanora", "--print", "--mode", "json"]).unwrap();
+        assert!(json_print.print);
+        assert_eq!(json_print.mode, Some(RunMode::Json));
+    }
+
+    #[test]
+    fn prompt_input_puts_stdin_and_files_before_the_first_message() {
+        let directory =
+            std::env::temp_dir().join(format!("vanora-prompt-input-{}", SessionId::new()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("context.txt");
+        std::fs::write(&file, "file contents").unwrap();
+        let mut images = Vec::new();
+        let input = prepare_prompt_input(
+            vec![
+                format!("@{}", file.display()),
+                "first prompt".to_owned(),
+                "second prompt".to_owned(),
+            ],
+            &mut images,
+            true,
+        )
+        .unwrap();
+        let initial = input.initial.unwrap();
+        assert!(initial.starts_with(&format!("<file name=\"{}\">", file.display())));
+        assert!(initial.ends_with("first prompt"));
+        assert_eq!(input.remaining, vec!["second prompt"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn empty_prompt_input_is_a_noop() {
+        let mut images = Vec::new();
+        let input = prepare_prompt_input(Vec::new(), &mut images, true).unwrap();
+        assert!(input.initial.is_none());
+        assert!(input.remaining.is_empty());
+    }
+
+    #[test]
+    fn json_session_header_uses_stored_creation_time_and_parent() {
+        let directory =
+            std::env::temp_dir().join(format!("vanora-session-header-{}", SessionId::new()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = SessionStore::project(&directory);
+        let snapshot = store
+            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+                "parentSession": "parent-session-id"
+            })))
+            .unwrap();
+        let header = json_session_header(Some(snapshot.id), &store, &directory).unwrap();
+        assert_eq!(header["id"], snapshot.id.to_string());
+        assert_eq!(header["parentSession"], "parent-session-id");
+        assert_eq!(
+            header["timestamp"],
+            rpc::pi_iso_timestamp(snapshot.created_at_ms).unwrap()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

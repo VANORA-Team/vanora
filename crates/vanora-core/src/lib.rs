@@ -3193,6 +3193,21 @@ impl SessionReadHandle {
         }
     }
 
+    /// Absolute JSONL path for a persistent session, or `None` for an
+    /// in-memory session that has no file identity.
+    pub fn session_file(&self) -> Option<PathBuf> {
+        match &self.source {
+            SessionReadSource::Persistent { store, id } => {
+                let sessions_dir = store
+                    .sessions_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
+                Some(sessions_dir.join(format!("{id}.jsonl")))
+            }
+            SessionReadSource::Memory(_) => None,
+        }
+    }
+
     /// Write the complete session tree as a standalone HTML file.
     /// A relative output path is resolved from the session working directory.
     pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {

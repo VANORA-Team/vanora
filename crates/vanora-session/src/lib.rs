@@ -485,29 +485,39 @@ impl SessionStore {
         Ok(ids)
     }
 
-    /// List persisted sessions, newest first. A malformed session is returned
-    /// as an error rather than silently omitted from the listing.
+    /// List persisted sessions by modification time, newest first. This uses
+    /// the same ordering as `--continue`. Malformed or unreadable sessions are
+    /// skipped so one bad file cannot hide the rest of the session list.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut sessions = self
+        let mut candidates = self
             .list_session_ids()?
             .into_iter()
             .map(|id| {
-                let snapshot = self.load(id)?;
-                Ok(SessionSummary {
-                    id,
-                    created_at_ms: snapshot.created_at_ms,
-                    display_name: snapshot.display_name().map(str::to_owned),
-                    entry_count: snapshot.entries.len(),
-                    active_leaf: snapshot.active_leaf,
-                })
+                let modified = fs::metadata(self.session_path(id))
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                (modified, id)
             })
-            .collect::<Result<Vec<_>, SessionError>>()?;
-        sessions.sort_by(|left, right| {
-            right
-                .created_at_ms
-                .cmp(&left.created_at_ms)
-                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by(|(left_time, left_id), (right_time, right_id)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left_id.to_string().cmp(&right_id.to_string()))
         });
+
+        let mut sessions = Vec::new();
+        for (_, id) in candidates {
+            let Ok(snapshot) = self.load(id) else {
+                continue;
+            };
+            sessions.push(SessionSummary {
+                id,
+                created_at_ms: snapshot.created_at_ms,
+                display_name: snapshot.display_name().map(str::to_owned),
+                entry_count: snapshot.entries.len(),
+                active_leaf: snapshot.active_leaf,
+            });
+        }
         Ok(sessions)
     }
 
@@ -1067,9 +1077,10 @@ mod tests {
         set_modified(&newer_path, 20);
 
         assert_eq!(store.most_recent_session_id().unwrap(), Some(newer.id));
+        assert_eq!(store.list_sessions().unwrap()[0].id, newer.id);
         store.append(older.id, "message", json!("resumed")).unwrap();
         assert_eq!(store.most_recent_session_id().unwrap(), Some(older.id));
-        assert_eq!(store.list_sessions().unwrap()[0].id, newer.id);
+        assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
 
         set_modified(&older_path, 30);
         set_modified(&newer_path, 30);
@@ -1120,13 +1131,14 @@ mod tests {
             set_modified(&bad_path, 20);
         }
         assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
-        assert!(store.list_sessions().is_err());
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
 
         let mut file = OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(b"bad transcript").unwrap();
         drop(file);
         assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
         assert!(store.load(session.id).is_err());
+        assert!(store.list_sessions().unwrap().is_empty());
     }
 
     #[test]

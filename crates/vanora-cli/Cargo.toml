@@ -19,3 +19,5 @@ vanora-server = { path = "../vanora-server" }
 vanora-tui = { path = "../vanora-tui" }
 tokio.workspace = true
 
+[dev-dependencies]
+portable-pty.workspace = true

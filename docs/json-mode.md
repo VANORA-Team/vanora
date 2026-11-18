@@ -5,10 +5,13 @@ and writes newline-delimited JSON records to stdout. Diagnostics remain on
 stderr. This is a one-shot event stream; use `--mode rpc` for a long-lived,
 bidirectional JSONL process.
 
-In text mode, `vanora -p` prints the final assistant's text after the prompt
-settles. The default text mode streams output. Both text modes exit with
-status `1` on failure, cancellation, or truncation. A truncated response keeps
-its available text and reports truncation on stderr.
+In text mode, a non-interactive invocation (piped stdin or redirected stdout)
+prints only the final assistant text even without `-p`. An interactive terminal
+invocation is the TUI unless `--print` is supplied. `--mode text` selects text
+output; `--mode json` and `--mode rpc` take precedence over `--print`. All text
+modes exit with status `1` on failure, cancellation, or truncation. A truncated
+response keeps its available text and reports truncation on stderr. An empty
+one-shot invocation is a no-op with status `0`.
 
 ```sh
 cargo run -p vanora-cli -- \
@@ -20,7 +23,8 @@ cargo run -p vanora-cli -- \
 ```
 
 The first record is the session header. `id` is `null` when session
-persistence is disabled.
+persistence is disabled. Persistent sessions use the stored creation time,
+working directory, and `parentSession` metadata instead of regenerating them.
 
 ```json
 {"type":"session","version":3,"id":"<session-id>","timestamp":"2026-11-18T00:00:00.000Z","cwd":"/path/to/project"}
@@ -35,11 +39,14 @@ vanora --continue --mode rpc --tool-dir /path/to/project
 vanora --export SESSION_ID history.html --tool-dir /path/to/project
 ```
 
-`--list-sessions` writes one JSON object per saved session in creation order,
-newest first. Each row contains `id`, `name`, `createdAtMs`, `entryCount`, and
-`activeLeaf`. `name` and `activeLeaf` are `null` when unset. Pass a listed ID
-to `--session` to resume a specific session, or to `--export` in place of
-`SESSION_ID`.
+`--list-sessions` writes one JSON object per saved session by modification
+time, newest first, matching `--continue`. Each row contains `id`, `name`,
+`createdAtMs`, `entryCount`, and `activeLeaf`. `name` and `activeLeaf` are
+`null` when unset. Malformed session files are skipped instead of failing the
+whole listing. `--session` and `--export` accept a full ID, a unique ID prefix,
+or a session file path. Pass a listed ID to resume a specific session, or to
+`--export` in place of `SESSION_ID`. `--export` prints
+`Exported to: <path>`.
 
 `--continue` (`-c`) resumes the most recently modified session in the project.
 It starts a fresh session if the project has no saved session to continue.
@@ -47,9 +54,11 @@ With no `--tool-dir`, the project is the current directory.
 
 Listing and exporting read `<tool-dir>/.vanora/sessions/` and work without
 provider credentials or a network connection. An export writes the complete
-session tree as standalone HTML and prints its path. Relative output paths are
-resolved under `--tool-dir`. The default is `vanora-session-<session-id>.html`.
-An existing export is replaced after rendering completes.
+session tree as standalone HTML and prints `Exported to: <path>`. Relative
+output paths are resolved under `--tool-dir`. When the input is a session file
+path and no output is supplied, the default export is written next to that
+file. Otherwise the default is `vanora-session-<session-id>.html` in
+`<tool-dir>`. An existing export is replaced after rendering completes.
 
 ## Pi event mapping
 
@@ -94,7 +103,8 @@ represented content block indexes. Tool-call start includes `id` and
 supplies only text deltas, the mapper emits `text_start` and `text_delta` at
 content index zero, then uses the completed message to close that text block.
 The completed message contains the authoritative content order and usage.
-Incremental usage is reported as zero.
+Streaming updates carry the latest cumulative provider-reported usage; it can
+remain zero until the provider reports usage near completion.
 
 JSONL RPC emits those same event records alongside command responses and
 interaction records.

@@ -3992,6 +3992,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "portable-pty",
  "serde",
  "serde_json",
  "tokio",
