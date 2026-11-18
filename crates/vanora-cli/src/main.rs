@@ -20,7 +20,9 @@ use vanora_core::{
     PermissionMode, PlanDecision, PromptTemplates, ProviderApi, RawImageContent, RunConfig,
     ScopedModel, SessionId, SessionStore, SkillCatalog, TaskCompletionNotificationMode,
     TaskCompletionOutcome, ThinkingLevel, ThinkingSelection, ToolExecutionMode, VanoraSettings,
-    notify_task_completion, resolve_model_scope,
+    notify_task_completion,
+    plugins::{PluginLoadConfig, PluginManager, load_plugins},
+    resolve_model_scope,
 };
 
 mod json_events;
@@ -147,6 +149,18 @@ struct RuntimeArgs {
     /// Append text or file contents to the system prompt. May be repeated.
     #[arg(long = "append-system-prompt")]
     append_system_prompt: Vec<String>,
+
+    /// Load a plugin directory. May be repeated.
+    #[arg(long = "plugin", value_name = "PATH")]
+    plugins: Vec<PathBuf>,
+
+    /// Trust project plugins for this run.
+    #[arg(long)]
+    trust_project: bool,
+
+    /// Disable plugin loading.
+    #[arg(long)]
+    no_plugins: bool,
 }
 
 impl RuntimeArgs {
@@ -415,6 +429,19 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         skill_catalog: Arc::clone(&skills),
         task_completion_notification_mode: settings.task_completion_notification_mode,
     };
+    let mut plugin_manager = PluginManager::empty();
+    if !args.runtime.no_plugins {
+        let plugin_config = PluginLoadConfig {
+            workspace: &config.tool_dir,
+            user_config_dir: &user_config_dir,
+            settings: &settings,
+            cli_plugins: &args.runtime.plugins,
+            trust_project: args.runtime.trust_project,
+        };
+        for error in load_plugins(&mut plugin_manager, &plugin_config).await {
+            eprintln!("vanora: plugin: {error}");
+        }
+    }
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
     } else if let Some(id) = session_id {
@@ -429,6 +456,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             session_store.clone(),
         )?
     };
+    agent.set_plugins(Arc::new(plugin_manager));
     agent.set_prompt_templates(templates);
     agent.set_skill_catalog(skills);
     if let Some(name) = args.name.as_deref() {
