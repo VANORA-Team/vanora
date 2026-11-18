@@ -716,8 +716,40 @@ where
     if !is_known_tool {
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
+
+    let mut call = call.clone();
+    if let Some(plugins) = plugins {
+        let mut payload = json!({
+            "toolCallId": call.id,
+            "toolName": call.name,
+            "input": call.input,
+        });
+        match plugins
+            .bus()
+            .tool_call(&mut payload, root, session_id)
+            .await
+        {
+            Ok(decision) => {
+                if decision.block {
+                    return error_result(format!(
+                        "tool call blocked: {}",
+                        decision
+                            .reason
+                            .unwrap_or_else(|| "blocked by plugin".to_owned())
+                    ));
+                }
+                if let Some(input) = decision.input {
+                    call.input = input;
+                }
+            }
+            Err(error) => {
+                return error_result(format!("tool call blocked: {error:#}"));
+            }
+        }
+    }
+
     let authorized = match authorize(
-        call,
+        &call,
         permissions,
         interaction,
         session_allowed_tools,

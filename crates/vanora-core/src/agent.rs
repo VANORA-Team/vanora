@@ -1957,6 +1957,37 @@ where
                     )?;
                     return Ok(RunPromptOutcome::Completed(true));
                 };
+
+                if let Some(plugins) = plugins {
+                    let mut payload = serde_json::json!({
+                        "toolCallId": call.id,
+                        "toolName": call.name,
+                        "input": call.input,
+                        "content": result.content,
+                        "details": result.details,
+                        "isError": result.is_error,
+                    });
+                    if let Err(error) = plugins
+                        .bus()
+                        .tool_result(&mut payload, tool_dir, session_id)
+                        .await
+                    {
+                        eprintln!("vanora: plugin tool_result failed: {error:#}");
+                    } else {
+                        if let Some(content) = payload.get("content").and_then(Value::as_str) {
+                            result.content = content.to_owned();
+                        }
+                        result.details = payload
+                            .get("details")
+                            .cloned()
+                            .filter(|details| !details.is_null());
+                        result.is_error = payload
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(result.is_error);
+                    }
+                }
+
                 let duration_ms = tool_execution_started_at.map(|started_at| {
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                 });

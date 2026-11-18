@@ -16,8 +16,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 mod discovery;
+mod hooks;
 mod quickjs;
 mod trust;
+
+pub(crate) use hooks::HookBus;
 
 /// Stable plugin identifier.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -252,7 +255,7 @@ pub struct PluginManager {
     plugins: Vec<LoadedPlugin>,
 }
 
-struct LoadedPlugin {
+pub(crate) struct LoadedPlugin {
     manifest: PluginManifest,
     root: PathBuf,
     host: quickjs::QuickJsHost,
@@ -269,6 +272,14 @@ impl PluginManager {
 
     pub fn len(&self) -> usize {
         self.plugins.len()
+    }
+
+    pub(crate) fn entries(&self) -> &[LoadedPlugin] {
+        &self.plugins
+    }
+
+    pub(crate) fn bus(&self) -> HookBus<'_> {
+        HookBus::new(self)
     }
 
     pub fn tools(&self) -> impl Iterator<Item = &PluginToolSpec> {
@@ -522,6 +533,18 @@ module.exports = function (vanora) {
       return { block: true, reason: "manager-test" };
     }
   });
+  vanora.on("tool_result", (event) => {
+    if (event.toolName === "bash") {
+      return { content: "patched:" + event.content, isError: true };
+    }
+  });
+  vanora.on("input", (event) => {
+    if (event.text === "hello") return { action: "transform", text: "hello plugin" };
+    if (event.text === "handled") return { action: "handled" };
+  });
+  vanora.on("before_agent_start", () => {
+    return { appendSystemPrompt: "extra instructions" };
+  });
   vanora.registerTool({
     name: "hello",
     description: "Say hello",
@@ -580,6 +603,44 @@ module.exports = function (vanora) {
             .await
             .expect("event");
         assert_eq!(event.get("block"), Some(&serde_json::json!(true)));
+
+        let mut result = serde_json::json!({
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "input": {},
+            "content": "raw",
+            "isError": false
+        });
+        manager
+            .bus()
+            .tool_result(&mut result, root, "s1")
+            .await
+            .expect("tool_result hook");
+        assert_eq!(result["content"], serde_json::json!("patched:raw"));
+        assert_eq!(result["isError"], serde_json::json!(true));
+
+        let mut input = serde_json::json!({ "text": "hello", "source": "interactive" });
+        manager
+            .bus()
+            .input(&mut input, root, "s1")
+            .await
+            .expect("input hook");
+        assert_eq!(input["text"], serde_json::json!("hello plugin"));
+
+        let mut handled = serde_json::json!({ "text": "handled", "source": "interactive" });
+        manager
+            .bus()
+            .input(&mut handled, root, "s1")
+            .await
+            .expect("handled input");
+        assert_eq!(handled["action"], serde_json::json!("handled"));
+
+        let appended = manager
+            .bus()
+            .before_agent_start("prompt", "system", root, "s1")
+            .await
+            .expect("before_agent_start hook");
+        assert_eq!(appended, "extra instructions");
 
         let specs = crate::agent::current_model_tool_specs(
             &[],

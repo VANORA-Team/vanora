@@ -3091,6 +3091,7 @@ pub struct AgentSession {
     pending_switch: PendingSwitchHandle,
     mcp: mcp::McpClientManager,
     plugins: Arc<plugins::PluginManager>,
+    plugins_started: bool,
 }
 
 /// Result returned after a frontend (not model) goal mutation.
@@ -4497,6 +4498,7 @@ impl AgentSession {
             pending_switch: PendingSwitchHandle::default(),
             mcp,
             plugins: Arc::new(plugins::PluginManager::empty()),
+            plugins_started: false,
         };
         session.persist_current_thinking_selection()?;
         Ok(session)
@@ -4511,6 +4513,7 @@ impl AgentSession {
     pub fn set_plugins(&mut self, plugins: Arc<plugins::PluginManager>) {
         self.queue.set_plugins(Arc::clone(&plugins));
         self.plugins = plugins;
+        self.plugins_started = false;
     }
 
     /// Refresh the provider routing ID used for cache keys, session affinity,
@@ -5991,6 +5994,62 @@ impl AgentSession {
             .await
     }
 
+    async fn apply_input_hook(&self, text: String) -> Result<Option<String>> {
+        if self.plugins.is_empty() {
+            return Ok(Some(text));
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let mut payload = serde_json::json!({
+            "text": text,
+            "source": "interactive",
+        });
+        self.plugins
+            .bus()
+            .input(&mut payload, &self.tool_dir, &session_id)
+            .await?;
+        if payload.get("action").and_then(Value::as_str) == Some("handled") {
+            return Ok(None);
+        }
+        Ok(Some(
+            payload
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ))
+    }
+
+    async fn apply_before_agent_start(
+        &self,
+        prompt: &str,
+        system_prompt: String,
+    ) -> Result<String> {
+        if self.plugins.is_empty() {
+            return Ok(system_prompt);
+        }
+        let session_id = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .to_string();
+        let appended = self
+            .plugins
+            .bus()
+            .before_agent_start(prompt, &system_prompt, &self.tool_dir, &session_id)
+            .await?;
+        if appended.is_empty() {
+            Ok(system_prompt)
+        } else {
+            Ok(format!("{system_prompt}\n\n{appended}"))
+        }
+    }
+
     async fn try_plugin_command(&self, prompt: String) -> Result<Option<String>> {
         let trimmed = prompt.trim_start();
         let Some(rest) = trimmed.strip_prefix('/') else {
@@ -6037,6 +6096,9 @@ impl AgentSession {
         let Some(prompt) = self.try_plugin_command(prompt).await? else {
             return Ok(());
         };
+        let Some(prompt) = self.apply_input_hook(prompt).await? else {
+            return Ok(());
+        };
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
@@ -6065,7 +6127,27 @@ impl AgentSession {
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
+        if !self.plugins_started && !self.plugins.is_empty() {
+            self.plugins
+                .bus()
+                .session_event(
+                    plugins::PluginEventName::SessionStart,
+                    serde_json::json!({
+                        "reason": "startup",
+                        "sessionId": session_id,
+                        "cwd": self.tool_dir.to_string_lossy(),
+                    }),
+                    &self.tool_dir,
+                    &session_id,
+                )
+                .await;
+            self.plugins_started = true;
+        }
         let system_prompt = self.system_prompt_with_skills();
+        let system_prompt = self
+            .apply_before_agent_start(&prompt, system_prompt)
+            .await?;
+        self.subagent_config.system_prompt = system_prompt.clone();
         let retry_control = self.retry_control.clone();
         let retry_policy = self.retry_policy;
         let compaction_settings = self.compaction_settings;
@@ -6484,6 +6566,9 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()>,
     {
         let Some(prompt) = self.try_plugin_command(prompt).await? else {
+            return Ok(());
+        };
+        let Some(prompt) = self.apply_input_hook(prompt).await? else {
             return Ok(());
         };
         let _run = self
