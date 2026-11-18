@@ -10,6 +10,85 @@ delete globalThis.__vanoraCodeModeModels;
 const __started = globalThis.__vanoraCodeModeStarted;
 delete globalThis.__vanoraCodeModeStarted;
 delete globalThis.WebAssembly;
+
+(function lockdown() {
+    "use strict";
+    const OVERRIDABLE = new Set(["constructor", "name", "message", "toString", "toLocaleString", "valueOf", "toJSON"]);
+    const seen = new Set([globalThis]);
+    const queue = [];
+    const add = (value) => {
+        if ((typeof value === "object" && value !== null) || typeof value === "function") {
+            if (!seen.has(value)) {
+                seen.add(value);
+                queue.push(value);
+            }
+        }
+    };
+    function allowOverride(object, key, value, enumerable) {
+        const { get, set } = Object.getOwnPropertyDescriptor(
+            {
+                get accessor() {
+                    return value;
+                },
+                set accessor(next) {
+                    if (this === object) {
+                        throw new TypeError("Cannot assign to read only property '" + String(key) + "' of a built-in");
+                    }
+                    if ((typeof this !== "object" || this === null) && typeof this !== "function") return;
+                    Object.defineProperty(this, key, { value: next, writable: true, enumerable: true, configurable: true });
+                },
+            },
+            "accessor",
+        );
+        Object.defineProperty(object, key, { get, set, enumerable, configurable: false });
+        add(get);
+        add(set);
+    }
+    for (const key of Reflect.ownKeys(globalThis)) {
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+        add(descriptor.value);
+        add(descriptor.get);
+        add(descriptor.set);
+        if ("value" in descriptor && descriptor.configurable) {
+            Object.defineProperty(globalThis, key, { writable: false, configurable: false });
+        }
+    }
+    add(Object.getPrototypeOf(function* () {}));
+    add(Object.getPrototypeOf(async function () {}));
+    add(Object.getPrototypeOf(async function* () {}));
+    add(Object.getPrototypeOf(Int8Array));
+    add(Object.getPrototypeOf([][Symbol.iterator]()));
+    add(Object.getPrototypeOf(new Map()[Symbol.iterator]()));
+    add(Object.getPrototypeOf(new Set()[Symbol.iterator]()));
+    add(Object.getPrototypeOf(""[Symbol.iterator]()));
+    add(Object.getPrototypeOf(/a/[Symbol.matchAll]("")));
+    if (typeof Iterator === "function") {
+        if (typeof Iterator.prototype.map === "function") add(Object.getPrototypeOf([].values().map((x) => x)));
+        if (typeof Iterator.from === "function") add(Object.getPrototypeOf(Iterator.from({ next() {} })));
+    }
+    while (queue.length > 0) {
+        const object = queue.pop();
+        add(Object.getPrototypeOf(object));
+        const descriptors = Object.getOwnPropertyDescriptors(object);
+        for (const key of Reflect.ownKeys(descriptors)) {
+            const descriptor = descriptors[key];
+            if ("value" in descriptor) {
+                add(descriptor.value);
+                if (
+                    descriptor.writable &&
+                    descriptor.configurable &&
+                    (object === Object.prototype || OVERRIDABLE.has(key))
+                ) {
+                    allowOverride(object, key, descriptor.value, descriptor.enumerable);
+                }
+            } else {
+                add(descriptor.get);
+                add(descriptor.set);
+            }
+        }
+        Object.freeze(object);
+    }
+})();
 __started();
 const __manifest = __VANORA_MANIFEST__;
 const __jsonParse = JSON.parse;
