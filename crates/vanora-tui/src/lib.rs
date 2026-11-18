@@ -1239,7 +1239,7 @@ impl Transcript {
                 }
             }
             let Some((marker_start, marker_kind)) = next_position else {
-                append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown, width);
                 break;
             };
 
@@ -1248,6 +1248,7 @@ impl Transcript {
                 &rest[..marker_start],
                 in_markdown,
                 &mut markdown,
+                width,
             );
             rest = &rest[marker_start..];
 
@@ -1267,7 +1268,13 @@ impl Transcript {
                 TranscriptMarkerKind::Tool => {
                     let marker_body = &rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                        append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                        append_transcript_segment(
+                            &mut rendered,
+                            rest,
+                            in_markdown,
+                            &mut markdown,
+                            width,
+                        );
                         break;
                     };
                     let marker_id = &marker_body[..marker_end];
@@ -1300,7 +1307,13 @@ impl Transcript {
                     }
                     let marker_body = &rest[TRANSCRIPT_THEME_STYLE_MARKER_PREFIX.len()..];
                     let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {
-                        append_transcript_segment(&mut rendered, rest, in_markdown, &mut markdown);
+                        append_transcript_segment(
+                            &mut rendered,
+                            rest,
+                            in_markdown,
+                            &mut markdown,
+                            width,
+                        );
                         break;
                     };
                     if let Some(styles) = marker_body[..marker_end].strip_prefix("start:")
@@ -3359,7 +3372,7 @@ struct App {
     last_cache_hit_rate: Option<f64>,
     context_window: Option<u64>,
     context_percent: Option<f64>,
-    session_usage: Option<String>,
+    session_usage: Option<SessionUsageTotals>,
     spinner_frame: usize,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
@@ -4759,7 +4772,7 @@ impl App {
                     );
                 } else if let Some(stats) = stats {
                     self.apply_context_usage(&stats);
-                    self.session_usage = Some(session_usage_summary(&stats));
+                    self.session_usage = Some(session_usage_totals(&stats));
                     append_session_info(&mut self.transcript, session_name.as_deref(), &stats);
                     self.status = "Session information".to_owned();
                     self.follow_output();
@@ -5285,7 +5298,7 @@ impl App {
                 if let Some(stats) = stats.as_ref() {
                     self.apply_context_usage(stats);
                 }
-                self.session_usage = stats.as_ref().map(session_usage_summary);
+                self.session_usage = stats.as_ref().map(session_usage_totals);
             }
             UiEvent::Interaction(request) => {
                 if self.is_view_only() && request.remote_id().is_some() {
@@ -7615,72 +7628,19 @@ pub async fn run() -> Result<()> {
                             );
                         }
                         Action::CloseTab => {
-                            if tabs.len() == 1 {
-                                if matches!(&mode, SessionMode::Remote(_)) {
-                                    let tab = tabs.remove(active_tab);
-                                    shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
-                                    break;
-                                }
-                                match mode.create_tab(next_tab_id, event_tx.clone()).await {
-                                    Ok(replacement) => {
-                                        let old_tab = tabs.remove(active_tab);
-                                        shutdown_tab(old_tab, &mut event_rx, &mut deferred_events)
-                                            .await;
-                                        tabs.push(replacement);
-                                        next_tab_id += 1;
-                                        active_tab = 0;
-                                    }
-                                    Err(error) => {
-                                        let message =
-                                            format!("Cannot open replacement session: {error:#}");
-                                        tabs[active_tab].app.transcript.push_str(&format!(
-                                            "\n[tab not closed] {}\n",
-                                            sanitize_terminal_text(&message)
-                                        ));
-                                        tabs[active_tab].app.status =
-                                            "Could not open a replacement session".to_owned();
-                                    }
-                                }
-                            } else {
-                                let tab = tabs.remove(active_tab);
-                                let remote_session_id = tab.remote_session_id.clone();
-                                let pending_setting = tab
-                                    .app
-                                    .pending_remote_agent_setting()
-                                    .filter(|pending| pending.owner_tab_id == tab.id);
-                                shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
-                                if let (Some(session_id), Some(pending)) =
-                                    (remote_session_id.as_deref(), pending_setting)
-                                {
-                                    for sibling in tabs.iter_mut().filter(|sibling| {
-                                        sibling.remote_session_id.as_deref() == Some(session_id)
-                                    }) {
-                                        let refresh_setting = sibling
-                                            .app
-                                            .shared_agent_setting_pending
-                                            .as_mut()
-                                            .and_then(|shared| {
-                                                if shared.sync_id == pending.sync_id {
-                                                    shared.uncertain = true;
-                                                    Some(shared.setting)
-                                                } else {
-                                                    None
-                                                }
-                                            });
-                                        if let Some(setting) = refresh_setting {
-                                            sibling.app.status = format!(
-                                                "{} result uncertain · waiting for remote state refresh",
-                                                setting.label()
-                                            );
-                                            let _ = sibling.setting_tx.send(
-                                                SessionSettingRequest::RefreshAgentSettings {
-                                                    sync_id: pending.sync_id,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                active_tab = active_tab.min(tabs.len() - 1);
+                            if close_tab_at(
+                                active_tab,
+                                &mut tabs,
+                                &mut active_tab,
+                                &mode,
+                                &event_tx,
+                                &mut event_rx,
+                                &mut deferred_events,
+                                &mut next_tab_id,
+                            )
+                            .await?
+                            {
+                                break;
                             }
                         }
                         Action::NextTab => active_tab = (active_tab + 1) % tabs.len(),
@@ -7786,11 +7746,35 @@ pub async fn run() -> Result<()> {
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if mouse.row == 1
-                            && let Some((index, _, _)) = tab_hits.iter().find(|(_, start, end)| {
-                                mouse.column >= *start && mouse.column <= *end
-                            })
+                            && let Some((index, close)) = tab_hits
+                                .iter()
+                                .find(|hit| mouse.column >= hit.start && mouse.column <= hit.end)
+                                .map(|hit| {
+                                    (
+                                        hit.index,
+                                        mouse.column >= hit.close_start
+                                            && mouse.column <= hit.close_end,
+                                    )
+                                })
                         {
-                            active_tab = *index;
+                            if close {
+                                if close_tab_at(
+                                    index,
+                                    &mut tabs,
+                                    &mut active_tab,
+                                    &mode,
+                                    &event_tx,
+                                    &mut event_rx,
+                                    &mut deferred_events,
+                                    &mut next_tab_id,
+                                )
+                                .await?
+                                {
+                                    break;
+                                }
+                            } else {
+                                active_tab = index;
+                            }
                         } else if let Some((detail_id, _)) =
                             tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
                         {
@@ -8105,44 +8089,203 @@ fn tab_title(prompt: &str, id: usize) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabActivity {
+    Running,
+    Waiting,
+    Error,
+    Idle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabHit {
+    index: usize,
+    start: u16,
+    end: u16,
+    close_start: u16,
+    close_end: u16,
+}
+
+fn tab_activity(tab: &Tab) -> TabActivity {
+    if tab.app.current_interaction().is_some() {
+        TabActivity::Waiting
+    } else if matches!(
+        tab.app.state,
+        RunState::Connecting | RunState::Running | RunState::Cancelling
+    ) {
+        TabActivity::Running
+    } else if matches!(tab.app.state, RunState::Uncertain | RunState::Unavailable) {
+        TabActivity::Error
+    } else {
+        TabActivity::Idle
+    }
+}
+
+fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str) {
+    match tab_activity(tab) {
+        TabActivity::Running => {
+            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            (SPINNER[tick % SPINNER.len()].to_owned(), "accent")
+        }
+        TabActivity::Waiting => match tab
+            .app
+            .current_interaction()
+            .map(UiInteractionRequest::kind)
+        {
+            Some(InteractionKind::Permission { .. }) => ("!".to_owned(), "warning"),
+            _ => ("?".to_owned(), "warning"),
+        },
+        TabActivity::Error => ("✗".to_owned(), "error"),
+        TabActivity::Idle => ("·".to_owned(), "muted"),
+    }
+}
+
+fn marquee_tab_title(title: &str, width: usize, offset: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let graphemes = title.graphemes(true).collect::<Vec<_>>();
+    if graphemes.is_empty() {
+        return String::new();
+    }
+    let gap = 3usize;
+    let period = graphemes.len() + gap;
+    let start = offset % period;
+    let mut rendered = String::new();
+    let mut columns = 0usize;
+    for step in 0..period.saturating_mul(2) {
+        let index = (start + step) % period;
+        let grapheme = graphemes.get(index).copied().unwrap_or(" ");
+        let grapheme_width = display_width(grapheme);
+        if columns + grapheme_width > width {
+            break;
+        }
+        rendered.push_str(grapheme);
+        columns += grapheme_width;
+    }
+    rendered
+}
+
+fn tab_title_for_width(title: &str, width: usize, tick: usize, active: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if display_width(title) <= width {
+        return title.to_owned();
+    }
+    if active {
+        marquee_tab_title(title, width, tick / 12)
+    } else {
+        truncate_to_width(title, width, "…", false)
+    }
+}
+
+fn render_tab_label(
+    title: &str,
+    glyph: &str,
+    glyph_token: &str,
+    active: bool,
+    tab_width: usize,
+    tick: usize,
+) -> String {
+    let tab_width = tab_width.max(1);
+    let title_width = tab_width.saturating_sub(6);
+    let title = tab_title_for_width(title, title_width, tick, active);
+    let padded_title = format!(
+        "{title}{}",
+        " ".repeat(title_width.saturating_sub(display_width(&title)))
+    );
+    let border_token = if active { "accent" } else { "borderMuted" };
+    let title_token = if active { "text" } else { "muted" };
+    format!(
+        "{}{}{}{} {}╮",
+        theme::foreground(border_token, "╭"),
+        theme::foreground(glyph_token, glyph),
+        theme::foreground(border_token, " "),
+        theme::foreground(title_token, &padded_title),
+        theme::foreground(border_token, "×")
+    )
+}
+
+fn tab_widths(tabs: &[Tab], width: usize) -> Vec<usize> {
+    let cap = if tabs.len() > 1 {
+        (width / tabs.len()).saturating_sub(1)
+    } else {
+        width
+    };
+    let title_cap = cap.saturating_sub(6).clamp(1, 18);
+    tabs.iter()
+        .map(|tab| {
+            let title_width = display_width(&tab.title).max(1).min(title_cap);
+            6 + title_width
+        })
+        .collect()
+}
+
+fn compose_tab_window(
+    labels: &[String],
+    widths: &[usize],
+    first: usize,
+    last: usize,
+    left_overflow: usize,
+    right_overflow: usize,
+) -> String {
+    let mut parts = Vec::with_capacity(last - first + 3);
+    if left_overflow > 0 {
+        parts.push(theme::foreground("muted", &format!("‹{left_overflow}")));
+    }
+    for label in &labels[first..=last] {
+        parts.push(label.clone());
+    }
+    if right_overflow > 0 {
+        parts.push(theme::foreground("muted", &format!("{right_overflow}›")));
+    }
+    let _ = widths;
+    parts.join(" ")
+}
+
+fn tab_window_width(widths: &[usize], first: usize, last: usize) -> usize {
+    let mut total = widths[first..=last].iter().sum::<usize>();
+    total = total.saturating_add(last.saturating_sub(first));
+    if first > 0 {
+        total = total.saturating_add(1 + first.to_string().len());
+    }
+    if last + 1 < widths.len() {
+        total = total.saturating_add(1 + (widths.len() - last - 1).to_string().len());
+    }
+    total
+}
+
 fn render_tab_strip(
     tabs: &[Tab],
     active_tab: usize,
     width: usize,
-) -> (String, Vec<(usize, u16, u16)>) {
+    tick: usize,
+) -> (String, Vec<TabHit>) {
     if tabs.is_empty() {
         return (String::new(), Vec::new());
     }
     let width = width.max(1);
     let selected = active_tab.min(tabs.len() - 1);
-    let mut labels = tabs
+    let mut widths = tab_widths(tabs, width);
+    if widths[selected] > width {
+        widths[selected] = width.max(1);
+    }
+    let labels = tabs
         .iter()
         .enumerate()
         .map(|(index, tab)| {
-            let marker = match tab
-                .app
-                .current_interaction()
-                .map(UiInteractionRequest::kind)
-            {
-                Some(InteractionKind::Question { .. }) => "?",
-                Some(InteractionKind::Permission { .. }) => "!",
-                None => "",
-            };
-            if index == selected {
-                format!("[{}{marker}]", tab.title)
-            } else {
-                format!(" {}{marker} ", tab.title)
-            }
+            let (glyph, glyph_token) = tab_status_glyph(tab, tick);
+            render_tab_label(
+                &tab.title,
+                &glyph,
+                glyph_token,
+                index == selected,
+                widths[index],
+                tick,
+            )
         })
         .collect::<Vec<_>>();
-    if display_width(&labels[selected]) > width {
-        let title = &tabs[selected].title;
-        labels[selected] = if title.is_empty() {
-            clip_width(&labels[selected], width)
-        } else {
-            clip_width(title, width)
-        };
-    }
 
     let mut first = selected;
     let mut last = selected;
@@ -8163,7 +8306,7 @@ fn render_tab_strip(
         };
         let mut added = false;
         for candidate in candidates.into_iter().flatten() {
-            if display_width(&compose_tab_window(&labels, candidate.0, candidate.1)) <= width {
+            if tab_window_width(&widths, candidate.0, candidate.1) <= width {
                 first = candidate.0;
                 last = candidate.1;
                 added = true;
@@ -8174,49 +8317,30 @@ fn render_tab_strip(
             break;
         }
     }
-    let rendered = compose_tab_window(&labels, first, last);
+
+    let rendered = compose_tab_window(&labels, &widths, first, last, first, tabs.len() - last - 1);
     let mut hits = Vec::new();
-    let mut column: usize = if first > 0 { 1 } else { 0 };
-    for (offset, index) in (first..=last).enumerate() {
-        if offset > 0 {
-            column = column.saturating_add(1);
-        }
-        let label_width = display_width(&labels[index]);
-        hits.push((
+    let mut column = 0usize;
+    if first > 0 {
+        column = column.saturating_add(1 + first.to_string().len() + 1);
+    }
+    for (offset, label_width) in widths[first..=last].iter().enumerate() {
+        let index = first + offset;
+        let label_width = *label_width;
+        let close_column = column.saturating_add(label_width.saturating_sub(2));
+        hits.push(TabHit {
             index,
-            column.min(usize::from(u16::MAX)) as u16,
-            column
+            start: column.min(usize::from(u16::MAX)) as u16,
+            end: column
                 .saturating_add(label_width)
                 .saturating_sub(1)
                 .min(usize::from(u16::MAX)) as u16,
-        ));
-        column = column.saturating_add(label_width);
+            close_start: close_column.min(usize::from(u16::MAX)) as u16,
+            close_end: close_column.min(usize::from(u16::MAX)) as u16,
+        });
+        column = column.saturating_add(label_width + 1);
     }
-    let selected_label = &labels[selected];
-    let rendered = if let Some(start) = rendered.find(selected_label) {
-        let end = start.saturating_add(selected_label.len());
-        format!(
-            "{}{}{}",
-            &rendered[..start],
-            theme::styled(Some("text"), Some("selectedBg"), selected_label),
-            &rendered[end..]
-        )
-    } else {
-        rendered
-    };
-    (rendered, hits)
-}
-
-fn compose_tab_window(labels: &[String], first: usize, last: usize) -> String {
-    let mut visible = Vec::with_capacity(last - first + 3);
-    if first > 0 {
-        visible.push("…".to_owned());
-    }
-    visible.extend(labels[first..=last].iter().cloned());
-    if last + 1 < labels.len() {
-        visible.push("…".to_owned());
-    }
-    visible.join(" ")
+    (clip_width(&rendered, width), hits)
 }
 
 fn transcript_from_session(
@@ -13448,24 +13572,27 @@ fn render_progress_summary(app: &App) -> String {
     )
 }
 
-fn session_usage_summary(stats: &vanora_core::SessionStatsSnapshot) -> String {
-    let mut parts = Vec::new();
-    if stats.tokens.input > 0 {
-        parts.push(format!("↑{}", format_token_count(stats.tokens.input)));
+#[derive(Clone, Copy, Default)]
+struct SessionUsageTotals {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost: f64,
+}
+
+fn session_usage_totals(stats: &vanora_core::SessionStatsSnapshot) -> SessionUsageTotals {
+    SessionUsageTotals {
+        input: stats.tokens.input,
+        output: stats.tokens.output,
+        cache_read: stats.tokens.cache_read,
+        cache_write: stats.tokens.cache_write,
+        cost: if stats.cost.is_finite() && stats.cost > 0.0 {
+            stats.cost
+        } else {
+            0.0
+        },
     }
-    if stats.tokens.output > 0 {
-        parts.push(format!("↓{}", format_token_count(stats.tokens.output)));
-    }
-    if stats.tokens.cache_read > 0 {
-        parts.push(format!("R{}", format_token_count(stats.tokens.cache_read)));
-    }
-    if stats.tokens.cache_write > 0 {
-        parts.push(format!("W{}", format_token_count(stats.tokens.cache_write)));
-    }
-    if stats.cost.is_finite() && stats.cost > 0.0 {
-        parts.push(format!("${:.3}", stats.cost));
-    }
-    parts.join(" ")
 }
 
 fn append_session_info(
@@ -13848,7 +13975,91 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
     }
 }
 
-type DrawnRows = (Vec<(u64, u16)>, Vec<(usize, u16, u16)>);
+#[allow(clippy::too_many_arguments)]
+async fn close_tab_at(
+    index: usize,
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    mode: &SessionMode,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
+    deferred_events: &mut VecDeque<(usize, UiEvent)>,
+    next_tab_id: &mut usize,
+) -> Result<bool> {
+    if tabs.is_empty() {
+        return Ok(false);
+    }
+    *active_tab = index.min(tabs.len() - 1);
+
+    if tabs.len() == 1 {
+        if matches!(&mode, SessionMode::Remote(_)) {
+            let tab = tabs.remove(*active_tab);
+            shutdown_tab(tab, event_rx, deferred_events).await;
+            return Ok(true);
+        }
+        match mode.create_tab(*next_tab_id, event_tx.clone()).await {
+            Ok(replacement) => {
+                let old_tab = tabs.remove(*active_tab);
+                shutdown_tab(old_tab, event_rx, deferred_events).await;
+                tabs.push(replacement);
+                *next_tab_id += 1;
+                *active_tab = 0;
+            }
+            Err(error) => {
+                let message = format!("Cannot open replacement session: {error:#}");
+                tabs[*active_tab].app.transcript.push_str(&format!(
+                    "\n[tab not closed] {}\n",
+                    sanitize_terminal_text(&message)
+                ));
+                tabs[*active_tab].app.status = "Could not open a replacement session".to_owned();
+            }
+        }
+    } else {
+        let tab = tabs.remove(*active_tab);
+        let remote_session_id = tab.remote_session_id.clone();
+        let pending_setting = tab
+            .app
+            .pending_remote_agent_setting()
+            .filter(|pending| pending.owner_tab_id == tab.id);
+        shutdown_tab(tab, event_rx, deferred_events).await;
+        if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
+            for sibling in tabs
+                .iter_mut()
+                .filter(|sibling| sibling.remote_session_id.as_deref() == Some(session_id))
+            {
+                let refresh_setting =
+                    sibling
+                        .app
+                        .shared_agent_setting_pending
+                        .as_mut()
+                        .and_then(|shared| {
+                            if shared.sync_id == pending.sync_id {
+                                shared.uncertain = true;
+                                Some(shared.setting)
+                            } else {
+                                None
+                            }
+                        });
+                if let Some(setting) = refresh_setting {
+                    sibling.app.status = format!(
+                        "{} result uncertain · waiting for remote state refresh",
+                        setting.label()
+                    );
+                    let _ = sibling
+                        .setting_tx
+                        .send(SessionSettingRequest::RefreshAgentSettings {
+                            sync_id: pending.sync_id,
+                        });
+                }
+            }
+        }
+        *active_tab = (*active_tab).min(tabs.len() - 1);
+    }
+
+    Ok(false)
+}
+
+type DrawnRows = (Vec<(u64, u16)>, Vec<TabHit>);
 
 fn scroll_border(direction: char, hidden: usize, width: usize) -> String {
     let label = format!(" {direction} {hidden} more ");
@@ -13965,7 +14176,7 @@ fn draw(
         theme::foreground("dim", &format!("v{version}")),
         theme::foreground(
             "muted",
-            "ctrl+c clear · ctrl+d exit · shift+tab thinking · ctrl+p model"
+            "ctrl+c clear · ctrl+d exit · ctrl+n new · ctrl+tab switch · ctrl+p model · ctrl+o more"
         )
     );
     queue!(
@@ -13974,7 +14185,7 @@ fn draw(
         MoveTo(0, 0),
         Print(clip_width(&header, safe_width))
     )?;
-    let (tab_strip, tab_hits) = render_tab_strip(tabs, active_tab, safe_width);
+    let (tab_strip, tab_hits) = render_tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
     queue!(
         stdout,
         MoveTo(0, 1),
@@ -14684,12 +14895,27 @@ fn draw(
         if let Some(name) = &app.session_name {
             pwd = format!("{pwd} • {}", sanitize_single_line(name));
         }
+        let usage = app.session_usage.unwrap_or_default();
         let mut stats_parts = Vec::new();
-        if let Some(usage) = &app.session_usage {
-            stats_parts.push(usage.clone());
+        if usage.input > 0 {
+            stats_parts.push(format!("↑{}", format_token_count(usage.input)));
         }
-        if let Some(rate) = app.last_cache_hit_rate {
+        if usage.output > 0 {
+            stats_parts.push(format!("↓{}", format_token_count(usage.output)));
+        }
+        if usage.cache_read > 0 {
+            stats_parts.push(format!("R{}", format_token_count(usage.cache_read)));
+        }
+        if usage.cache_write > 0 {
+            stats_parts.push(format!("W{}", format_token_count(usage.cache_write)));
+        }
+        if (usage.cache_read > 0 || usage.cache_write > 0)
+            && let Some(rate) = app.last_cache_hit_rate
+        {
             stats_parts.push(format!("CH{rate:.1}%"));
+        }
+        if usage.cost > 0.0 {
+            stats_parts.push(format!("${:.3}", usage.cost));
         }
         let window = app.context_window.unwrap_or(0);
         let auto = if app.auto_compaction_enabled {
@@ -14710,33 +14936,47 @@ fn draw(
             _ => "muted",
         };
         stats_parts.push(theme::foreground(context_color, &context_display));
-        let stats_left = stats_parts.join(" ");
+        let mut stats_left = stats_parts.join(" ");
+        let mut stats_left_width = display_width(&stats_left);
+        if stats_left_width > safe_width {
+            stats_left = truncate_to_width(&stats_left, safe_width, "...", false);
+            stats_left_width = display_width(&stats_left);
+        }
         let thinking = match app.thinking_selection {
             ThinkingSelection::Unspecified => String::new(),
             ThinkingSelection::Off => " • thinking off".to_owned(),
             selection => format!(" • {}", thinking_selection_label(selection)),
         };
         let model_right = format!("{}{thinking}", sanitize_single_line(&app.model_label));
-        let stats_left_width = display_width(&stats_left);
         let model_width = display_width(&model_right);
-        let stats_line = if stats_left_width + 2 + model_width <= safe_width {
-            let padding = safe_width - stats_left_width - model_width;
-            format!("{stats_left}{}{model_right}", " ".repeat(padding))
-        } else if stats_left_width + 2 < safe_width {
-            let available = safe_width - stats_left_width - 2;
-            let truncated = clip_width(&model_right, available);
-            let padding = safe_width.saturating_sub(stats_left_width + display_width(&truncated));
-            format!("{stats_left}{}{truncated}", " ".repeat(padding))
+        let min_padding = 2;
+        let remainder = if stats_left_width + min_padding + model_width <= safe_width {
+            let padding = " ".repeat(safe_width - stats_left_width - model_width);
+            format!("{padding}{model_right}")
         } else {
-            clip_width(&stats_left, safe_width)
+            let available = safe_width.saturating_sub(stats_left_width + min_padding);
+            if available > 0 {
+                let truncated = truncate_to_width(&model_right, available, "", false);
+                let truncated_width = display_width(&truncated);
+                let padding =
+                    " ".repeat(safe_width.saturating_sub(stats_left_width + truncated_width));
+                format!("{padding}{truncated}")
+            } else {
+                String::new()
+            }
         };
+        let stats_line = format!(
+            "{}{}",
+            theme::foreground("dim", &stats_left),
+            theme::foreground("dim", &remainder)
+        );
         let footer_lines = if footer_rows >= 2 {
             vec![
-                theme::foreground("dim", &clip_width(&pwd, safe_width)),
-                theme::foreground("dim", &stats_line),
+                theme::foreground("dim", &truncate_to_width(&pwd, safe_width, "...", false)),
+                stats_line,
             ]
         } else {
-            vec![theme::foreground("dim", &stats_line)]
+            vec![stats_line]
         };
         for (offset, line) in footer_lines.iter().enumerate() {
             queue!(
@@ -14769,17 +15009,27 @@ fn append_transcript_segment(
     text: &str,
     markdown_enabled: bool,
     layout: &mut MarkdownLayout,
+    width: usize,
 ) {
     if markdown_enabled {
-        append_markdown_layout(output, text, layout);
+        append_markdown_layout(output, text, layout, width);
     } else {
         output.push_str(text);
     }
 }
 
+#[derive(Clone)]
+struct MarkdownReference {
+    destination: String,
+}
+
 #[derive(Default)]
 struct MarkdownLayout {
     fence: Option<MarkdownFenceLayout>,
+    width: usize,
+    references: BTreeMap<String, MarkdownReference>,
+    lists: Vec<MarkdownListLevel>,
+    in_html_comment: bool,
 }
 
 struct MarkdownFenceLayout {
@@ -14789,64 +15039,353 @@ struct MarkdownFenceLayout {
     in_block_comment: bool,
 }
 
-fn append_markdown_layout(output: &mut String, text: &str, layout: &mut MarkdownLayout) {
-    let mut rest = text;
-    while let Some(newline) = rest.find('\n') {
-        append_markdown_line(output, &rest[..newline], true, layout);
-        rest = &rest[newline + 1..];
-    }
-    if !rest.is_empty() {
-        if layout.fence.as_ref().is_some_and(|fence| {
-            is_partial_closing_fence_prefix(rest, fence.character, fence.minimum_length)
-        }) {
-            return;
-        }
-        append_markdown_line(output, rest, false, layout);
+struct MarkdownListLevel {
+    indent: usize,
+    depth: usize,
+    ordered: bool,
+    next_number: u64,
+    marker_width: usize,
+}
+
+struct MarkdownListMarker<'a> {
+    indent: usize,
+    ordered: bool,
+    number: u64,
+    task: Option<bool>,
+    content: &'a str,
+}
+
+struct MarkdownInlineContext<'a> {
+    references: &'a BTreeMap<String, MarkdownReference>,
+    hyperlinks: bool,
+}
+
+fn push_markdown_line(output: &mut String, line: &str, has_newline: bool) {
+    output.push_str(line);
+    if has_newline {
+        output.push('\n');
     }
 }
 
-fn append_markdown_line(
-    output: &mut String,
-    line: &str,
-    has_newline: bool,
-    layout: &mut MarkdownLayout,
-) {
-    if layout
-        .fence
-        .as_ref()
-        .is_some_and(|fence| is_closing_fence(line, fence.character, fence.minimum_length))
-    {
-        output.push_str(&theme::foreground("mdCodeBlockBorder", "└─"));
-        layout.fence = None;
-    } else if let Some(fence) = layout.fence.as_mut() {
-        output.push_str(&theme::foreground("mdCodeBlockBorder", "│ "));
-        output.push_str(&highlight_code_line(
-            line,
-            &fence.language,
-            &mut fence.in_block_comment,
-        ));
-    } else if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
-        if language.is_empty() {
-            output.push_str(&theme::foreground("mdCodeBlockBorder", "┌─ code"));
-        } else {
-            output.push_str(&theme::foreground("mdCodeBlockBorder", "┌─ "));
-            output.push_str(&theme::foreground("mdCodeBlockBorder", language));
+fn push_markdown_lines(output: &mut String, lines: &[String], final_newline: bool) {
+    for (index, line) in lines.iter().enumerate() {
+        output.push_str(line);
+        if index + 1 < lines.len() || final_newline {
+            output.push('\n');
         }
-        layout.fence = Some(MarkdownFenceLayout {
-            character: fence_char,
-            minimum_length: fence_len,
-            language: language
-                .split(|character: char| character.is_whitespace() || character == ',')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase(),
-            in_block_comment: false,
-        });
-    } else {
-        output.push_str(&render_markdown_block_line(line));
     }
-    if has_newline {
+}
+
+fn add_markdown_block_spacing(output: &mut String, last_was_paragraph: &mut bool) {
+    if *last_was_paragraph && !output.is_empty() && !output.ends_with("\n\n") {
         output.push('\n');
+    }
+    *last_was_paragraph = false;
+}
+
+fn append_markdown_layout(
+    output: &mut String,
+    text: &str,
+    layout: &mut MarkdownLayout,
+    width: usize,
+) {
+    layout.width = width.max(1);
+    let normalized = text.replace('\t', "   ");
+    let lines = normalized.split('\n').collect::<Vec<_>>();
+    let definitions = collect_markdown_references(&lines, layout);
+    let mut index = 0;
+    let mut last_was_paragraph = false;
+    while index < lines.len() {
+        let line = lines[index];
+        if index + 1 == lines.len() && line.is_empty() && normalized.ends_with('\n') {
+            break;
+        }
+        let has_newline = index + 1 < lines.len();
+
+        if layout.in_html_comment {
+            if let Some(end) = line.find("-->") {
+                layout.in_html_comment = false;
+                let rest = line[end + 3..].trim();
+                if !rest.is_empty() {
+                    push_markdown_line(
+                        output,
+                        &render_inline_markdown_with_context(
+                            rest,
+                            INLINE_TEXT,
+                            &layout_context(layout),
+                        ),
+                        has_newline,
+                    );
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        if layout.fence.is_some() {
+            let (character, minimum_length, language) = {
+                let fence = layout.fence.as_ref().expect("fence exists");
+                (
+                    fence.character,
+                    fence.minimum_length,
+                    fence.language.clone(),
+                )
+            };
+            if is_closing_fence(line, character, minimum_length) {
+                layout.fence = None;
+                push_markdown_line(
+                    output,
+                    &theme::foreground("mdCodeBlockBorder", "```"),
+                    has_newline,
+                );
+                if index + 1 < lines.len() && !lines[index + 1].is_empty() {
+                    push_markdown_line(output, "", true);
+                }
+                index += 1;
+                continue;
+            }
+            if index + 1 == lines.len()
+                && !normalized.ends_with('\n')
+                && is_partial_closing_fence_prefix(line, character, minimum_length)
+            {
+                index += 1;
+                continue;
+            }
+            let highlighted = {
+                let fence = layout.fence.as_mut().expect("fence exists");
+                highlight_code_line(line, &language, &mut fence.in_block_comment)
+            };
+            push_markdown_line(output, &format!("  {highlighted}"), has_newline);
+            index += 1;
+            continue;
+        }
+
+        if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            let opening = format!("```{language}");
+            push_markdown_line(
+                output,
+                &theme::foreground("mdCodeBlockBorder", &opening),
+                has_newline,
+            );
+            layout.lists.clear();
+            layout.fence = Some(MarkdownFenceLayout {
+                character: fence_char,
+                minimum_length: fence_len,
+                language: language
+                    .split(|character: char| character.is_whitespace() || character == ',')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                in_block_comment: false,
+            });
+            index += 1;
+            continue;
+        }
+
+        let trimmed_line = line.trim_start();
+        let latex_opening = if trimmed_line.starts_with("$$") {
+            Some(("$$", "$$"))
+        } else if trimmed_line.starts_with("\\[") {
+            Some(("\\[", "\\]"))
+        } else {
+            None
+        };
+        if let Some((opening, closing)) = latex_opening {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            let opening_offset = line.find(opening).unwrap_or(0) + opening.len();
+            let closed_on_line = line[opening_offset..].contains(closing);
+            let mut end_index = index;
+            if !closed_on_line {
+                end_index = index + 1;
+                while end_index < lines.len() {
+                    if lines[end_index].contains(closing) {
+                        break;
+                    }
+                    end_index += 1;
+                }
+                end_index = end_index.min(lines.len() - 1);
+            }
+            layout.lists.clear();
+            for line_index in index..=end_index {
+                let line_has_newline = line_index + 1 < lines.len();
+                push_markdown_line(output, lines[line_index].trim_end(), line_has_newline);
+            }
+            index = end_index + 1;
+            continue;
+        }
+
+        if is_markdown_html_block_start(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            layout.lists.clear();
+            let mut end_index = index;
+            while end_index + 1 < lines.len() && !lines[end_index + 1].trim().is_empty() {
+                end_index += 1;
+            }
+            for line_index in index..=end_index {
+                let content = strip_inline_html_comments(lines[line_index]);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let line_has_newline = line_index + 1 < lines.len();
+                push_markdown_line(output, content.trim_end(), line_has_newline);
+            }
+            index = end_index + 1;
+            continue;
+        }
+
+        if definitions[index] {
+            if index + 1 < lines.len() && lines[index + 1].is_empty() {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+
+        if let Some((table, consumed)) = parse_markdown_table(&lines, index) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            layout.lists.clear();
+            let context = layout_context(layout);
+            let rendered = render_markdown_table(&table, layout.width, &context);
+            let last_source_line = index + consumed - 1;
+            let last_has_newline = last_source_line + 1 < lines.len();
+            let add_blank = lines
+                .get(last_source_line + 1)
+                .is_some_and(|line| !line.is_empty());
+            push_markdown_lines(output, &rendered, last_has_newline);
+            if add_blank {
+                push_markdown_line(output, "", true);
+            }
+            index += consumed;
+            continue;
+        }
+
+        if let Some((level, heading)) = markdown_heading(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            layout.lists.clear();
+            let mut style = INLINE_HEADING | INLINE_TEXT | INLINE_BOLD;
+            if level == 1 {
+                style |= INLINE_UNDERLINE;
+            }
+            let styled_text = if level >= 3 {
+                format!("{} {heading}", "#".repeat(level))
+            } else {
+                heading.to_owned()
+            };
+            let rendered =
+                render_inline_markdown_with_context(&styled_text, style, &layout_context(layout));
+            push_markdown_line(output, &rendered, has_newline);
+            if index + 1 < lines.len() && !lines[index + 1].is_empty() {
+                push_markdown_line(output, "", true);
+            }
+            index += 1;
+            continue;
+        }
+
+        if let Some((depth, inner)) = parse_markdown_quote_line(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            layout.lists.clear();
+            let context = layout_context(layout);
+            let content_width = layout.width.saturating_sub(2 * depth).max(1);
+            let content_lines = render_quoted_markdown(inner, content_width, &context);
+            let prefix = format!("{} ", theme::foreground("mdQuoteBorder", "│")).repeat(depth);
+            let rendered = content_lines
+                .into_iter()
+                .map(|content| format!("{prefix}{content}"))
+                .collect::<Vec<_>>();
+            push_markdown_lines(output, &rendered, has_newline);
+            index += 1;
+            continue;
+        }
+
+        if let Some(marker) = parse_markdown_list_marker(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            let rendered = render_markdown_list_item(marker, layout);
+            push_markdown_lines(output, &rendered, has_newline);
+            index += 1;
+            continue;
+        }
+
+        if !layout.lists.is_empty() && !line.trim().is_empty() && line.starts_with(' ') {
+            let level = layout.lists.last().expect("list level exists");
+            let prefix = format!(
+                "{}{}",
+                "    ".repeat(level.depth),
+                " ".repeat(level.marker_width)
+            );
+            let content_width = layout.width.saturating_sub(display_width(&prefix)).max(1);
+            let rendered = render_inline_markdown_with_context(
+                line.trim_start(),
+                INLINE_TEXT,
+                &layout_context(layout),
+            );
+            let wrapped = wrap_text(&rendered, content_width);
+            let rendered = wrapped
+                .into_iter()
+                .map(|content| format!("{prefix}{content}"))
+                .collect::<Vec<_>>();
+            push_markdown_lines(output, &rendered, has_newline);
+            index += 1;
+            continue;
+        }
+
+        layout.lists.clear();
+
+        let trimmed = line.trim_start();
+        if let Some(comment_start) = trimmed.find("<!--")
+            && trimmed[..comment_start].trim().is_empty()
+        {
+            if let Some(end) = trimmed[comment_start + 4..].find("-->") {
+                let rest = trimmed[comment_start + 4 + end + 3..].trim();
+                if rest.is_empty() {
+                    if index + 1 < lines.len() && lines[index + 1].is_empty() {
+                        index += 1;
+                    }
+                    index += 1;
+                    continue;
+                }
+            } else {
+                layout.in_html_comment = true;
+                index += 1;
+                continue;
+            }
+        }
+
+        if is_markdown_rule(line) {
+            add_markdown_block_spacing(output, &mut last_was_paragraph);
+            push_markdown_line(
+                output,
+                &theme::foreground("mdHr", &"─".repeat(layout.width.min(80))),
+                has_newline,
+            );
+            if index + 1 < lines.len() && !lines[index + 1].is_empty() {
+                push_markdown_line(output, "", true);
+            }
+            index += 1;
+            continue;
+        }
+
+        if line.is_empty() {
+            last_was_paragraph = false;
+            if has_newline {
+                output.push('\n');
+            }
+            index += 1;
+            continue;
+        }
+
+        let rendered =
+            render_inline_markdown_with_context(trimmed, INLINE_TEXT, &layout_context(layout));
+        push_markdown_line(output, &rendered, has_newline);
+        last_was_paragraph = true;
+        index += 1;
+    }
+}
+
+fn layout_context(layout: &MarkdownLayout) -> MarkdownInlineContext<'_> {
+    MarkdownInlineContext {
+        references: &layout.references,
+        hyperlinks: terminal_supports_hyperlinks(),
     }
 }
 
@@ -14855,8 +15394,737 @@ fn close_markdown_layout(output: &mut String, layout: &MarkdownLayout) {
         if !output.ends_with('\n') {
             output.push('\n');
         }
-        output.push_str(&theme::foreground("mdCodeBlockBorder", "└─"));
+        output.push_str(&theme::foreground("mdCodeBlockBorder", "```"));
     }
+}
+
+fn is_markdown_html_block_start(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("<!--")
+        || trimmed.starts_with("<!DOCTYPE")
+        || trimmed.starts_with("<?")
+        || trimmed.starts_with("<![CDATA[")
+    {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix('<') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let tag = rest
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        tag.as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "blockquote"
+            | "body"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "menu"
+            | "menuitem"
+            | "nav"
+            | "noframes"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "param"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+    )
+}
+
+fn strip_inline_html_comments(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("<!--") {
+        output.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn parse_reference_definition(line: &str) -> Option<(String, String)> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return None;
+    }
+    let rest = line.get(indentation..)?;
+    let rest = rest.strip_prefix('[')?;
+    let closing = rest.find(']')?;
+    let label = &rest[..closing];
+    if label.is_empty() {
+        return None;
+    }
+    let after_label = rest[closing + 1..].strip_prefix(':')?;
+    let destination = after_label.trim_start();
+    if destination.is_empty() {
+        return None;
+    }
+    let destination = if let Some(rest) = destination.strip_prefix('<') {
+        let end = rest.find('>')?;
+        &rest[..end]
+    } else {
+        destination
+            .split(|character: char| character.is_whitespace())
+            .next()
+            .unwrap_or_default()
+    };
+    if destination.is_empty() {
+        return None;
+    }
+    Some((
+        normalize_reference_label(label),
+        unescape_markdown(destination),
+    ))
+}
+
+fn normalize_reference_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn collect_markdown_references(lines: &[&str], layout: &mut MarkdownLayout) -> Vec<bool> {
+    let mut definitions = vec![false; lines.len()];
+    let mut fence: Option<(char, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((character, minimum_length)) = fence {
+            if is_closing_fence(line, character, minimum_length) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((character, minimum_length, _)) = parse_markdown_fence(line) {
+            fence = Some((character, minimum_length));
+            continue;
+        }
+        if let Some((label, destination)) = parse_reference_definition(line) {
+            layout
+                .references
+                .entry(label)
+                .or_insert(MarkdownReference { destination });
+            definitions[index] = true;
+        }
+    }
+    definitions
+}
+
+fn parse_markdown_quote_line(line: &str) -> Option<(usize, &str)> {
+    let mut cursor = 0;
+    let mut depth = 0;
+    loop {
+        let spaces = line[cursor..]
+            .bytes()
+            .take_while(|byte| *byte == b' ')
+            .count()
+            .min(3);
+        let marker = cursor + spaces;
+        if line.as_bytes().get(marker) != Some(&b'>') {
+            break;
+        }
+        depth += 1;
+        cursor = marker + 1;
+        if line.as_bytes().get(cursor) == Some(&b' ') {
+            cursor += 1;
+        }
+    }
+    (depth > 0).then(|| (depth, &line[cursor..]))
+}
+
+fn parse_markdown_list_marker(line: &str) -> Option<MarkdownListMarker<'_>> {
+    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+    let rest = &line[indent..];
+    let bytes = rest.as_bytes();
+    let unordered = (bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'+' | b'*')
+        && (bytes[1] == b' ' || bytes[1] == b'\t'))
+        || (bytes.len() == 1 && matches!(bytes[0], b'-' | b'+' | b'*'));
+    let (ordered, number, marker_end) = if unordered {
+        (false, 1, 1)
+    } else {
+        let digits = bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        let delimiter = bytes.get(digits).copied();
+        if digits == 0
+            || digits > 9
+            || !matches!(delimiter, Some(b'.') | Some(b')'))
+            || !bytes
+                .get(digits + 1)
+                .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            return None;
+        }
+        let number = rest[..digits].parse::<u64>().ok()?;
+        (true, number, digits + 1)
+    };
+    let mut content = rest[marker_end..].trim_start_matches([' ', '\t']);
+    let mut task = None;
+    if let Some(rest) = content
+        .strip_prefix("[x]")
+        .or_else(|| content.strip_prefix("[X]"))
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        task = Some(true);
+        content = rest.trim_start_matches([' ', '\t']);
+    } else if let Some(rest) = content.strip_prefix("[ ]")
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        task = Some(false);
+        content = rest.trim_start_matches([' ', '\t']);
+    }
+    Some(MarkdownListMarker {
+        indent,
+        ordered,
+        number,
+        task,
+        content,
+    })
+}
+
+fn update_markdown_list_stack(
+    layout: &mut MarkdownLayout,
+    indent: usize,
+    ordered: bool,
+    start_number: u64,
+) -> (usize, u64) {
+    while layout
+        .lists
+        .last()
+        .is_some_and(|level| indent < level.indent)
+    {
+        layout.lists.pop();
+    }
+    let marker_width = if ordered {
+        start_number.to_string().len() + 2
+    } else {
+        2
+    };
+    match layout.lists.last() {
+        None => layout.lists.push(MarkdownListLevel {
+            indent,
+            depth: 0,
+            ordered,
+            next_number: start_number,
+            marker_width,
+        }),
+        Some(level) if indent > level.indent => {
+            let depth = level.depth + 1;
+            layout.lists.push(MarkdownListLevel {
+                indent,
+                depth,
+                ordered,
+                next_number: start_number,
+                marker_width,
+            });
+        }
+        Some(level) if indent == level.indent && level.ordered != ordered => {
+            let depth = level.depth;
+            *layout.lists.last_mut().expect("list level exists") = MarkdownListLevel {
+                indent,
+                depth,
+                ordered,
+                next_number: start_number,
+                marker_width,
+            };
+        }
+        Some(_) => {}
+    }
+    let level = layout.lists.last_mut().expect("list level exists");
+    let number = level.next_number;
+    level.next_number = number.saturating_add(1);
+    (level.depth, number)
+}
+
+fn render_markdown_list_item(
+    marker: MarkdownListMarker<'_>,
+    layout: &mut MarkdownLayout,
+) -> Vec<String> {
+    let (depth, number) =
+        update_markdown_list_stack(layout, marker.indent, marker.ordered, marker.number);
+    let bullet = if marker.ordered {
+        format!("{number}. ")
+    } else {
+        "- ".to_owned()
+    };
+    let task = marker.task.map(|checked| {
+        if checked {
+            "[x] ".to_owned()
+        } else {
+            "[ ] ".to_owned()
+        }
+    });
+    let marker_text = format!("{bullet}{}", task.as_deref().unwrap_or_default());
+    let marker_width = display_width(&marker_text);
+    if let Some(level) = layout.lists.last_mut() {
+        level.marker_width = marker_width;
+    }
+    let indent = "    ".repeat(depth);
+    let first_prefix = format!(
+        "{indent}{}",
+        theme::foreground("mdListBullet", &marker_text)
+    );
+    let continuation_prefix = format!("{indent}{}", " ".repeat(marker_width));
+    let content_width = layout
+        .width
+        .saturating_sub(display_width(&first_prefix))
+        .max(1);
+    let rendered =
+        render_inline_markdown_with_context(marker.content, INLINE_TEXT, &layout_context(layout));
+    let wrapped = wrap_text(&rendered, content_width);
+    let mut lines = Vec::new();
+    for (index, content) in wrapped.into_iter().enumerate() {
+        if index == 0 {
+            lines.push(format!("{first_prefix}{content}"));
+        } else {
+            lines.push(format!("{continuation_prefix}{content}"));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(first_prefix);
+    }
+    lines
+}
+
+fn render_quoted_markdown(
+    inner: &str,
+    width: usize,
+    context: &MarkdownInlineContext<'_>,
+) -> Vec<String> {
+    if let Some(marker) = parse_markdown_list_marker(inner) {
+        let bullet = if marker.ordered {
+            format!("{}. ", marker.number)
+        } else {
+            "- ".to_owned()
+        };
+        let task = marker.task.map(|checked| {
+            if checked {
+                "[x] ".to_owned()
+            } else {
+                "[ ] ".to_owned()
+            }
+        });
+        let marker_text = format!("{bullet}{}", task.as_deref().unwrap_or_default());
+        let prefix = theme::foreground("mdListBullet", &marker_text);
+        let content_width = width.saturating_sub(display_width(&prefix)).max(1);
+        let rendered = render_inline_markdown_with_context(
+            marker.content,
+            INLINE_QUOTE | INLINE_ITALIC | INLINE_TEXT,
+            context,
+        );
+        return wrap_text(&rendered, content_width)
+            .into_iter()
+            .enumerate()
+            .map(|(index, content)| {
+                if index == 0 {
+                    format!("{prefix}{content}")
+                } else {
+                    format!("{}{content}", " ".repeat(display_width(&marker_text)))
+                }
+            })
+            .collect();
+    }
+    if let Some((level, heading)) = markdown_heading(inner) {
+        let mut style = INLINE_HEADING | INLINE_TEXT | INLINE_BOLD;
+        if level == 1 {
+            style |= INLINE_UNDERLINE;
+        }
+        let styled_text = if level >= 3 {
+            format!("{} {heading}", "#".repeat(level))
+        } else {
+            heading.to_owned()
+        };
+        let rendered = render_inline_markdown_with_context(&styled_text, style, context);
+        return wrap_text(&rendered, width);
+    }
+    if inner.is_empty() {
+        return vec![String::new()];
+    }
+    let rendered = render_inline_markdown_with_context(
+        inner,
+        INLINE_QUOTE | INLINE_ITALIC | INLINE_TEXT,
+        context,
+    );
+    wrap_text(&rendered, width)
+}
+
+fn is_table_delimiter(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let cells = trimmed.split('|').collect::<Vec<_>>();
+    if cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|cell| {
+        let cell = cell.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        !cell.is_empty() && cell.chars().all(|character| character == '-')
+    })
+}
+
+struct MarkdownTable {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+    raw: Vec<String>,
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    let mut escaped = false;
+    let mut ending_pipe = false;
+    for character in trimmed.chars() {
+        if escaped {
+            if character == '|' {
+                current.push('|');
+            } else {
+                current.push('\\');
+                current.push(character);
+            }
+            escaped = false;
+            ending_pipe = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if character == '`' {
+            in_code = !in_code;
+        }
+        if character == '|' && !in_code {
+            cells.push(current.trim().to_owned());
+            current.clear();
+            ending_pipe = true;
+        } else {
+            current.push(character);
+            ending_pipe = false;
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !ending_pipe || !current.trim().is_empty() {
+        cells.push(current.trim().to_owned());
+    }
+    cells
+}
+
+fn parse_markdown_table(lines: &[&str], start: usize) -> Option<(MarkdownTable, usize)> {
+    if start + 1 >= lines.len() || !is_table_delimiter(lines[start + 1]) {
+        return None;
+    }
+    if !lines[start + 1].contains('|') && !lines[start].contains('|') {
+        return None;
+    }
+    let header = split_table_row(lines[start]);
+    if header.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut raw = vec![lines[start].to_owned(), lines[start + 1].to_owned()];
+    let mut index = start + 2;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty()
+            || parse_markdown_fence(line).is_some()
+            || markdown_heading(line).is_some()
+            || is_markdown_rule(line)
+            || parse_markdown_quote_line(line).is_some()
+            || parse_markdown_list_marker(line).is_some()
+            || !line.contains('|')
+        {
+            break;
+        }
+        let mut row = split_table_row(line);
+        row.resize(header.len(), String::new());
+        rows.push(row);
+        raw.push(line.to_owned());
+        index += 1;
+    }
+    Some((MarkdownTable { header, rows, raw }, index - start))
+}
+
+fn longest_word_width(text: &str, maximum: usize) -> usize {
+    text.split_whitespace()
+        .map(display_width)
+        .max()
+        .unwrap_or(0)
+        .min(maximum)
+}
+
+fn render_markdown_table(
+    table: &MarkdownTable,
+    width: usize,
+    context: &MarkdownInlineContext<'_>,
+) -> Vec<String> {
+    let columns = table.header.len();
+    if columns == 0 {
+        return Vec::new();
+    }
+    let border_overhead = 3 * columns + 1;
+    let available_for_cells = width.saturating_sub(border_overhead);
+    if available_for_cells < columns {
+        return table
+            .raw
+            .iter()
+            .flat_map(|line| wrap_text(line, width))
+            .collect();
+    }
+    let rendered_header = table
+        .header
+        .iter()
+        .map(|cell| render_inline_markdown_with_context(cell, INLINE_TEXT, context))
+        .collect::<Vec<_>>();
+    let rendered_rows = table
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| render_inline_markdown_with_context(cell, INLINE_TEXT, context))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    let mut natural_widths = vec![0usize; columns];
+    let mut minimum_word_widths = vec![1usize; columns];
+    for (index, cell) in rendered_header.iter().enumerate() {
+        natural_widths[index] = display_width(cell);
+        minimum_word_widths[index] = longest_word_width(cell, 30).max(1);
+    }
+    for row in &rendered_rows {
+        for (index, cell) in row.iter().enumerate() {
+            natural_widths[index] = natural_widths[index].max(display_width(cell));
+            minimum_word_widths[index] =
+                minimum_word_widths[index].max(longest_word_width(cell, 30).max(1));
+        }
+    }
+
+    let mut minimum_widths = minimum_word_widths.clone();
+    let mut minimum_cells_width = minimum_widths.iter().sum::<usize>();
+    if minimum_cells_width > available_for_cells {
+        minimum_widths = vec![1usize; columns];
+        let remaining = available_for_cells.saturating_sub(columns);
+        if remaining > 0 {
+            let total_weight = minimum_word_widths
+                .iter()
+                .map(|width| width.saturating_sub(1))
+                .sum::<usize>();
+            let growth = minimum_word_widths
+                .iter()
+                .map(|width| {
+                    let weight = width.saturating_sub(1);
+                    (weight * remaining).checked_div(total_weight).unwrap_or(0)
+                })
+                .collect::<Vec<_>>();
+            for (index, width) in minimum_widths.iter_mut().enumerate() {
+                *width += growth[index];
+            }
+            let allocated = growth.iter().sum::<usize>();
+            let mut leftover = remaining.saturating_sub(allocated);
+            for width in &mut minimum_widths {
+                if leftover == 0 {
+                    break;
+                }
+                *width += 1;
+                leftover -= 1;
+            }
+        }
+        minimum_cells_width = minimum_widths.iter().sum::<usize>();
+    }
+
+    let total_natural_width = natural_widths.iter().sum::<usize>() + border_overhead;
+    let column_widths = if total_natural_width <= width {
+        natural_widths
+            .iter()
+            .enumerate()
+            .map(|(index, width)| (*width).max(minimum_widths[index]))
+            .collect::<Vec<_>>()
+    } else {
+        let total_grow_potential = natural_widths
+            .iter()
+            .enumerate()
+            .map(|(index, width)| width.saturating_sub(minimum_widths[index]))
+            .sum::<usize>();
+        let extra_width = available_for_cells.saturating_sub(minimum_cells_width);
+        let mut widths = minimum_widths
+            .iter()
+            .enumerate()
+            .map(|(index, minimum)| {
+                let natural = natural_widths[index];
+                let delta = natural.saturating_sub(*minimum);
+                let grow = (delta * extra_width)
+                    .checked_div(total_grow_potential)
+                    .unwrap_or(0);
+                minimum + grow
+            })
+            .collect::<Vec<_>>();
+        let allocated = widths.iter().sum::<usize>();
+        let mut remaining = available_for_cells.saturating_sub(allocated);
+        while remaining > 0 {
+            let mut grew = false;
+            for (index, width) in widths.iter_mut().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                if *width < natural_widths[index] {
+                    *width += 1;
+                    remaining -= 1;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        widths
+    };
+
+    let mut lines = Vec::new();
+    let top = column_widths
+        .iter()
+        .map(|width| "─".repeat(*width))
+        .collect::<Vec<_>>()
+        .join("─┬─");
+    lines.push(theme::foreground(
+        "mdCodeBlockBorder",
+        &format!("┌─{top}─┐"),
+    ));
+    let header_cells = rendered_header
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| wrap_text(cell, column_widths[index]))
+        .collect::<Vec<_>>();
+    let header_lines = header_cells.iter().map(Vec::len).max().unwrap_or(1);
+    for line_index in 0..header_lines {
+        let parts = header_cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell_lines)| {
+                let text = cell_lines.get(line_index).map_or("", String::as_str);
+                let padded = format!(
+                    "{text}{}",
+                    " ".repeat(column_widths[index].saturating_sub(display_width(text)))
+                );
+                format!("\x1b[1m{padded}\x1b[22m")
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!("│ {} │", parts.join(" │ ")));
+    }
+    let separator = column_widths
+        .iter()
+        .map(|width| "─".repeat(*width))
+        .collect::<Vec<_>>()
+        .join("─┼─");
+    lines.push(theme::foreground(
+        "mdCodeBlockBorder",
+        &format!("├─{separator}─┤"),
+    ));
+    for (row_index, row) in rendered_rows.iter().enumerate() {
+        let cells = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| wrap_text(cell, column_widths[index]))
+            .collect::<Vec<_>>();
+        let row_lines = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for line_index in 0..row_lines {
+            let parts = cells
+                .iter()
+                .enumerate()
+                .map(|(index, cell_lines)| {
+                    let text = cell_lines.get(line_index).map_or("", String::as_str);
+                    format!(
+                        "{text}{}",
+                        " ".repeat(column_widths[index].saturating_sub(display_width(text)))
+                    )
+                })
+                .collect::<Vec<_>>();
+            lines.push(format!("│ {} │", parts.join(" │ ")));
+        }
+        if row_index + 1 < rendered_rows.len() {
+            lines.push(theme::foreground(
+                "mdCodeBlockBorder",
+                &format!("├─{separator}─┤"),
+            ));
+        }
+    }
+    let bottom = column_widths
+        .iter()
+        .map(|width| "─".repeat(*width))
+        .collect::<Vec<_>>()
+        .join("─┴─");
+    lines.push(theme::foreground(
+        "mdCodeBlockBorder",
+        &format!("└─{bottom}─┘"),
+    ));
+    lines
 }
 
 fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) -> String {
@@ -15156,41 +16424,6 @@ fn is_partial_closing_fence_prefix(line: &str, fence_char: char, minimum_len: us
         && marker.chars().all(|character| character == fence_char)
 }
 
-fn render_markdown_block_line(line: &str) -> String {
-    if let Some((level, heading)) = markdown_heading(line) {
-        let (indent, marker) = match level {
-            1 => ("", "◆"),
-            2 => ("", "◇"),
-            3 => ("  ", "▸"),
-            _ => ("    ", "·"),
-        };
-        let prefix = theme::foreground("mdHeading", &format!("{indent}{marker}"));
-        return format!(
-            "{prefix} {}",
-            render_inline_markdown_with_style(heading, INLINE_HEADING | INLINE_TEXT)
-        );
-    }
-
-    if let Some((indent, quote)) = markdown_quote(line) {
-        let prefix = theme::foreground("mdQuoteBorder", &format!("{indent}│"));
-        return format!(
-            "{prefix} {}",
-            render_inline_markdown_with_style(quote, INLINE_QUOTE | INLINE_TEXT)
-        );
-    }
-
-    if let Some((indent, marker, item)) = markdown_list_item(line) {
-        let prefix = theme::foreground("mdListBullet", &format!("{indent}{marker}"));
-        return format!("{prefix} {}", render_inline_markdown(item));
-    }
-
-    if is_markdown_rule(line) {
-        return theme::foreground("mdHr", "────────");
-    }
-
-    render_inline_markdown(line)
-}
-
 const INLINE_BOLD: u16 = 1 << 0;
 const INLINE_ITALIC: u16 = 1 << 1;
 const INLINE_STRIKETHROUGH: u16 = 1 << 2;
@@ -15200,17 +16433,106 @@ const INLINE_HEADING: u16 = 1 << 5;
 const INLINE_QUOTE: u16 = 1 << 6;
 const INLINE_LINK_URL: u16 = 1 << 7;
 const INLINE_TEXT: u16 = 1 << 8;
+const INLINE_UNDERLINE: u16 = 1 << 9;
 
-fn render_inline_markdown(text: &str) -> String {
-    render_inline_markdown_with_style(text, INLINE_TEXT)
+fn terminal_supports_hyperlinks() -> bool {
+    match env::var("PI_HYPERLINKS").ok().as_deref() {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    let term_program = env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let terminal_emulator = env::var("TERMINAL_EMULATOR")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    if env::var_os("TMUX").is_some() || term.starts_with("tmux") || term.starts_with("screen") {
+        return false;
+    }
+    if term_program == "herdr"
+        || term_program == "rex"
+        || term_program == "kitty"
+        || term_program == "ghostty"
+        || term_program == "wezterm"
+        || term_program == "warpterminal"
+        || term_program == "iterm.app"
+        || term_program == "vscode"
+        || term_program == "zed"
+        || term_program == "alacritty"
+    {
+        return true;
+    }
+    if env::var_os("KITTY_WINDOW_ID").is_some()
+        || env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || env::var_os("WEZTERM_PANE").is_some()
+        || env::var_os("WARP_SESSION_ID").is_some()
+        || env::var_os("WARP_TERMINAL_SESSION_UUID").is_some()
+        || env::var_os("ITERM_SESSION_ID").is_some()
+        || env::var_os("WT_SESSION").is_some()
+        || env::var_os("ALACRITTY_WINDOW_ID").is_some()
+    {
+        return true;
+    }
+    term.starts_with("alacritty")
+        || term.starts_with("ghostty")
+        || terminal_emulator == "jetbrains-jediterm"
 }
 
-fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
+fn render_inline_markdown_with_context(
+    text: &str,
+    style: u16,
+    context: &MarkdownInlineContext<'_>,
+) -> String {
     let mut rendered = String::with_capacity(text.len());
     let mut cursor = 0;
+    let mut drop_leading_space = false;
 
     while cursor < text.len() {
         let rest = &text[cursor..];
+
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after
+                .find("-->")
+                .map_or(text.len(), |end| cursor + 4 + end + 3);
+            drop_leading_space = cursor == 0
+                || text[..cursor]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            cursor = end;
+            continue;
+        }
+
+        if rest.starts_with('<')
+            && let Some((end, label, href)) = parse_markdown_autolink(text, cursor)
+        {
+            let rendered_label =
+                render_inline_markdown_with_context(label, style | INLINE_LINK, context);
+            append_inline_link(&mut rendered, &rendered_label, label, &href, style, context);
+            cursor = end;
+            drop_leading_space = false;
+            continue;
+        }
+
+        if rest.starts_with('<')
+            && let Some(end) = rest.find('>')
+        {
+            append_inline_styled_text(&mut rendered, &rest[..=end], style);
+            cursor += end + 1;
+            drop_leading_space = false;
+            continue;
+        }
+
+        if (rest.starts_with('$') || rest.starts_with("\\(") || rest.starts_with("\\["))
+            && let Some(end) = parse_latex_span(text, cursor)
+        {
+            append_inline_styled_text(&mut rendered, &text[cursor..end], style);
+            cursor = end;
+            drop_leading_space = false;
+            continue;
+        }
 
         if rest.starts_with('\\')
             && let Some(escaped) = rest[1..].chars().next()
@@ -15219,6 +16541,7 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
             let escaped_text = &rest[1..1 + escaped.len_utf8()];
             append_inline_styled_text(&mut rendered, escaped_text, style);
             cursor += 1 + escaped.len_utf8();
+            drop_leading_space = false;
             continue;
         }
 
@@ -15236,6 +16559,7 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
                 }
                 append_inline_styled_text(&mut rendered, content, style | INLINE_CODE);
                 cursor = end;
+                drop_leading_space = false;
                 continue;
             }
         }
@@ -15245,23 +16569,46 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
             && let Some((end, label_start, label_end, href)) = parse_markdown_link(text, cursor)
         {
             let label = &text[label_start..label_end];
-            let rendered_label = render_inline_markdown_with_style(label, style | INLINE_LINK);
-            if let Some(target) = terminal_hyperlink_target(&href) {
-                rendered.push_str("\x1b]8;;");
-                rendered.push_str(target);
-                rendered.push_str("\x1b\\");
-                rendered.push_str(&rendered_label);
-                rendered.push_str("\x1b]8;;\x1b\\");
-            } else {
-                rendered.push_str(&rendered_label);
-            }
-            let comparable_href = href.strip_prefix("mailto:").unwrap_or(&href);
-            if label != href && label != comparable_href {
-                append_inline_styled_text(&mut rendered, " (", style);
-                append_inline_styled_text(&mut rendered, &href, style | INLINE_LINK_URL);
-                append_inline_styled_text(&mut rendered, ")", style);
-            }
+            let rendered_label =
+                render_inline_markdown_with_context(label, style | INLINE_LINK, context);
+            append_inline_link(&mut rendered, &rendered_label, label, &href, style, context);
             cursor = end;
+            drop_leading_space = false;
+            continue;
+        }
+
+        if rest.starts_with('[')
+            && !is_markdown_image_start(text, cursor)
+            && let Some((end, label_start, label_end, reference)) =
+                parse_markdown_reference_link(text, cursor)
+            && let Some(reference) = context
+                .references
+                .get(&normalize_reference_label(&reference))
+        {
+            let label = &text[label_start..label_end];
+            let rendered_label =
+                render_inline_markdown_with_context(label, style | INLINE_LINK, context);
+            append_inline_link(
+                &mut rendered,
+                &rendered_label,
+                label,
+                &reference.destination,
+                style,
+                context,
+            );
+            cursor = end;
+            drop_leading_space = false;
+            continue;
+        }
+
+        if style & INLINE_LINK == 0
+            && let Some((end, label, href)) = parse_markdown_bare_autolink(text, cursor)
+        {
+            let rendered_label =
+                render_inline_markdown_with_context(label, style | INLINE_LINK, context);
+            append_inline_link(&mut rendered, &rendered_label, label, &href, style, context);
+            cursor = end;
+            drop_leading_space = false;
             continue;
         }
 
@@ -15276,6 +16623,15 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
             if rest.starts_with(delimiter)
                 && let Some(end) = find_markdown_closing_delimiter(text, cursor, delimiter)
             {
+                let content = &text[cursor + delimiter.len()..end];
+                if delimiter == "~~"
+                    && (content.is_empty()
+                        || content.starts_with(char::is_whitespace)
+                        || content.ends_with(char::is_whitespace)
+                        || content.ends_with('~'))
+                {
+                    continue;
+                }
                 matched = Some((delimiter, added_style, end));
                 break;
             }
@@ -15283,25 +16639,23 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
         if let Some((delimiter, added_style, closing_start)) = matched {
             let content_start = cursor + delimiter.len();
             let content = &text[content_start..closing_start];
-            rendered.push_str(&render_inline_markdown_with_style(
-                content,
-                style | added_style,
-            ));
+            let content =
+                render_inline_markdown_with_context(content, style | added_style, context);
+            rendered.push_str(&content);
             cursor = closing_start + delimiter.len();
+            drop_leading_space = false;
             continue;
         }
 
-        let first_character = rest
-            .chars()
-            .next()
-            .expect("cursor points to a non-empty Markdown suffix");
-        if !matches!(first_character, '\\' | '`' | '[' | '*' | '_' | '~') {
-            let plain_len = rest
-                .char_indices()
-                .find(|(_, character)| matches!(character, '\\' | '`' | '[' | '*' | '_' | '~'))
-                .map_or(rest.len(), |(index, _)| index);
-            append_inline_styled_text(&mut rendered, &rest[..plain_len], style);
+        let plain_len = next_inline_special_offset(rest);
+        if plain_len > 0 {
+            let mut plain = &rest[..plain_len];
+            if drop_leading_space && plain.starts_with(char::is_whitespace) {
+                plain = plain.trim_start_matches(char::is_whitespace);
+            }
+            append_inline_styled_text(&mut rendered, plain, style);
             cursor += plain_len;
+            drop_leading_space = false;
             continue;
         }
 
@@ -15311,9 +16665,227 @@ fn render_inline_markdown_with_style(text: &str, style: u16) -> String {
             .expect("cursor points to a non-empty Markdown suffix");
         append_inline_styled_text(&mut rendered, grapheme, style);
         cursor += grapheme.len();
+        drop_leading_space = false;
     }
 
+    if drop_leading_space {
+        rendered = trim_line_end_keeping_ansi(&rendered);
+    }
     rendered
+}
+
+fn next_inline_special_offset(text: &str) -> usize {
+    if text.starts_with("http://") || text.starts_with("https://") || text.starts_with("www.") {
+        return 0;
+    }
+    for (index, character) in text.char_indices() {
+        if matches!(character, '\\' | '`' | '[' | '*' | '_' | '~' | '<' | '$') {
+            return index;
+        }
+        let tail = &text[index..];
+        if tail.starts_with("http://") || tail.starts_with("https://") || tail.starts_with("www.") {
+            return index;
+        }
+    }
+    text.len()
+}
+
+fn append_inline_link(
+    output: &mut String,
+    rendered_label: &str,
+    label: &str,
+    href: &str,
+    style: u16,
+    context: &MarkdownInlineContext<'_>,
+) {
+    if context.hyperlinks
+        && let Some(target) = terminal_hyperlink_target(href)
+    {
+        output.push_str("\x1b]8;;");
+        output.push_str(target);
+        output.push_str("\x1b\\");
+        output.push_str(rendered_label);
+        output.push_str("\x1b]8;;\x1b\\");
+        return;
+    }
+    output.push_str(rendered_label);
+    let comparable_href = href.strip_prefix("mailto:").unwrap_or(href);
+    if label != href && label != comparable_href {
+        append_inline_styled_text(output, " (", style);
+        append_inline_styled_text(output, href, style | INLINE_LINK_URL);
+        append_inline_styled_text(output, ")", style);
+    }
+}
+
+fn parse_latex_span(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start..];
+    let (opening, closing) = if rest.starts_with("$$") {
+        ("$$", "$$")
+    } else if rest.starts_with("\\(") {
+        ("\\(", "\\)")
+    } else if rest.starts_with("\\[") {
+        ("\\[", "\\]")
+    } else if rest.starts_with('$')
+        && rest
+            .chars()
+            .nth(1)
+            .is_some_and(|character| !character.is_whitespace())
+    {
+        ("$", "$")
+    } else {
+        return None;
+    };
+    let content_start = start + opening.len();
+    let closing_offset = text[content_start..].find(closing)?;
+    let content = &text[content_start..content_start + closing_offset];
+    if content.is_empty() || content.contains('\n') {
+        return None;
+    }
+    Some(content_start + closing_offset + closing.len())
+}
+
+fn parse_markdown_autolink(text: &str, start: usize) -> Option<(usize, &str, String)> {
+    let rest = &text[start..];
+    let rest = rest.strip_prefix('<')?;
+    let end = rest.find('>')?;
+    let inner = &rest[..end];
+    if inner.is_empty() || inner.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if terminal_hyperlink_target(inner).is_some() {
+        return Some((start + 1 + end + 1, inner, inner.to_owned()));
+    }
+    if is_email_address(inner) {
+        return Some((start + 1 + end + 1, inner, format!("mailto:{inner}")));
+    }
+    None
+}
+
+fn is_email_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !local.chars().any(char::is_whitespace)
+        && domain.contains('.')
+        && domain
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
+}
+
+fn parse_markdown_bare_autolink(text: &str, start: usize) -> Option<(usize, &str, String)> {
+    if start > 0 {
+        let previous = text[..start].chars().next_back()?;
+        if !previous.is_whitespace()
+            && !matches!(previous, '(' | '[' | '{' | '<' | '"' | '\'' | ',')
+        {
+            return None;
+        }
+    }
+    let rest = &text[start..];
+    let (prefix_len, href_prefix) = if rest.starts_with("https://") {
+        (8, "")
+    } else if rest.starts_with("http://") {
+        (7, "")
+    } else if rest.starts_with("www.") {
+        (4, "http://")
+    } else {
+        return None;
+    };
+    let mut end = prefix_len;
+    for (offset, character) in rest[prefix_len..].char_indices() {
+        if character.is_whitespace()
+            || matches!(character, '<' | '>' | '"' | '`')
+            || is_cjk_break_grapheme(&character.to_string())
+        {
+            break;
+        }
+        end = prefix_len + offset + character.len_utf8();
+    }
+    let raw = &rest[..end];
+    let trimmed = trim_autolink_suffix(raw);
+    if trimmed.len() <= prefix_len {
+        return None;
+    }
+    let end = start + trimmed.len();
+    let label = &text[start..end];
+    let href = format!("{href_prefix}{label}");
+    Some((end, label, href))
+}
+
+fn trim_autolink_suffix(raw: &str) -> &str {
+    let mut end = raw.len();
+    while let Some(character) = raw[..end].chars().next_back() {
+        let trim = match character {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => raw[..end].matches(')').count() > raw[..end].matches('(').count(),
+            ']' => raw[..end].matches(']').count() > raw[..end].matches('[').count(),
+            '}' => raw[..end].matches('}').count() > raw[..end].matches('{').count(),
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= character.len_utf8();
+    }
+    &raw[..end]
+}
+
+fn parse_markdown_reference_link(
+    text: &str,
+    start: usize,
+) -> Option<(usize, usize, usize, String)> {
+    let label_start = start + 1;
+    let label_end = find_markdown_closing_bracket(text, label_start)?;
+    let after = &text[label_end + 1..];
+    if after.starts_with('(') {
+        return None;
+    }
+    if after.starts_with('[') {
+        let reference_end = find_markdown_closing_bracket(text, label_end + 2)?;
+        let reference = &text[label_end + 2..reference_end];
+        let reference = if reference.is_empty() {
+            text[label_start..label_end].to_owned()
+        } else {
+            reference.to_owned()
+        };
+        return Some((reference_end + 1, label_start, label_end, reference));
+    }
+    Some((
+        label_end + 1,
+        label_start,
+        label_end,
+        text[label_start..label_end].to_owned(),
+    ))
+}
+
+fn find_markdown_closing_bracket(text: &str, start: usize) -> Option<usize> {
+    let mut cursor = start;
+    let mut depth = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(stripped) = rest.strip_prefix('\\') {
+            cursor += 1 + stripped.chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        let character = rest
+            .chars()
+            .next()
+            .expect("cursor points to a non-empty Markdown suffix");
+        match character {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return Some(cursor);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        cursor += character.len_utf8();
+    }
+    None
 }
 
 fn append_inline_styled_text(output: &mut String, text: &str, style: u16) {
@@ -15322,7 +16894,7 @@ fn append_inline_styled_text(output: &mut String, text: &str, style: u16) {
         return;
     }
 
-    let mut parameters = Vec::with_capacity(6);
+    let mut parameters = Vec::with_capacity(7);
     let color_token = if style & INLINE_CODE != 0 {
         Some("mdCode")
     } else if style & INLINE_LINK_URL != 0 {
@@ -15349,10 +16921,13 @@ fn append_inline_styled_text(output: &mut String, text: &str, style: u16) {
     if style & INLINE_ITALIC != 0 {
         parameters.push("3".to_owned());
     }
+    if style & INLINE_UNDERLINE != 0 {
+        parameters.push("4".to_owned());
+    }
     if style & INLINE_STRIKETHROUGH != 0 {
         parameters.push("9".to_owned());
     }
-    if style & INLINE_LINK != 0 {
+    if style & INLINE_LINK != 0 && style & INLINE_UNDERLINE == 0 {
         parameters.push("4".to_owned());
     }
     let start = if parameters.is_empty() {
@@ -15634,45 +17209,6 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
     Some((level, suffix.trim()))
 }
 
-fn markdown_quote(line: &str) -> Option<(&str, &str)> {
-    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
-    if indentation > 3 {
-        return None;
-    }
-    let rest = line.get(indentation..)?;
-    let quote = rest.strip_prefix('>')?;
-    Some((
-        &line[..indentation],
-        quote.strip_prefix(' ').unwrap_or(quote),
-    ))
-}
-
-fn markdown_list_item(line: &str) -> Option<(&str, String, &str)> {
-    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
-    let rest = line.get(indentation..)?;
-    let indent = &line[..indentation];
-    if rest.len() >= 2
-        && rest.as_bytes()[1] == b' '
-        && matches!(rest.as_bytes()[0], b'-' | b'+' | b'*')
-    {
-        return Some((indent, "•".to_owned(), rest[2..].trim_start()));
-    }
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
-        && rest
-            .as_bytes()
-            .get(digits..digits + 2)
-            .is_some_and(|suffix| suffix[0] == b'.' && suffix[1] == b' ')
-    {
-        return Some((
-            indent,
-            rest[..digits].to_owned() + ".",
-            rest[digits + 2..].trim_start(),
-        ));
-    }
-    None
-}
-
 fn is_markdown_rule(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.len() < 3 {
@@ -15732,37 +17268,298 @@ fn terminal_hyperlink_target(href: &str) -> Option<&str> {
     None
 }
 
-fn terminal_hyperlink_sequence_target(sequence: &str) -> Option<Option<&str>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Osc8Link {
+    params: String,
+    url: String,
+    terminator: String,
+}
+
+fn parse_osc8_sequence(sequence: &str) -> Option<Option<Osc8Link>> {
     let body = sequence.strip_prefix("\x1b]8;")?;
+    let terminator = if body.ends_with('\x07') {
+        "\x07"
+    } else {
+        "\x1b\\"
+    };
     let body = body
-        .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\x07'))?;
-    let (_, target) = body.split_once(';')?;
-    if target.is_empty() {
+        .strip_suffix('\x07')
+        .or_else(|| body.strip_suffix("\x1b\\"))?;
+    let (params, url) = body.split_once(';')?;
+    if url.is_empty() {
         Some(None)
     } else {
-        Some(Some(target))
+        Some(Some(Osc8Link {
+            params: params.to_owned(),
+            url: url.to_owned(),
+            terminator: terminator.to_owned(),
+        }))
     }
 }
 
-fn is_terminal_style_reset(sequence: &str) -> bool {
-    let Some(parameters) = sequence
-        .strip_prefix("\x1b[")
-        .and_then(|sequence| sequence.strip_suffix('m'))
-    else {
-        return false;
-    };
-    parameters.is_empty()
-        || parameters
-            .split(';')
-            .any(|parameter| parameter.is_empty() || parameter == "0")
+fn osc8_open(link: &Osc8Link) -> String {
+    format!("\x1b]8;{};{}{}", link.params, link.url, link.terminator)
 }
 
-fn is_terminal_style_start(sequence: &str) -> bool {
-    sequence.starts_with("\x1b[") && sequence.ends_with('m') && !is_terminal_style_reset(sequence)
+fn osc8_close(link: &Osc8Link) -> String {
+    format!("\x1b]8;;{}", link.terminator)
 }
 
-fn first_terminal_grapheme_width(text: &str) -> usize {
+/// Tracks SGR attributes and OSC 8 hyperlinks so wrapping can close and reopen them across lines.
+#[derive(Default, Clone)]
+struct AnsiStyleTracker {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    blink: bool,
+    inverse: bool,
+    hidden: bool,
+    strikethrough: bool,
+    foreground: Option<String>,
+    background: Option<String>,
+    hyperlink: Option<Osc8Link>,
+}
+
+impl AnsiStyleTracker {
+    fn process(&mut self, sequence: &str) {
+        if let Some(link) = parse_osc8_sequence(sequence) {
+            self.hyperlink = link;
+            return;
+        }
+        if !sequence.ends_with('m') {
+            return;
+        }
+        let Some(parameters) = sequence
+            .strip_prefix("\x1b[")
+            .and_then(|sequence| sequence.strip_suffix('m'))
+        else {
+            return;
+        };
+        if parameters.is_empty() || parameters == "0" {
+            self.reset();
+            return;
+        }
+        let parts = parameters.split(';').collect::<Vec<_>>();
+        let mut index = 0;
+        while index < parts.len() {
+            let Ok(code) = parts[index].parse::<u32>() else {
+                index += 1;
+                continue;
+            };
+            match code {
+                38 | 48 if parts.get(index + 1) == Some(&"5") && parts.get(index + 2).is_some() => {
+                    let color = format!("{code};5;{}", parts[index + 2]);
+                    if code == 38 {
+                        self.foreground = Some(color);
+                    } else {
+                        self.background = Some(color);
+                    }
+                    index += 3;
+                    continue;
+                }
+                38 | 48 if parts.get(index + 1) == Some(&"2") && parts.get(index + 4).is_some() => {
+                    let color = format!(
+                        "{code};2;{};{};{}",
+                        parts[index + 2],
+                        parts[index + 3],
+                        parts[index + 4]
+                    );
+                    if code == 38 {
+                        self.foreground = Some(color);
+                    } else {
+                        self.background = Some(color);
+                    }
+                    index += 5;
+                    continue;
+                }
+                0 => self.reset(),
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                5 => self.blink = true,
+                7 => self.inverse = true,
+                8 => self.hidden = true,
+                9 => self.strikethrough = true,
+                21 => self.bold = false,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                23 => self.italic = false,
+                24 => self.underline = false,
+                25 => self.blink = false,
+                27 => self.inverse = false,
+                28 => self.hidden = false,
+                29 => self.strikethrough = false,
+                39 => self.foreground = None,
+                49 => self.background = None,
+                30..=37 | 90..=97 => self.foreground = Some(code.to_string()),
+                40..=47 | 100..=107 => self.background = Some(code.to_string()),
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bold = false;
+        self.dim = false;
+        self.italic = false;
+        self.underline = false;
+        self.blink = false;
+        self.inverse = false;
+        self.hidden = false;
+        self.strikethrough = false;
+        self.foreground = None;
+        self.background = None;
+        // SGR reset does not affect OSC 8 hyperlink state.
+    }
+
+    fn active_codes(&self) -> String {
+        let mut codes = Vec::new();
+        if self.bold {
+            codes.push("1");
+        }
+        if self.dim {
+            codes.push("2");
+        }
+        if self.italic {
+            codes.push("3");
+        }
+        if self.underline {
+            codes.push("4");
+        }
+        if self.blink {
+            codes.push("5");
+        }
+        if self.inverse {
+            codes.push("7");
+        }
+        if self.hidden {
+            codes.push("8");
+        }
+        if self.strikethrough {
+            codes.push("9");
+        }
+        if let Some(foreground) = &self.foreground {
+            codes.push(foreground);
+        }
+        if let Some(background) = &self.background {
+            codes.push(background);
+        }
+        let mut result = if codes.is_empty() {
+            String::new()
+        } else {
+            format!("\x1b[{}m", codes.join(";"))
+        };
+        if let Some(link) = &self.hyperlink {
+            result.push_str(&osc8_open(link));
+        }
+        result
+    }
+
+    fn line_end_reset(&self) -> String {
+        let mut result = String::new();
+        if self.underline {
+            result.push_str("\x1b[24m");
+        }
+        if self.strikethrough {
+            result.push_str("\x1b[29m");
+        }
+        if let Some(link) = &self.hyperlink {
+            result.push_str(&osc8_close(link));
+        }
+        result
+    }
+
+    fn has_active_codes(&self) -> bool {
+        self.bold
+            || self.dim
+            || self.italic
+            || self.underline
+            || self.blink
+            || self.inverse
+            || self.hidden
+            || self.strikethrough
+            || self.foreground.is_some()
+            || self.background.is_some()
+            || self.hyperlink.is_some()
+    }
+}
+
+fn update_style_tracker_from_text(text: &str, tracker: &mut AnsiStyleTracker) {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            tracker.process(&rest[..sequence_len]);
+            cursor += sequence_len;
+        } else {
+            cursor += rest.graphemes(true).next().map_or(1, str::len);
+        }
+    }
+}
+
+fn extract_ansi_codes(text: &str) -> String {
+    let mut codes = String::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            codes.push_str(&rest[..sequence_len]);
+            cursor += sequence_len;
+        } else {
+            cursor += rest.graphemes(true).next().map_or(1, str::len);
+        }
+    }
+    codes
+}
+
+fn trim_line_end_keeping_ansi(line: &str) -> String {
+    let mut end = line.len();
+    let mut suffix = String::new();
+    loop {
+        let prefix = &line[..end];
+        let Some(position) = prefix.rfind('\x1b') else {
+            break;
+        };
+        let sequence_len = terminal_escape_sequence_len(&prefix[position..]).unwrap_or(0);
+        if position + sequence_len != prefix.len() || sequence_len == 0 {
+            break;
+        }
+        suffix.insert_str(0, &prefix[position..]);
+        end = position;
+    }
+    let trimmed = line[..end].trim_end_matches(char::is_whitespace);
+    format!("{trimmed}{suffix}")
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        return 3;
+    }
+    if grapheme.chars().all(char::is_control) && !grapheme.is_empty() {
+        return 0;
+    }
+    let mut characters = grapheme.chars();
+    if let (Some(character), None) = (characters.next(), characters.next())
+        && (0x1f1e6..=0x1f1ff).contains(&(character as u32))
+    {
+        return 2;
+    }
+    grapheme.width()
+}
+
+fn visible_width(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    if text.is_ascii() && !text.contains('\x1b') && !text.contains('\t') {
+        return text.len();
+    }
+    let mut width = 0;
     let mut cursor = 0;
     while cursor < text.len() {
         let rest = &text[cursor..];
@@ -15770,105 +17567,261 @@ fn first_terminal_grapheme_width(text: &str) -> usize {
             cursor += sequence_len;
             continue;
         }
-        return rest
+        let grapheme = rest
             .graphemes(true)
             .next()
-            .map_or(0, |grapheme| grapheme.width());
+            .expect("cursor points to a non-empty text suffix");
+        width += grapheme_width(grapheme);
+        cursor += grapheme.len();
     }
-    0
+    width
+}
+
+fn is_cjk_break_grapheme(grapheme: &str) -> bool {
+    let Some(character) = grapheme.chars().next() else {
+        return false;
+    };
+    let code = character as u32;
+    matches!(code,
+        0x2e80..=0x2fff
+            | 0x3000..=0x303f
+            | 0x3040..=0x30ff
+            | 0x3100..=0x312f
+            | 0x3130..=0x318f
+            | 0x31a0..=0x31bf
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xa960..=0xa97f
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0xff00..=0xffef
+            | 0x20000..=0x2fa1f
+    )
+}
+
+struct WrapToken {
+    text: String,
+    whitespace: bool,
+}
+
+fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut current_whitespace = None;
+    let mut pending = String::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            pending.push_str(&rest[..sequence_len]);
+            cursor += sequence_len;
+            continue;
+        }
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("cursor points to a non-empty text suffix");
+        let whitespace = grapheme.chars().all(char::is_whitespace);
+        if is_cjk_break_grapheme(grapheme) {
+            if !current.is_empty() {
+                tokens.push(WrapToken {
+                    text: std::mem::take(&mut current),
+                    whitespace: current_whitespace.unwrap_or(false),
+                });
+            }
+            let mut token = std::mem::take(&mut pending);
+            token.push_str(grapheme);
+            tokens.push(WrapToken {
+                text: token,
+                whitespace: false,
+            });
+            current_whitespace = None;
+            cursor += grapheme.len();
+            continue;
+        }
+        if current_whitespace.is_some_and(|kind| kind != whitespace) && !current.is_empty() {
+            tokens.push(WrapToken {
+                text: std::mem::take(&mut current),
+                whitespace: current_whitespace.unwrap_or(false),
+            });
+        }
+        if !pending.is_empty() {
+            current.push_str(&pending);
+            pending.clear();
+        }
+        current_whitespace = Some(whitespace);
+        current.push_str(grapheme);
+        cursor += grapheme.len();
+    }
+    if !pending.is_empty() {
+        if current.is_empty() && !tokens.is_empty() {
+            tokens
+                .last_mut()
+                .expect("token exists")
+                .text
+                .push_str(&pending);
+        } else {
+            current.push_str(&pending);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(WrapToken {
+            text: current,
+            whitespace: current_whitespace.unwrap_or(false),
+        });
+    }
+    tokens
+}
+
+fn break_long_word(word: &str, width: usize, tracker: &mut AnsiStyleTracker) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = tracker.active_codes();
+    let mut current_width = 0;
+    let mut cursor = 0;
+    while cursor < word.len() {
+        let rest = &word[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            let sequence = &rest[..sequence_len];
+            current.push_str(sequence);
+            tracker.process(sequence);
+            cursor += sequence_len;
+            continue;
+        }
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("cursor points to a non-empty word suffix");
+        let grapheme_width = grapheme_width(grapheme);
+        if current_width + grapheme_width > width {
+            current.push_str(&tracker.line_end_reset());
+            lines.push(std::mem::take(&mut current));
+            current = tracker.active_codes();
+            current_width = 0;
+        }
+        current.push_str(grapheme);
+        current_width += grapheme_width;
+        cursor += grapheme.len();
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    if visible_width(line) <= width {
+        return vec![line.to_owned()];
+    }
+    let mut wrapped = Vec::new();
+    let mut tracker = AnsiStyleTracker::default();
+    let tokens = split_tokens_with_ansi(line);
+    let mut current = String::new();
+    let mut current_width = 0;
+    for token in tokens {
+        let token_width = visible_width(&token.text);
+        if token_width > width && !token.whitespace {
+            if !current.is_empty() {
+                let mut line_to_wrap = trim_line_end_keeping_ansi(&current);
+                line_to_wrap.push_str(&tracker.line_end_reset());
+                wrapped.push(line_to_wrap);
+                current.clear();
+            }
+            let mut broken = break_long_word(&token.text, width, &mut tracker);
+            let last = broken.pop().unwrap_or_default();
+            wrapped.extend(broken);
+            current_width = visible_width(&last);
+            current = last;
+            continue;
+        }
+        let total = current_width + token_width;
+        if total > width && current_width > 0 {
+            let mut line_to_wrap = trim_line_end_keeping_ansi(&current);
+            if token.whitespace {
+                line_to_wrap.push_str(&extract_ansi_codes(&token.text));
+                update_style_tracker_from_text(&token.text, &mut tracker);
+            }
+            line_to_wrap.push_str(&tracker.line_end_reset());
+            wrapped.push(line_to_wrap);
+            if token.whitespace {
+                current = tracker.active_codes();
+                current_width = 0;
+                continue;
+            }
+            current = tracker.active_codes();
+            current.push_str(&token.text);
+            current_width = token_width;
+        } else if token.whitespace && total > width && token.text.contains('\x1b') {
+            current.push_str(&extract_ansi_codes(&token.text));
+        } else {
+            current.push_str(&token.text);
+            current_width += token_width;
+        }
+        update_style_tracker_from_text(&token.text, &mut tracker);
+    }
+    if !current.is_empty() {
+        wrapped.push(trim_line_end_keeping_ansi(&current));
+    }
+    if wrapped.is_empty() {
+        vec![String::new()]
+    } else {
+        wrapped
+            .into_iter()
+            .map(|line| trim_line_end_keeping_ansi(&line))
+            .collect()
+    }
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
-    let mut wrapped = Vec::new();
-    for logical_line in text.split('\n') {
-        let (logical_line, continuation, first_prefix) =
-            if let Some(content) = logical_line.strip_prefix("│ ") {
-                let first_width = first_terminal_grapheme_width(content);
-                if width > 2 && 2 + first_width <= width {
-                    (content, "│ ", "│ ")
-                } else {
-                    (content, "", "")
-                }
-            } else {
-                (logical_line, "", "")
-            };
-        let mut line = first_prefix.to_owned();
-        let mut columns = first_prefix.width();
-        let mut cursor = 0;
-        let mut pending_escape_sequences = String::new();
-        let mut active_style_sequence = None;
-        let mut active_hyperlink_sequence = None;
-        let mut style_applied_to_text = false;
-        while cursor < logical_line.len() {
-            let rest = &logical_line[cursor..];
-            if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
-                let sequence = &rest[..sequence_len];
-                if let Some(target) = terminal_hyperlink_sequence_target(sequence) {
-                    line.push_str(sequence);
-                    active_hyperlink_sequence = target.map(|_| sequence.to_owned());
-                } else if is_terminal_style_reset(sequence) {
-                    if style_applied_to_text {
-                        line.push_str(sequence);
-                    }
-                    pending_escape_sequences.clear();
-                    active_style_sequence = None;
-                    style_applied_to_text = false;
-                } else {
-                    pending_escape_sequences.push_str(sequence);
-                    if is_terminal_style_start(sequence) {
-                        active_style_sequence = Some(sequence.to_owned());
-                    }
-                }
-                cursor += sequence_len;
-                continue;
-            }
-
-            let grapheme = rest
-                .graphemes(true)
-                .next()
-                .expect("cursor points to a non-empty transcript suffix");
-            let grapheme_width = grapheme.width();
-            if columns > 0 && columns + grapheme_width > width {
-                if style_applied_to_text {
-                    line.push_str("\x1b[0m");
-                }
-                if active_hyperlink_sequence.is_some() {
-                    line.push_str("\x1b]8;;\x1b\\");
-                }
-                wrapped.push(std::mem::take(&mut line));
-                let continuation = if continuation.width() + grapheme_width <= width {
-                    continuation
-                } else {
-                    ""
-                };
-                line.push_str(continuation);
-                columns = continuation.width();
-                pending_escape_sequences.clear();
-                if let Some(active_hyperlink_sequence) = &active_hyperlink_sequence {
-                    line.push_str(active_hyperlink_sequence);
-                }
-                if let Some(active_style_sequence) = &active_style_sequence {
-                    line.push_str(active_style_sequence);
-                }
-                style_applied_to_text = false;
-            }
-            line.push_str(&pending_escape_sequences);
-            pending_escape_sequences.clear();
-            line.push_str(grapheme);
-            style_applied_to_text |= active_style_sequence.is_some();
-            columns += grapheme_width;
-            cursor += grapheme.len();
-        }
-        if style_applied_to_text {
-            line.push_str("\x1b[0m");
-        }
-        if active_hyperlink_sequence.is_some() {
-            line.push_str("\x1b]8;;\x1b\\");
-        }
-        wrapped.push(line);
+    if text.is_empty() {
+        return vec![String::new()];
     }
-    wrapped
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = Vec::new();
+    let mut tracker = AnsiStyleTracker::default();
+    for input_line in normalized.split('\n') {
+        let prefix = if result.is_empty() {
+            String::new()
+        } else {
+            tracker.active_codes()
+        };
+        let line = format!("{prefix}{input_line}");
+        result.extend(wrap_single_line(&line, width));
+        update_style_tracker_from_text(input_line, &mut tracker);
+    }
+    if let Some(last) = result.last_mut()
+        && tracker.has_active_codes()
+    {
+        last.push_str(&tracker.line_end_reset());
+        last.push_str("\x1b[0m");
+    }
+    result
+}
+
+fn active_osc8_close(prefix: &str) -> String {
+    if !prefix.contains("\x1b]8;") {
+        return String::new();
+    }
+    let mut active = None;
+    let mut cursor = 0;
+    while cursor < prefix.len() {
+        let rest = &prefix[cursor..];
+        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+            if let Some(link) = parse_osc8_sequence(&rest[..sequence_len]) {
+                active = link;
+            }
+            cursor += sequence_len;
+        } else {
+            cursor += rest.graphemes(true).next().map_or(1, str::len);
+        }
+    }
+    active.map_or_else(String::new, |link| osc8_close(&link))
 }
 
 struct PromptLayout {
@@ -15952,63 +17905,104 @@ fn render_prompt_line_with_fake_cursor(line: &str, cursor_column: usize) -> (Str
 }
 
 fn display_width(text: &str) -> usize {
-    text.width()
+    visible_width(text)
 }
 
-fn clip_width(text: &str, width: usize) -> String {
-    let mut clipped = String::new();
-    let mut columns = 0usize;
+fn truncate_fragment_to_width(text: &str, max_width: usize) -> (String, usize) {
+    let mut result = String::new();
+    let mut pending = String::new();
+    let mut kept_width = 0;
     let mut cursor = 0;
-    let mut pending_escape_sequences = String::new();
-    let mut active_style_sequence = None;
-    let mut active_hyperlink = false;
-    let mut style_applied_to_text = false;
     while cursor < text.len() {
         let rest = &text[cursor..];
         if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
-            let sequence = &rest[..sequence_len];
-            if let Some(target) = terminal_hyperlink_sequence_target(sequence) {
-                clipped.push_str(sequence);
-                active_hyperlink = target.is_some();
-            } else if is_terminal_style_reset(sequence) {
-                if style_applied_to_text {
-                    clipped.push_str(sequence);
-                }
-                pending_escape_sequences.clear();
-                active_style_sequence = None;
-                style_applied_to_text = false;
-            } else {
-                pending_escape_sequences.push_str(sequence);
-                if is_terminal_style_start(sequence) {
-                    active_style_sequence = Some(sequence.to_owned());
-                }
-            }
+            pending.push_str(&rest[..sequence_len]);
             cursor += sequence_len;
             continue;
         }
-
         let grapheme = rest
             .graphemes(true)
             .next()
-            .expect("cursor points to a non-empty transcript suffix");
-        let grapheme_width = grapheme.width();
-        if columns + grapheme_width > width {
+            .expect("cursor points to a non-empty text suffix");
+        let grapheme_width = grapheme_width(grapheme);
+        if kept_width + grapheme_width > max_width {
             break;
         }
-        clipped.push_str(&pending_escape_sequences);
-        pending_escape_sequences.clear();
-        clipped.push_str(grapheme);
-        style_applied_to_text |= active_style_sequence.is_some();
-        columns += grapheme_width;
+        result.push_str(&pending);
+        pending.clear();
+        result.push_str(grapheme);
+        kept_width += grapheme_width;
         cursor += grapheme.len();
     }
-    if style_applied_to_text {
-        clipped.push_str("\x1b[0m");
+    (result, kept_width)
+}
+
+fn finalize_truncated_result(
+    prefix: &str,
+    prefix_width: usize,
+    ellipsis: &str,
+    ellipsis_width: usize,
+    max_width: usize,
+    pad: bool,
+) -> String {
+    let reset = "\x1b[0m";
+    let hyperlink_close = active_osc8_close(prefix);
+    let mut result = format!("{prefix}{hyperlink_close}{reset}");
+    if !ellipsis.is_empty() {
+        result.push_str(ellipsis);
+        result.push_str(reset);
     }
-    if active_hyperlink {
-        clipped.push_str("\x1b]8;;\x1b\\");
+    if pad {
+        result.push_str(&" ".repeat(max_width.saturating_sub(prefix_width + ellipsis_width)));
     }
-    clipped
+    result
+}
+
+fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.is_empty() {
+        return if pad {
+            " ".repeat(max_width)
+        } else {
+            String::new()
+        };
+    }
+    let text_width = visible_width(text);
+    if text_width <= max_width {
+        return if pad {
+            format!("{text}{}", " ".repeat(max_width - text_width))
+        } else {
+            text.to_owned()
+        };
+    }
+    let ellipsis_width = visible_width(ellipsis);
+    if ellipsis_width >= max_width {
+        let (fragment, fragment_width) = truncate_fragment_to_width(text, max_width);
+        if fragment_width == 0 {
+            return if pad {
+                " ".repeat(max_width)
+            } else {
+                String::new()
+            };
+        }
+        return finalize_truncated_result("", 0, &fragment, fragment_width, max_width, pad);
+    }
+    let target_width = max_width - ellipsis_width;
+    let (fragment, fragment_width) = truncate_fragment_to_width(text, target_width);
+    finalize_truncated_result(
+        &fragment,
+        fragment_width,
+        ellipsis,
+        ellipsis_width,
+        max_width,
+        pad,
+    )
+}
+
+fn clip_width(text: &str, width: usize) -> String {
+    truncate_to_width(text, width, "", false)
 }
 
 fn normalize_prompt_newlines(prompt: String) -> String {
@@ -16312,6 +18306,256 @@ mod tests {
 
         assert!(preview.is_empty());
         assert!(notice.is_none());
+    }
+
+    fn init_test_theme() {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = theme::initialize(Some("dark"));
+        });
+    }
+
+    fn render_markdown_text(text: &str, width: usize) -> String {
+        init_test_theme();
+        let mut layout = MarkdownLayout::default();
+        let mut output = String::new();
+        append_markdown_layout(&mut output, text, &mut layout, width);
+        close_markdown_layout(&mut output, &layout);
+        output
+    }
+
+    fn strip_terminal_sequences(text: &str) -> String {
+        let mut stripped = String::new();
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
+                cursor += sequence_len;
+                continue;
+            }
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("cursor points to a non-empty text suffix");
+            stripped.push_str(grapheme);
+            cursor += grapheme.len();
+        }
+        stripped
+    }
+
+    fn plain_lines(text: &str) -> Vec<String> {
+        strip_terminal_sequences(text)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn wrap_text_uses_word_boundaries_and_drops_wrap_spaces() {
+        assert_eq!(wrap_text("alpha beta gamma", 10), ["alpha beta", "gamma"]);
+        assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
+        assert!(
+            wrap_text("alpha beta gamma", 10)
+                .iter()
+                .all(|line| !line.ends_with(' '))
+        );
+    }
+
+    #[test]
+    fn wrap_text_breaks_cjk_graphemes_within_width() {
+        let wrapped = wrap_text("日本語の文章です", 5);
+        for line in &wrapped {
+            assert!(display_width(line) <= 5, "line {line:?} exceeds width");
+        }
+        assert_eq!(wrapped.concat(), "日本語の文章です");
+    }
+
+    #[test]
+    fn wrap_text_reopens_ansi_styles_on_continuation_lines() {
+        let wrapped = wrap_text("\x1b[31mhello world\x1b[0m", 6);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0], "\x1b[31mhello");
+        assert_eq!(wrapped[1], "\x1b[31mworld\x1b[0m");
+    }
+
+    #[test]
+    fn wrap_text_closes_and_reopens_osc8_links() {
+        let link = "\x1b]8;;https://example.com\x1b\\click here\x1b]8;;\x1b\\";
+        let wrapped = wrap_text(link, 6);
+        assert_eq!(wrapped.len(), 2);
+        assert!(wrapped[0].starts_with("\x1b]8;;https://example.com\x1b\\click"));
+        assert!(wrapped[0].ends_with("\x1b]8;;\x1b\\"));
+        assert!(wrapped[1].starts_with("\x1b]8;;https://example.com\x1b\\here"));
+        assert!(wrapped[1].ends_with("\x1b]8;;\x1b\\"));
+    }
+
+    #[test]
+    fn truncate_to_width_preserves_ansi_and_adds_ellipsis() {
+        let truncated = truncate_to_width("\x1b[31mabcdef\x1b[0m", 4, "…", false);
+        assert_eq!(display_width(&truncated), 4);
+        assert_eq!(strip_terminal_sequences(&truncated), "abc…");
+    }
+
+    #[test]
+    fn visible_width_handles_ansi_cjk_tabs_and_emoji() {
+        assert_eq!(display_width("\x1b[31m日本\x1b[0m"), 4);
+        assert_eq!(display_width("a\tb"), 5);
+        assert_eq!(display_width("😀"), 2);
+        assert_eq!(
+            display_width("\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\"),
+            1
+        );
+    }
+
+    #[test]
+    fn markdown_tables_render_pi_boxes_and_wrap_cells() {
+        let rendered = render_markdown_text(
+            "| Name | Quantity |\n| --- | ---: |\n| apple | 3 |\n| pear | 120 |\n",
+            32,
+        );
+        let lines = plain_lines(&rendered);
+        assert!(lines[0].starts_with("┌─"), "{lines:?}");
+        assert!(lines[1].starts_with("│ Name"), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("├─")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("apple")), "{lines:?}");
+        assert!(
+            lines.last().is_some_and(|line| line.starts_with("└─")),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                display_width(line) <= 32,
+                "table line {line:?} exceeds width"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_task_lists_render_checkboxes() {
+        let rendered = render_markdown_text("- [x] finished\n- [ ] pending\n", 24);
+        let lines = plain_lines(&rendered);
+        assert_eq!(lines, ["- [x] finished", "- [ ] pending"]);
+    }
+
+    #[test]
+    fn markdown_nested_lists_and_quotes_use_pi_prefixes() {
+        let rendered = render_markdown_text("- parent\n  - child\n", 24);
+        let lines = plain_lines(&rendered);
+        assert_eq!(lines, ["- parent", "    - child"]);
+
+        let rendered = render_markdown_text("> outer\n> > inner\n", 24);
+        let lines = plain_lines(&rendered);
+        assert_eq!(lines, ["│ outer", "│ │ inner"]);
+    }
+
+    #[test]
+    fn markdown_reference_links_resolve_and_definitions_are_hidden() {
+        init_test_theme();
+        let mut references = BTreeMap::new();
+        references.insert(
+            "docs".to_owned(),
+            MarkdownReference {
+                destination: "https://example.com/docs".to_owned(),
+            },
+        );
+        let context = MarkdownInlineContext {
+            references: &references,
+            hyperlinks: false,
+        };
+        let rendered =
+            render_inline_markdown_with_context("[documentation][docs]", INLINE_TEXT, &context);
+        let plain = strip_terminal_sequences(&rendered);
+        assert_eq!(plain, "documentation (https://example.com/docs)");
+
+        let rendered = render_markdown_text("See [docs][d].\n\n[d]: https://example.com\n", 80);
+        assert!(!rendered.contains("[d]:"));
+        assert!(strip_terminal_sequences(&rendered).contains("docs"));
+    }
+
+    #[test]
+    fn markdown_bare_urls_autolink_and_hide_comments() {
+        init_test_theme();
+        let empty = BTreeMap::new();
+        let context = MarkdownInlineContext {
+            references: &empty,
+            hyperlinks: false,
+        };
+        let rendered = render_inline_markdown_with_context(
+            "see https://example.com. <!-- hidden -->",
+            INLINE_TEXT,
+            &context,
+        );
+        let plain = strip_terminal_sequences(&rendered);
+        assert_eq!(plain, "see https://example.com.");
+        assert!(!plain.contains("hidden"));
+
+        let hyperlinked = render_inline_markdown_with_context(
+            "https://example.com",
+            INLINE_TEXT,
+            &MarkdownInlineContext {
+                references: &empty,
+                hyperlinks: true,
+            },
+        );
+        assert!(hyperlinked.contains("\x1b]8;;https://example.com\x1b\\"));
+    }
+
+    #[test]
+    fn markdown_latex_and_partial_code_fences_are_literal() {
+        let rendered = render_markdown_text("$a_b^2$\n", 80);
+        assert_eq!(plain_lines(&rendered), ["$a_b^2$"]);
+
+        let rendered = render_markdown_text("```rust\nfn main() {}\n``", 80);
+        let lines = plain_lines(&rendered);
+        assert_eq!(lines, ["```rust", "  fn main() {}", "```"]);
+    }
+
+    #[test]
+    fn markdown_block_spacing_and_html_latex_blocks_are_literal() {
+        let rendered = render_markdown_text("paragraph\n### Heading\n", 80);
+        assert_eq!(plain_lines(&rendered), ["paragraph", "", "### Heading"]);
+
+        let rendered = render_markdown_text("<div>\n*not italic*\n</div>\n", 80);
+        assert_eq!(plain_lines(&rendered), ["<div>", "*not italic*", "</div>"]);
+
+        let rendered = render_markdown_text("$$\na_b\n$$\n", 80);
+        assert_eq!(plain_lines(&rendered), ["$$", "a_b", "$$"]);
+    }
+
+    #[test]
+    fn tab_titles_shorten_and_marquee_overflow() {
+        let inactive = tab_title_for_width("a very long session title", 8, 0, false);
+        assert!(display_width(&inactive) <= 8);
+        assert!(strip_terminal_sequences(&inactive).ends_with('…'));
+
+        let first = tab_title_for_width("a very long session title", 8, 0, true);
+        let later = tab_title_for_width("a very long session title", 8, 120, true);
+        assert!(display_width(&first) <= 8);
+        assert!(display_width(&later) <= 8);
+        assert_ne!(first, later);
+    }
+
+    #[test]
+    fn tab_labels_keep_rounded_border_close_and_exact_width() {
+        init_test_theme();
+        let active = render_tab_label("session title", "·", "muted", true, 14, 0);
+        assert_eq!(display_width(&active), 14);
+        let plain = strip_terminal_sequences(&active);
+        assert!(plain.starts_with('╭'), "{plain:?}");
+        assert!(plain.ends_with("×╮"), "{plain:?}");
+        assert!(plain.contains('·'));
+
+        let inactive = render_tab_label("session title", "·", "muted", false, 14, 0);
+        assert_eq!(display_width(&inactive), 14);
+        assert!(strip_terminal_sequences(&inactive).contains('…'));
+    }
+
+    #[test]
+    fn tab_window_width_counts_overflow_markers() {
+        assert_eq!(tab_window_width(&[10, 12, 8], 0, 2), 32);
+        assert_eq!(tab_window_width(&[10, 12, 8], 1, 1), 16);
+        assert_eq!(tab_window_width(&[10, 12, 8], 2, 2), 10);
     }
 
     #[test]

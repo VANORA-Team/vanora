@@ -19,14 +19,14 @@ use serde_json::{Value, json};
 const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
 const SYSTEM_THEME_NAME: &str = "system";
 const AUTOMATIC_THEME_SETTING: &str = "light/dark";
-const OPTIONAL_TOKENS: &[&str] = &[
+const OPTIONAL_TOKENS: [&str; 5] = [
     "scrollbarTrack",
     "scrollbarThumb",
     "searchMatchBg",
     "searchMatchText",
     "thinkingMax",
 ];
-const REQUIRED_TOKENS: &[&str] = &[
+const REQUIRED_TOKENS: [&str; 51] = [
     "accent",
     "border",
     "borderAccent",
@@ -607,7 +607,7 @@ fn parse_theme(source: &str, label: &str, source_path: Option<PathBuf>) -> Resul
         }
     }
     for token in REQUIRED_TOKENS {
-        if !colors.contains_key(*token) {
+        if !colors.contains_key(token) {
             bail!("theme is missing required color token {token:?}");
         }
     }
