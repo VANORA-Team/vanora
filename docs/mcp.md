@@ -42,8 +42,9 @@ Streamable HTTP POST responses may use `application/json` or
 matching JSON-RPC response. JSON responses are capped at 4 MiB; SSE responses
 are capped at 16 MiB and individual events at 4 MiB. Non-success HTTP status
 codes and JSON-RPC errors become tool or startup errors. A 401 is reported as
-an authentication failure; OAuth client flows are not implemented, so provide
-static headers such as a bearer token when that is how the server authenticates.
+an authentication failure; OAuth client flows and Pi's provider-token
+`auth.provider` entries are not implemented, so provide static headers such as
+a bearer token when that is how the server authenticates.
 In-flight requests have a per-server timeout. Cancelling the Rust future drops
 the active HTTP request; timeout, cancellation, and connection failure do not
 poison later HTTP requests to the same server. A timed-out or cancelled stdio
@@ -63,7 +64,8 @@ permissions. The default `ask` mode requests approval; `read-only` blocks them.
 
 The server-level `exposure` field sets the default for how MCP tool schemas
 reach the model. `toolExposure` can override it for individual tools, keyed by
-the exact tool name returned by that MCP server:
+the tool name returned by that MCP server or a `*` wildcard pattern. An exact
+name wins over patterns; among patterns, the first match in the object wins:
 
 ```json
 {
@@ -73,7 +75,7 @@ the exact tool name returned by that MCP server:
       "exposure": "codemode",
       "toolExposure": {
         "search_code": "direct",
-        "delete_branch": "hidden"
+        "delete_*": "hidden"
       }
     }
   }
@@ -91,13 +93,19 @@ Each `toolExposure` value uses the same modes as `exposure`:
 - `direct`: tools are declared to the model on every request.
 - `hidden`: tools are not made available to the model or CodeMode.
 
-Each tool uses its `toolExposure` override when present, otherwise it inherits
-the server's `exposure`; if that field is omitted, the default is `codemode`.
+Each tool uses its exact `toolExposure` entry when present, then the first
+matching wildcard pattern, otherwise it inherits the server's `exposure`; if
+that field is omitted, the default is `codemode`.
 Hidden tools are omitted from model definitions, CodeMode discovery, and call
 routing. Tools with effective `deferred` exposure enable `tool_search`; tools
 with effective `direct` exposure are included in each model request. Tools
 with effective `codemode` or `deferred` exposure are searchable by the
 corresponding discovery path.
+
+Vanora always declares its built-in `codemode` tool. A top-level
+`autoEnableCodemode: false` is parsed and reported during MCP startup, but it
+cannot disable that tool; use tool exposure to limit which MCP tools scripts
+can reach.
 
 CodeMode and tool search use the same BM25 search over tool names,
 descriptions, and JSON Schema property names/descriptions. Tool search is
@@ -134,8 +142,8 @@ Current boundaries:
 - Only user-level configuration is loaded; project MCP files and trust
   management are not implemented.
 - OAuth discovery, login, token refresh, and protected-resource recovery are
-  not implemented. An `oauth` config entry is explicitly rejected instead of
-  being ignored.
+  not implemented. An `oauth` config entry and Pi's provider-token
+  `auth.provider` entry are explicitly rejected instead of being ignored.
 - The client does not open the separate GET event stream, answer
   server-initiated JSON-RPC requests, or send DELETE to end an HTTP session.
   It supports JSON and SSE responses to its own POST requests.

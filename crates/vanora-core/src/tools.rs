@@ -1036,11 +1036,17 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         // Enumerate the known read-only tools explicitly. Unknown tools,
         // future tools, MCP calls, and unrecognized action variants fail closed
         // through the permission gate instead of being treated as read-only.
+        // The control tools only change session-owned goal, TODO, and CodeMode
+        // state. CodeMode gates nested tools, store writes, and model calls
+        // internally, so the outer call does not need a second prompt.
         "read"
         | "grep"
         | "find"
         | "ls"
         | "ask"
+        | "goal"
+        | "todo"
+        | "codemode"
         | "lsp"
         | "lsp_diagnostics"
         | "list_mcp_resources"
@@ -6421,6 +6427,56 @@ mod tool_alignment_tests {
             content.contains("reached its timeout and is being terminated"),
             "process output was {content:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn control_tools_need_no_prompt_in_ask_or_read_only() {
+        for name in ["goal", "todo", "codemode"] {
+            for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+                let mut allowed = HashSet::new();
+                authorize(
+                    &tool_call(name, json!({})),
+                    mode,
+                    None,
+                    &mut allowed,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{name} was not authorized in {mode} mode: {error:?}")
+                });
+                assert!(allowed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_and_bash_still_fail_closed_without_a_frontend() {
+        for name in ["write", "bash"] {
+            for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+                let error = match authorize(
+                    &tool_call(name, json!({})),
+                    mode,
+                    None,
+                    &mut HashSet::new(),
+                    &CancellationToken::new(),
+                )
+                .await
+                {
+                    Ok(_) => panic!("{name} was authorized in {mode} mode without a frontend"),
+                    Err(error) => error,
+                };
+                let expected = if mode == PermissionMode::Ask {
+                    "requires permission"
+                } else {
+                    "disabled in read-only"
+                };
+                assert!(
+                    error.to_string().contains(expected),
+                    "{name} in {mode} mode returned {error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

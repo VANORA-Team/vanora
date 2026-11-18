@@ -67,7 +67,7 @@ pub use interaction::{
     InteractionClient, InteractionEvent, InteractionIdAllocator, InteractionKind,
     InteractionReceiver, InteractionRequest, InteractionResponse, PermissionDecision,
 };
-pub use mcp::{McpConfig, McpServerConfig, McpToolExposure};
+pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,

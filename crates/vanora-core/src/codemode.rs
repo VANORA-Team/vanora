@@ -2874,16 +2874,35 @@ fn render_prelude(template: &str, replacements: &[(&str, &str)]) -> String {
 
 fn tool_output_schema(name: &str) -> Value {
     match name {
+        // Bash resolves to one of two shapes: an exited command with an exit
+        // code, or a running process session identified by `session_id`.
         "bash" => serde_json::json!({
-            "type": "object",
-            "properties": {
-                "output": {"type": "string"},
-                "truncated": {"type": "boolean"},
-                "full_output_path": {"type": "string"},
-                "exit_code": {"type": "number"},
-                "wall_time_seconds": {"type": "number"}
-            },
-            "required": ["output", "truncated", "exit_code", "wall_time_seconds"]
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "output": {"type": "string"},
+                        "truncated": {"type": "boolean"},
+                        "full_output_path": {"type": "string"},
+                        "exit_code": {"type": "number"},
+                        "wall_time_seconds": {"type": "number"}
+                    },
+                    "required": ["output", "truncated", "exit_code", "wall_time_seconds"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "output": {"type": "string"},
+                        "truncated": {"type": "boolean"},
+                        "full_output_path": {"type": "string"},
+                        "session_id": {"type": "string"},
+                        "wall_time_seconds": {"type": "number"}
+                    },
+                    "required": ["output", "truncated", "session_id", "wall_time_seconds"],
+                    "additionalProperties": false
+                }
+            ]
         }),
         "read" => serde_json::json!({
             "anyOf": [
@@ -2931,9 +2950,9 @@ fn tool_output_schema(name: &str) -> Value {
     }
 }
 
-const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.
+const CODEMODE_DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.
 - `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
-- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
+- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
 
 fn describe_codemode_globals() -> String {
     [
@@ -3603,4 +3622,67 @@ fn parse_source(source: &str) -> Result<ParsedSource> {
 
 fn error_result(content: impl Into<String>) -> ToolResult {
     ToolResult::text(content.into(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn description_matches_the_json_input_schema() {
+        let description = create_description(&[], None, None);
+        assert!(description.contains("JSON object"), "{description}");
+        assert!(description.contains("`code` field"), "{description}");
+        assert!(!description.contains("raw JavaScript"), "{description}");
+        assert!(
+            !description.contains("not JSON"),
+            "the description must not contradict the registered schema: {description}"
+        );
+
+        let codemode = crate::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "codemode")
+            .expect("codemode is registered");
+        assert_eq!(
+            codemode.input_schema["required"],
+            serde_json::json!(["code"])
+        );
+        assert_eq!(
+            codemode.input_schema["properties"]["code"]["type"],
+            serde_json::json!("string")
+        );
+    }
+
+    #[test]
+    fn bash_declaration_describes_exited_and_running_results() {
+        let schema = tool_output_schema("bash");
+        let variants = schema["oneOf"].as_array().expect("bash output is a union");
+        assert_eq!(variants.len(), 2);
+        assert!(
+            variants.iter().any(|variant| {
+                variant["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&json!("exit_code")))
+            }),
+            "the exited shape needs an exit code: {schema}"
+        );
+        assert!(
+            variants.iter().any(|variant| {
+                variant["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&json!("session_id")))
+            }),
+            "the running shape needs a session id: {schema}"
+        );
+        let declaration = crate::codemode_declarations::render_tool_signature(
+            "bash",
+            &json!({"type": "object", "properties": {}}),
+            &schema,
+        );
+        assert!(declaration.contains("session_id"), "{declaration}");
+        assert!(declaration.contains("exit_code"), "{declaration}");
+        assert!(declaration.contains(" | "), "{declaration}");
+    }
 }

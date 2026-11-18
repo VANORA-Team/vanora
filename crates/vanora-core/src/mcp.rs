@@ -18,6 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use indexmap::IndexMap;
 use reqwest::{Client as HttpClient, Response, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,12 +47,28 @@ const MAX_AGGREGATED_RESOURCE_LIST_BYTES: usize = 1024 * 1024;
 const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// MCP server definitions loaded from user and trusted project configuration.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
+    /// Pi's top-level `autoEnableCodemode` switch. Vanora always declares its
+    /// built-in `codemode` tool, so the manager reports when this is false
+    /// instead of silently ignoring the setting.
+    pub auto_enable_codemode: bool,
     invalid_servers: Vec<(String, String)>,
     project_config: Option<ProjectMcpConfig>,
     diagnostics: Vec<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            servers: BTreeMap::new(),
+            auto_enable_codemode: true,
+            invalid_servers: Vec::new(),
+            project_config: None,
+            diagnostics: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +89,7 @@ enum ProjectMcpServerEntry {
 struct ProjectMcpServerOverride {
     enabled: Option<bool>,
     exposure: Option<McpToolExposure>,
-    tool_exposure: Option<BTreeMap<String, McpToolExposure>>,
+    tool_exposure: Option<IndexMap<String, McpToolExposure>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,9 +184,11 @@ pub struct McpServerConfig {
     /// sent to the model on every request.
     #[serde(default)]
     pub exposure: Option<McpToolExposure>,
-    /// Exposure overrides keyed by the exact tool name returned by the server.
+    /// Exposure overrides keyed by exact tool name or a `*` wildcard pattern.
+    /// Exact names win over patterns, and the first matching pattern in
+    /// configuration order wins, matching Pi.
     #[serde(default)]
-    pub tool_exposure: BTreeMap<String, McpToolExposure>,
+    pub tool_exposure: IndexMap<String, McpToolExposure>,
     #[serde(rename = "type", default)]
     pub transport_type: Option<String>,
     #[serde(default)]
@@ -186,10 +205,33 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub timeout: Option<f64>,
+    /// Provider-token authentication (`auth.provider` in Pi). It is parsed so
+    /// unsupported credentials are reported instead of silently ignored.
+    #[serde(default)]
+    pub auth: Option<McpAuthConfig>,
     // Recognize this field so OAuth configuration is rejected explicitly instead
     // of being silently ignored by serde.
     #[serde(default)]
     pub oauth: Option<Value>,
+}
+
+/// Pi's provider-token authentication shape for HTTP MCP servers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpAuthConfig {
+    pub provider: String,
+}
+
+fn apply_auto_enable_codemode(config: &mut McpConfig, value: Option<&Value>, source: &str) {
+    let Some(value) = value else {
+        return;
+    };
+    match value.as_bool() {
+        Some(enabled) => config.auto_enable_codemode = enabled,
+        None => config
+            .diagnostics
+            .push(format!("{source} autoEnableCodemode must be a boolean")),
+    }
 }
 
 impl McpConfig {
@@ -237,6 +279,11 @@ impl McpConfig {
             ));
             return Ok(config);
         };
+        apply_auto_enable_codemode(
+            &mut config,
+            object.get("autoEnableCodemode"),
+            &format!("project MCP config {}", path.display()),
+        );
         let Some(servers) = object.get("mcpServers") else {
             return Ok(config);
         };
@@ -340,7 +387,8 @@ impl McpConfig {
                 return Err(error).with_context(|| format!("read MCP config {}", path.display()));
             }
         };
-        let raw: Value = serde_json::from_slice(&raw)
+        let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let raw: Value = serde_json::from_slice(raw)
             .with_context(|| format!("parse MCP config {}", path.display()))?;
         Self::from_value(raw).with_context(|| format!("parse MCP config {}", path.display()))
     }
@@ -349,14 +397,15 @@ impl McpConfig {
         let config = value
             .as_object()
             .context("MCP config must be a JSON object")?;
+        let mut parsed = Self::default();
+        apply_auto_enable_codemode(&mut parsed, config.get("autoEnableCodemode"), "MCP config");
         let Some(servers) = config.get("mcpServers") else {
-            return Ok(Self::default());
+            return Ok(parsed);
         };
         let servers = servers
             .as_object()
             .context("MCP config mcpServers must be a JSON object")?;
 
-        let mut parsed = Self::default();
         for (name, value) in servers {
             match serde_json::from_value::<McpServerConfig>(value.clone()) {
                 Ok(server) => {
@@ -419,6 +468,12 @@ impl McpClientManager {
             return Ok(());
         }
         self.diagnostics.append(&mut self.config.diagnostics);
+        if !self.config.auto_enable_codemode {
+            self.diagnostics.push(
+                "MCP config sets autoEnableCodemode=false, but Vanora always declares its built-in codemode tool; MCP tools with codemode exposure remain reachable from scripts. Change their exposure to hidden, deferred, or direct to limit reachability."
+                    .to_owned(),
+            );
+        }
         if let Some(project) = self.config.project_config.clone() {
             self.apply_project_config(project, permission_mode, interaction)
                 .await?;
@@ -531,11 +586,7 @@ impl McpClientManager {
                 for tool in tools {
                     let server_tool_name =
                         tool.get("name").and_then(Value::as_str).unwrap_or_default();
-                    let exposure = config
-                        .tool_exposure
-                        .get(server_tool_name)
-                        .copied()
-                        .unwrap_or(server_exposure);
+                    let exposure = tool_exposure_for(config, server_tool_name);
                     if exposure == McpToolExposure::Hidden {
                         continue;
                     }
@@ -2361,6 +2412,31 @@ fn expand_environment(value: &str) -> Result<String> {
     Ok(output)
 }
 
+/// The exposure of one server tool: an exact `toolExposure` entry, otherwise
+/// the first matching `*` pattern in configuration order, otherwise the
+/// server-wide `exposure`.
+fn tool_exposure_for(config: &McpServerConfig, tool_name: &str) -> McpToolExposure {
+    if let Some(exposure) = config.tool_exposure.get(tool_name) {
+        return *exposure;
+    }
+    for (pattern, exposure) in &config.tool_exposure {
+        if pattern.contains('*') && tool_pattern_matches(pattern, tool_name) {
+            return *exposure;
+        }
+    }
+    config.exposure.unwrap_or_default()
+}
+
+/// Pi treats `*` in a `toolExposure` key as matching any characters.
+fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    let source = pattern
+        .split('*')
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(".*");
+    regex::Regex::new(&format!("^{source}$")).is_ok_and(|regex| regex.is_match(tool_name))
+}
+
 fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
     if name.is_empty()
         || !name
@@ -2390,6 +2466,14 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
                 "MCP OAuth client flow is not implemented; configure static HTTP headers if supported by the server"
             );
         }
+        if let Some(auth) = &server.auth {
+            if auth.provider.trim().is_empty() {
+                bail!("auth.provider must name a provider");
+            }
+            bail!(
+                "MCP auth.provider is not implemented; provider-token authentication is unsupported, so configure static HTTP headers if the server accepts them"
+            );
+        }
         let url = server
             .url
             .as_deref()
@@ -2414,6 +2498,9 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
     }
     if !server.headers.is_empty() {
         bail!("headers are only valid for HTTP MCP servers");
+    }
+    if server.auth.is_some() {
+        bail!("auth.provider is only valid for HTTP MCP servers");
     }
     if server.oauth.as_ref().is_some_and(|oauth| !oauth.is_null()) {
         bail!("OAuth configuration is only valid for HTTP MCP servers");
@@ -2750,4 +2837,145 @@ pub(crate) fn mcp_is_text_mime_type(mime_type: &str) -> bool {
         || mime_type == "application/json"
         || mime_type.ends_with("+json")
         || mime_type.ends_with("+xml")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn server_config(
+        exposure: Option<McpToolExposure>,
+        overrides: &[(&str, McpToolExposure)],
+    ) -> McpServerConfig {
+        McpServerConfig {
+            exposure,
+            tool_exposure: overrides
+                .iter()
+                .map(|(pattern, exposure)| ((*pattern).to_owned(), *exposure))
+                .collect(),
+            ..McpServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn tool_exposure_matches_exact_names_then_wildcard_patterns_in_order() {
+        let config = server_config(
+            Some(McpToolExposure::Codemode),
+            &[
+                ("del*", McpToolExposure::Hidden),
+                ("*ete_*", McpToolExposure::Direct),
+                ("delete_keep", McpToolExposure::Deferred),
+            ],
+        );
+        assert_eq!(
+            tool_exposure_for(&config, "delete_branch"),
+            McpToolExposure::Hidden,
+            "the first matching pattern must win"
+        );
+        assert_eq!(
+            tool_exposure_for(&config, "delete_keep"),
+            McpToolExposure::Deferred,
+            "an exact name must win over patterns"
+        );
+        assert_eq!(
+            tool_exposure_for(&config, "search_code"),
+            McpToolExposure::Codemode
+        );
+
+        let parsed: McpServerConfig = serde_json::from_value(json!({
+            "command": "server",
+            "toolExposure": {
+                "del*": "hidden",
+                "*ete_*": "direct"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            tool_exposure_for(&parsed, "delete_branch"),
+            McpToolExposure::Hidden,
+            "deserialization must keep the first pattern in configuration order"
+        );
+
+        let wildcard = server_config(None, &[("*", McpToolExposure::Hidden)]);
+        assert_eq!(
+            tool_exposure_for(&wildcard, "anything"),
+            McpToolExposure::Hidden
+        );
+        let no_overrides = server_config(None, &[]);
+        assert_eq!(
+            tool_exposure_for(&no_overrides, "anything"),
+            McpToolExposure::Codemode
+        );
+    }
+
+    #[test]
+    fn loads_a_bom_and_parses_auth_and_auto_enable_codemode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        fs::write(
+            &path,
+            b"\xef\xbb\xbf{\"autoEnableCodemode\":false,\"mcpServers\":{\"remote\":{\"type\":\"http\",\"url\":\"https://example.com/mcp\",\"auth\":{\"provider\":\"anthropic\"}}}}",
+        )
+        .unwrap();
+        let config = McpConfig::load_from_path(&path).unwrap();
+        assert!(!config.auto_enable_codemode);
+        let remote = &config.servers["remote"];
+        assert_eq!(
+            remote.auth.as_ref().map(|auth| auth.provider.as_str()),
+            Some("anthropic")
+        );
+        let error = validate_server("remote", remote).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("auth.provider is not implemented"),
+            "unsupported provider auth was not reported: {error:#}"
+        );
+    }
+
+    #[test]
+    fn invalid_auto_enable_codemode_is_reported_and_auth_shape_is_rejected() {
+        let config = McpConfig::from_value(json!({
+            "autoEnableCodemode": "yes",
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://example.com/mcp",
+                    "auth": {}
+                }
+            }
+        }))
+        .unwrap();
+        assert!(config.auto_enable_codemode);
+        assert!(
+            config
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("autoEnableCodemode must be a boolean")),
+            "diagnostics were {:?}",
+            config.diagnostics
+        );
+        assert_eq!(config.invalid_servers.len(), 1);
+        assert!(
+            config.invalid_servers[0].1.contains("provider"),
+            "invalid auth error was {:?}",
+            config.invalid_servers
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_enable_codemode_is_consumed_when_connecting() {
+        let config = McpConfig::from_value(json!({"autoEnableCodemode": false})).unwrap();
+        let mut manager = McpClientManager::new(config, PathBuf::from("."));
+        manager.connect(PermissionMode::Allow, None).await.unwrap();
+        let diagnostics = manager.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|message| message.contains("autoEnableCodemode=false")),
+            "diagnostics were {diagnostics:?}"
+        );
+    }
 }
