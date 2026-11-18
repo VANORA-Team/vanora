@@ -42,6 +42,7 @@ const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const MAX_TOOL_LIST_PAGES: usize = 100;
 const MAX_RESOURCE_LIST_PAGES: usize = 1_000;
+const MAX_AGGREGATED_RESOURCE_LIST_BYTES: usize = 1024 * 1024;
 const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// MCP server definitions loaded from user and trusted project configuration.
@@ -773,82 +774,155 @@ impl McpClientManager {
                 .0
                 .cmp(&self.client_configs[*right].0)
         });
-        let results = futures_util::future::join_all(client_indices.iter().map(|&client_index| {
-            self.list_all_resource_pages(client_index, method, collection_key, cancellation)
-        }))
-        .await;
 
         let mut all_items = Vec::new();
         let mut errors = Vec::new();
-        for (&client_index, result) in client_indices.iter().zip(results) {
-            match result {
-                Ok(items) => all_items.extend(items),
-                Err(error) if cancellation.is_cancelled() => return Err(error),
-                Err(error) => errors.push(json!({
-                    "server": self.client_configs[client_index].0,
-                    "error": format!("{error:#}"),
-                })),
+        let mut total_page_bytes = 0usize;
+        let mut total_item_bytes = 2usize;
+        let mut continuation = None;
+        'servers: for &client_index in &client_indices {
+            let server_name = self.client_configs[client_index].0.as_str();
+            let server_item_start = all_items.len();
+            let server_page_bytes_start = total_page_bytes;
+            let server_item_bytes_start = total_item_bytes;
+            let mut next_cursor = None;
+            let mut seen_cursors = HashSet::new();
+            let mut server_error = None;
+            for _ in 0..MAX_RESOURCE_LIST_PAGES {
+                let page_cursor = next_cursor.clone();
+                let page = match self
+                    .resource_page(
+                        client_index,
+                        method,
+                        collection_key,
+                        page_cursor.as_deref(),
+                        cancellation,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        if cancellation.is_cancelled() {
+                            return Err(error);
+                        }
+                        server_error = Some(format!("{error:#}"));
+                        break;
+                    }
+                };
+                let page_bytes = match serde_json::to_vec(&page) {
+                    Ok(bytes) => bytes.len(),
+                    Err(error) => {
+                        server_error = Some(format!("measure MCP resource page size: {error}"));
+                        break;
+                    }
+                };
+                let page_items = match page[collection_key].as_array() {
+                    Some(items) => items,
+                    None => {
+                        server_error =
+                            Some("validated MCP resource page lost its collection".to_owned());
+                        break;
+                    }
+                };
+                let mut annotated_items = Vec::with_capacity(page_items.len());
+                let mut annotate_error = None;
+                for item in page_items {
+                    let mut item = item.clone();
+                    if let Err(error) = annotate_resource_server(&mut item, server_name) {
+                        annotate_error = Some(format!("{error:#}"));
+                        break;
+                    }
+                    omit_resource_icons(&mut item);
+                    annotated_items.push(item);
+                }
+                if let Some(error) = annotate_error {
+                    server_error = Some(error);
+                    break;
+                }
+                let annotated_items_bytes = match serde_json::to_vec(&annotated_items) {
+                    Ok(bytes) => bytes.len().saturating_sub(2),
+                    Err(error) => {
+                        server_error =
+                            Some(format!("measure annotated MCP resource page size: {error}"));
+                        break;
+                    }
+                };
+                let separator_bytes =
+                    usize::from(!all_items.is_empty() && !annotated_items.is_empty());
+                let would_exceed_limit = total_page_bytes.saturating_add(page_bytes)
+                    > MAX_AGGREGATED_RESOURCE_LIST_BYTES
+                    || total_item_bytes
+                        .saturating_add(annotated_items_bytes)
+                        .saturating_add(separator_bytes)
+                        > MAX_AGGREGATED_RESOURCE_LIST_BYTES;
+                if would_exceed_limit {
+                    continuation = Some(json!({
+                        "server": server_name,
+                        "cursor": page_cursor,
+                    }));
+                    break 'servers;
+                }
+                total_page_bytes = total_page_bytes.saturating_add(page_bytes);
+                total_item_bytes = total_item_bytes
+                    .saturating_add(annotated_items_bytes)
+                    .saturating_add(separator_bytes);
+                all_items.extend(annotated_items);
+                next_cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(str::to_owned);
+                let Some(next) = next_cursor.as_ref() else {
+                    break;
+                };
+                if !seen_cursors.insert(next.clone()) {
+                    server_error = Some(format!(
+                        "MCP server {server_name:?} returned duplicate cursor {next:?}"
+                    ));
+                    break;
+                }
+                if seen_cursors.len() == MAX_RESOURCE_LIST_PAGES {
+                    server_error = Some(format!(
+                        "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
+                    ));
+                    break;
+                }
+            }
+            if server_error.is_none() && next_cursor.is_some() {
+                server_error = Some(format!(
+                    "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
+                ));
+            }
+            if let Some(error) = server_error {
+                all_items.truncate(server_item_start);
+                total_page_bytes = server_page_bytes_start;
+                total_item_bytes = server_item_bytes_start;
+                errors.push(json!({
+                    "server": server_name,
+                    "error": error,
+                }));
             }
         }
 
         let mut result = json!({collection_key: all_items});
+        let object = result
+            .as_object_mut()
+            .context("MCP aggregate result must be an object")?;
         if !errors.is_empty() {
-            result
-                .as_object_mut()
-                .context("MCP aggregate result must be an object")?
-                .insert("errors".to_owned(), Value::Array(errors));
+            object.insert("errors".to_owned(), Value::Array(errors));
+        }
+        if let Some(continuation) = continuation {
+            object.insert("truncated".to_owned(), Value::Bool(true));
+            object.insert("continuation".to_owned(), continuation);
+            object.insert(
+                "message".to_owned(),
+                Value::String(format!(
+                    "All-server MCP listing reached the {} MiB response limit; continue with the indicated server and cursor.",
+                    MAX_AGGREGATED_RESOURCE_LIST_BYTES / (1024 * 1024)
+                )),
+            );
         }
         Ok(result)
-    }
-
-    async fn list_all_resource_pages(
-        &self,
-        client_index: usize,
-        method: &str,
-        collection_key: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<Value>> {
-        let server_name = self.client_configs[client_index].0.as_str();
-        let mut all_items = Vec::new();
-        let mut next_cursor = None;
-        let mut seen_cursors = HashSet::new();
-        for _ in 0..MAX_RESOURCE_LIST_PAGES {
-            let page = self
-                .resource_page(
-                    client_index,
-                    method,
-                    collection_key,
-                    next_cursor.as_deref(),
-                    cancellation,
-                )
-                .await?;
-            let page_items = page[collection_key]
-                .as_array()
-                .context("validated MCP resource page lost its collection")?;
-            for item in page_items {
-                let mut item = item.clone();
-                annotate_resource_server(&mut item, server_name)?;
-                omit_resource_icons(&mut item);
-                all_items.push(item);
-            }
-            next_cursor = page
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|cursor| !cursor.is_empty())
-                .map(str::to_owned);
-            let Some(next) = next_cursor.as_ref() else {
-                return Ok(all_items);
-            };
-            if !seen_cursors.insert(next.clone()) {
-                bail!("MCP server {server_name:?} returned duplicate cursor {next:?}");
-            }
-            if seen_cursors.len() == MAX_RESOURCE_LIST_PAGES {
-                bail!(
-                    "MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages"
-                );
-            }
-        }
-        bail!("MCP server {server_name:?} exceeded {MAX_RESOURCE_LIST_PAGES} resource pages")
     }
 
     async fn resource_page(
@@ -2373,7 +2447,7 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "list_mcp_resources".to_owned(),
-            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include resources from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server.".to_owned(),
+            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include resources from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2387,7 +2461,7 @@ fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_mcp_resource_templates".to_owned(),
-            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include templates from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server.".to_owned(),
+            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include templates from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
