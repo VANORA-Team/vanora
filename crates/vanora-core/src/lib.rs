@@ -283,6 +283,17 @@ pub enum CodeModeMode {
     Only,
 }
 
+/// Pi's default maximum automatic retry attempts after a failed request.
+pub(crate) const DEFAULT_RETRY_MAX_RETRIES: u32 = 3;
+/// Pi's default exponential backoff base delay for automatic retries.
+pub(crate) const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 2_000;
+/// Pi's default cap for automatic retry delays.
+pub(crate) const DEFAULT_RETRY_MAX_AGENT_DELAY_MS: u64 = 60_000;
+/// Pi's default tokens reserved below the model context window.
+pub(crate) const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+/// Pi's default approximate recent-token tail retained after compaction.
+pub(crate) const DEFAULT_COMPACTION_KEEP_RECENT_TOKENS: u64 = 20_000;
+
 /// Runtime defaults recorded when a conversation starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,6 +306,44 @@ pub struct SessionDefaults {
     pub codemode_mode: CodeModeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_inline_budget: Option<usize>,
+    /// Maximum automatic retries after a failed request. Pi's schema accepts
+    /// arbitrary numbers; Vanora accepts non-negative safe integers.
+    #[serde(default = "default_retry_max_retries")]
+    pub retry_max_retries: u32,
+    /// Exponential backoff base delay for automatic retries.
+    #[serde(default = "default_retry_base_delay_ms")]
+    pub retry_base_delay_ms: u64,
+    /// Cap for each automatic retry delay.
+    #[serde(default = "default_retry_max_agent_delay_ms")]
+    pub retry_max_agent_delay_ms: u64,
+    /// Tokens reserved below the model context window before auto-compaction.
+    /// Used directly, without Vanora's former half-window clamp.
+    #[serde(default = "default_compaction_reserve_tokens")]
+    pub compaction_reserve_tokens: u64,
+    /// Approximate recent-token tail retained after compaction. Used directly,
+    /// without Vanora's former half-window clamp.
+    #[serde(default = "default_compaction_keep_recent_tokens")]
+    pub compaction_keep_recent_tokens: u64,
+}
+
+const fn default_retry_max_retries() -> u32 {
+    DEFAULT_RETRY_MAX_RETRIES
+}
+
+const fn default_retry_base_delay_ms() -> u64 {
+    DEFAULT_RETRY_BASE_DELAY_MS
+}
+
+const fn default_retry_max_agent_delay_ms() -> u64 {
+    DEFAULT_RETRY_MAX_AGENT_DELAY_MS
+}
+
+const fn default_compaction_reserve_tokens() -> u64 {
+    DEFAULT_COMPACTION_RESERVE_TOKENS
+}
+
+const fn default_compaction_keep_recent_tokens() -> u64 {
+    DEFAULT_COMPACTION_KEEP_RECENT_TOKENS
 }
 
 impl Default for SessionDefaults {
@@ -306,6 +355,11 @@ impl Default for SessionDefaults {
             auto_retry_enabled: true,
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
+            retry_max_retries: DEFAULT_RETRY_MAX_RETRIES,
+            retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            retry_max_agent_delay_ms: DEFAULT_RETRY_MAX_AGENT_DELAY_MS,
+            compaction_reserve_tokens: DEFAULT_COMPACTION_RESERVE_TOKENS,
+            compaction_keep_recent_tokens: DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
         }
     }
 }
@@ -2513,6 +2567,8 @@ pub struct AgentSession {
     scoped_models: Vec<ScopedModel>,
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
+    retry_policy: agent::RetryPolicy,
+    compaction_settings: agent::CompactionSettings,
     retry_control: RetryControlHandle,
     bash_control: BashControlHandle,
     queue: AgentQueueHandle,
@@ -3591,6 +3647,15 @@ impl AgentSession {
             scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
+            retry_policy: agent::RetryPolicy {
+                max_retries: defaults.retry_max_retries,
+                base_delay_ms: defaults.retry_base_delay_ms,
+                max_agent_delay_ms: defaults.retry_max_agent_delay_ms,
+            },
+            compaction_settings: agent::CompactionSettings {
+                reserve_tokens: defaults.compaction_reserve_tokens,
+                keep_recent_tokens: defaults.compaction_keep_recent_tokens,
+            },
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
             queue: AgentQueueHandle::new(defaults),
@@ -4197,6 +4262,11 @@ impl AgentSession {
             auto_retry_enabled: self.auto_retry_enabled,
             codemode_mode: self.subagent_config.codemode_mode,
             codemode_inline_budget: self.subagent_config.codemode_inline_budget,
+            retry_max_retries: self.retry_policy.max_retries,
+            retry_base_delay_ms: self.retry_policy.base_delay_ms,
+            retry_max_agent_delay_ms: self.retry_policy.max_agent_delay_ms,
+            compaction_reserve_tokens: self.compaction_settings.reserve_tokens,
+            compaction_keep_recent_tokens: self.compaction_settings.keep_recent_tokens,
         };
         let metadata = session_metadata(&self.provider, defaults, parent_session);
         let new_persistence = if let Some(persistence) = &self.persistence {
@@ -4334,6 +4404,15 @@ impl AgentSession {
         self.codemode_store = codemode_store;
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;
+        self.retry_policy = agent::RetryPolicy {
+            max_retries: settings.retry_max_retries,
+            base_delay_ms: settings.retry_base_delay_ms,
+            max_agent_delay_ms: settings.retry_max_agent_delay_ms,
+        };
+        self.compaction_settings = agent::CompactionSettings {
+            reserve_tokens: settings.compaction_reserve_tokens,
+            keep_recent_tokens: settings.compaction_keep_recent_tokens,
+        };
         self.session_allowed_tools.clear();
         self.pending_switch.take();
         self.queue.clear_queue();
@@ -4725,6 +4804,8 @@ impl AgentSession {
         let retry_control = self.retry_control.clone();
         let auto_compaction_enabled = self.auto_compaction_enabled;
         let auto_retry_enabled = self.auto_retry_enabled;
+        let retry_policy = self.retry_policy;
+        let compaction_settings = self.compaction_settings;
         let sink_failed = AtomicBool::new(false);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
@@ -4940,8 +5021,10 @@ impl AgentSession {
                     &queue,
                     request_options,
                     auto_compaction_enabled,
+                    compaction_settings,
                     compaction_active.as_ref(),
                     auto_retry_enabled,
+                    retry_policy,
                     &retry_control,
                     retry_excluded_messages,
                     &mut persist_retry_exclusion,
@@ -5039,14 +5122,20 @@ impl AgentSession {
                         &partial_text,
                     )
                 {
-                    self.messages.push(failure_message.clone());
-                    if let Ok(data) = serde_json::to_value(&failure_message) {
-                        let _ = append_session_entry(
+                    // Only expose the terminal failure in the active context
+                    // after its session entry is durable. A failed append must
+                    // not leave assistant content the next run can project.
+                    let persisted = serde_json::to_value(&failure_message).is_ok_and(|data| {
+                        append_session_entry(
                             self.persistence.as_ref(),
                             &self.read_snapshot,
                             "message",
                             data,
-                        );
+                        )
+                        .is_ok()
+                    });
+                    if persisted {
+                        self.messages.push(failure_message.clone());
                     }
                     if !assistant_message_open.load(Ordering::Relaxed) {
                         let _ = tracked_sink(AgentEvent::MessageStart {
@@ -5120,7 +5209,9 @@ impl AgentSession {
     /// context threshold. The checkpoint is appended to the active session so
     /// resume and fork replay use the same projection as automatic compaction.
     ///
-    /// This operation requires an idle session. The queue is marked busy for
+    /// Like Pi's `AgentSession.compact()`, an active run is aborted first and
+    /// allowed to settle before compaction begins. Manual compaction never
+    /// retries or continues the interrupted turn. The queue is marked busy for
     /// the complete provider request and checkpoint write, so concurrent RPC
     /// callers can reject another compaction deterministically.
     pub async fn compact(
@@ -5140,6 +5231,13 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()>,
     {
+        if self.queue.snapshot().running {
+            // Manual compaction outranks an active prompt. Abort and wait for
+            // its lifecycle to settle so the checkpoint sees a stable
+            // transcript and the queue guard is free for this compaction.
+            self.queue.abort();
+            self.queue.wait_for_idle().await;
+        }
         let cancellation = CancellationToken::new();
         let _run = self
             .queue
@@ -5183,6 +5281,8 @@ impl AgentSession {
                 &cancellation,
                 &self.request_options,
                 self.auto_retry_enabled,
+                self.retry_policy,
+                self.compaction_settings,
                 compaction_active.as_ref(),
                 &self.retry_excluded_messages,
                 custom_instructions,
@@ -5390,6 +5490,21 @@ mod session_initialization_tests {
             expected.auto_compaction_enabled
         );
         assert_eq!(session.auto_retry_enabled(), expected.auto_retry_enabled);
+        assert_eq!(
+            session.retry_policy,
+            agent::RetryPolicy {
+                max_retries: expected.retry_max_retries,
+                base_delay_ms: expected.retry_base_delay_ms,
+                max_agent_delay_ms: expected.retry_max_agent_delay_ms,
+            }
+        );
+        assert_eq!(
+            session.compaction_settings,
+            agent::CompactionSettings {
+                reserve_tokens: expected.compaction_reserve_tokens,
+                keep_recent_tokens: expected.compaction_keep_recent_tokens,
+            }
+        );
         let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
         assert_eq!(
             snapshot.auto_compaction_enabled,
@@ -5429,6 +5544,23 @@ mod session_initialization_tests {
     }
 
     #[test]
+    fn legacy_runtime_defaults_use_pis_retry_and_compaction_values() {
+        let defaults: SessionDefaults = serde_json::from_value(json!({
+            "steeringMode": "one-at-a-time",
+            "followUpMode": "one-at-a-time",
+            "autoCompactionEnabled": false,
+            "autoRetryEnabled": false
+        }))
+        .unwrap();
+
+        assert_eq!(defaults.retry_max_retries, 3);
+        assert_eq!(defaults.retry_base_delay_ms, 2_000);
+        assert_eq!(defaults.retry_max_agent_delay_ms, 60_000);
+        assert_eq!(defaults.compaction_reserve_tokens, 16_384);
+        assert_eq!(defaults.compaction_keep_recent_tokens, 20_000);
+    }
+
+    #[test]
     fn fresh_memory_sessions_report_defaults_before_input() {
         let directory = tempfile::tempdir().unwrap();
         let defaults = SessionDefaults {
@@ -5438,6 +5570,11 @@ mod session_initialization_tests {
             auto_retry_enabled: false,
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
+            retry_max_retries: 7,
+            retry_base_delay_ms: 250,
+            retry_max_agent_delay_ms: 3_000,
+            compaction_reserve_tokens: 1_234,
+            compaction_keep_recent_tokens: 5_678,
         };
         let config = run_config(directory.path()).with_session_defaults(defaults);
         let mut session = AgentSession::new(config).unwrap();
@@ -5466,6 +5603,41 @@ mod session_initialization_tests {
     }
 
     #[tokio::test]
+    async fn manual_compaction_aborts_and_waits_for_an_active_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let queue = session.queue_handle();
+        let run = queue
+            .start(QueueRunState::Prompt, CancellationToken::new())
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(run);
+        });
+
+        let mut events = Vec::new();
+        let result = session
+            .compact_with_events(None, &mut |event| {
+                events.push(matches!(event, AgentEvent::CompactionStart { .. }));
+                Ok(())
+            })
+            .await;
+
+        let error = result.expect_err("empty session has nothing to compact");
+        assert!(
+            error.to_string().contains("Nothing to compact"),
+            "{error:#}"
+        );
+        assert!(
+            !error.to_string().contains("already processing"),
+            "{error:#}"
+        );
+        assert_eq!(events, [true, false]);
+        release.await.unwrap();
+        assert!(!queue.status().running);
+    }
+
+    #[tokio::test]
     async fn reserved_session_defaults_restore_including_at_earlier_fork_points() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
@@ -5477,6 +5649,11 @@ mod session_initialization_tests {
             auto_retry_enabled: false,
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
+            retry_max_retries: 9,
+            retry_base_delay_ms: 300,
+            retry_max_agent_delay_ms: 2_500,
+            compaction_reserve_tokens: 2_222,
+            compaction_keep_recent_tokens: 4_444,
         };
         let id = SessionId::new();
         let mut session = AgentSession::create_with_id(

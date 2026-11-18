@@ -145,6 +145,85 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
 }
 
 #[tokio::test]
+async fn compact_during_a_running_prompt_aborts_the_run_and_completes() {
+    const PROMPT: &str = "Summarize this work while I keep typing.";
+    const SUMMARY: &str = "The user asked for a summary while the prompt was running.";
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let earlier_answer = "Earlier answer that remains in history. ".repeat(5_000);
+    let model = ModelStub::start([
+        completion(&earlier_answer),
+        completion("Partial answer that the abort must discard."),
+        completion(SUMMARY),
+    ])
+    .await;
+    let (requested, _release) = model.pause_reply(1);
+    let server = TestServer::start(directory.path(), model.config(directory.path())).await;
+    let client = server.client();
+    let session = client.create_session().await.expect("create session");
+    let (mut writer, mut reader) = client
+        .connect_session(&session)
+        .await
+        .expect("connect session")
+        .into_parts();
+
+    let first_run = prompt(&mut writer, &mut reader, "earlier", "Earlier prompt.").await;
+    assert_completed(&mut reader, "earlier", &first_run).await;
+    let run_id = prompt(&mut writer, &mut reader, "long-running", PROMPT).await;
+    wait_for_summary(requested).await;
+    start_manual_compaction(&mut writer, "compact-while-running").await;
+
+    let compaction = assert_success(&mut reader, "compact-while-running").await;
+    let summary = compaction["summary"].as_str().expect("manual summary");
+    assert!(summary.contains(SUMMARY));
+    assert_eq!(compaction["retainedMessages"], 3);
+
+    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    assert_eq!(
+        snapshot.last_run,
+        Some(SessionRunSummary {
+            run_id,
+            outcome: SessionRunOutcome::Aborted,
+        })
+    );
+    assert_eq!(snapshot.state.is_compacting, Some(false));
+    assert!(snapshot.active_compaction.is_none());
+    assert_eq!(
+        snapshot
+            .last_compaction
+            .as_ref()
+            .expect("last compaction")
+            .outcome,
+        SessionCompactionOutcome::Completed
+    );
+
+    let requests = model.take_requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "earlier prompt, aborted prompt, and summary request"
+    );
+    assert_eq!(
+        provider_context(&requests[0])
+            .last()
+            .expect("earlier prompt context")["content"],
+        "Earlier prompt."
+    );
+    assert_eq!(
+        provider_context(&requests[1])
+            .last()
+            .expect("running prompt context")["content"],
+        PROMPT
+    );
+    let summary_prompt = summary_prompt(&requests[2]);
+    assert!(summary_prompt.contains("Earlier prompt."));
+    assert!(!summary_prompt.contains("Partial answer that the abort must discard."));
+
+    writer.close().await.expect("close session connection");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     const OLD_PROMPT: &str = "Compare the original fixture and its reference manifest.";
     const OLD_ANSWER: &str = "The manifest has three entries.";

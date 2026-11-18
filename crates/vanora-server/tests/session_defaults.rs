@@ -28,6 +28,7 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         auto_retry_enabled: false,
         codemode_mode: CodeModeMode::On,
         codemode_inline_budget: None,
+        ..SessionDefaults::default()
     };
     let updated = SessionDefaults {
         auto_retry_enabled: true,
@@ -40,6 +41,7 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         auto_retry_enabled: false,
         codemode_mode: CodeModeMode::On,
         codemode_inline_budget: None,
+        ..SessionDefaults::default()
     };
 
     let server = TestServer::start(directory.path(), initial).await;

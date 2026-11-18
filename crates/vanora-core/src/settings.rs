@@ -129,6 +129,58 @@ impl VanoraSettings {
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;
         }
+        if let Some(retry) = fields.get("retry").and_then(Value::as_object) {
+            if let Some(max_retries) = read_setting(
+                path,
+                "retry.maxRetries",
+                retry.get("maxRetries"),
+                "a non-negative integer",
+                |value| {
+                    read_safe_non_negative_integer(value)
+                        .and_then(|value| u32::try_from(value).ok())
+                },
+            ) {
+                self.session_defaults.retry_max_retries = max_retries;
+            }
+            if let Some(base_delay_ms) = read_setting(
+                path,
+                "retry.baseDelayMs",
+                retry.get("baseDelayMs"),
+                "a non-negative integer",
+                read_safe_non_negative_integer,
+            ) {
+                self.session_defaults.retry_base_delay_ms = base_delay_ms;
+            }
+            if let Some(max_agent_delay_ms) = read_setting(
+                path,
+                "retry.maxAgentDelayMs",
+                retry.get("maxAgentDelayMs"),
+                "a non-negative integer",
+                read_safe_non_negative_integer,
+            ) {
+                self.session_defaults.retry_max_agent_delay_ms = max_agent_delay_ms;
+            }
+        }
+        if let Some(compaction) = fields.get("compaction").and_then(Value::as_object) {
+            if let Some(reserve_tokens) = read_setting(
+                path,
+                "compaction.reserveTokens",
+                compaction.get("reserveTokens"),
+                "a non-negative integer",
+                read_safe_non_negative_integer,
+            ) {
+                self.session_defaults.compaction_reserve_tokens = reserve_tokens;
+            }
+            if let Some(keep_recent_tokens) = read_setting(
+                path,
+                "compaction.keepRecentTokens",
+                compaction.get("keepRecentTokens"),
+                "a non-negative integer",
+                read_safe_non_negative_integer,
+            ) {
+                self.session_defaults.compaction_keep_recent_tokens = keep_recent_tokens;
+            }
+        }
         if let Some(provider_retry) = read_provider_retry(path, &fields) {
             self.provider_retry.merge(provider_retry);
         }
@@ -215,6 +267,13 @@ fn read_setting<'a, T>(
             None
         }
     }
+}
+
+/// TypeBox schemas in Pi cap integer settings at JavaScript's safe integer range.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn read_safe_non_negative_integer(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|value| *value <= MAX_SAFE_INTEGER)
 }
 
 fn read_string_array(value: &Value) -> Option<Vec<String>> {
@@ -818,6 +877,14 @@ mod tests {
         );
         assert!(settings.session_defaults.auto_compaction_enabled);
         assert!(settings.session_defaults.auto_retry_enabled);
+        assert_eq!(settings.session_defaults.retry_max_retries, 3);
+        assert_eq!(settings.session_defaults.retry_base_delay_ms, 2_000);
+        assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 60_000);
+        assert_eq!(settings.session_defaults.compaction_reserve_tokens, 16_384);
+        assert_eq!(
+            settings.session_defaults.compaction_keep_recent_tokens,
+            20_000
+        );
         assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
         Ok(())
     }
@@ -883,6 +950,88 @@ mod tests {
             settings.enabled_models.as_deref(),
             Some(&["anthropic/*".to_owned()][..])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_retry_and_compaction_limits_load_and_project_values_override_fields() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "compaction": {
+                    "enabled": false,
+                    "reserveTokens": 12000,
+                    "keepRecentTokens": 8000
+                },
+                "retry": {
+                    "enabled": false,
+                    "maxRetries": 5,
+                    "baseDelayMs": 500,
+                    "maxAgentDelayMs": 5000
+                }
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "compaction": {"enabled": true},
+                "retry": {"maxRetries": 2}
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert!(settings.session_defaults.auto_compaction_enabled);
+        assert!(!settings.session_defaults.auto_retry_enabled);
+        assert_eq!(settings.session_defaults.compaction_reserve_tokens, 12_000);
+        assert_eq!(
+            settings.session_defaults.compaction_keep_recent_tokens,
+            8_000
+        );
+        assert_eq!(settings.session_defaults.retry_max_retries, 2);
+        assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
+        assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_agent_retry_and_compaction_limits_are_ignored() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{
+                "compaction": {"reserveTokens": 12000, "keepRecentTokens": 8000},
+                "retry": {"maxRetries": 5, "baseDelayMs": 500, "maxAgentDelayMs": 5000}
+            }"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{
+                "compaction": {
+                    "reserveTokens": "12000",
+                    "keepRecentTokens": -1
+                },
+                "retry": {
+                    "maxRetries": 1.5,
+                    "baseDelayMs": 9007199254740992,
+                    "maxAgentDelayMs": null
+                }
+            }"#,
+        )?;
+
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.session_defaults.compaction_reserve_tokens, 12_000);
+        assert_eq!(
+            settings.session_defaults.compaction_keep_recent_tokens,
+            8_000
+        );
+        assert_eq!(settings.session_defaults.retry_max_retries, 5);
+        assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
+        assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);
         Ok(())
     }
 

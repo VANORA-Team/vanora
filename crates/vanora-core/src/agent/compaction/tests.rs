@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::CompactionSettings;
 use crate::model::ToolCall;
 use serde_json::json;
 
@@ -169,6 +170,42 @@ fn assert_messages(actual: &[Message], expected: &[&Message]) {
         serde_json::to_value(actual).unwrap(),
         serde_json::to_value(expected).unwrap(),
     );
+}
+
+#[test]
+fn configured_compaction_threshold_does_not_clamp_reserve_to_half_the_window() {
+    let settings = CompactionSettings {
+        reserve_tokens: 16_384,
+        keep_recent_tokens: 20_000,
+    };
+    // Pi computes `contextWindow - reserveTokens` directly. A reserve larger
+    // than a small model window therefore leaves no positive headroom instead
+    // of being silently reduced to half the window.
+    assert_eq!(compaction_threshold(100_000, settings), 83_616);
+    assert_eq!(compaction_threshold(1_000, settings), 0);
+}
+
+#[test]
+fn configured_keep_recent_tokens_controls_the_retained_cut() {
+    let message = |text: String| Message::User(text);
+    let messages = [
+        message("a".repeat(400)),
+        Message::Assistant {
+            text: "b".repeat(400),
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("stop".to_owned()),
+            response_id: None,
+            replay: None,
+        },
+        message("c".repeat(400)),
+    ];
+
+    let small_tail = compaction_cut(&messages, 150, 0, false);
+    let larger_tail = compaction_cut(&messages, 300, 0, false);
+
+    assert_eq!(small_tail.first_kept, 1);
+    assert_eq!(larger_tail.first_kept, 0);
 }
 
 #[test]

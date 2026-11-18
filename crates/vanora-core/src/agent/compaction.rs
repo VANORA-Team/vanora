@@ -22,8 +22,6 @@ use serde::{Deserialize, Serialize};
 
 use super::append_message;
 
-const COMPACTION_RESERVE_TOKENS: u64 = 16_384;
-const KEEP_RECENT_TOKENS: u64 = 20_000;
 const IMAGE_TOKEN_ESTIMATE: u64 = 1_200;
 /// Pi serializes at most the first 2000 characters of each tool result.
 const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 2_000;
@@ -103,6 +101,8 @@ pub(super) async fn compact_if_needed(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
+    settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -119,6 +119,8 @@ pub(super) async fn compact_if_needed(
         cancellation,
         request_options,
         auto_retry_enabled,
+        retry_policy,
+        settings,
         compaction_active,
         excluded_messages,
         None,
@@ -142,6 +144,8 @@ pub(super) async fn compact_after_overflow(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
+    settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut impl FnMut(&Message) -> Result<()>,
@@ -156,6 +160,8 @@ pub(super) async fn compact_after_overflow(
         cancellation,
         request_options,
         auto_retry_enabled,
+        retry_policy,
+        settings,
         compaction_active,
         excluded_messages,
         None,
@@ -178,6 +184,8 @@ pub(super) async fn compact_manually(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
+    settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
@@ -199,6 +207,8 @@ pub(super) async fn compact_manually(
         cancellation,
         request_options,
         auto_retry_enabled,
+        retry_policy,
+        settings,
         compaction_active,
         excluded_messages,
         custom_instructions,
@@ -216,6 +226,13 @@ pub(super) async fn compact_manually(
     }
 }
 
+/// Pi compares estimated context against `contextWindow - reserveTokens`.
+/// Tokens are non-negative, so saturating the threshold at zero preserves that
+/// comparison when a configured reserve exceeds the model window.
+fn compaction_threshold(context_window: u64, settings: super::CompactionSettings) -> u64 {
+    context_window.saturating_sub(settings.reserve_tokens)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compact_context(
     provider: &ProviderClient,
@@ -225,6 +242,8 @@ async fn compact_context(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
+    settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
@@ -257,8 +276,7 @@ async fn compact_context(
             .into_iter()
             .unzip();
     let tokens_before = estimate_context_tokens(messages, &context, identity, excluded_messages);
-    let reserve_tokens = COMPACTION_RESERVE_TOKENS.min(context_window / 2);
-    let threshold = context_window.saturating_sub(reserve_tokens);
+    let threshold = compaction_threshold(context_window, settings);
     if !force && tokens_before <= threshold {
         return Ok(CompactionOutcome::Unchanged);
     }
@@ -297,8 +315,7 @@ async fn compact_context(
         if cancellation.is_cancelled() {
             return Ok(CompactionOutcome::Cancelled);
         }
-        let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
-        let cut = compaction_cut(&context, keep_recent_tokens, 0, false).first_kept;
+        let cut = compaction_cut(&context, settings.keep_recent_tokens, 0, false).first_kept;
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
         } else {
@@ -369,7 +386,7 @@ async fn compact_context(
             .first()
             .is_some_and(is_compaction_summary_message),
     );
-    let keep_recent_tokens = KEEP_RECENT_TOKENS.min(context_window / 2);
+    let keep_recent_tokens = settings.keep_recent_tokens;
     let has_omitted_attempt_suffix = local_sources
         .last()
         .copied()
@@ -413,6 +430,7 @@ async fn compact_context(
             cancellation,
             request_options,
             auto_retry_enabled,
+            retry_policy,
         )
         .await?
         {
@@ -439,6 +457,7 @@ async fn compact_context(
                 cancellation,
                 request_options,
                 auto_retry_enabled,
+                retry_policy,
             )
             .await?
             {
@@ -460,6 +479,7 @@ async fn compact_context(
             cancellation,
             request_options,
             auto_retry_enabled,
+            retry_policy,
         )
         .await?
         {
@@ -1172,6 +1192,7 @@ async fn generate_summary(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: super::RetryPolicy,
 ) -> Result<SummaryResult> {
     let summary_options = summary_request_options(request_options);
     let summary_messages = [Message::User(prompt)];
@@ -1205,6 +1226,7 @@ async fn generate_summary(
                     Some(error),
                     &retry_observation,
                     retry_attempt.saturating_add(1),
+                    retry_policy,
                 ),
                 Some(Ok(completion)) if completion.stop_reason.as_deref() == Some("error") => {
                     super::retry_delay_ms(
@@ -1215,6 +1237,7 @@ async fn generate_summary(
                         None,
                         &retry_observation,
                         retry_attempt.saturating_add(1),
+                        retry_policy,
                     )
                 }
                 _ => None,

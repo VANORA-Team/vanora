@@ -73,9 +73,20 @@ fn escape_xml_attribute(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-const MAX_AGENT_RETRIES: u32 = 3;
-const RETRY_BASE_DELAY_MS: u64 = 2_000;
-const MAX_AGENT_RETRY_DELAY_MS: u64 = 60_000;
+/// Agent-level automatic retry policy resolved from session settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RetryPolicy {
+    pub max_retries: u32,
+    pub base_delay_ms: u64,
+    pub max_agent_delay_ms: u64,
+}
+
+/// Context-compaction thresholds resolved from session settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompactionSettings {
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+}
 
 #[derive(Default)]
 struct RetryResponseObservation {
@@ -139,6 +150,7 @@ fn retry_delay_ms(
     source_error: Option<&anyhow::Error>,
     observation: &RetryResponseObservation,
     retry_number: u32,
+    policy: RetryPolicy,
 ) -> Option<u64> {
     let mut error_text = error_message.to_ascii_lowercase();
     if let Some(source_error) = source_error {
@@ -186,20 +198,22 @@ fn retry_delay_ms(
             retryable_status || retryable_transport_error || is_retryable_error_text(&error_text)
         }
     };
-    if !retryable || retry_number == 0 || retry_number > MAX_AGENT_RETRIES {
+    if !retryable || retry_number == 0 || retry_number > policy.max_retries {
         return None;
     }
 
     let exponent = retry_number.saturating_sub(1).min(63);
-    let backoff = RETRY_BASE_DELAY_MS
+    let backoff = policy
+        .base_delay_ms
         .saturating_mul(1_u64 << exponent)
-        .min(MAX_AGENT_RETRY_DELAY_MS);
+        .min(policy.max_agent_delay_ms);
     Some(backoff)
 }
 
 fn emit_retry_start<F>(
     sink: &mut F,
     attempt: u32,
+    max_attempts: u32,
     delay_ms: u64,
     error_message: String,
 ) -> Result<()>
@@ -210,7 +224,7 @@ where
     sink(AgentEvent::AgentEnd)?;
     sink(AgentEvent::AutoRetryStart {
         attempt,
-        max_attempts: MAX_AGENT_RETRIES,
+        max_attempts,
         delay_ms,
         error_message,
     })
@@ -514,6 +528,8 @@ async fn compact_and_retry_overflow<F>(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: RetryPolicy,
+    compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
     retry_excluded_messages: &mut HashSet<usize>,
     failed_message_indices: &[usize],
@@ -548,6 +564,8 @@ where
         cancellation,
         request_options,
         auto_retry_enabled,
+        retry_policy,
+        compaction_settings,
         compaction_active,
         retry_excluded_messages,
         persist,
@@ -628,6 +646,8 @@ pub(super) async fn compact_manually(
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
     auto_retry_enabled: bool,
+    retry_policy: RetryPolicy,
+    compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
@@ -643,6 +663,8 @@ pub(super) async fn compact_manually(
         cancellation,
         request_options,
         auto_retry_enabled,
+        retry_policy,
+        compaction_settings,
         compaction_active,
         excluded_messages,
         custom_instructions,
@@ -812,8 +834,17 @@ where
         None,
         request_options,
         true,
+        CompactionSettings {
+            reserve_tokens: crate::DEFAULT_COMPACTION_RESERVE_TOKENS,
+            keep_recent_tokens: crate::DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
+        },
         &compaction_active,
         true,
+        RetryPolicy {
+            max_retries: crate::DEFAULT_RETRY_MAX_RETRIES,
+            base_delay_ms: crate::DEFAULT_RETRY_BASE_DELAY_MS,
+            max_agent_delay_ms: crate::DEFAULT_RETRY_MAX_AGENT_DELAY_MS,
+        },
         &retry_control,
         &mut retry_excluded_messages,
         &mut persist_retry_exclusion,
@@ -861,8 +892,10 @@ pub(crate) async fn run_prompt_with_queue<F>(
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
     auto_compaction_enabled: bool,
+    compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
     auto_retry_enabled: bool,
+    retry_policy: RetryPolicy,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
@@ -903,8 +936,10 @@ where
         Some(queue),
         request_options,
         auto_compaction_enabled,
+        compaction_settings,
         compaction_active,
         auto_retry_enabled,
+        retry_policy,
         retry_control,
         retry_excluded_messages,
         persist_retry_exclusion,
@@ -946,8 +981,10 @@ async fn run_prompt_inner<F>(
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
     auto_compaction_enabled: bool,
+    compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
     auto_retry_enabled: bool,
+    retry_policy: RetryPolicy,
     retry_control: &RetryControlHandle,
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
@@ -1065,6 +1102,8 @@ where
             cancellation,
             request_options,
             auto_retry_enabled,
+            retry_policy,
+            compaction_settings,
             compaction_active,
             retry_excluded_messages,
             persist,
@@ -1235,6 +1274,7 @@ where
                         source_error,
                         &retry_observation,
                         retry_attempt.saturating_add(1),
+                        retry_policy,
                     )
                 })
             })
@@ -1295,12 +1335,10 @@ where
         );
         let assistant_message_index = messages.len();
         let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
-        if let Err(error) = persist(&assistant_message) {
-            // The streamed assistant response is complete even though the
-            // session store rejected it. Keep the in-memory snapshot and close
-            // the emitted stream with its full typed content before surfacing
-            // the persistence error to the outer run lifecycle.
-            messages.push(assistant_message);
+        if let Err(error) = append_message(messages, assistant_message, persist) {
+            // The streamed response is complete, but it is not part of the
+            // durable transcript. Keep it out of the active context so the next
+            // run cannot send content whose session entry ID has no record.
             sink(AgentEvent::MessageEnd {
                 message: assistant_event_value.clone(),
             })?;
@@ -1316,7 +1354,6 @@ where
             })?;
             return Err(error);
         }
-        messages.push(assistant_message);
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
@@ -1349,6 +1386,8 @@ where
                     cancellation,
                     request_options,
                     auto_retry_enabled,
+                    retry_policy,
+                    compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
@@ -1394,6 +1433,7 @@ where
                 if let Err(error) = emit_retry_start(
                     sink,
                     retry_attempt,
+                    retry_policy.max_retries,
                     delay_ms,
                     error_message
                         .clone()
@@ -1474,6 +1514,8 @@ where
                     cancellation,
                     request_options,
                     auto_retry_enabled,
+                    retry_policy,
+                    compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
@@ -1525,6 +1567,8 @@ where
                     cancellation,
                     request_options,
                     auto_retry_enabled,
+                    retry_policy,
+                    compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
                     persist,
@@ -1566,6 +1610,8 @@ where
                     cancellation,
                     request_options,
                     auto_retry_enabled,
+                    retry_policy,
+                    compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
                     persist,
@@ -1993,6 +2039,8 @@ where
                 cancellation,
                 request_options,
                 auto_retry_enabled,
+                retry_policy,
+                compaction_settings,
                 compaction_active,
                 retry_excluded_messages,
                 &overflow_recovery_indices,
@@ -2870,7 +2918,7 @@ mod compaction_event_tests {
             Ok(())
         };
 
-        emit_retry_start(&mut sink, 1, 2_000, "transient failure".to_owned()).unwrap();
+        emit_retry_start(&mut sink, 1, 3, 2_000, "transient failure".to_owned()).unwrap();
         emit_retry_aborted(&mut sink, 1, "Retry was aborted").unwrap();
         emit_retry_exhausted(&mut sink, 2, Some("final failure".to_owned())).unwrap();
 
@@ -2911,6 +2959,91 @@ mod compaction_event_tests {
             None
         ));
         assert!(!is_context_overflow_error("bad request", None));
+    }
+
+    #[test]
+    fn retry_policy_uses_configured_attempts_delay_and_cap() {
+        let policy = RetryPolicy {
+            max_retries: 4,
+            base_delay_ms: 125,
+            max_agent_delay_ms: 400,
+        };
+        let observation = RetryResponseObservation::default();
+
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 0, policy),
+            None
+        );
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 1, policy),
+            Some(125)
+        );
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 2, policy),
+            Some(250)
+        );
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 3, policy),
+            Some(400)
+        );
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 4, policy),
+            Some(400)
+        );
+        assert_eq!(
+            retry_delay_ms("429 too many requests", None, &observation, 5, policy),
+            None
+        );
+
+        assert_eq!(
+            retry_delay_ms(
+                "429 too many requests",
+                None,
+                &observation,
+                1,
+                RetryPolicy {
+                    max_retries: 0,
+                    ..policy
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_start_reports_the_configured_maximum_attempts() {
+        let mut events = Vec::new();
+        let mut sink = |event| {
+            if let AgentEvent::AutoRetryStart { max_attempts, .. } = event {
+                events.push(max_attempts);
+            }
+            Ok(())
+        };
+
+        emit_retry_start(&mut sink, 1, 7, 123, "transient failure".to_owned()).unwrap();
+
+        assert_eq!(events, [7]);
+    }
+
+    #[test]
+    fn failed_assistant_persistence_does_not_enter_the_active_context() {
+        let mut messages = vec![Message::User("Earlier prompt".to_owned())];
+        let mut persist =
+            |_: &Message| -> Result<()> { anyhow::bail!("session store unavailable") };
+        let assistant = Message::Assistant {
+            text: "Streamed response".to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: Some("stop".to_owned()),
+            response_id: None,
+            replay: None,
+        };
+
+        let result = append_message(&mut messages, assistant, &mut persist);
+
+        assert!(result.is_err());
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], Message::User(text) if text == "Earlier prompt"));
     }
 
     #[test]
