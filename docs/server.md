@@ -90,10 +90,17 @@ an HTTP snapshot has more than 128 entries along a branch, the coordinator
 exposes the full append-ordered history in `snapshot.flat_entries`. In that
 case, `snapshot.tree.tree` is empty and both history representations retain
 the active leaf ID. Pass `None` for a fresh view, or a saved cursor alongside
-the matching local session state and activity. For older v4 servers that
-return an unmarked 404 from the snapshot endpoint, the coordinator reads
-state, messages, and the tree separately over WebSocket. The cursor and run
-details are optional.
+the matching local session state and activity. When using `spawn` with an
+older v4 server that returns an unmarked 404 from the snapshot endpoint, the
+coordinator reads state, messages, and the tree separately over WebSocket.
+The cursor and run details are optional.
+
+Use `RemoteSessionCoordinator::spawn_recent(client, session_id, after_cursor,
+50)` to load the recent active branch on first attach or resync. The snapshot
+provides that page in `flat_entries`, its messages in `messages`, and the
+pagination cursor in `recent_history.older_before`. The session state still
+reports the total message count on the active branch. Load older pages on
+demand with `RemoteServerClient::session_history_before`.
 
 ```rust,no_run
 use vanora_client::{
@@ -105,7 +112,7 @@ async fn read_remote_session(
     client: RemoteServerClient,
     session_id: String,
 ) -> anyhow::Result<()> {
-    let mut session = RemoteSessionCoordinator::spawn(client, session_id, None)?;
+    let mut session = RemoteSessionCoordinator::spawn_recent(client, session_id, None, 50)?;
     while let Some(update) = session.next_update().await {
         match update {
             RemoteSessionUpdate::Snapshot(snapshot) => {
@@ -113,6 +120,7 @@ async fn read_remote_session(
                 let _messages = snapshot.messages.messages;
                 let _tree = snapshot.tree;
                 let _flat_entries = snapshot.flat_entries;
+                let _recent_history = snapshot.recent_history;
                 let _active_run = snapshot.active_run;
                 let _last_run = snapshot.last_run;
                 let _active_bash = snapshot.active_bash;
@@ -219,6 +227,8 @@ by route.
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
+| `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner or matching grant | Read the current state, recent active-branch entries, and the event cursor. |
+| `GET` | `/v2/sessions/{session_id}/history` | Owner or matching grant | Read the saved ancestors preceding an entry. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
@@ -288,7 +298,8 @@ fn server_status(error: &Error) -> Option<u16> {
 Most HTTP failures use only the status code. Failed session snapshot requests
 and WebSocket upgrades can carry the `x-vanora-error-code` header and a JSON `error`
 object containing `code`, `message`, and `retryable`. HTTP `404` with
-`session_not_found` identifies a missing session. HTTP `409` with
+`session_not_found` identifies a missing session, and `session_entry_not_found`
+identifies an older-page cursor missing from that session. HTTP `409` with
 `session_archived` identifies a session the owner can restore. HTTP `503`
 with `session_restore_failed` includes a `Retry-After` header. Read the error code
 from the header when the WebSocket library only exposes part of the HTTP body.
@@ -470,6 +481,29 @@ An archived session returns `409 session_archived` until restored. Using a
 grant for another session returns `403`. A revoked or expired grant returns
 `401` on the next request. The server rechecks the grant after reading the
 snapshot and before streaming. An authorized transfer can finish once started.
+
+## Loading recent session history
+
+Use `GET /v2/sessions/{session_id}/snapshot/recent?limit=50` to open a
+conversation with a page of its active branch. It captures `state`, transient
+activity, the active `leafId`, and the event `cursor` with the page. The newest
+linked entries are returned in ancestor-to-leaf order. Open the WebSocket with
+`after` set to that event cursor.
+
+If `recentHistory.olderBefore` is present, use its value as `before` in
+`GET /v2/sessions/{session_id}/history?before={entry_id}&limit=50`. The response
+includes `sessionId`, the requested `before`, preceding entries, and a possible
+next `olderBefore` cursor. The anchor is exclusive. Each older page follows
+the anchor's stored parent chain, so it remains on the same branch as new
+entries arrive or the active branch changes. An absent `olderBefore` means
+the page reached the branch root. The entry cursors and the live event cursor
+are separate.
+
+Both routes default to 50 entries and accept limits of 1 through 200. Each
+page targets 1 MiB of serialized entry data. One large entry is returned whole
+when it exceeds that target. Both routes use `Cache-Control: no-store`.
+The older-page route reads directly from the persisted session. Use the
+full snapshot to load the entire entry tree.
 
 ## Forking sessions
 
