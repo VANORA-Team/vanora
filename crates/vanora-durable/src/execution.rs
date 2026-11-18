@@ -382,18 +382,17 @@ impl TaskDefinition for ToolTask {
                     .cloned()
                     .context("ToolTask has no assistant entry ID")?,
             )?;
-            let memo = if let Some(memo) = runtime.memo("tool.result")? {
-                serde_json::from_value::<ToolMemo>(memo)?
+            // A tool that already ran keeps its result when the task is aborted
+            // before the phase commits. The store rejects memo writes while a
+            // task is aborting, so the aborted path records the transcript
+            // entry without one and settles as aborted instead of faulting.
+            let (memo, aborted) = if let Some(memo) = runtime.memo("tool.result")? {
+                (
+                    serde_json::from_value::<ToolMemo>(memo)?,
+                    runtime.is_cancelled(),
+                )
             } else {
-                let replay_policy = if let Some(policy) = runtime.memo("tool.replay_policy")? {
-                    serde_json::from_value::<ToolReplayPolicy>(policy)?
-                } else {
-                    let policy = self.executor.replay_policy(&call.name);
-                    serde_json::from_value::<ToolReplayPolicy>(
-                        runtime
-                            .memo_or_store("tool.replay_policy", serde_json::to_value(policy)?)?,
-                    )?
-                };
+                let replay_policy = self.executor.replay_policy(&call.name);
                 let context = DurableToolContext {
                     task_id: task.id,
                     conversation_id: task.conversation_id,
@@ -408,13 +407,19 @@ impl TaskDefinition for ToolTask {
                         model: Vec::new(),
                     },
                 };
-                let candidate = serde_json::to_value(ToolMemo {
+                let memo = ToolMemo {
                     result,
                     replay_policy,
-                })?;
-                serde_json::from_value::<ToolMemo>(
-                    runtime.memo_or_store("tool.result", candidate)?,
-                )?
+                };
+                if runtime.is_cancelled() {
+                    (memo, true)
+                } else {
+                    let candidate = serde_json::to_value(&memo)?;
+                    let committed = serde_json::from_value::<ToolMemo>(
+                        runtime.memo_or_store("tool.result", candidate)?,
+                    )?;
+                    (committed, false)
+                }
             };
 
             let tool_result = json!({
@@ -431,6 +436,17 @@ impl TaskDefinition for ToolTask {
                 head: Some(EntryHead::Entry(assistant_entry_id)),
                 edits: Vec::new(),
             })?;
+            if aborted {
+                return Ok(TaskState::Terminal {
+                    outcome: TaskOutcome::Aborted {
+                        reason: Some("tool execution aborted".to_owned()),
+                        result: Some(json!({
+                            "toolResult": tool_result,
+                            "replayPolicy": memo.replay_policy,
+                        })),
+                    },
+                });
+            }
             Ok(completed_outcome(json!({
                 "toolResult": tool_result,
                 "replayPolicy": memo.replay_policy,

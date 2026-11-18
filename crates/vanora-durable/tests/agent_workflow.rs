@@ -561,3 +561,62 @@ async fn generation_task_kind_is_the_persisted_workflow_name() {
     assert_eq!(record.owner, None);
     assert_eq!(record.abandon_on_restart, Some(false));
 }
+
+#[tokio::test]
+async fn abort_during_a_tool_call_keeps_the_completed_tool_result() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (engine, _reached) = ScriptedEngine::new(
+        vec![
+            tool_calls_step("call-1", "write", json!({ "path": "a.txt" })),
+            answer_step("finished"),
+        ],
+        None,
+    );
+    let (tools, mut tool_reached) = ScriptedTools::new(Some(0));
+    let harness = open(&path, engine, tools.clone());
+    let dispatch =
+        submit(&harness, "req-1", json!({ "prompt": "write the file" })).expect("submit");
+    let task_id = dispatch.task.as_ref().expect("scheduled task").id;
+
+    let scheduler = harness.clone();
+    let running = tokio::spawn(async move { scheduler.run_until_idle(4).await });
+    tool_reached.recv().await.expect("tool started");
+    harness.request_abort(task_id).expect("abort");
+    tools.release.notify_waiters();
+    running.await.expect("scheduler join").expect("scheduler");
+
+    let record = task(&harness, task_id);
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "{:?}",
+        record.state
+    );
+    let child = harness
+        .store()
+        .tasks(None)
+        .expect("tasks")
+        .into_iter()
+        .find(|task| task.kind == vanora_durable::TOOL_TASK_KIND)
+        .expect("tool child");
+    assert!(
+        matches!(
+            child.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "{:?}",
+        child.state
+    );
+    assert_eq!(
+        entry_kinds(&harness),
+        vec!["message", "message", "tool_result"],
+        "a tool that already ran keeps its result entry after the abort"
+    );
+}
