@@ -4289,8 +4289,14 @@ mod tests {
         permission_mode: PermissionMode,
         cancellation: &CancellationToken,
     ) -> ToolResult {
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::legacy_permission_policy(permission_mode),
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_store = |_writes: &StoreWrites| Ok(());
         crate::codemode::execute(
@@ -4299,7 +4305,7 @@ mod tests {
             &host.root,
             &host.workspace,
             &host.command_executor,
-            permission_mode,
+            &mut permissions,
             interaction,
             &mut session.allowed,
             &mut host.mcp,
@@ -4307,6 +4313,7 @@ mod tests {
             &mut session.todos,
             &mut persist_goal,
             &mut persist_todos,
+            &mut persist_plan,
             &mut emit_event,
             &mut session.store,
             &mut persist_store,

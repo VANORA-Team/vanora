@@ -7935,6 +7935,7 @@ mod branch_navigation_tests {
             request_options: Default::default(),
             thinking_selection: ThinkingSelection::Unspecified,
             permission_mode: Default::default(),
+            permission_preset: None,
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
             scoped_models: Vec::new(),

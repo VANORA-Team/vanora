@@ -1070,6 +1070,10 @@ mod tests {
                         Some(InteractionKind::Permission { .. }) => Some(
                             " a Allow once · s Allow session · d Deny · Esc cancel ".to_owned(),
                         ),
+                        Some(InteractionKind::PlanApproval { .. }) => Some(
+                            " 1 Execute · 2 Accept edits · 3 Keep planning · 4 Deny · Esc cancel "
+                                .to_owned(),
+                        ),
                         Some(InteractionKind::Question { .. }) | None => None,
                     }
                 }
