@@ -4127,6 +4127,7 @@ fn handle_tui_tree_command(
 enum ClipboardCopySource {
     AssistantMessage,
     PromptInput,
+    TranscriptSelection,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4465,9 +4466,7 @@ fn handle_prompt_input_copy(
 ) {
     let text = app.expanded_prompt();
     if text.is_empty() {
-        app.status =
-            "Prompt input is empty · nothing to copy · selection copy is unavailable in this TUI"
-                .to_owned();
+        app.status = "Prompt input is empty · nothing to copy".to_owned();
         return;
     }
     const MAX_COPY_BYTES: usize = 100_000;
@@ -4480,7 +4479,7 @@ fn handle_prompt_input_copy(
     } else {
         (text.as_str(), false)
     };
-    app.status = "Copying the whole prompt input (selection copy is unavailable)…".to_owned();
+    app.status = "Copying the whole prompt input…".to_owned();
     spawn_clipboard_copy(
         event_tx,
         tab_id,
@@ -4517,7 +4516,7 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
         keys(keymap::MESSAGE_COPY)
     ));
     app.transcript.push_str(&format!(
-        "- {} copy whole prompt input · selection copy is unavailable (no editor selection model)\n",
+        "- {} copy whole prompt input (the editor has no text selection)\n",
         keys(keymap::INPUT_COPY)
     ));
     app.transcript.push_str(&format!(
@@ -6810,6 +6809,8 @@ struct App {
     reveal_focused_tool_detail: bool,
     show_streaming_tool_details: bool,
     scroll_from_bottom: usize,
+    /// The transcript drag selection, in screen cells of the last painted frame.
+    transcript_selection: Option<TranscriptSelection>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -7408,6 +7409,7 @@ impl App {
             reveal_focused_tool_detail: false,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
+            transcript_selection: None,
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -7446,6 +7448,18 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    /// Whether a modal overlay owns the transcript rows, so mouse drag selection stays off.
+    fn transcript_overlay_blocks_selection(&self) -> bool {
+        self.login.is_some()
+            || self.model_picker.is_some()
+            || self.theme_picker.is_some()
+            || self.thinking_picker.is_some()
+            || self.session_picker.is_some()
+            || self.settings_picker.is_some()
+            || self.scoped_models_editor.is_some()
+            || self.branch_picker.is_some()
     }
 
     fn update_model_info(&mut self, model_info: &serde_json::Value) {
@@ -9247,12 +9261,10 @@ impl App {
                 system_error,
                 source,
             } => {
-                let (subject, selection_note) = match source {
-                    ClipboardCopySource::AssistantMessage => ("last assistant message", ""),
-                    ClipboardCopySource::PromptInput => (
-                        "whole prompt input",
-                        " · selection copy is unavailable in this TUI",
-                    ),
+                let subject = match source {
+                    ClipboardCopySource::AssistantMessage => "last assistant message",
+                    ClipboardCopySource::PromptInput => "whole prompt input",
+                    ClipboardCopySource::TranscriptSelection => "transcript selection",
                 };
                 let truncation = if truncated {
                     " (truncated to 100 KB)"
@@ -9260,15 +9272,13 @@ impl App {
                     ""
                 };
                 self.status = match system_error {
-                    None => format!(
-                        "Copied {subject} to the system clipboard{truncation}{selection_note}"
-                    ),
+                    None => format!("Copied {subject} to the system clipboard{truncation}"),
                     Some(system_error) => match write_osc52_clipboard(&text) {
                         Ok(()) => format!(
-                            "Copied {subject} to the terminal clipboard (OSC 52){truncation}{selection_note}"
+                            "Copied {subject} to the terminal clipboard (OSC 52){truncation}"
                         ),
                         Err(osc_error) => format!(
-                            "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}{selection_note}"
+                            "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
                         ),
                     },
                 };
@@ -10646,9 +10656,14 @@ impl TerminalSession {
             }
         }
         #[cfg(unix)]
-        if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002l")) {
+        // EnableMouseCapture turns on normal tracking (1000), button-event tracking (1002) and
+        // all-motion tracking (1003). Drag selection needs the motion events a held button
+        // reports, so keep 1002 on; 1003 stays off so pointing the mouse without a button held
+        // still reports nothing.
+        if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002h")) {
             restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
-            return Err(error).context("limit terminal mouse events to clicks and wheel input");
+            return Err(error)
+                .context("limit terminal mouse events to button drags and wheel input");
         }
         let mut state = self.terminal_io.lock();
         state.restored = false;
@@ -11523,10 +11538,14 @@ pub async fn run() -> Result<()> {
             let tool_detail_rows = &last_rows.tool_details;
             let thinking_run_rows = &last_rows.thinking_runs;
             let tab_hits = &last_rows.tabs;
+            let transcript_rows = &last_rows.transcript;
             match terminal_event {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
+                    if key.code == KeyCode::Esc {
+                        tabs[active_tab].app.transcript_selection = None;
+                    }
                     let input_width = usize::from(width.max(1));
                     let tab_id = tabs[active_tab].id;
                     let autocomplete_root = tabs[active_tab].autocomplete_root.clone();
@@ -12569,6 +12588,9 @@ pub async fn run() -> Result<()> {
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
+                        // Every press drops the previous drag; a press in the transcript starts a
+                        // new one, and a press without motion keeps today's click behaviour.
+                        tabs[active_tab].app.transcript_selection = None;
                         if mouse.row == 1
                             && let Some((index, close)) = tab_hits
                                 .iter()
@@ -12600,21 +12622,61 @@ pub async fn run() -> Result<()> {
                                 active_tab = index;
                                 reset_double_key_timers(&mut tabs[active_tab].app);
                             }
-                        } else if let Some((detail_id, _)) =
-                            tool_detail_rows.iter().find(|(_, row)| *row == mouse.row)
+                        } else if let Some(cell) = transcript_rows.cell(mouse.row, mouse.column) {
+                            tabs[active_tab].app.transcript_selection = Some(TranscriptSelection {
+                                anchor: cell,
+                                cursor: cell,
+                                dragged: false,
+                                window_start: transcript_rows.first_line,
+                            });
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(selection) = tabs[active_tab].app.transcript_selection.as_mut()
+                            && let Some(cell) =
+                                transcript_rows.clamped_cell(mouse.row, mouse.column)
+                            && cell != selection.cursor
                         {
-                            tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
-                        } else if let Some((run, _)) =
-                            thinking_run_rows.iter().find(|(_, row)| *row == mouse.row)
-                        {
-                            tabs[active_tab].app.toggle_thinking_run(*run);
+                            selection.cursor = cell;
+                            selection.dragged = true;
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(selection) = tabs[active_tab].app.transcript_selection.take() {
+                            if selection.dragged {
+                                if let Some(text) = transcript_rows.selected_text(&selection)
+                                    && !text.trim().is_empty()
+                                {
+                                    tabs[active_tab].app.status =
+                                        "Copying transcript selection…".to_owned();
+                                    spawn_clipboard_copy(
+                                        &event_tx,
+                                        tabs[active_tab].id,
+                                        text,
+                                        false,
+                                        ClipboardCopySource::TranscriptSelection,
+                                    );
+                                }
+                            } else if let Some((detail_id, _)) = tool_detail_rows
+                                .iter()
+                                .find(|(_, row)| *row == selection.anchor.row)
+                            {
+                                tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
+                            } else if let Some((run, _)) = thinking_run_rows
+                                .iter()
+                                .find(|(_, row)| *row == selection.anchor.row)
+                            {
+                                tabs[active_tab].app.toggle_thinking_run(*run);
+                            }
                         }
                     }
                     MouseEventKind::ScrollUp => {
+                        tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.scroll_from_bottom =
                             tabs[active_tab].app.scroll_from_bottom.saturating_add(3);
                     }
                     MouseEventKind::ScrollDown => {
+                        tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.scroll_from_bottom =
                             tabs[active_tab].app.scroll_from_bottom.saturating_sub(3);
                     }
@@ -12699,6 +12761,11 @@ pub async fn run() -> Result<()> {
                         );
                     })
                     .context("draw TUI")?;
+                // The frame dropped a selection whose transcript window moved (a scroll, or
+                // streamed output while following) or whose overlay took the rows away.
+                if last_rows.selection_expired {
+                    tabs[active_tab].app.transcript_selection = None;
+                }
                 clock.mark(Instant::now());
                 dirty = false;
                 // The graphics sequences follow the frame, under the lock that makes the frame
@@ -20490,15 +20557,24 @@ struct DrawnRows {
     /// The screen rectangle and painted cells of every visible image preview.
     images: Vec<ImagePlacement>,
     tabs: Vec<TabHit>,
+    /// The selectable transcript rows and their geometry, empty when nothing was selectable.
+    transcript: TranscriptRows,
+    /// A selection that a frame had to drop because its window or overlay changed.
+    selection_expired: bool,
 }
 
-/// What one transcript paint reports: the click targets, and the image previews it painted.
+/// What one transcript paint reports: the click targets, the selectable rows a drag selection can
+/// cover, and the image previews it painted.
 #[derive(Default)]
 struct TranscriptHitRows {
     tool_details: Vec<(u64, u16)>,
     thinking_runs: Vec<(usize, u16)>,
     /// Every visible image preview the frame left for the graphics protocol to draw.
     images: Vec<ImagePlacement>,
+    /// The selectable transcript rows and their geometry, empty when nothing was selectable.
+    transcript: TranscriptRows,
+    /// A selection that a frame had to drop because its window or overlay changed.
+    selection_expired: bool,
 }
 
 /// The transcript window one paint covers and the protocol its rows are drawn with.
@@ -20512,6 +20588,240 @@ struct TranscriptWindow {
     left_pad: usize,
     /// Whether an image preview keeps its thumbnail cells or is replaced by a placed image.
     image_protocol: ImageProtocol,
+    /// Whether the painted rows are selectable transcript text.
+    selectable: bool,
+}
+
+/// One transcript cell in terminal coordinates, as reported by a mouse event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptCell {
+    row: u16,
+    column: u16,
+}
+
+/// A drag selection over the transcript: the press cell, the latest pointer cell, and the top
+/// transcript line the window showed when the drag started.
+///
+/// The selection is painted with the `selectedBg` token and is dropped as soon as the transcript
+/// window scrolls, so a stale window start is the signal that it must go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptSelection {
+    anchor: TranscriptCell,
+    cursor: TranscriptCell,
+    /// Set once the pointer moved to a different cell, so a click without movement keeps its
+    /// tool/thinking toggle behaviour.
+    dragged: bool,
+    window_start: usize,
+}
+
+impl TranscriptSelection {
+    /// The two ends ordered top-to-bottom, left-to-right.
+    fn ordered(&self) -> (TranscriptCell, TranscriptCell) {
+        if (self.anchor.row, self.anchor.column) <= (self.cursor.row, self.cursor.column) {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+/// The visible transcript rows of the last painted frame, with the geometry that maps a screen
+/// cell back to the text a selection copies.
+#[derive(Default)]
+struct TranscriptRows {
+    /// Screen row of the first entry in `rows`.
+    first_row: u16,
+    /// Transcript line index that `first_row` shows; a changed window start invalidates a drag.
+    first_line: usize,
+    /// Columns of left output padding before the first text column.
+    left_pad: u16,
+    /// Text width between the paddings.
+    width: u16,
+    /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
+    rows: Vec<String>,
+}
+
+impl TranscriptRows {
+    /// The cell under a press, or `None` when the press lands outside the painted transcript rows.
+    fn cell(&self, row: u16, column: u16) -> Option<TranscriptCell> {
+        if self.rows.is_empty() || row < self.first_row {
+            return None;
+        }
+        let last_row = self
+            .first_row
+            .saturating_add(self.rows.len().saturating_sub(1) as u16);
+        (row <= last_row).then(|| TranscriptCell {
+            row,
+            column: self.column(column),
+        })
+    }
+
+    /// The cell under a drag, clamped to the painted rows and their text columns so a drag past
+    /// an edge keeps extending the selection to that edge.
+    fn clamped_cell(&self, row: u16, column: u16) -> Option<TranscriptCell> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let last_row = self
+            .first_row
+            .saturating_add(self.rows.len().saturating_sub(1) as u16);
+        Some(TranscriptCell {
+            row: row.clamp(self.first_row, last_row),
+            column: self.column(column),
+        })
+    }
+
+    fn column(&self, column: u16) -> u16 {
+        let last_column = self.left_pad.saturating_add(self.width.saturating_sub(1));
+        column.clamp(self.left_pad, last_column)
+    }
+
+    /// The selected text: each covered row sliced to the selected columns, trailing spaces
+    /// stripped, and the rows joined with newlines.
+    fn selected_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        let (first, last) = selection.ordered();
+        if self.rows.is_empty() || first.row < self.first_row {
+            return None;
+        }
+        let first_index = usize::from(first.row - self.first_row);
+        let last_index = usize::from(last.row - self.first_row);
+        if last_index >= self.rows.len() {
+            return None;
+        }
+        let last_column = usize::from(self.left_pad) + usize::from(self.width).saturating_sub(1);
+        let mut selected = Vec::with_capacity(last_index - first_index + 1);
+        for index in first_index..=last_index {
+            let start = if index == first_index {
+                usize::from(first.column)
+            } else {
+                usize::from(self.left_pad)
+            };
+            let end = if index == last_index {
+                usize::from(last.column)
+            } else {
+                last_column
+            };
+            selected.push(
+                slice_display_columns(&self.rows[index], start, end)
+                    .trim_end_matches(' ')
+                    .to_owned(),
+            );
+        }
+        Some(selected.join("\n"))
+    }
+}
+
+/// The visible text of `line`, dropping the zero-width terminal sequences a span may carry.
+fn line_text(line: &Line<'_>) -> String {
+    let mut text = String::new();
+    for span in &line.spans {
+        let mut rest = span.content.as_ref();
+        while !rest.is_empty() {
+            if let Some(len) = terminal_escape_sequence_len(rest) {
+                rest = &rest[len..];
+                continue;
+            }
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("a non-empty string has a grapheme");
+            text.push_str(grapheme);
+            rest = &rest[grapheme.len()..];
+        }
+    }
+    text
+}
+
+/// The text of `text` that covers the display-column cells `start..=end`.
+fn slice_display_columns(text: &str, start: usize, end: usize) -> String {
+    let mut selected = String::new();
+    let mut column = 0usize;
+    for grapheme in text.graphemes(true) {
+        let width = grapheme_width(grapheme);
+        if width == 0 {
+            continue;
+        }
+        if column > end {
+            break;
+        }
+        if column + width > start {
+            selected.push_str(grapheme);
+        }
+        column += width;
+    }
+    selected
+}
+
+/// Restyles the cells of `line` in `start..=end` with the `selectedBg` token, leaving every other
+/// cell untouched.
+///
+/// Spans that embed a terminal escape sequence (an OSC 8 hyperlink) are kept whole so splitting
+/// them cannot break the sequence; they simply keep their own background.
+fn highlight_selection_columns(line: Line<'static>, start: usize, end: usize) -> Line<'static> {
+    let background = theme::bg("selectedBg");
+    let mut spans = Vec::new();
+    let mut column = 0usize;
+    for span in line.spans {
+        if span.content.contains('\x1b') {
+            column += display_width(&span.content);
+            spans.push(span);
+            continue;
+        }
+        let mut run = String::new();
+        let mut run_selected = false;
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme_width(grapheme);
+            let selected = width > 0 && column <= end && column + width > start;
+            if !run.is_empty() && selected != run_selected {
+                let style = if run_selected {
+                    span.style.patch(background)
+                } else {
+                    span.style
+                };
+                spans.push(text::span(style, std::mem::take(&mut run)));
+            }
+            if run.is_empty() {
+                run_selected = selected;
+            }
+            run.push_str(grapheme);
+            column += width;
+        }
+        if !run.is_empty() {
+            let style = if run_selected {
+                span.style.patch(background)
+            } else {
+                span.style
+            };
+            spans.push(text::span(style, run));
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// The display-column range a selection covers on one screen row, or `None` when the row lies
+/// outside the drag.
+fn selection_columns(
+    selection: &TranscriptSelection,
+    row: u16,
+    left_pad: usize,
+    width: usize,
+) -> Option<(usize, usize)> {
+    let (first, last) = selection.ordered();
+    if row < first.row || row > last.row {
+        return None;
+    }
+    let last_column = left_pad.saturating_add(width).saturating_sub(1);
+    let start = if row == first.row {
+        usize::from(first.column)
+    } else {
+        left_pad
+    };
+    let end = if row == last.row {
+        usize::from(last.column)
+    } else {
+        last_column
+    };
+    Some((start.min(last_column), end.min(last_column)))
 }
 
 /// Paints one screen row of styled text into the frame buffer.
@@ -20738,6 +21048,9 @@ fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
 /// every visible row of a thinking run.
 ///
+/// When `selectable` is set, the painted rows are also reported as the text and geometry a mouse
+/// drag selection covers, and a live selection is highlighted with the `selectedBg` token.
+///
 /// The window's right margin carries the scrollbar while the rows overflow the area.
 fn draw_transcript_lines(
     frame: &mut Frame,
@@ -20750,6 +21063,7 @@ fn draw_transcript_lines(
     let output_rows = window.rows;
     let left_pad = window.left_pad;
     let transcript_start = window.start_row;
+    let selectable = window.selectable;
     let scroll_from_bottom = if app.durable_panel.is_some() {
         app.scroll_from_bottom
     } else if app.show_todos {
@@ -20771,6 +21085,18 @@ fn draw_transcript_lines(
         end = (start + output_rows).min(total);
     }
     let mut hits = TranscriptHitRows::default();
+    let selection = app
+        .transcript_selection
+        .filter(|selection| selectable && selection.window_start == start);
+    hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
+    if selectable {
+        hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.first_line = start;
+        hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.width = usize::from(frame.area().width)
+            .saturating_sub(left_pad.saturating_mul(2))
+            .min(usize::from(u16::MAX)) as u16;
+    }
     if let Some(rendered) = rendered {
         for (detail_id, line) in rendered.tool_detail_lines() {
             if *line >= start && *line < end {
@@ -20818,13 +21144,26 @@ fn draw_transcript_lines(
             row += run.rows;
             continue;
         }
-        paint_transcript_row(
-            frame,
-            lines,
-            start + row,
-            (transcript_start + row).min(usize::from(u16::MAX)) as u16,
-            left_pad,
-        );
+        let mut line = lines.line(start + row).clone();
+        if left_pad > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
+        }
+        let screen_row = transcript_start + row;
+        if let Some(selection) = selection
+            && let Some((start_column, end_column)) = selection_columns(
+                &selection,
+                screen_row.min(usize::from(u16::MAX)) as u16,
+                left_pad,
+                usize::from(hits.transcript.width),
+            )
+        {
+            line = highlight_selection_columns(line, start_column, end_column);
+        }
+        if selectable {
+            hits.transcript.rows.push(line_text(&line));
+        }
+        paint_line(frame, screen_row, line);
         row += 1;
     }
     if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {
@@ -21018,6 +21357,7 @@ fn draw(
                 rows: output_rows,
                 left_pad: output_padding,
                 image_protocol,
+                selectable: false,
             },
         )
     } else if todos_body {
@@ -21035,6 +21375,7 @@ fn draw(
                 rows: output_rows,
                 left_pad: output_padding,
                 image_protocol,
+                selectable: false,
             },
         )
     } else if goal_body {
@@ -21052,6 +21393,7 @@ fn draw(
                 rows: output_rows,
                 left_pad: output_padding,
                 image_protocol,
+                selectable: false,
             },
         )
     } else {
@@ -21079,6 +21421,7 @@ fn draw(
                     rows: output_rows,
                     left_pad: output_padding,
                     image_protocol,
+                    selectable: !app.transcript_overlay_blocks_selection(),
                 },
             );
         });
@@ -21087,6 +21430,8 @@ fn draw(
     let tool_detail_rows = hits.tool_details;
     let thinking_run_rows = hits.thinking_runs;
     let images = hits.images;
+    let transcript_rows = hits.transcript;
+    let selection_expired = hits.selection_expired;
     if chat_bottom_row > transcript_start {
         paint_row(
             frame,
@@ -21180,6 +21525,8 @@ fn draw(
         thinking_runs: thinking_run_rows,
         images,
         tabs: tab_hits,
+        transcript: transcript_rows,
+        selection_expired,
     }
 }
 
@@ -25710,11 +26057,11 @@ mod tests {
     }
 
     #[test]
-    fn prompt_input_copy_status_mentions_missing_selection_support() {
+    fn prompt_input_copy_status_names_the_whole_prompt() {
         let mut app = test_app();
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         handle_prompt_input_copy(&mut app, 1, &event_tx);
-        assert!(app.status.contains("selection copy is unavailable"));
+        assert!(app.status.contains("Prompt input is empty"));
 
         app.handle_worker_event(UiEvent::ClipboardCopyFinished {
             text: "prompt".to_owned(),
@@ -25723,7 +26070,20 @@ mod tests {
             source: ClipboardCopySource::PromptInput,
         });
         assert!(app.status.contains("whole prompt input"));
-        assert!(app.status.contains("selection copy is unavailable"));
+    }
+
+    #[test]
+    fn transcript_selection_copy_status_names_the_selection() {
+        let mut app = test_app();
+
+        app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+            text: "one\ntwo".to_owned(),
+            truncated: false,
+            system_error: None,
+            source: ClipboardCopySource::TranscriptSelection,
+        });
+
+        assert!(app.status.contains("transcript selection"));
     }
 
     #[test]
@@ -26852,13 +27212,15 @@ mod tests {
             height,
             output_rows,
             output_pad,
+            false,
             ImageProtocol::Off,
         )
         .0
     }
 
-    /// `draw_transcript_window` under one image protocol, with the image placements the paint
-    /// reported beside the buffer.
+    /// `draw_transcript_window` with a drag-selection flag and one image protocol, with the hit
+    /// rows the paint reported beside the buffer.
+    #[allow(clippy::too_many_arguments)] // Mirrors the paint inputs; test-only helper.
     fn draw_transcript_window_with(
         app: &App,
         body: &str,
@@ -26866,8 +27228,9 @@ mod tests {
         height: u16,
         output_rows: usize,
         output_pad: usize,
+        selectable: bool,
         image_protocol: ImageProtocol,
-    ) -> (ratatui::buffer::Buffer, Vec<ImagePlacement>) {
+    ) -> (ratatui::buffer::Buffer, TranscriptHitRows) {
         let lines = TranscriptLines::from_text(text::wrap_ansi(
             body,
             usize::from(width).saturating_sub(output_pad * 2),
@@ -26885,9 +27248,177 @@ mod tests {
                 rows: output_rows,
                 left_pad: output_pad,
                 image_protocol,
+                selectable,
             },
         );
-        (frame.buffer_mut().clone(), hits.images)
+        (frame.buffer_mut().clone(), hits)
+    }
+
+    fn drag_selection(anchor: (u16, u16), cursor: (u16, u16)) -> TranscriptSelection {
+        TranscriptSelection {
+            anchor: TranscriptCell {
+                row: anchor.0,
+                column: anchor.1,
+            },
+            cursor: TranscriptCell {
+                row: cursor.0,
+                column: cursor.1,
+            },
+            dragged: true,
+            window_start: 0,
+        }
+    }
+
+    #[test]
+    fn a_drag_across_rows_copies_them_with_trailing_spaces_stripped() {
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 6,
+            rows: vec![" one   ".to_owned(), " two   ".to_owned()],
+        };
+
+        let forward = rows.selected_text(&drag_selection((4, 1), (5, 3)));
+        let backward = rows.selected_text(&drag_selection((5, 3), (4, 1)));
+
+        assert_eq!(forward.as_deref(), Some("one\ntwo"));
+        assert_eq!(backward, forward, "the drag direction does not matter");
+    }
+
+    #[test]
+    fn a_drag_past_the_window_clamps_to_the_edge_rows_and_columns() {
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 5,
+            rows: vec![" abc ".to_owned(), " def ".to_owned()],
+        };
+
+        assert_eq!(
+            rows.clamped_cell(0, 0),
+            Some(TranscriptCell { row: 4, column: 1 })
+        );
+        assert_eq!(
+            rows.clamped_cell(99, 99),
+            Some(TranscriptCell { row: 5, column: 5 })
+        );
+        assert_eq!(
+            rows.cell(6, 2),
+            None,
+            "a press below the painted rows does not start a selection"
+        );
+    }
+
+    #[test]
+    fn the_selection_highlight_uses_the_selected_background_only_on_covered_cells() {
+        init_test_theme();
+        let line = text::line(vec![
+            text::plain("ab"),
+            text::span(theme::fg("text"), "cde"),
+        ]);
+
+        let highlighted = highlight_selection_columns(line, 2, 3);
+        let selected = theme::bg("selectedBg").bg;
+        let visible: Vec<&str> = highlighted
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_eq!(visible, ["ab", "cd", "e"]);
+        assert_ne!(highlighted.spans[0].style.bg, selected);
+        assert_eq!(highlighted.spans[1].style.bg, selected);
+        assert_ne!(highlighted.spans[2].style.bg, selected);
+    }
+
+    #[test]
+    fn selection_row_text_drops_embedded_terminal_sequences() {
+        let linked = text::line(vec![text::span(
+            theme::fg("mdLink"),
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\!",
+        )]);
+
+        assert_eq!(line_text(&linked), "link!");
+    }
+
+    #[test]
+    fn a_drag_selection_keeps_its_highlight_across_frames() {
+        init_test_theme();
+        let mut app = test_app();
+        let selection = drag_selection((0, 1), (1, 4));
+        app.transcript_selection = Some(selection);
+
+        let (first, hits) = draw_transcript_window_with(
+            &app,
+            "one\ntwo\nthree\n",
+            20,
+            6,
+            6,
+            1,
+            true,
+            ImageProtocol::Off,
+        );
+        let (second, _) = draw_transcript_window_with(
+            &app,
+            "one\ntwo\nthree\n",
+            20,
+            6,
+            6,
+            1,
+            true,
+            ImageProtocol::Off,
+        );
+
+        assert!(!hits.selection_expired);
+        assert_eq!(
+            hits.transcript.rows.len(),
+            4,
+            "three rows plus the phantom tail"
+        );
+        assert_eq!(
+            hits.transcript.selected_text(&selection).as_deref(),
+            Some("one\ntwo")
+        );
+        let selected = theme::bg("selectedBg")
+            .bg
+            .expect("the selectedBg token has a background");
+        assert_eq!(first[(1, 0)].bg, selected);
+        assert_ne!(first[(0, 0)].bg, selected);
+        assert_eq!(first, second, "the highlight survives the next frame");
+    }
+
+    #[test]
+    fn a_scrolled_or_non_selectable_window_expires_the_selection() {
+        init_test_theme();
+        let mut app = test_app();
+        app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+        let (_, panel) = draw_transcript_window_with(
+            &app,
+            "one\ntwo\nthree\n",
+            20,
+            6,
+            6,
+            1,
+            false,
+            ImageProtocol::Off,
+        );
+        assert!(panel.selection_expired);
+        assert!(panel.transcript.rows.is_empty());
+
+        app.scroll_from_bottom = 2;
+        let (_, scrolled) = draw_transcript_window_with(
+            &app,
+            &"line\n".repeat(20),
+            20,
+            6,
+            6,
+            1,
+            true,
+            ImageProtocol::Off,
+        );
+        assert!(scrolled.selection_expired);
     }
 
     fn column_symbols(buffer: &ratatui::buffer::Buffer, column: u16) -> String {
@@ -27068,8 +27599,9 @@ mod tests {
         init_test_theme();
         let app = test_app();
         let body = preview_body();
-        let (buffer, images) =
-            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, ImageProtocol::Kitty);
+        let (buffer, hits) =
+            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Kitty);
+        let images = hits.images;
 
         assert_eq!(
             row_symbols(&buffer, 0),
@@ -27102,8 +27634,9 @@ mod tests {
         init_test_theme();
         let app = test_app();
         let body = preview_body();
-        let (buffer, images) =
-            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, ImageProtocol::Off);
+        let (buffer, hits) =
+            draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Off);
+        let images = hits.images;
 
         assert!(images.is_empty(), "no protocol means no placement");
         for row in 1..6u16 {
@@ -27126,8 +27659,9 @@ mod tests {
         let body = preview_body();
         // Three rows show the last two thumbnail rows and the empty row after them, so the
         // preview's first three rows are scrolled out of the window.
-        let (buffer, images) =
-            draw_transcript_window_with(&app, &body, 40, 6, 3, 1, ImageProtocol::Kitty);
+        let (buffer, hits) =
+            draw_transcript_window_with(&app, &body, 40, 6, 3, 1, false, ImageProtocol::Kitty);
+        let images = hits.images;
 
         assert!(
             images.is_empty(),
@@ -27183,8 +27717,9 @@ mod tests {
     fn half_block_text_is_not_mistaken_for_a_thumbnail() {
         init_test_theme();
         let app = test_app();
-        let (buffer, images) =
-            draw_transcript_window_with(&app, "▀▀▀▀\n", 20, 6, 6, 1, ImageProtocol::Kitty);
+        let (buffer, hits) =
+            draw_transcript_window_with(&app, "▀▀▀▀\n", 20, 6, 6, 1, false, ImageProtocol::Kitty);
+        let images = hits.images;
 
         assert!(images.is_empty(), "the cells carry no pixel colours");
         assert_eq!(row_symbols(&buffer, 0), " ▀▀▀▀               ");
