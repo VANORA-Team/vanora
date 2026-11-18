@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream, stream::BoxStream};
 use tokio::{fs, io::AsyncRead};
 
-use crate::{CancellationToken, skills::SkillCatalog};
+use crate::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog};
 
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -348,6 +348,8 @@ pub struct ToolWorkspace {
     /// Per-path locks shared by cloned/scoped handles, used to serialize
     /// built-in reads and writes without blocking operations on other files.
     path_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Language servers are only available to local workspaces.
+    lsp: Option<Arc<WorkspaceLsp>>,
 }
 
 impl ToolWorkspace {
@@ -358,6 +360,7 @@ impl ToolWorkspace {
             root,
             skills: None,
             path_locks: Arc::new(Mutex::new(HashMap::new())),
+            lsp: None,
         }
     }
 
@@ -370,8 +373,10 @@ impl ToolWorkspace {
         if !root.is_dir() {
             bail!("tool directory {} is not a directory", root.display());
         }
+        let lsp = Arc::new(WorkspaceLsp::new(&root));
         Ok(Self {
             skills: Some(Arc::default()),
+            lsp: Some(lsp),
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(LocalToolFileSystem),
@@ -385,6 +390,10 @@ impl ToolWorkspace {
 
     pub(crate) fn has_local_skill_reader(&self) -> bool {
         self.skills.is_some()
+    }
+
+    pub(crate) fn lsp(&self) -> Option<&Arc<WorkspaceLsp>> {
+        self.lsp.as_ref()
     }
 
     pub(crate) fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {

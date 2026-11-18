@@ -15,6 +15,7 @@ mod export_html;
 pub mod goal;
 pub mod images;
 pub mod interaction;
+mod lsp;
 mod mcp;
 mod model;
 pub mod model_catalog;
