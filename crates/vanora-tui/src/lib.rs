@@ -8,6 +8,7 @@ mod frame;
 mod keymap;
 mod login;
 mod paint;
+mod preferences;
 mod theme;
 mod widgets;
 
@@ -63,11 +64,11 @@ use vanora_client::{
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
     BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
-    ModelConfig, ModelCycleDirection, PermissionMode, PromptTemplateCommand, PromptTemplates,
-    ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
-    ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
-    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
-    ToolFileSystem, ToolPath, VanoraSettings,
+    ModelConfig, ModelCycleDirection, NavigateTreeOptions, PermissionMode, PromptTemplateCommand,
+    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
+    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
+    SkillCatalog, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus,
+    ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision,
@@ -504,6 +505,10 @@ enum UiEvent {
         target: EntryId,
         label: Option<String>,
         label_timestamp: Option<String>,
+        error: Option<String>,
+    },
+    TreeNavigationFinished {
+        editor_text: Option<String>,
         error: Option<String>,
     },
     RemoteTreeLoaded {
@@ -967,6 +972,11 @@ enum SessionSettingRequest {
         target: EntryId,
         label: Option<String>,
     },
+    NavigateTree {
+        target: EntryId,
+        summarize: bool,
+        custom_instructions: Option<String>,
+    },
     LoadTree,
     ReloadContext,
     SessionInfo(SessionInfoRequest),
@@ -1194,6 +1204,9 @@ enum SettingsRow {
     AutoRetry,
     SteeringMode,
     FollowUpMode,
+    EditorPadding,
+    OutputPadding,
+    AutocompleteMaxVisible,
 }
 
 impl SettingsRow {
@@ -1206,6 +1219,9 @@ impl SettingsRow {
             Self::AutoRetry => "Auto-retry",
             Self::SteeringMode => "Steering mode",
             Self::FollowUpMode => "Follow-up mode",
+            Self::EditorPadding => "Editor padding",
+            Self::OutputPadding => "Output padding",
+            Self::AutocompleteMaxVisible => "Autocomplete max items",
         }
     }
 
@@ -1222,6 +1238,11 @@ impl SettingsRow {
             Self::FollowUpMode => {
                 "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
             }
+            Self::EditorPadding => "Horizontal padding for input editor (0-3)",
+            Self::OutputPadding => {
+                "Horizontal padding for messages, tool output, and command output"
+            }
+            Self::AutocompleteMaxVisible => "Max visible items in autocomplete dropdown (3-20)",
         }
     }
 }
@@ -1840,6 +1861,23 @@ impl Transcript {
             rendered.push_str(&block.rendered);
         }
         (rendered, tools)
+    }
+
+    /// Replace the conversation after the session-id header, keeping the header row.
+    fn replace_history_after_header(&mut self, history: Transcript) {
+        let header_end = self
+            .text
+            .strip_prefix("[session id: ")
+            .and_then(|rest| rest.find("\n\n"))
+            .map(|index| index + "[session id: ".len() + 2);
+        let header = header_end.map(|end| self.text[..end].to_owned());
+        *self = history;
+        if let Some(header) = header {
+            self.text.insert_str(0, &header);
+            self.note_text_change();
+        }
+        self.cache.borrow_mut().take();
+        self.rebuild_tool_order();
     }
 
     fn merge_history_after_header(&mut self, history: Transcript) {
@@ -3734,6 +3772,7 @@ fn open_branch_tree(
         .leaf
         .and_then(|leaf| items.iter().position(|item| item.entry_id == Some(leaf)))
         .unwrap_or(0);
+    app.tree_navigation_confirm = false;
     app.branch_picker = Some(BranchPicker {
         session_id,
         kind: BranchPickerKind::Tree,
@@ -3741,7 +3780,7 @@ fn open_branch_tree(
         selected,
         tree: Some(tree),
     });
-    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
+    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · s summarize and navigate · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
         .to_owned();
 }
 
@@ -4347,6 +4386,9 @@ fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::AutoRetry,
         SettingsRow::SteeringMode,
         SettingsRow::FollowUpMode,
+        SettingsRow::EditorPadding,
+        SettingsRow::OutputPadding,
+        SettingsRow::AutocompleteMaxVisible,
     ]
 }
 
@@ -4374,6 +4416,9 @@ fn settings_row_value(app: &App, row: SettingsRow) -> String {
         }
         SettingsRow::SteeringMode => queue_mode_label(app.steering_mode).to_owned(),
         SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
+        SettingsRow::EditorPadding => app.editor_padding_x.to_string(),
+        SettingsRow::OutputPadding => app.output_pad.to_string(),
+        SettingsRow::AutocompleteMaxVisible => app.autocomplete_max_visible.to_string(),
     }
 }
 
@@ -6376,6 +6421,9 @@ struct App {
     prompt: String,
     keymap: keymap::KeymapCell,
     show_thinking_blocks: bool,
+    editor_padding_x: usize,
+    output_pad: usize,
+    autocomplete_max_visible: usize,
     cursor: usize,
     prompt_vertical_column: Option<usize>,
     prompt_undo: Vec<PromptSnapshot>,
@@ -6451,6 +6499,7 @@ struct App {
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
     tree_label_edit: Option<TreeLabelEditor>,
+    tree_navigation_confirm: bool,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
     rename_prefill: bool,
     reload_status_pending: Option<String>,
@@ -6492,6 +6541,7 @@ struct Tab {
     autocomplete_root: Option<PathBuf>,
     git_branch: Option<String>,
     session_reader: Option<SessionReadHandle>,
+    session_store: Option<SessionStore>,
     session_id: Option<SessionId>,
     bash_control: BashControlHandle,
     queue_control: Option<AgentQueueHandle>,
@@ -6537,6 +6587,7 @@ impl Tab {
         } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
         let git_branch = read_git_branch(&settings.tool_dir);
+        let session_store = Some(settings.store.clone());
         session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
         session.set_skill_catalog(Arc::clone(&settings.skills));
         let prompt_resource_items = prompt_resource_autocomplete_items(
@@ -6618,6 +6669,7 @@ impl Tab {
             autocomplete_root,
             git_branch,
             session_reader,
+            session_store,
             session_id: session_id_value,
             bash_control,
             queue_control,
@@ -6692,6 +6744,7 @@ impl Tab {
             autocomplete_root: None,
             git_branch: None,
             session_reader: None,
+            session_store: None,
             session_id: None,
             bash_control: BashControlHandle::default(),
             queue_control: None,
@@ -6770,8 +6823,24 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         _ => None,
     };
 
+    let tree_navigation_finished =
+        matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.app.handle_worker_event(event);
+    }
+    if tree_navigation_finished
+        && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let (Some(store), Some(session_id)) = (tab.session_store.as_ref(), tab.session_id)
+    {
+        match transcript_from_session(store, session_id) {
+            Ok(history) => tab.app.transcript.replace_history_after_header(history),
+            Err(error) => {
+                tab.app.status = format!(
+                    "Navigated to selected point · transcript refresh failed: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+            }
+        }
     }
 
     if let Some(name) = session_name_update {
@@ -6918,6 +6987,7 @@ impl App {
         }
         let keymap = keymap::KeymapCell::default();
         let initial_status = default_status_hint(&keymap.current());
+        let tui_preferences = preferences::current();
         Self {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
@@ -6944,6 +7014,9 @@ impl App {
             queue_input_uncertain: false,
             keymap,
             show_thinking_blocks: true,
+            editor_padding_x: tui_preferences.editor_padding_x,
+            output_pad: tui_preferences.output_pad,
+            autocomplete_max_visible: tui_preferences.autocomplete_max_visible,
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
             prompt_undo: Vec::new(),
@@ -7020,6 +7093,7 @@ impl App {
             pending_resume_session: None,
             branch_picker: None,
             tree_label_edit: None,
+            tree_navigation_confirm: false,
             pending_branch: None,
             rename_prefill: false,
             reload_status_pending: None,
@@ -8083,6 +8157,26 @@ impl App {
                     } else {
                         "Tree label cleared".to_owned()
                     };
+                }
+            }
+            UiEvent::TreeNavigationFinished { editor_text, error } => {
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Could not navigate the session tree: {}",
+                        sanitize_terminal_text(&error)
+                    );
+                } else {
+                    let mut status = "Navigated to selected point".to_owned();
+                    if let Some(editor_text) = editor_text {
+                        if self.prompt.trim().is_empty() {
+                            self.set_prompt(editor_text);
+                            status.push_str(" · message loaded into the editor");
+                        } else {
+                            status.push_str(" · editor already has content");
+                        }
+                    }
+                    self.status = status;
+                    self.follow_output();
                 }
             }
             UiEvent::RemoteTreeLoaded {
@@ -10406,6 +10500,7 @@ fn split_model_patterns(value: &str) -> Vec<String> {
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     theme::initialize(args.use_theme.as_deref())?;
+    preferences::initialize(theme::settings_path());
     let prompt = args.prompt.join(" ");
     let keybindings_path = args.keybindings.clone().or_else(|| {
         user_config_dir()
@@ -11486,6 +11581,31 @@ pub async fn run() -> Result<()> {
                                     "Session unavailable · label change was not sent".to_owned();
                             }
                         }
+                        Action::NavigateTree {
+                            target,
+                            summarize,
+                            custom_instructions,
+                        } => {
+                            if tabs[active_tab]
+                                .setting_tx
+                                .send(SessionSettingRequest::NavigateTree {
+                                    target,
+                                    summarize,
+                                    custom_instructions,
+                                })
+                                .is_err()
+                            {
+                                tabs[active_tab].app.status =
+                                    "Session unavailable · tree navigation was not requested"
+                                        .to_owned();
+                            } else {
+                                tabs[active_tab].app.status = if summarize {
+                                    "Summarizing branch and navigating…".to_owned()
+                                } else {
+                                    "Navigating session tree…".to_owned()
+                                };
+                            }
+                        }
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
                             match &mode {
@@ -11665,6 +11785,65 @@ pub async fn run() -> Result<()> {
                                         QueueInputMode::FollowUp,
                                         value,
                                     );
+                                }
+                                SettingsRow::EditorPadding => {
+                                    let current = preferences::TuiPreferences {
+                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
+                                        output_pad: tabs[active_tab].app.output_pad,
+                                        autocomplete_max_visible: tabs[active_tab]
+                                            .app
+                                            .autocomplete_max_visible,
+                                    };
+                                    let value = current.next_editor_padding_x();
+                                    tabs[active_tab].app.editor_padding_x = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_editor_padding_x(value) {
+                                            Ok(()) => format!("Editor padding: {value}"),
+                                            Err(error) => format!(
+                                                "Editor padding: {value} · could not save: {}",
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::OutputPadding => {
+                                    let current = preferences::TuiPreferences {
+                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
+                                        output_pad: tabs[active_tab].app.output_pad,
+                                        autocomplete_max_visible: tabs[active_tab]
+                                            .app
+                                            .autocomplete_max_visible,
+                                    };
+                                    let value = current.next_output_pad();
+                                    tabs[active_tab].app.output_pad = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_output_pad(value) {
+                                            Ok(()) => format!("Output padding: {value}"),
+                                            Err(error) => format!(
+                                                "Output padding: {value} · could not save: {}",
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::AutocompleteMaxVisible => {
+                                    let current = preferences::TuiPreferences {
+                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
+                                        output_pad: tabs[active_tab].app.output_pad,
+                                        autocomplete_max_visible: tabs[active_tab]
+                                            .app
+                                            .autocomplete_max_visible,
+                                    };
+                                    let value = current.next_autocomplete_max_visible();
+                                    tabs[active_tab].app.autocomplete_max_visible = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_autocomplete_max_visible(value) {
+                                            Ok(()) => {
+                                                format!("Autocomplete max items: {value}")
+                                            }
+                                            Err(error) => format!(
+                                                "Autocomplete max items: {value} · could not save: {}",
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
                                 }
                             }
                         }
@@ -12331,6 +12510,10 @@ fn transcript_from_session(
     id: vanora_core::SessionId,
 ) -> Result<Transcript> {
     let snapshot = store.load(id)?;
+    transcript_from_snapshot(&snapshot)
+}
+
+fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<Transcript> {
     let mut transcript = Transcript::default();
     let mut tool_names = std::collections::HashMap::new();
     for entry in snapshot.active_branch()? {
@@ -12984,6 +13167,15 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 ),
                             }));
                         }
+                        SessionSettingRequest::NavigateTree { .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::TreeNavigationFinished {
+                                editor_text: None,
+                                error: Some(
+                                    "connection was lost while navigating the session tree; reconnect and retry"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
                         SessionSettingRequest::LoadTree => {
                             let _ = event_tx.send((tab_id, UiEvent::RemoteTreeLoaded {
                                 tree: Vec::new(),
@@ -13431,6 +13623,14 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 label_timestamp: None,
                                 error: Some(
                                     "Label editing is not supported for remote sessions".to_owned(),
+                                ),
+                            }));
+                        }
+                        SessionSettingRequest::NavigateTree { .. } => {
+                            let _ = event_tx.send((tab_id, UiEvent::TreeNavigationFinished {
+                                editor_text: None,
+                                error: Some(
+                                    "Tree navigation with summary is local-only".to_owned(),
                                 ),
                             }));
                         }
@@ -15532,6 +15732,36 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::NavigateTree {
+                            target,
+                            summarize,
+                            custom_instructions,
+                        } => {
+                            let result = session
+                                .navigate_tree(
+                                    target,
+                                    NavigateTreeOptions {
+                                        summarize,
+                                        custom_instructions,
+                                        ..NavigateTreeOptions::default()
+                                    },
+                                )
+                                .await;
+                            let (editor_text, error) = match result {
+                                Ok(result) => (result.editor_text, None),
+                                Err(error) => (None, Some(format!("{error:#}"))),
+                            };
+                            let succeeded = error.is_none();
+                            event_tx
+                                .send((tab_id, UiEvent::TreeNavigationFinished {
+                                    editor_text,
+                                    error,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if succeeded {
+                                send_agent_state(tab_id, &session, &event_tx)?;
+                            }
+                        }
                         SessionSettingRequest::LoadTree => {}
                         SessionSettingRequest::ReloadContext => {
                             let (changed, error) = match session.reload_context_files() {
@@ -16260,6 +16490,11 @@ enum Action {
     SetTreeLabel {
         target: EntryId,
         label: Option<String>,
+    },
+    NavigateTree {
+        target: EntryId,
+        summarize: bool,
+        custom_instructions: Option<String>,
     },
     Suspend,
     CloseTab,
@@ -18181,6 +18416,34 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     if let Some(mut picker) = app.branch_picker.take() {
         let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
         if is_tree {
+            let plain_s = key.code == KeyCode::Char('s')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+            if app.tree_navigation_confirm && plain_s {
+                app.tree_navigation_confirm = false;
+                if let Some(target) = picker
+                    .items
+                    .get(picker.selected)
+                    .and_then(|item| item.entry_id)
+                {
+                    return Action::NavigateTree {
+                        target,
+                        summarize: true,
+                        custom_instructions: None,
+                    };
+                }
+                app.status = "No selectable entry to navigate to".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            app.tree_navigation_confirm = false;
+            if plain_s {
+                app.tree_navigation_confirm = true;
+                app.status = "Press s again to summarize and navigate".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
             if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
                 if app.remote_access.is_some() {
                     app.status = "Label editing is unsupported for remote sessions".to_owned();
@@ -19642,6 +19905,7 @@ fn draw_transcript_lines(
     rendered: Option<&RenderedTranscript<'_>>,
     transcript_start: usize,
     output_rows: usize,
+    left_pad: usize,
 ) -> Vec<(u64, u16)> {
     let total = lines.line_count();
     let scroll_from_bottom = if app.durable_panel.is_some() {
@@ -19677,11 +19941,12 @@ fn draw_transcript_lines(
         if row >= output_rows {
             break;
         }
-        paint_line(
-            frame,
-            transcript_start + row,
-            lines.line(start + row).clone(),
-        );
+        let mut line = lines.line(start + row).clone();
+        if left_pad > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(left_pad)));
+        }
+        paint_line(frame, transcript_start + row, line);
     }
     tool_detail_rows
 }
@@ -19705,9 +19970,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         && !app.show_goal
         && !app.is_view_only()
         && !app.has_pending_session_operation();
-    let prompt_input_width = safe_width.max(1);
+    let editor_padding = app.editor_padding_x.min(3);
+    let output_padding = app.output_pad.min(1);
+    let output_width = safe_width.saturating_sub(output_padding * 2).max(1);
+    let prompt_input_width = safe_width.saturating_sub(editor_padding * 2).max(1);
     let interaction_label_width = display_width("? ");
-    let interaction_input_width = safe_width.saturating_sub(interaction_label_width).max(1);
+    let interaction_input_width = safe_width
+        .saturating_sub(interaction_label_width + editor_padding * 2)
+        .max(1);
     let prompt_layout =
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
@@ -19766,7 +20036,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         });
     let requested_autocomplete_rows = if editing_prompt {
         app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
-            let visible_items = menu.items.len().min(5);
+            let visible_items = menu.items.len().min(app.autocomplete_max_visible.max(1));
             let scroll_row = usize::from(menu.items.len() > visible_items);
             visible_items + scroll_row
         })
@@ -19816,7 +20086,8 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     } else {
         app.access_panel.as_ref().map(render_access_panel)
     };
-    let overlay = widgets::overlays::transcript_overlay(app, width);
+    let overlay =
+        widgets::overlays::transcript_overlay(app, output_width.min(usize::from(u16::MAX)) as u16);
     // An open access or durable panel takes precedence over the TODO panel; input handling keeps
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
@@ -19830,34 +20101,58 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 widgets::text::to_ansi(&base_lines),
                 widgets::text::to_ansi(&overlay)
             ),
-            safe_width,
+            output_width,
         ));
-        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            transcript_start,
+            output_rows,
+            output_padding,
+        )
     } else if todos_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
             &widgets::text::to_ansi(&render_todos_panel(app)),
-            safe_width,
+            output_width,
         ));
-        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            transcript_start,
+            output_rows,
+            output_padding,
+        )
     } else if goal_body {
         let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
             &widgets::text::to_ansi(&render_goal_panel(app)),
-            safe_width,
+            output_width,
         ));
-        draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
+        draw_transcript_lines(
+            frame,
+            app,
+            &lines,
+            None,
+            transcript_start,
+            output_rows,
+            output_padding,
+        )
     } else {
         let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
         let request = TranscriptRenderRequest {
             expanded: &app.expanded_tool_details,
             focused: app.focused_tool_detail_id(),
-            width: safe_width,
+            width: output_width,
             workspace_root: app.workspace_root.as_deref(),
             hide_thinking: !app.show_thinking_blocks,
             tool_details_key: &tool_details_key,
         };
         let mut rows = Vec::new();
         app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines = overlay_lines(&overlay, safe_width);
+            let overlay_lines = overlay_lines(&overlay, output_width);
             let lines = TranscriptLines::with_cached(rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,
@@ -19866,6 +20161,7 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
                 Some(rendered),
                 transcript_start,
                 output_rows,
+                output_padding,
             );
         });
         rows
@@ -19907,10 +20203,11 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         match app.state {
             RunState::Editing => {
                 if let Some(layout) = &prompt_layout {
-                    for (offset, line) in
-                        widgets::composer::prompt_rows(layout, input_rows, safe_width)
-                            .into_iter()
-                            .enumerate()
+                    let rows =
+                        widgets::composer::prompt_rows(layout, input_rows, prompt_input_width);
+                    for (offset, line) in widgets::composer::pad_rows_left(rows, editor_padding)
+                        .into_iter()
+                        .enumerate()
                     {
                         paint_line(frame, editor_content_start.saturating_add(offset), line);
                     }
@@ -19918,10 +20215,14 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
             }
             RunState::AwaitingInteraction => {
                 if let Some(layout) = &interaction_layout {
-                    for (offset, line) in
-                        widgets::composer::interaction_rows(layout, input_rows, safe_width)
-                            .into_iter()
-                            .enumerate()
+                    let rows = widgets::composer::interaction_rows(
+                        layout,
+                        input_rows,
+                        interaction_input_width,
+                    );
+                    for (offset, line) in widgets::composer::pad_rows_left(rows, editor_padding)
+                        .into_iter()
+                        .enumerate()
                     {
                         paint_line(frame, editor_content_start.saturating_add(offset), line);
                     }
@@ -23004,6 +23305,131 @@ mod tests {
     }
 
     #[test]
+    fn tree_navigation_s_requires_a_second_press_and_dispatches_summary_request() {
+        let (tree, _root, _assistant, sibling) = sample_session_tree();
+        let mut app = test_app();
+        let items = flatten_session_tree(&tree);
+        let selected = items
+            .iter()
+            .position(|item| item.entry_id == Some(sibling))
+            .unwrap();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items,
+            selected,
+            tree: Some(tree),
+        });
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.tree_navigation_confirm);
+        assert!(app.status.contains("Press s again"));
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert!(picker.tree.as_ref().unwrap().search_query.is_empty());
+
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            80,
+        ) {
+            Action::NavigateTree {
+                target,
+                summarize,
+                custom_instructions,
+            } => {
+                assert_eq!(target, sibling);
+                assert!(summarize);
+                assert!(custom_instructions.is_none());
+            }
+            _ => panic!("the second s should dispatch a NavigateTree action"),
+        }
+        assert!(!app.tree_navigation_confirm);
+        assert!(app.branch_picker.is_none());
+    }
+
+    #[test]
+    fn tree_navigation_confirm_is_cancelled_by_any_other_key() {
+        let (tree, _root, _assistant, _sibling) = sample_session_tree();
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items: flatten_session_tree(&tree),
+            selected: 0,
+            tree: Some(tree),
+        });
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            80,
+        );
+        assert!(app.tree_navigation_confirm);
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
+        assert!(!app.tree_navigation_confirm);
+        assert!(app.branch_picker.is_some());
+    }
+
+    #[test]
+    fn tree_navigation_finished_loads_text_only_into_an_empty_editor() {
+        let mut app = test_app();
+        app.handle_worker_event(UiEvent::TreeNavigationFinished {
+            editor_text: Some("draft from the tree".to_owned()),
+            error: None,
+        });
+        assert_eq!(app.prompt, "draft from the tree");
+        assert_eq!(app.cursor, "draft from the tree".graphemes(true).count());
+        assert!(app.status.contains("loaded into the editor"));
+
+        app.set_prompt("existing work".to_owned());
+        app.handle_worker_event(UiEvent::TreeNavigationFinished {
+            editor_text: Some("other draft".to_owned()),
+            error: None,
+        });
+        assert_eq!(app.prompt, "existing work");
+        assert!(app.status.contains("editor already has content"));
+    }
+
+    #[test]
+    fn tree_navigation_finished_reports_errors_without_touching_the_editor() {
+        let mut app = test_app();
+        app.handle_worker_event(UiEvent::TreeNavigationFinished {
+            editor_text: None,
+            error: Some("Wait for the current response to finish".to_owned()),
+        });
+        assert!(app.prompt.is_empty());
+        assert!(app.status.contains("Could not navigate the session tree"));
+        assert!(app.status.contains("Wait for the current response"));
+    }
+
+    #[test]
+    fn replacing_a_transcript_keeps_the_session_id_header() {
+        let mut transcript = Transcript::default();
+        transcript.push_str("[session id: old-session]\n\nold text\n");
+        let mut history = Transcript::default();
+        history.push_str("new text\n");
+
+        transcript.replace_history_after_header(history);
+
+        assert_eq!(transcript.text, "[session id: old-session]\n\nnew text\n");
+    }
+
+    #[test]
     fn selecting_the_current_leaf_does_not_create_a_branch() {
         let (tree, _root, assistant, _sibling) = sample_session_tree();
         let mut app = test_app();
@@ -23343,6 +23769,9 @@ mod tests {
                 SettingsRow::AutoRetry,
                 SettingsRow::SteeringMode,
                 SettingsRow::FollowUpMode,
+                SettingsRow::EditorPadding,
+                SettingsRow::OutputPadding,
+                SettingsRow::AutocompleteMaxVisible,
             ]
         );
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
@@ -23354,6 +23783,12 @@ mod tests {
         assert_eq!(
             settings_row_value(&app, SettingsRow::FollowUpMode),
             "one-at-a-time"
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::EditorPadding), "0");
+        assert_eq!(settings_row_value(&app, SettingsRow::OutputPadding), "1");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::AutocompleteMaxVisible),
+            "5"
         );
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);

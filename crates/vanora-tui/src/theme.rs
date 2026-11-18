@@ -261,6 +261,67 @@ pub fn active_setting() -> String {
     manager_read().active_setting.clone()
 }
 
+/// Path to the user settings file shared by themes and TUI preferences.
+pub(crate) fn settings_path() -> PathBuf {
+    manager_read().settings_path.clone()
+}
+
+/// Merge one top-level settings key into the user settings file.
+pub(crate) fn persist_settings_value(settings_path: &Path, key: &str, value: Value) -> Result<()> {
+    let mut settings = if settings_path.exists() {
+        let metadata = fs::metadata(settings_path)
+            .with_context(|| format!("read {}", settings_path.display()))?;
+        if metadata.len() > MAX_THEME_FILE_BYTES {
+            bail!(
+                "{} exceeds the 1 MiB settings limit",
+                settings_path.display()
+            );
+        }
+        let content = fs::read_to_string(settings_path)
+            .with_context(|| format!("read {}", settings_path.display()))?;
+        serde_json::from_str::<Value>(&content)
+            .with_context(|| format!("parse {}", settings_path.display()))?
+    } else {
+        json!({})
+    };
+    let object = settings
+        .as_object_mut()
+        .context("Vanora settings must contain a JSON object")?;
+    object.insert(key.to_owned(), value);
+    let encoded = serde_json::to_vec_pretty(&settings).context("serialize Vanora settings")?;
+    let parent = settings_path
+        .parent()
+        .context("Vanora settings path has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+
+    let sequence = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged_path = parent.join(format!(
+        ".settings.json-{}-{sequence}.pending",
+        std::process::id()
+    ));
+    let mut staged = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .with_context(|| format!("create staged settings file {}", staged_path.display()))?;
+    let result = (|| -> Result<()> {
+        staged
+            .write_all(&encoded)
+            .context("write staged Vanora settings")?;
+        staged.sync_all().context("sync staged Vanora settings")?;
+        drop(staged);
+        replace_settings_file(&staged_path, settings_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged_path);
+    }
+    result
+}
+
 pub fn active_name() -> String {
     manager_read().active.name.clone()
 }
@@ -536,58 +597,7 @@ fn load_saved_setting(settings_path: &Path) -> Result<String> {
 }
 
 fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
-    let mut settings = if settings_path.exists() {
-        let metadata = fs::metadata(settings_path)
-            .with_context(|| format!("read {}", settings_path.display()))?;
-        if metadata.len() > MAX_THEME_FILE_BYTES {
-            bail!(
-                "{} exceeds the 1 MiB settings limit",
-                settings_path.display()
-            );
-        }
-        let content = fs::read_to_string(settings_path)
-            .with_context(|| format!("read {}", settings_path.display()))?;
-        serde_json::from_str::<Value>(&content)
-            .with_context(|| format!("parse {}", settings_path.display()))?
-    } else {
-        json!({})
-    };
-    let object = settings
-        .as_object_mut()
-        .context("Vanora settings must contain a JSON object")?;
-    object.insert("theme".to_owned(), json!(setting));
-    let encoded = serde_json::to_vec_pretty(&settings).context("serialize Vanora settings")?;
-    let parent = settings_path
-        .parent()
-        .context("Vanora settings path has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-
-    let sequence = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staged_path = parent.join(format!(
-        ".settings.json-{}-{sequence}.pending",
-        std::process::id()
-    ));
-    let mut staged = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_path)
-        .with_context(|| format!("create staged settings file {}", staged_path.display()))?;
-    let result = (|| -> Result<()> {
-        staged
-            .write_all(&encoded)
-            .context("write staged Vanora settings")?;
-        staged.sync_all().context("sync staged Vanora settings")?;
-        drop(staged);
-        replace_settings_file(&staged_path, settings_path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(staged_path);
-    }
-    result
+    persist_settings_value(settings_path, "theme", json!(setting))
 }
 
 fn replace_settings_file(source: &Path, destination: &Path) -> Result<()> {

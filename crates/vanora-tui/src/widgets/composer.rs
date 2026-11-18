@@ -65,6 +65,18 @@ pub(crate) fn prompt_rows(layout: &PromptLayout, rows: usize, width: usize) -> V
     input_rows(layout, rows, width, theme::fg("text"), |_, _, _| "")
 }
 
+/// Add `padding` blank columns to the left of each row.
+pub(crate) fn pad_rows_left(mut rows: Vec<Line<'static>>, padding: usize) -> Vec<Line<'static>> {
+    if padding == 0 {
+        return rows;
+    }
+    for row in &mut rows {
+        row.spans
+            .insert(0, text::span(Style::default(), " ".repeat(padding)));
+    }
+    rows
+}
+
 /// The interaction-question input rows: the `? ` label, the scroll marker and the same cursor.
 pub(crate) fn interaction_rows(
     layout: &PromptLayout,
@@ -167,7 +179,9 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
     let Some(menu) = &app.prompt_autocomplete_menu else {
         return Vec::new();
     };
-    let visible_items = rows.min(menu.items.len()).min(5);
+    let visible_items = rows
+        .min(menu.items.len())
+        .min(app.autocomplete_max_visible.max(1));
     let visible_start = menu
         .selected
         .saturating_sub(visible_items / 2)

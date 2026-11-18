@@ -1,0 +1,268 @@
+//! TUI-only rendering preferences from `settings.json`.
+//!
+//! Pi keeps these keys in the global settings file. Vanora reads the same
+//! document and preserves unrelated keys when a preference is changed from the
+//! settings picker.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
+};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+use crate::theme;
+
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+const EDITOR_PADDING_X: &str = "editorPaddingX";
+const OUTPUT_PAD: &str = "outputPad";
+const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
+
+/// Rendering preferences that apply to every TUI tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TuiPreferences {
+    pub(crate) editor_padding_x: usize,
+    pub(crate) output_pad: usize,
+    pub(crate) autocomplete_max_visible: usize,
+}
+
+impl Default for TuiPreferences {
+    fn default() -> Self {
+        Self {
+            editor_padding_x: 0,
+            output_pad: 1,
+            autocomplete_max_visible: 5,
+        }
+    }
+}
+
+impl TuiPreferences {
+    fn from_json(value: &Value) -> Self {
+        let defaults = Self::default();
+        let editor_padding_x =
+            numeric_setting(value.get(EDITOR_PADDING_X), defaults.editor_padding_x).min(3);
+        let output_pad = match value.get(OUTPUT_PAD).and_then(Value::as_f64) {
+            Some(padding) if padding.floor() == 0.0 => 0,
+            Some(padding) if padding.is_finite() => 1,
+            _ => defaults.output_pad,
+        };
+        let autocomplete_max_visible = numeric_setting(
+            value.get(AUTOCOMPLETE_MAX_VISIBLE),
+            defaults.autocomplete_max_visible,
+        )
+        .clamp(3, 20);
+        Self {
+            editor_padding_x,
+            output_pad,
+            autocomplete_max_visible,
+        }
+    }
+
+    fn load_from(path: &Path) -> Self {
+        if !path.exists() {
+            return Self::default();
+        }
+        let loaded = (|| -> Result<Self> {
+            let metadata =
+                fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+            if metadata.len() > MAX_SETTINGS_BYTES {
+                anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
+            }
+            let content =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            let value: Value = serde_json::from_str(&content)
+                .with_context(|| format!("parse {}", path.display()))?;
+            Ok(Self::from_json(&value))
+        })();
+        match loaded {
+            Ok(preferences) => preferences,
+            Err(error) => {
+                eprintln!("Vanora TUI settings could not be read: {error:#}; using defaults");
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn next_editor_padding_x(self) -> usize {
+        match self.editor_padding_x {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn next_output_pad(self) -> usize {
+        usize::from(self.output_pad == 0)
+    }
+
+    pub(crate) fn next_autocomplete_max_visible(self) -> usize {
+        const VALUES: [usize; 6] = [3, 5, 7, 10, 15, 20];
+        const FIRST: usize = 3;
+        VALUES
+            .into_iter()
+            .find(|value| *value > self.autocomplete_max_visible)
+            .unwrap_or(FIRST)
+    }
+}
+
+fn numeric_setting(value: Option<&Value>, fallback: usize) -> usize {
+    value
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map_or(fallback, |value| value.floor().max(0.0) as usize)
+}
+
+static CURRENT: OnceLock<RwLock<TuiPreferences>> = OnceLock::new();
+static SETTINGS_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Load the user settings file once at startup.
+pub(crate) fn initialize(settings_path: PathBuf) {
+    let preferences = TuiPreferences::load_from(&settings_path);
+    let _ = SETTINGS_PATH.set(settings_path);
+    let _ = CURRENT.set(RwLock::new(preferences));
+}
+
+pub(crate) fn current() -> TuiPreferences {
+    CURRENT
+        .get()
+        .map(|preferences| {
+            *preferences
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+        .unwrap_or_default()
+}
+
+/// Persist one preference and update the process-wide value.
+fn persist(key: &str, value: Value, update: impl FnOnce(&mut TuiPreferences)) -> Result<()> {
+    if let Some(preferences) = CURRENT.get() {
+        update(
+            &mut preferences
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+    if let Some(path) = SETTINGS_PATH.get() {
+        persist_value(path, key, value)?;
+    }
+    Ok(())
+}
+
+fn persist_value(path: &Path, key: &str, value: Value) -> Result<()> {
+    theme::persist_settings_value(path, key, value)
+}
+
+pub(crate) fn set_editor_padding_x(value: usize) -> Result<()> {
+    let value = value.min(3);
+    persist(EDITOR_PADDING_X, json!(value), |preferences| {
+        preferences.editor_padding_x = value;
+    })
+}
+
+pub(crate) fn set_output_pad(value: usize) -> Result<()> {
+    let value = usize::from(value != 0);
+    persist(OUTPUT_PAD, json!(value), |preferences| {
+        preferences.output_pad = value;
+    })
+}
+
+pub(crate) fn set_autocomplete_max_visible(value: usize) -> Result<()> {
+    let value = value.clamp(3, 20);
+    persist(AUTOCOMPLETE_MAX_VISIBLE, json!(value), |preferences| {
+        preferences.autocomplete_max_visible = value
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_settings_path(label: &str) -> PathBuf {
+        let sequence = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "vanora-tui-preferences-{label}-{}-{sequence}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn settings_are_clamped_to_pi_ranges_and_defaults() {
+        let defaults = TuiPreferences::from_json(&json!({}));
+        assert_eq!(defaults, TuiPreferences::default());
+        assert_eq!(defaults.editor_padding_x, 0);
+        assert_eq!(defaults.output_pad, 1);
+        assert_eq!(defaults.autocomplete_max_visible, 5);
+
+        let clamped = TuiPreferences::from_json(&json!({
+            "editorPaddingX": 9,
+            "outputPad": 2,
+            "autocompleteMaxVisible": 100
+        }));
+        assert_eq!(clamped.editor_padding_x, 3);
+        assert_eq!(clamped.output_pad, 1);
+        assert_eq!(clamped.autocomplete_max_visible, 20);
+
+        let low = TuiPreferences::from_json(&json!({
+            "editorPaddingX": 0.0 - 4.0,
+            "outputPad": 0,
+            "autocompleteMaxVisible": 1
+        }));
+        assert_eq!(low.editor_padding_x, 0);
+        assert_eq!(low.output_pad, 0);
+        assert_eq!(low.autocomplete_max_visible, 3);
+    }
+
+    #[test]
+    fn saving_a_preference_preserves_unrelated_settings_and_reloads() {
+        let path = temp_settings_path("save");
+        fs::write(&path, r#"{"theme":"light","defaultModel":"test"}"#).unwrap();
+
+        persist_value(&path, EDITOR_PADDING_X, json!(2)).unwrap();
+        persist_value(&path, OUTPUT_PAD, json!(0)).unwrap();
+        persist_value(&path, AUTOCOMPLETE_MAX_VISIBLE, json!(20)).unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["defaultModel"], "test");
+        assert_eq!(value["editorPaddingX"], 2);
+        assert_eq!(value["outputPad"], 0);
+        assert_eq!(value["autocompleteMaxVisible"], 20);
+
+        let loaded = TuiPreferences::load_from(&path);
+        assert_eq!(
+            loaded,
+            TuiPreferences {
+                editor_padding_x: 2,
+                output_pad: 0,
+                autocomplete_max_visible: 20,
+            }
+        );
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn picker_cycles_cover_the_pi_values() {
+        let mut preferences = TuiPreferences::default();
+        for expected in [1, 2, 3, 0] {
+            preferences.editor_padding_x = preferences.next_editor_padding_x();
+            assert_eq!(preferences.editor_padding_x, expected);
+        }
+
+        assert_eq!(TuiPreferences::default().next_output_pad(), 0);
+        preferences.output_pad = 0;
+        assert_eq!(preferences.next_output_pad(), 1);
+
+        preferences.autocomplete_max_visible = 3;
+        for expected in [5, 7, 10, 15, 20, 3] {
+            preferences.autocomplete_max_visible = preferences.next_autocomplete_max_visible();
+            assert_eq!(preferences.autocomplete_max_visible, expected);
+        }
+    }
+}
