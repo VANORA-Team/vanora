@@ -154,21 +154,57 @@ fn assistant_turn_is_incomplete(
         })
 }
 
+/// The timestamp Pi records on every message, when this transcript carries it.
+///
+/// Legacy `User`/`Assistant`/`ToolResult` variants predate timestamps. Replay
+/// records and the timestamped user variants carry the original Pi value; a
+/// zero timestamp is the documented placeholder for an old transcript, so it is
+/// treated as unknown rather than as the Unix epoch.
+fn message_timestamp(message: &Message) -> Option<u64> {
+    let timestamp = match message {
+        Message::User(_) => None,
+        Message::UserAt { timestamp, .. } => Some(*timestamp),
+        Message::UserWithImages { timestamp, .. } => Some(*timestamp),
+        Message::Assistant { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
+        Message::ToolResult { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
+    }?;
+    (timestamp > 0).then_some(timestamp)
+}
+
 /// Index and context tokens of the most recent assistant turn whose usage still
 /// describes the current prefix, matching Pi's `getLastAssistantUsageInfo`.
 ///
-/// Unlike Pi, the search does not apply the prefix-timestamp freshness rule:
-/// `getLastAssistantUsageInfo` in `estimate.ts` drops a usage block when a newer
-/// message was inserted after it (for example a compaction summary), comparing
-/// `message.timestamp`. `Message` stores no timestamp, so that comparison has no
-/// local equivalent.
+/// Pi walks the transcript forward and tracks the latest timestamp in the
+/// prefix; an assistant usage is fresh only when the assistant is at least as
+/// new as every message before it. If a newer message was inserted ahead of a
+/// response (for example a compaction summary), that response's usage cannot
+/// describe the current prefix and is skipped.
+///
+/// Exact limitation: the legacy `User`, `Assistant` (without `replay`), and
+/// `ToolResult` (without `replay`) variants have no timestamp. Messages with an
+/// unknown timestamp do not advance the prefix watermark, and an assistant with
+/// an unknown timestamp is accepted without a freshness comparison, because
+/// there is no value to compare. Transcripts produced by the current adapters
+/// carry replay records (and therefore timestamps), so the check applies there.
 fn last_assistant_usage(messages: &[Message]) -> Option<(usize, u64)> {
-    for (index, message) in messages.iter().enumerate().rev() {
+    let mut latest_prefix_timestamp = None::<u64>;
+    let mut usage = None;
+    for (index, message) in messages.iter().enumerate() {
         if let Some(tokens) = assistant_context_tokens(message) {
-            return Some((index, tokens));
+            let fresh = match (message_timestamp(message), latest_prefix_timestamp) {
+                (Some(timestamp), Some(prefix_timestamp)) => timestamp >= prefix_timestamp,
+                _ => true,
+            };
+            if fresh {
+                usage = Some((index, tokens));
+            }
+        }
+        if let Some(timestamp) = message_timestamp(message) {
+            latest_prefix_timestamp =
+                Some(latest_prefix_timestamp.map_or(timestamp, |latest| latest.max(timestamp)));
         }
     }
-    None
+    usage
 }
 
 /// Context tokens reported by one complete assistant turn, if any.
@@ -207,11 +243,15 @@ pub(crate) fn estimate_context_tokens(
     system: &str,
     tools: &[ToolSpec],
 ) -> u64 {
+    let prefix_tokens = estimate_text_tokens(system).saturating_add(estimate_tools_tokens(tools));
     if let Some((index, tokens)) = last_assistant_usage(messages) {
+        // Pi counts the current system instruction and tool loadout after the
+        // last assistant usage. In Pi they are transcript messages; this API
+        // receives them separately, so add them to the same trailing estimate.
         return messages
             .iter()
             .skip(index + 1)
-            .fold(tokens, |total, message| {
+            .fold(tokens.saturating_add(prefix_tokens), |total, message| {
                 total.saturating_add(estimate_message_tokens(message))
             });
     }
@@ -219,9 +259,7 @@ pub(crate) fn estimate_context_tokens(
     let message_tokens = messages.iter().fold(0_u64, |total, message| {
         total.saturating_add(estimate_message_tokens(message))
     });
-    estimate_text_tokens(system)
-        .saturating_add(estimate_tools_tokens(tools))
-        .saturating_add(message_tokens)
+    prefix_tokens.saturating_add(message_tokens)
 }
 
 /// Pi's `CONTEXT_SAFETY_TOKENS`, the fixed room kept free below the context window.

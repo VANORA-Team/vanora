@@ -1258,6 +1258,9 @@ impl AnthropicProvider {
         if let Some(hook) = options.on_response.as_ref() {
             hook(&response.metadata(), &call_context).await?;
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
         let mut text = String::new();
         let mut calls = Vec::<PartialToolCall>::new();
         let mut open_blocks = BTreeMap::<usize, OpenBlock>::new();
@@ -1273,7 +1276,6 @@ impl AnthropicProvider {
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
-        let mut stream_started = false;
         let is_openrouter = self.provider == "openrouter"
             || self.base_url.to_ascii_lowercase().contains("openrouter.ai");
         let stream_result = stream_anthropic_sse(
@@ -1289,10 +1291,6 @@ impl AnthropicProvider {
             }
             if sse_event.is_empty() || !ANTHROPIC_MESSAGE_EVENTS.contains(&sse_event) {
                 return Ok(());
-            }
-            if !stream_started {
-                on_stream_event(AssistantStreamEvent::Start)?;
-                stream_started = true;
             }
             let event_type = payload
                 .get("type")
@@ -3807,5 +3805,87 @@ mod tests {
             completion.tool_calls[0].input.get("path"),
             Some(&Value::String("/tmp/b".to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn start_event_precedes_the_first_payload() {
+        let body = [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"id": "msg_3", "usage": {"input_tokens": 1, "output_tokens": 0}}
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "hi"}
+                }),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport { body });
+        let (completion, events) = complete(transport).await.expect("Anthropic completion");
+        assert_eq!(completion.text, "hi");
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AssistantStreamEvent::Start))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn start_event_precedes_an_error_before_the_first_payload() {
+        let body = "event: error\ndata: connection dropped\n\n".to_owned();
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport { body });
+        let mut events = Vec::new();
+        let result = provider()
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport),
+                    ..Default::default()
+                },
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await;
+        let completion = result.expect("stream error is reported as an error completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(
+            completion
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("connection dropped"))
+        );
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
     }
 }

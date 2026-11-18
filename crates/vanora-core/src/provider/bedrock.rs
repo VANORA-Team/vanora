@@ -17,7 +17,7 @@ use aws_sdk_bedrockruntime::{
         ContentBlockDelta, ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock,
         ImageFormat, ImageSource, InferenceConfiguration, Message as BedrockMessage,
         ReasoningContentBlock, ReasoningTextBlock, SpecificToolChoice, StopReason,
-        SystemContentBlock, Tool, ToolChoice as BedrockToolChoice, ToolConfiguration,
+        SystemContentBlock, TokenUsage, Tool, ToolChoice as BedrockToolChoice, ToolConfiguration,
         ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus,
         ToolSpecification, ToolUseBlock,
     },
@@ -364,6 +364,9 @@ impl BedrockProvider {
                 .context("Bedrock SDK did not expose response metadata to the response hook")?;
             invoke_response_hook(hook, response, &self.model).await?;
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first event never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
         let mut text = String::new();
         let mut tool_calls = BTreeMap::<i32, PartialToolCall>::new();
         let mut tool_call_content_indices = BTreeMap::<i32, usize>::new();
@@ -407,7 +410,6 @@ impl BedrockProvider {
                             "Unexpected assistant message start but Bedrock returned another role"
                         );
                     }
-                    on_stream_event(AssistantStreamEvent::Start)?;
                 }
                 ConverseStreamOutput::ContentBlockStart(event) => {
                     match event.start() {
@@ -585,50 +587,7 @@ impl BedrockProvider {
                 }
                 ConverseStreamOutput::Metadata(event) => {
                     if let Some(raw_usage) = event.usage() {
-                        let reported_input_tokens =
-                            token_count(raw_usage.input_tokens(), "input token count")?;
-                        let output_tokens =
-                            token_count(raw_usage.output_tokens(), "output token count")?;
-                        let cache_read_tokens = optional_token_count(
-                            raw_usage.cache_read_input_tokens(),
-                            "cache-read token count",
-                        )?;
-                        let cache_write_tokens = optional_token_count(
-                            raw_usage.cache_write_input_tokens(),
-                            "cache-write token count",
-                        )?;
-                        let reported_total_tokens =
-                            token_count(raw_usage.total_tokens(), "total token count")?;
-                        let total_tokens = if reported_total_tokens == 0 {
-                            reported_input_tokens.saturating_add(output_tokens)
-                        } else {
-                            reported_total_tokens
-                        };
-                        // `cache_details()` collapses an absent breakdown into an
-                        // empty slice, so keep `None` for the unreported case.
-                        let cache_details = raw_usage.cache_details();
-                        let cache_write_1h_tokens = (!cache_details.is_empty()).then(|| {
-                            cache_details
-                                .iter()
-                                .filter(|detail| detail.ttl() == &CacheTtl::OneHour)
-                                .map(|detail| {
-                                    u64::try_from(detail.input_tokens()).unwrap_or_default()
-                                })
-                                .sum::<u64>()
-                        });
-                        // Bedrock's inputTokens excludes cached tokens. Preserve it
-                        // directly, as Pi does, and keep cache counts in their own
-                        // shared fields.
-                        usage = Some(ProviderUsage {
-                            input_tokens: reported_input_tokens,
-                            output_tokens,
-                            cache_read_tokens,
-                            cache_write_tokens,
-                            cost: None,
-                            cache_write_1h_tokens,
-                            reasoning_tokens: None,
-                            total_tokens,
-                        });
+                        usage = Some(bedrock_usage(raw_usage)?);
                     }
                 }
                 ConverseStreamOutput::ContentBlockStop(event) => {
@@ -2549,6 +2508,47 @@ fn normalize_tool_call_id(id: &str) -> String {
         .collect()
 }
 
+fn bedrock_usage(raw_usage: &TokenUsage) -> Result<ProviderUsage> {
+    let reported_input_tokens = token_count(raw_usage.input_tokens(), "input token count")?;
+    let output_tokens = token_count(raw_usage.output_tokens(), "output token count")?;
+    let cache_read_tokens = optional_token_count(
+        raw_usage.cache_read_input_tokens(),
+        "cache-read token count",
+    )?;
+    let cache_write_tokens = optional_token_count(
+        raw_usage.cache_write_input_tokens(),
+        "cache-write token count",
+    )?;
+    let reported_total_tokens = token_count(raw_usage.total_tokens(), "total token count")?;
+    let total_tokens = if reported_total_tokens == 0 {
+        reported_input_tokens.saturating_add(output_tokens)
+    } else {
+        reported_total_tokens
+    };
+    // `cache_details()` collapses an absent breakdown into an empty slice, so
+    // keep `None` for the unreported case.
+    let cache_details = raw_usage.cache_details();
+    let cache_write_1h_tokens = (!cache_details.is_empty()).then(|| {
+        cache_details
+            .iter()
+            .filter(|detail| detail.ttl() == &CacheTtl::OneHour)
+            .map(|detail| u64::try_from(detail.input_tokens()).unwrap_or_default())
+            .sum::<u64>()
+    });
+    // Bedrock's inputTokens excludes cached tokens. Preserve it directly, as Pi
+    // does, and keep cache counts in their own shared fields.
+    Ok(ProviderUsage {
+        input_tokens: reported_input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost: None,
+        cache_write_1h_tokens,
+        reasoning_tokens: None,
+        total_tokens,
+    })
+}
+
 fn map_stop_reason(reason: Option<&StopReason>) -> Result<(&'static str, Option<String>)> {
     match reason.map(StopReason::as_str) {
         Some("end_turn" | "stop_sequence") => Ok(("stop", None)),
@@ -2778,6 +2778,7 @@ impl PartialToolCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_bedrockruntime::types::{ContentBlockDeltaEvent, MessageStartEvent, TokenUsage};
 
     #[test]
     fn missing_stop_reason_maps_to_an_error_completion() {
@@ -2786,6 +2787,137 @@ mod tests {
         assert_eq!(
             error.as_deref(),
             Some("Bedrock stream ended without a stop reason")
+        );
+    }
+
+    #[test]
+    fn stop_reasons_match_pi_mapping() {
+        for (raw, expected, expected_error) in [
+            ("end_turn", "stop", None),
+            ("stop_sequence", "stop", None),
+            ("max_tokens", "length", None),
+            ("model_context_window_exceeded", "length", None),
+            ("tool_use", "toolUse", None),
+            (
+                "content_filtered",
+                "error",
+                Some("Provider stopped with: content_filtered"),
+            ),
+            (
+                "guardrail_intervened",
+                "error",
+                Some("Provider stopped with: guardrail_intervened"),
+            ),
+        ] {
+            let reason = StopReason::from(raw);
+            let (mapped, error) = map_stop_reason(Some(&reason)).expect("mapped stop reason");
+            assert_eq!(mapped, expected, "stop reason {raw}");
+            assert_eq!(error.as_deref(), expected_error, "stop reason {raw}");
+        }
+    }
+
+    #[test]
+    fn usage_preserves_input_output_cache_and_total_tokens() {
+        let raw = TokenUsage::builder()
+            .input_tokens(10)
+            .output_tokens(5)
+            .total_tokens(20)
+            .cache_read_input_tokens(3)
+            .cache_write_input_tokens(2)
+            .build()
+            .expect("token usage");
+        let usage = bedrock_usage(&raw).expect("parsed usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.cache_read_tokens, 3);
+        assert_eq!(usage.cache_write_tokens, 2);
+        assert_eq!(usage.total_tokens, 20);
+        assert_eq!(usage.cache_write_1h_tokens, None);
+    }
+
+    #[test]
+    fn usage_falls_back_to_input_plus_output_for_a_zero_total() {
+        let raw = TokenUsage::builder()
+            .input_tokens(7)
+            .output_tokens(4)
+            .total_tokens(0)
+            .build()
+            .expect("token usage");
+        let usage = bedrock_usage(&raw).expect("parsed usage");
+        assert_eq!(usage.total_tokens, 11);
+    }
+
+    #[test]
+    fn cache_retention_adds_a_cache_point_to_the_last_user_message() {
+        let messages = vec![Message::User("go".to_owned())];
+        let built = bedrock_messages(
+            &messages,
+            true,
+            true,
+            false,
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            true,
+        )
+        .expect("bedrock messages");
+        let value = bedrock_message_value(&built[0]).expect("message value");
+        assert_eq!(
+            value["content"].as_array().and_then(|blocks| blocks.last()),
+            Some(&json!({"cachePoint": {"type": "default", "ttl": "1h"}}))
+        );
+
+        let system = bedrock_system_content_value(&SystemContentBlock::CachePoint(
+            cache_point(true).expect("cache point"),
+        ))
+        .expect("system cache point value");
+        assert_eq!(
+            system,
+            json!({"cachePoint": {"type": "default", "ttl": "1h"}})
+        );
+    }
+
+    #[test]
+    fn inference_configuration_carries_temperature_and_max_tokens() {
+        let options = ProviderRequestOptions {
+            temperature: Some(0.5),
+            max_tokens: Some(256),
+            timeout_ms: Some(1_234),
+            max_retries: Some(3),
+            ..Default::default()
+        };
+        let inference = inference_configuration(&options, Some(256)).expect("inference config");
+        assert_eq!(inference.max_tokens(), Some(256));
+        assert!((inference.temperature().expect("temperature") - 0.5).abs() < f32::EPSILON);
+        // Timeout and retry options belong to the caller's AWS SDK transport,
+        // not to the ConverseStream payload.
+        let payload = bedrock_request_payload("model", &[], &[], &inference, None, None, None)
+            .expect("payload");
+        assert!(payload["inferenceConfig"].get("timeoutMs").is_none());
+        assert!(payload["inferenceConfig"].get("maxRetries").is_none());
+    }
+
+    #[test]
+    fn stream_event_values_preserve_message_start_and_text_delta() {
+        let start = ConverseStreamOutput::MessageStart(
+            MessageStartEvent::builder()
+                .role(ConversationRole::Assistant)
+                .build()
+                .expect("message start"),
+        );
+        assert_eq!(
+            bedrock_stream_event_value(&start),
+            json!({"messageStart": {"role": "assistant"}})
+        );
+
+        let delta = ConverseStreamOutput::ContentBlockDelta(
+            ContentBlockDeltaEvent::builder()
+                .content_block_index(0)
+                .delta(ContentBlockDelta::Text("hi".to_owned()))
+                .build()
+                .expect("content delta"),
+        );
+        assert_eq!(
+            bedrock_stream_event_value(&delta),
+            json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})
         );
     }
 }

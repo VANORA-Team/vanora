@@ -390,6 +390,9 @@ impl OpenAiProvider {
             let response_metadata = response.metadata();
             on_response(&response_metadata, &call_context).await?;
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
         let mut text_delta_indexes = BTreeSet::<usize>::new();
@@ -407,7 +410,6 @@ impl OpenAiProvider {
         let mut raw_stop_reason = None;
         let mut cost_multiplier = None;
         let mut error_message = None;
-        let mut stream_started = false;
         let mut provider_hook_error = None;
 
         let mut event_stream = OpenAiResponsesSseReader::new(response);
@@ -425,10 +427,6 @@ impl OpenAiProvider {
                     return Err(anyhow::anyhow!(
                         "OpenAI Responses provider stream hook failed"
                     ));
-                }
-                if payload.get("type").and_then(Value::as_str).is_some() && !stream_started {
-                    on_stream_event(AssistantStreamEvent::Start)?;
-                    stream_started = true;
                 }
                 match payload.get("type").and_then(Value::as_str) {
                     Some("response.created") => {

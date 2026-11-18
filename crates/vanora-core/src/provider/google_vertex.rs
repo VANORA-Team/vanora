@@ -313,6 +313,9 @@ impl GoogleVertexProvider {
         }
         let response =
             check_google_response(response, options.signal.as_ref(), "Google Vertex AI").await?;
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -324,7 +327,6 @@ impl GoogleVertexProvider {
         let mut response_model = None;
         let mut stream = GoogleSseReader::new(response);
         let mut text_callback_error = None;
-        let mut stream_started = false;
         let stream_result: Result<()> = async {
             while let Some(event) = stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
@@ -335,10 +337,6 @@ impl GoogleVertexProvider {
                 check_google_stream_error(&payload)?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
-                }
-                if !stream_started {
-                    on_stream_event(AssistantStreamEvent::Start)?;
-                    stream_started = true;
                 }
                 if let Some(raw_usage) = payload.get("usageMetadata").and_then(google_vertex_usage)
                 {
@@ -1548,4 +1546,214 @@ fn fresh_tool_call_id(name: &str) -> String {
         .unwrap_or_default();
     let sequence = TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     format!("{name}_{timestamp}_{sequence}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::{
+        CacheRetention, ProviderHttpRequest, ProviderHttpResponse, ProviderResponse,
+        ProviderResponseBody, ProviderTransport,
+    };
+
+    struct ScriptedTransport {
+        responses: Mutex<VecDeque<(u16, String)>>,
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ScriptedTransport {
+        fn with_responses(responses: Vec<(u16, String)>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ProviderTransport for ScriptedTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            let (status, payload) = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((200, String::new()));
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let _ = sender.send(Ok(payload.into_bytes())).await;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status,
+                        status_text: None,
+                        headers: Default::default(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn provider() -> GoogleVertexProvider {
+        GoogleVertexProvider::new(GoogleVertexProviderParams {
+            client: Client::new(),
+            model_headers: reqwest::header::HeaderMap::new(),
+            provider: "google-vertex".to_owned(),
+            model: "gemini-test".to_owned(),
+            api_key: "test-key".to_owned(),
+            base_url: Some("https://example.test".to_owned()),
+            project: None,
+            location: None,
+        })
+        .expect("Vertex provider")
+    }
+
+    fn sse(payload: Value) -> String {
+        format!("data: {payload}\n\n")
+    }
+
+    fn stream_body(reason: &str) -> String {
+        sse(json!({
+            "responseId": "resp-1",
+            "modelVersion": "gemini-test",
+            "candidates": [{
+                "content": {"parts": [{"text": "hello"}]},
+                "finishReason": reason
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "cachedContentTokenCount": 2,
+                "candidatesTokenCount": 3,
+                "thoughtsTokenCount": 1,
+                "totalTokenCount": 18
+            }
+        }))
+    }
+
+    async fn complete(
+        transport: Arc<ScriptedTransport>,
+        options: ProviderRequestOptions,
+    ) -> (Result<Completion>, Vec<AssistantStreamEvent>) {
+        let mut events = Vec::new();
+        let result = provider()
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "system",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport),
+                    ..options
+                },
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await;
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn stream_starts_before_payload_and_reports_usage_and_stop_reason() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            stream_body("STOP"),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("Google Vertex completion");
+
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AssistantStreamEvent::Start))
+                .count(),
+            1
+        );
+        assert_eq!(completion.text, "hello");
+        assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(completion.raw_stop_reason.as_deref(), Some("STOP"));
+        let usage = completion.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cache_read_tokens, 2);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.reasoning_tokens, Some(1));
+        assert_eq!(usage.total_tokens, 18);
+    }
+
+    #[tokio::test]
+    async fn maps_finish_reasons_to_stop_reasons() {
+        for (reason, expected, error) in [
+            ("STOP", "stop", false),
+            ("MAX_TOKENS", "length", false),
+            ("CONTINUATION", "length", false),
+            ("SAFETY", "error", true),
+        ] {
+            let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+                200,
+                stream_body(reason),
+            )]));
+            let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+            let completion = completion.expect("Google Vertex completion");
+            assert_eq!(completion.stop_reason.as_deref(), Some(expected));
+            assert_eq!(completion.error_message.is_some(), error);
+            assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        }
+    }
+
+    #[tokio::test]
+    async fn error_before_first_payload_still_emits_start() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            "data: not-json\n\n".to_owned(),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("stream failures become error completions");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_statuses_and_forwards_timeout() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![
+            (500, r#"{"error":{"message":"boom"}}"#.to_owned()),
+            (200, stream_body("STOP")),
+        ]));
+        let (completion, _) = complete(
+            transport.clone(),
+            ProviderRequestOptions {
+                max_retries: Some(1),
+                timeout_ms: Some(4_321),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        )
+        .await;
+        let completion = completion.expect("retried Google Vertex completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.timeout_ms == Some(4_321))
+        );
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        // Vertex has no cache-retention request field; cached tokens only appear
+        // in usage metadata.
+        assert!(body.get("cacheRetention").is_none());
+        assert!(body.get("cachedContent").is_none());
+    }
 }

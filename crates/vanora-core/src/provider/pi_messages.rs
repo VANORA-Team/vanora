@@ -236,12 +236,14 @@ impl PiMessagesProvider {
                 &body,
             ));
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text_blocks = BTreeMap::<usize, String>::new();
         let mut tool_calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_tools = BTreeMap::<usize, PartialToolCall>::new();
         let mut rich_content = BTreeMap::<usize, PiAssistantContent>::new();
-        let mut stream_started = false;
         let mut terminal = false;
         let mut usage = None;
         let mut stop_reason = None;
@@ -267,10 +269,6 @@ impl PiMessagesProvider {
                 .get("type")
                 .and_then(Value::as_str)
                 .context("Pi Messages event is missing type")?;
-            if !stream_started {
-                on_stream_event(AssistantStreamEvent::Start)?;
-                stream_started = true;
-            }
             if event.get("contentIndex").is_some() {
                 let index = event_index(&event)?;
                 content_indices.validate(index, kind.ends_with("_start"))?;
@@ -1569,5 +1567,227 @@ impl PartialToolCall {
             name: name.to_owned(),
             arguments: String::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::{ProviderResponseBody, ProviderTransport};
+
+    #[derive(Default)]
+    struct ScriptedTransport {
+        responses: Mutex<VecDeque<(u16, String)>>,
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ScriptedTransport {
+        fn with_responses(responses: Vec<(u16, String)>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ProviderTransport for ScriptedTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            let (status, payload) = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((200, String::new()));
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let _ = sender.send(Ok(payload.into_bytes())).await;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status,
+                        status_text: None,
+                        headers: Default::default(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn provider() -> PiMessagesProvider {
+        PiMessagesProvider {
+            client: Client::new(),
+            provider: "radius".to_owned(),
+            model: "pi-test".to_owned(),
+            base_url: "https://radius.pi.dev".to_owned(),
+            api_key: "test-key".to_owned(),
+            model_headers: HeaderMap::new(),
+        }
+    }
+
+    fn sse(payload: Value) -> String {
+        format!("data: {payload}\n\n")
+    }
+
+    async fn complete(
+        transport: Arc<ScriptedTransport>,
+        options: ProviderRequestOptions,
+    ) -> (Result<Completion>, Vec<AssistantStreamEvent>) {
+        let mut events = Vec::new();
+        let result = provider()
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "system",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport),
+                    ..options
+                },
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await;
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn stream_starts_before_payload_and_reports_usage_and_stop_reason() {
+        let body = [
+            sse(json!({"type": "text_start", "contentIndex": 0})),
+            sse(json!({"type": "text_delta", "contentIndex": 0, "delta": "hello"})),
+            sse(json!({"type": "text_end", "contentIndex": 0, "content": "hello"})),
+            sse(json!({
+                "type": "done",
+                "reason": "stop",
+                "responseId": "resp-1",
+                "usage": {
+                    "input": 10,
+                    "output": 2,
+                    "cacheRead": 3,
+                    "cacheWrite": 1,
+                    "totalTokens": 16
+                }
+            })),
+        ]
+        .concat();
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(200, body)]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("Pi Messages completion");
+
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AssistantStreamEvent::Start))
+                .count(),
+            1
+        );
+        assert_eq!(completion.text, "hello");
+        assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
+        let usage = completion.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 2);
+        assert_eq!(usage.cache_read_tokens, 3);
+        assert_eq!(usage.cache_write_tokens, 1);
+        assert_eq!(usage.total_tokens, 16);
+    }
+
+    #[tokio::test]
+    async fn maps_done_and_error_stop_reasons() {
+        for (reason, expected) in [
+            ("stop", "stop"),
+            ("length", "length"),
+            ("toolUse", "toolUse"),
+        ] {
+            let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+                200,
+                sse(json!({"type": "done", "reason": reason, "usage": {"input": 1}})),
+            )]));
+            let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+            let completion = completion.expect("Pi Messages completion");
+            assert_eq!(completion.stop_reason.as_deref(), Some(expected));
+            assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        }
+
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            sse(json!({
+                "type": "error",
+                "reason": "aborted",
+                "errorMessage": "cancelled",
+                "usage": {"input": 4, "output": 1, "totalTokens": 5}
+            })),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("Pi Messages error completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("aborted"));
+        assert_eq!(completion.error_message.as_deref(), Some("cancelled"));
+        assert_eq!(completion.usage.expect("usage").total_tokens, 5);
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            sse(json!({"type": "done", "reason": "mystery"})),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        assert!(completion.is_err());
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn error_before_first_typed_event_still_emits_start() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            sse(json!({})),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        assert!(completion.is_err());
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn ignores_retry_options_and_forwards_timeout_and_cache_retention() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![
+            (500, r#"{"error":{"message":"boom"}}"#.to_owned()),
+            (
+                200,
+                sse(json!({"type": "done", "reason": "stop", "usage": {"input": 1}})),
+            ),
+        ]));
+        let (completion, events) = complete(
+            transport.clone(),
+            ProviderRequestOptions {
+                max_retries: Some(3),
+                timeout_ms: Some(1_234),
+                cache_retention: Some(CacheRetention::Long),
+                session_id: Some("session-1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let completion = completion.expect("HTTP failures are returned as completions");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        // Pi Messages does not implement automatic retries.
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout_ms, Some(1_234));
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["options"]["cacheRetention"], "long");
+        assert_eq!(body["options"]["sessionId"], "session-1");
+        assert!(events.is_empty(), "HTTP errors must not start the stream");
     }
 }

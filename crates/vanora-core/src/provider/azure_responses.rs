@@ -281,6 +281,9 @@ impl AzureOpenAiResponsesProvider {
         if let Some(hook) = options.on_response.as_ref() {
             hook(&metadata, &call_context).await?;
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text_by_index = BTreeMap::<usize, String>::new();
         let mut active_text_indexes = BTreeSet::<usize>::new();
@@ -297,7 +300,6 @@ impl AzureOpenAiResponsesProvider {
         let mut response_model = None;
         let mut raw_stop_reason = None;
         let mut error_message = None;
-        let mut stream_started = false;
         let stream_result = async {
             let mut event_stream = AzureResponsesSseReader::new(response);
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -308,10 +310,6 @@ impl AzureOpenAiResponsesProvider {
                     .context("parse Azure OpenAI Responses stream event")?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
-                }
-                if payload.get("type").and_then(Value::as_str).is_some() && !stream_started {
-                    on_stream_event(AssistantStreamEvent::Start)?;
-                    stream_started = true;
                 }
                 match payload.get("type").and_then(Value::as_str) {
                     Some("response.created") => {

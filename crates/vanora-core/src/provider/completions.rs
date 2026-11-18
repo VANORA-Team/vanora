@@ -756,6 +756,9 @@ impl OpenAiCompletionsProvider {
             let metadata = response.metadata();
             hook(&metadata, &call_context).await?;
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text = String::new();
         let mut streamed_calls = Vec::<StreamedToolCall>::new();
@@ -772,7 +775,6 @@ impl OpenAiCompletionsProvider {
         let mut response_id = None;
         let mut event_stream = CompletionsSseReader::new(response);
         let mut text_sink_error = false;
-        let mut stream_started = false;
         let stream_result: Result<()> = async {
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
                 if event == "[DONE]" {
@@ -785,10 +787,6 @@ impl OpenAiCompletionsProvider {
                     .context("parse OpenAI Chat Completions stream chunk")?;
                 if let Some(hook) = options.on_provider_stream_event.as_ref() {
                     hook(&payload, &call_context).await?;
-                }
-                if !stream_started {
-                    on_stream_event(AssistantStreamEvent::Start)?;
-                    stream_started = true;
                 }
                 if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
                     bail!("{}", provider_error_message(error));

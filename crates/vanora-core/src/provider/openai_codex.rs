@@ -382,6 +382,20 @@ impl OpenAiCodexResponsesProvider {
             options.transport,
             Some(super::PreferredTransport::Websocket)
         );
+        // The WebSocket path starts the stream when its connection is ready and
+        // the SSE path starts it when response headers arrive. A WebSocket can
+        // still fall back to SSE before yielding an event, so deduplicate Start
+        // here rather than letting both transports emit it.
+        let mut stream_started = false;
+        let mut emit_stream_event = |event: AssistantStreamEvent| {
+            if matches!(event, AssistantStreamEvent::Start) {
+                if stream_started {
+                    return Ok(());
+                }
+                stream_started = true;
+            }
+            on_stream_event(event)
+        };
         self.complete_websocket_or_sse(
             CompleteWebsocketOrSseParams {
                 endpoint,
@@ -397,7 +411,7 @@ impl OpenAiCodexResponsesProvider {
                 call_context: &call_context,
             },
             on_text,
-            on_stream_event,
+            &mut emit_stream_event,
         )
         .await
     }
@@ -887,11 +901,25 @@ impl OpenAiCodexResponsesProvider {
             });
         }
 
+        // The WebSocket connection is established, so the assistant stream has
+        // started even if the first event never arrives or fails to parse.
+        if let Err(error) = on_stream_event(AssistantStreamEvent::Start) {
+            clear_websocket_session(&mut state);
+            return Err(WebSocketFailure {
+                error,
+                // The Start event reached the callback, so a fallback must not
+                // begin a second stream.
+                saw_event: true,
+                retry_with_full_context: false,
+                remember_sse_fallback: false,
+            });
+        }
         let mut accumulator = CodexStreamAccumulator::new(
             grammar_tool_input_properties.clone(),
             &self.model,
             options.service_tier.as_deref(),
         );
+        accumulator.stream_started = true;
         let mut saw_event = false;
         macro_rules! finish_stream_error {
             ($error:expr) => {{
@@ -1283,6 +1311,10 @@ impl OpenAiCodexResponsesProvider {
                 }
                 bail!("{}", codex_http_error_message(metadata.status, &body_text));
             }
+            // The response headers are in hand, so the assistant stream has
+            // started even if the first SSE payload never arrives or fails to
+            // parse.
+            on_stream_event(AssistantStreamEvent::Start)?;
 
             let mut reader = CodexSseReader::new(response);
             let mut accumulator = CodexStreamAccumulator::new(
@@ -1290,6 +1322,7 @@ impl OpenAiCodexResponsesProvider {
                 &self.model,
                 options.service_tier.as_deref(),
             );
+            accumulator.stream_started = true;
             let mut raw_hook_error = None;
             let stream_result = async {
                 while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
@@ -3792,5 +3825,71 @@ mod tests {
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
         }));
+    }
+
+    struct SseTransport {
+        body: String,
+    }
+
+    impl ProviderTransport for SseTransport {
+        fn send<'a>(
+            &'a self,
+            _request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            let payload = self.body.clone().into_bytes();
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let _ = sender.send(Ok(payload)).await;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_sse_error_before_first_payload_still_emits_start() {
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport {
+            body: "data: not-json\n\n".to_owned(),
+        });
+        let provider = OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: "gpt-5-codex".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: true,
+            thinking_level_map: None,
+            model_record: Some(model_record()),
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport),
+            transport: Some(super::super::PreferredTransport::Sse),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let completion = provider
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("Codex stream error completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
     }
 }

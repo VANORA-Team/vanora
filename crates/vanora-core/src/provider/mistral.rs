@@ -347,6 +347,9 @@ impl MistralProvider {
             }
             bail!("Mistral API error ({}): {body}", metadata.status);
         }
+        // The response headers are in hand, so the assistant stream has started
+        // even if the first SSE payload never arrives or fails to parse.
+        on_stream_event(AssistantStreamEvent::Start)?;
 
         let mut text = String::new();
         let mut tool_calls = Vec::<StreamedToolCall>::new();
@@ -365,7 +368,6 @@ impl MistralProvider {
             total_tokens: 0,
         });
         let mut response_id = None;
-        let mut stream_started = false;
         // Content index of each tool call block, in the order the calls were created.
         let mut tool_block_indexes = Vec::<usize>::new();
         let mut event_stream = MistralSseReader::new(response);
@@ -377,10 +379,6 @@ impl MistralProvider {
             let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
                 bail!("Invalid Mistral streaming event");
             };
-            if !stream_started {
-                on_stream_event(AssistantStreamEvent::Start)?;
-                stream_started = true;
-            }
             if let Some(hook) = options.on_provider_stream_event.as_ref() {
                 hook(&payload, &call_context).await?;
             }
@@ -1797,4 +1795,223 @@ fn mistral_tool_arguments(value: &Value) -> String {
         return "{}".to_owned();
     }
     crate::classifier::js_order_classifier_value(value.clone()).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::{ProviderResponseBody, ProviderTransport};
+
+    #[derive(Default)]
+    struct ScriptedTransport {
+        responses: Mutex<VecDeque<(u16, String)>>,
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ScriptedTransport {
+        fn with_responses(responses: Vec<(u16, String)>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ProviderTransport for ScriptedTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            let (status, payload) = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((200, String::new()));
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let _ = sender.send(Ok(payload.into_bytes())).await;
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status,
+                        status_text: None,
+                        headers: Default::default(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn provider() -> MistralProvider {
+        MistralProvider {
+            client: Client::new(),
+            model: "mistral-test".to_owned(),
+            base_url: "https://api.mistral.ai".to_owned(),
+            api_key: "test-key".to_owned(),
+        }
+    }
+
+    fn sse(payload: Value) -> String {
+        format!("data: {payload}\n\n")
+    }
+
+    fn completion_body(reason: &str, usage: Value) -> String {
+        [
+            sse(json!({
+                "id": "chatcmpl_1",
+                "choices": [{"delta": {"content": "hello"}, "finish_reason": Value::Null}],
+                "usage": usage,
+            })),
+            sse(json!({
+                "id": "chatcmpl_1",
+                "choices": [{"delta": {}, "finish_reason": reason}],
+            })),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat()
+    }
+
+    async fn complete(
+        transport: Arc<ScriptedTransport>,
+        options: ProviderRequestOptions,
+    ) -> (Result<Completion>, Vec<AssistantStreamEvent>) {
+        let mut events = Vec::new();
+        let result = provider()
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "system",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport),
+                    ..options
+                },
+                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .await;
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn stream_emits_start_before_the_first_payload_and_reports_usage() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            completion_body(
+                "stop",
+                json!({
+                    "prompt_tokens": 12,
+                    "completion_tokens": 3,
+                    "total_tokens": 17,
+                    "prompt_tokens_details": {"cached_tokens": 2},
+                }),
+            ),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("Mistral completion");
+
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AssistantStreamEvent::Start))
+                .count(),
+            1
+        );
+        assert_eq!(completion.text, "hello");
+        assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
+        let usage = completion.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cache_read_tokens, 2);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.total_tokens, 17);
+    }
+
+    #[tokio::test]
+    async fn stream_maps_stop_reasons_and_rejects_unknown_reasons() {
+        for (reason, expected) in [
+            ("stop", "stop"),
+            ("length", "length"),
+            ("model_length", "length"),
+            ("tool_calls", "toolUse"),
+        ] {
+            let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+                200,
+                completion_body(reason, json!({})),
+            )]));
+            let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
+            let completion = completion.expect("Mistral completion");
+            assert_eq!(completion.stop_reason.as_deref(), Some(expected));
+            assert_eq!(completion.error_message, None);
+        }
+
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            completion_body("mystery", json!({})),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let completion = completion.expect("Mistral completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(
+            completion
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("mystery"))
+        );
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn error_before_first_payload_still_emits_start() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            "data: not-json\n\n".to_owned(),
+        )]));
+        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        assert!(completion.is_err());
+        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn ignores_retry_options_and_sends_timeout_and_cache_key() {
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![
+            (500, "server exploded".to_owned()),
+            (200, completion_body("stop", json!({}))),
+        ]));
+        let (completion, events) = complete(
+            transport.clone(),
+            ProviderRequestOptions {
+                max_retries: Some(3),
+                timeout_ms: Some(1_234),
+                cache_retention: Some(CacheRetention::Long),
+                session_id: Some("session-1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(completion.is_err());
+        // Mistral does not implement automatic retries.
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout_ms, Some(1_234));
+        assert_eq!(
+            requests[0].headers.get("x-affinity").map(String::as_str),
+            Some("session-1")
+        );
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["prompt_cache_key"], "session-1");
+        assert!(events.is_empty(), "HTTP errors must not start the stream");
+    }
 }
