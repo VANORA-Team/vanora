@@ -51,7 +51,6 @@ const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_GREP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
-const MAX_LS_SCAN_ENTRIES: usize = 100_000;
 const MAX_PROCESS_WAIT: Duration = Duration::from_secs(5);
 const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
 const BASH_YIELD_MAX_MS: u64 = 30_000;
@@ -200,7 +199,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ls".to_owned(),
-            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; at most 100000 directory entries are scanned, so very large directories may return a partial sorted listing.".to_owned(),
+            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; metadata is read only for the entries that will be shown.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)."},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)."}},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
@@ -2252,9 +2251,9 @@ async fn list_directory(
         .floor()
         .max(1.0)
         .min(usize::MAX as f64) as usize;
-    let (mut names, scan_truncated) = workspace
+    let (mut names, _) = workspace
         .file_system
-        .read_directory_names(&path, MAX_LS_SCAN_ENTRIES, cancellation)
+        .read_directory_names(&path, usize::MAX, cancellation)
         .await?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
@@ -2292,11 +2291,6 @@ async fn list_directory(
         results.push(name);
     }
     if results.is_empty() {
-        if scan_truncated {
-            return Ok(format!(
-                "No listable entries found among the first {MAX_LS_SCAN_ENTRIES} directory entries\n\n[listing stopped after scanning {MAX_LS_SCAN_ENTRIES} entries; the directory may contain additional entries]"
-            ));
-        }
         return Ok("(empty directory)".to_owned());
     }
 
@@ -2308,11 +2302,6 @@ async fn list_directory(
         notices.push(format!(
             "{effective_limit} entries limit reached. Use limit={} for more",
             effective_limit.saturating_mul(2)
-        ));
-    }
-    if scan_truncated {
-        notices.push(format!(
-            "listing stopped after scanning {MAX_LS_SCAN_ENTRIES} entries; results are sorted among scanned entries and may be incomplete, narrow the path"
         ));
     }
     if byte_truncated {
@@ -2481,7 +2470,7 @@ async fn grep_files(
         );
         Box::pin(walk.map(move |event| {
             event.map(|event| match event {
-                ToolWalkStreamEvent::Entry(entry) if !entry.is_directory => {
+                ToolWalkStreamEvent::Entry(entry) if !entry.is_directory && !entry.is_symlink => {
                     let matches_glob = glob.is_none_or(|glob| {
                         let candidate = if glob.match_basename {
                             entry

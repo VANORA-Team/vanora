@@ -76,6 +76,9 @@ pub struct ToolWalkEntry {
     /// Path from the walk root, with `/` separators.
     pub relative_path: String,
     pub is_directory: bool,
+    /// The entry itself is a symbolic link. Searches may list it but must not
+    /// follow it, because the target can be outside the workspace.
+    pub is_symlink: bool,
 }
 
 /// A bounded set of descendants returned by a workspace walk.
@@ -323,7 +326,9 @@ pub trait ToolFileSystem: Send + Sync {
         Box::pin(stream::once(events).flat_map(stream::iter))
     }
 
-    /// Read an existing UTF-8 text file for exact-match editing.
+    /// Read an existing text file for exact-match editing. Invalid UTF-8 is
+    /// replaced with U+FFFD like Pi's buffer decoding, so editing such a file
+    /// rewrites the invalid bytes.
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String>;
 
     /// Replace a file's contents.
@@ -881,9 +886,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                 let Some(file_type) = entry.file_type() else {
                     continue;
                 };
-                // Do not follow or expose symlinks during recursive search:
-                // a link can point outside the configured workspace.
-                if !file_type.is_file() && !file_type.is_dir() {
+                // Symlinks are listed as entries but never followed: the
+                // target can be outside the configured workspace. Content
+                // searches skip them, while find may report their path.
+                if !file_type.is_file() && !file_type.is_dir() && !file_type.is_symlink() {
                     continue;
                 }
                 let relative_path = entry
@@ -896,6 +902,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     path: ToolPath::new(entry.path().to_string_lossy().into_owned()),
                     relative_path,
                     is_directory: file_type.is_dir(),
+                    is_symlink: file_type.is_symlink(),
                 };
                 if sender
                     .blocking_send(Ok(ToolWalkStreamEvent::Entry(walk_entry)))
@@ -930,9 +937,10 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
         Box::pin(async move {
             let path = local_path(path);
-            fs::read_to_string(&path)
+            let bytes = fs::read(&path)
                 .await
-                .with_context(|| format!("read {} as UTF-8 text", path.display()))
+                .with_context(|| format!("read {} as text", path.display()))?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         })
     }
 
