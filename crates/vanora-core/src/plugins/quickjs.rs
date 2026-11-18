@@ -10,14 +10,19 @@ use std::{
     collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
+    time::Duration,
 };
 
 use rquickjs::{AsyncContext, AsyncRuntime, Function};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::timeout};
 
 use super::{
     CommandOutcome, PluginCommandSpec, PluginError, PluginErrorCode, PluginEventName, PluginId,
@@ -29,6 +34,14 @@ const PRELUDE: &str = include_str!("prelude.js");
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const STACK_LIMIT_BYTES: usize = 512 * 1024;
+const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(test))]
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const EVENT_TIMEOUT: Duration = Duration::from_millis(200);
+const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A loaded in-process QuickJS plugin.
 pub(crate) struct QuickJsHost {
@@ -38,6 +51,7 @@ pub(crate) struct QuickJsHost {
     tools: Vec<PluginToolSpec>,
     commands: Vec<PluginCommandSpec>,
     events: Vec<PluginEventName>,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl QuickJsHost {
@@ -78,10 +92,12 @@ impl QuickJsHost {
         }
 
         let plugin = PluginId::from(manifest.name.clone());
+        let interrupt = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
+        let worker_interrupt = Arc::clone(&interrupt);
         let thread = thread::Builder::new()
             .name(format!("vanora-plugin-{}", manifest.name))
-            .spawn(move || worker_loop(receiver))
+            .spawn(move || worker_loop(receiver, worker_interrupt))
             .map_err(|error| {
                 PluginError::for_plugin(
                     PluginErrorCode::Runtime,
@@ -105,13 +121,24 @@ impl QuickJsHost {
                     "plugin worker exited during load",
                 )
             })?;
-        let registrations = response.await.map_err(|_| {
-            PluginError::for_plugin(
-                PluginErrorCode::Runtime,
-                manifest.name.clone(),
-                "plugin worker exited during load",
-            )
-        })??;
+        let registrations = match timeout(LOAD_TIMEOUT, response).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::Runtime,
+                    manifest.name.clone(),
+                    "plugin worker exited during load",
+                ));
+            }
+            Err(_) => {
+                interrupt.store(true, Ordering::Release);
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::Timeout,
+                    manifest.name.clone(),
+                    "plugin load timed out",
+                ));
+            }
+        };
 
         Ok(Self {
             plugin,
@@ -120,6 +147,7 @@ impl QuickJsHost {
             tools: registrations.tools,
             commands: registrations.commands,
             events: registrations.events,
+            interrupt,
         })
     }
 
@@ -156,7 +184,8 @@ impl QuickJsHost {
                 reply,
             })
             .map_err(|_| self.worker_gone())?;
-        response.await.map_err(|_| self.worker_gone())?
+        self.wait_for(response, TOOL_TIMEOUT, "tool execution")
+            .await
     }
 
     pub(crate) async fn execute_command(
@@ -176,7 +205,8 @@ impl QuickJsHost {
                 reply,
             })
             .map_err(|_| self.worker_gone())?;
-        response.await.map_err(|_| self.worker_gone())?
+        self.wait_for(response, COMMAND_TIMEOUT, "command execution")
+            .await
     }
 
     pub(crate) async fn dispatch(
@@ -196,13 +226,35 @@ impl QuickJsHost {
                 reply,
             })
             .map_err(|_| self.worker_gone())?;
-        response.await.map_err(|_| self.worker_gone())?
+        self.wait_for(response, EVENT_TIMEOUT, "event dispatch")
+            .await
+    }
+
+    async fn wait_for<T>(
+        &self,
+        response: oneshot::Receiver<PluginResult<T>>,
+        deadline: Duration,
+        operation: &str,
+    ) -> PluginResult<T> {
+        match timeout(deadline, response).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(self.worker_gone()),
+            Err(_) => {
+                self.interrupt.store(true, Ordering::Release);
+                Err(PluginError::for_plugin(
+                    PluginErrorCode::Timeout,
+                    self.plugin.clone(),
+                    format!("plugin {operation} timed out after {}s", deadline.as_secs()),
+                ))
+            }
+        }
     }
 
     pub(crate) async fn shutdown(&mut self) {
+        self.interrupt.store(true, Ordering::Release);
         let (reply, response) = oneshot::channel();
         if self.sender.send(Command::Shutdown { reply }).is_ok() {
-            let _ = response.await;
+            let _ = timeout(SHUTDOWN_TIMEOUT, response).await;
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -221,6 +273,7 @@ impl QuickJsHost {
 impl Drop for QuickJsHost {
     fn drop(&mut self) {
         if self.thread.is_some() {
+            self.interrupt.store(true, Ordering::Release);
             let (reply, _response) = oneshot::channel();
             let _ = self.sender.send(Command::Shutdown { reply });
         }
@@ -320,7 +373,7 @@ struct WorkerState {
     plugin: PluginId,
 }
 
-fn worker_loop(receiver: mpsc::Receiver<Command>) {
+fn worker_loop(receiver: mpsc::Receiver<Command>, interrupt: Arc<AtomicBool>) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -336,11 +389,16 @@ fn worker_loop(receiver: mpsc::Receiver<Command>) {
             }
             return;
         }
-        runtime.block_on(handle_command(command, &mut state));
+        interrupt.store(false, Ordering::Release);
+        runtime.block_on(handle_command(command, &mut state, &interrupt));
     }
 }
 
-async fn handle_command(command: Command, state: &mut Option<WorkerState>) {
+async fn handle_command(
+    command: Command,
+    state: &mut Option<WorkerState>,
+    interrupt: &Arc<AtomicBool>,
+) {
     match command {
         Command::Load {
             manifest,
@@ -348,7 +406,7 @@ async fn handle_command(command: Command, state: &mut Option<WorkerState>) {
             source,
             reply,
         } => {
-            let result = load_state(&manifest, &root, &source).await;
+            let result = load_state(&manifest, &root, &source, interrupt).await;
             match result {
                 Ok(loaded) => {
                     let registrations = Registrations {
@@ -423,7 +481,12 @@ struct Loaded {
     events: Vec<PluginEventName>,
 }
 
-async fn load_state(manifest: &PluginManifest, root: &Path, source: &str) -> PluginResult<Loaded> {
+async fn load_state(
+    manifest: &PluginManifest,
+    root: &Path,
+    source: &str,
+    interrupt: &Arc<AtomicBool>,
+) -> PluginResult<Loaded> {
     let plugin = PluginId::from(manifest.name.clone());
     let runtime = AsyncRuntime::new().map_err(|error| {
         PluginError::for_plugin(
@@ -434,6 +497,12 @@ async fn load_state(manifest: &PluginManifest, root: &Path, source: &str) -> Plu
     })?;
     runtime.set_memory_limit(MEMORY_LIMIT_BYTES).await;
     runtime.set_max_stack_size(STACK_LIMIT_BYTES).await;
+    let interrupt_handler = Arc::clone(interrupt);
+    runtime
+        .set_interrupt_handler(Some(Box::new(move || {
+            interrupt_handler.load(Ordering::Acquire)
+        })))
+        .await;
     let context = AsyncContext::full(&runtime).await.map_err(|error| {
         PluginError::for_plugin(
             PluginErrorCode::Runtime,
@@ -1028,6 +1097,37 @@ module.exports = function (vanora) {
         assert!(content.contains("## Agreed Decisions"));
         assert!(content.contains("## Open Risks"));
 
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_runaway_handler_at_event_timeout() {
+        let directory = tempdir().expect("tempdir");
+        let root = directory.path();
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.on("tool_call", () => { while (true) {} });
+};
+"#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "runaway-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .expect("manifest");
+        let mut host = QuickJsHost::load(&manifest, root)
+            .await
+            .expect("load plugin");
+        let error = host
+            .dispatch(PluginEventName::ToolCall, json!({}), root, "s1")
+            .await
+            .expect_err("runaway handler must time out");
+        assert_eq!(error.code, PluginErrorCode::Timeout);
         host.shutdown().await;
     }
 }
