@@ -44,9 +44,7 @@ use crossterm::{
 };
 use frame::FrameClock;
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
-use ratatui::{
-    Frame, Terminal, backend::CrosstermBackend, layout::Rect, text::Line, widgets::Paragraph,
-};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect, text::Line};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
@@ -1943,7 +1941,7 @@ struct CachedBlock {
     text_end: usize,
     kind: TranscriptBlockKind,
     rendered: String,
-    lines: Vec<String>,
+    lines: Vec<Line<'static>>,
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     style_before: String,
@@ -2103,9 +2101,9 @@ impl RenderedTranscript<'_> {
         self.line_starts.last().copied().unwrap_or(0).max(1)
     }
 
-    pub(crate) fn line(&self, index: usize) -> &str {
+    pub(crate) fn line(&self, index: usize) -> &Line<'static> {
         if self.line_starts.last().copied().unwrap_or(0) == 0 {
-            return "";
+            return &widgets::text::EMPTY_LINE;
         }
         let index = index.min(self.line_count() - 1);
         let block_index = match self.line_starts.binary_search(&index) {
@@ -2116,7 +2114,7 @@ impl RenderedTranscript<'_> {
         block
             .lines
             .get(index.saturating_sub(self.line_starts[block_index]))
-            .map_or("", String::as_str)
+            .unwrap_or(&widgets::text::EMPTY_LINE)
     }
 
     /// Transcript line where each visible tool block starts, in transcript order.
@@ -2441,12 +2439,18 @@ fn push_transcript_atom(
 /// Blocks after the first start on a line boundary, so the only cross-block state is the style
 /// prefix carried in `style_prefix`. A block whose rendered text ends with a newline produces an
 /// empty trailing line that only belongs to the transcript when the block is the last one.
+///
+/// The rows are already spans, so the terminator reset `wrap_text` appends to the transcript's last
+/// line has nothing left to close: every cell carries its own style.
+///
+/// The block's ANSI rows are ingested once, when the block is built or rebuilt; a steady-state
+/// frame only reads the cached lines.
 fn wrap_transcript_block_lines(
     style_prefix: &str,
     rendered: &str,
     width: usize,
     is_last: bool,
-) -> (Vec<String>, AnsiStyleTracker) {
+) -> (Vec<Line<'static>>, AnsiStyleTracker) {
     let width = width.max(1);
     let normalized = rendered.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = Vec::new();
@@ -2462,15 +2466,8 @@ fn wrap_transcript_block_lines(
         } else {
             tracker.active_codes()
         };
-        lines.extend(wrap_single_line(&format!("{prefix}{part}"), width));
+        lines.extend(widgets::text::wrap_ansi(&format!("{prefix}{part}"), width));
         update_style_tracker_from_text(part, &mut tracker);
-    }
-    if is_last
-        && tracker.has_active_codes()
-        && let Some(last) = lines.last_mut()
-    {
-        last.push_str(&tracker.line_end_reset());
-        last.push_str("\x1b[0m");
     }
     (lines, tracker)
 }
@@ -20070,25 +20067,25 @@ fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
     if row >= area.height {
         return;
     }
-    frame.render_widget(Paragraph::new(line), Rect::new(0, row, area.width, 1));
+    paint::paint_text_line(frame.buffer_mut(), row, &line);
 }
 
 /// Wrapped transcript rows for the chat area: cached transcript lines plus the text appended after
 /// them (streamed tool calls, interaction prompts, pickers, the login panel).
 struct TranscriptLines<'a> {
     cached: Option<&'a RenderedTranscript<'a>>,
-    extra: Vec<String>,
+    extra: Vec<Line<'static>>,
 }
 
 impl<'a> TranscriptLines<'a> {
-    fn from_text(lines: Vec<String>) -> Self {
+    fn from_text(lines: Vec<Line<'static>>) -> Self {
         Self {
             cached: None,
             extra: lines,
         }
     }
 
-    fn with_cached(cached: &'a RenderedTranscript<'a>, extra: Vec<String>) -> Self {
+    fn with_cached(cached: &'a RenderedTranscript<'a>, extra: Vec<Line<'static>>) -> Self {
         Self {
             cached: Some(cached),
             extra,
@@ -20099,7 +20096,7 @@ impl<'a> TranscriptLines<'a> {
         self.cached.map_or(0, RenderedTranscript::line_count) + self.extra.len()
     }
 
-    fn line(&self, index: usize) -> &str {
+    fn line(&self, index: usize) -> &Line<'static> {
         let cached_lines = self.cached.map_or(0, RenderedTranscript::line_count);
         if let Some(cached) = self.cached
             && index < cached_lines
@@ -20108,7 +20105,7 @@ impl<'a> TranscriptLines<'a> {
         }
         self.extra
             .get(index.saturating_sub(cached_lines))
-            .map_or("", String::as_str)
+            .unwrap_or(&widgets::text::EMPTY_LINE)
     }
 }
 
@@ -20120,7 +20117,10 @@ impl<'a> TranscriptLines<'a> {
 /// rest wraps on its own. Overlay headers are styled spans, so their ANSI prefix sits before the
 /// separator; that prefix must be zero-width for this to be equivalent, which every producer
 /// satisfies today.
-fn transcript_overlay_lines(overlay: &str, width: usize) -> Vec<String> {
+///
+/// This is the one transcript row source that is wrapped and ingested on every frame, because the
+/// overlay is rebuilt from live state; the cached transcript rows are not re-parsed.
+fn transcript_overlay_lines(overlay: &str, width: usize) -> Vec<Line<'static>> {
     if overlay.is_empty() {
         return Vec::new();
     }
@@ -20128,7 +20128,7 @@ fn transcript_overlay_lines(overlay: &str, width: usize) -> Vec<String> {
         Some((prefix, rest)) if display_width(prefix) == 0 => format!("{prefix}{rest}"),
         _ => overlay.to_owned(),
     };
-    wrap_text(&text, width)
+    widgets::text::wrap_ansi(&text, width)
 }
 
 /// Paints the visible transcript window and reports the screen row of every visible tool block.
@@ -20174,7 +20174,11 @@ fn draw_transcript_lines(
         if row >= output_rows {
             break;
         }
-        paint_row(frame, transcript_start + row, lines.line(start + row));
+        paint_line(
+            frame,
+            transcript_start + row,
+            lines.line(start + row).clone(),
+        );
     }
     tool_detail_rows
 }
@@ -20787,14 +20791,22 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let tool_detail_rows = if let Some(base_text) = base_text {
-        let lines =
-            TranscriptLines::from_text(wrap_text(&format!("{base_text}{overlay}"), safe_width));
+        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
+            &format!("{base_text}{overlay}"),
+            safe_width,
+        ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else if todos_body {
-        let lines = TranscriptLines::from_text(wrap_text(&render_todos_panel(app), safe_width));
+        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
+            &render_todos_panel(app),
+            safe_width,
+        ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else if goal_body {
-        let lines = TranscriptLines::from_text(wrap_text(&render_goal_panel(app), safe_width));
+        let lines = TranscriptLines::from_text(widgets::text::wrap_ansi(
+            &render_goal_panel(app),
+            safe_width,
+        ));
         draw_transcript_lines(frame, app, &lines, None, transcript_start, output_rows)
     } else {
         let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
@@ -25221,21 +25233,16 @@ mod tests {
             },
             |rendered| {
                 (0..rendered.line_count())
-                    .map(|index| rendered.line(index).to_owned())
+                    .map(|index| rendered.line(index).clone())
                     .collect::<Vec<_>>()
             },
         );
-        assert_eq!(
-            cached_lines.len(),
-            expected_lines.len(),
-            "cached line count differs from wrap_text"
+        widgets::equivalence::assert_same_rows(
+            "cached lines against wrap_text of the legacy render",
+            &cached_lines,
+            &expected_lines,
+            width.min(usize::from(u16::MAX)) as u16,
         );
-        for (index, (cached, expected)) in cached_lines.iter().zip(&expected_lines).enumerate() {
-            assert_eq!(
-                cached, expected,
-                "cached line {index} differs from wrap_text"
-            );
-        }
     }
 
     fn push_tool_call(transcript: &mut Transcript, call_id: &str, command: &str, output: &str) {
@@ -25390,6 +25397,30 @@ mod tests {
                                 "{label} differs (width {width}, hide_thinking {hide_thinking}, \
                                  expanded {expanded:?}, focused {focused:?})"
                             );
+                            let lines = transcript.with_rendered(
+                                &TranscriptRenderRequest {
+                                    expanded,
+                                    focused: *focused,
+                                    width,
+                                    workspace_root: None,
+                                    hide_thinking,
+                                    tool_details_key: "Ctrl+O",
+                                },
+                                |rendered| {
+                                    (0..rendered.line_count())
+                                        .map(|index| rendered.line(index).clone())
+                                        .collect::<Vec<_>>()
+                                },
+                            );
+                            widgets::equivalence::assert_same_rows(
+                                &format!(
+                                    "{label} width {width} hide_thinking {hide_thinking} \
+                                     expanded {expanded:?} focused {focused:?}"
+                                ),
+                                &lines,
+                                &wrap_text(&legacy.0, width),
+                                width.min(usize::from(u16::MAX)) as u16,
+                            );
                         }
                     }
                 }
@@ -25427,25 +25458,19 @@ mod tests {
                                 },
                                 |rendered| {
                                     (0..rendered.line_count())
-                                        .map(|index| rendered.line(index).to_owned())
+                                        .map(|index| rendered.line(index).clone())
                                         .collect::<Vec<_>>()
                                 },
                             );
-                            assert_eq!(
-                                cached.len(),
-                                expected.len(),
-                                "{label} line count differs (width {width}, hide_thinking \
-                                 {hide_thinking})"
+                            widgets::equivalence::assert_same_rows(
+                                &format!(
+                                    "{label} width {width} hide_thinking {hide_thinking} \
+                                     expanded {expanded:?} focused {focused:?}"
+                                ),
+                                &cached,
+                                &expected,
+                                width.min(usize::from(u16::MAX)) as u16,
                             );
-                            for (index, (cached, expected)) in
-                                cached.iter().zip(&expected).enumerate()
-                            {
-                                assert_eq!(
-                                    cached, expected,
-                                    "{label} line {index} differs (width {width}, hide_thinking \
-                                     {hide_thinking})"
-                                );
-                            }
                         }
                     }
                 }
@@ -25572,12 +25597,6 @@ mod tests {
         render_cache_assert_matches_legacy(&transcript, &expanded, None, 40, false);
     }
 
-    /// Visible text of each row: the overlay merge may move a zero-width ANSI prefix between two
-    /// adjacent rows, so layout equivalence is compared on what the terminal shows.
-    fn strip_ansi_lines(lines: &[String]) -> Vec<String> {
-        lines.iter().map(|line| strip_ansi(line)).collect()
-    }
-
     fn strip_ansi(text: &str) -> String {
         let mut visible = String::new();
         let mut rest = text;
@@ -25619,22 +25638,25 @@ mod tests {
                     tool_details_key: "Ctrl+O",
                 };
                 for overlay in &overlays {
-                    let expected =
-                        strip_ansi_lines(&wrap_text(&format!("{rendered}{overlay}"), width));
-                    let actual = transcript.with_rendered(&request, |cached| {
+                    let expected = wrap_text(&format!("{rendered}{overlay}"), width);
+                    transcript.with_rendered(&request, |cached| {
                         let view = TranscriptLines::with_cached(
                             cached,
                             transcript_overlay_lines(overlay, width),
                         );
                         let lines = (0..view.line_count())
-                            .map(|index| view.line(index).to_owned())
+                            .map(|index| view.line(index).clone())
                             .collect::<Vec<_>>();
-                        strip_ansi_lines(&lines)
+                        widgets::equivalence::assert_same_rows(
+                            &format!(
+                                "transcript view fixture {label} width {width} overlay \
+                                 {overlay:?}"
+                            ),
+                            &lines,
+                            &expected,
+                            width.min(usize::from(u16::MAX)) as u16,
+                        );
                     });
-                    assert_eq!(
-                        actual, expected,
-                        "fixture {label} width {width} overlay {overlay:?}"
-                    );
                 }
             }
         }

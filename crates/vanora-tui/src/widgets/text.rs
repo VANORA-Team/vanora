@@ -8,6 +8,19 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::{
+    grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len,
+    widgets::ansi::{SgrState, link_parts, sgr_params},
+    wrap_text,
+};
+
+/// The row an empty transcript slot paints.
+pub(crate) static EMPTY_LINE: Line<'static> = Line {
+    style: Style::new(),
+    alignment: None,
+    spans: Vec::new(),
+};
+
 /// A span for text that carries no theme color.
 pub(crate) fn plain(text: impl Into<Cow<'static, str>>) -> Span<'static> {
     span(crate::theme::style(None, None), text)
@@ -19,6 +32,83 @@ pub(crate) fn span(style: Style, text: impl Into<Cow<'static, str>>) -> Span<'st
 
 pub(crate) fn line(spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
+}
+
+/// Splits an ANSI-styled string into one `Line` per newline, mapping SGR/OSC8 to span styles.
+pub(crate) fn from_ansi(text: &str) -> Vec<Line<'static>> {
+    text.split('\n').map(line_from_ansi).collect()
+}
+
+/// The styled equivalent of `wrap_text`: the same rows, carried as spans.
+///
+/// `wrap_text` already leaves every row self-contained (styles carried onto continuation lines,
+/// links closed and reopened, the trailing reset on the last row), so wrapping keeps a single
+/// implementation and the rows only have to be ingested here. The trailing reset is zero-width, so
+/// ingesting it drops no cell.
+pub(crate) fn wrap_ansi(text: &str, width: usize) -> Vec<Line<'static>> {
+    // No wrapped row holds a newline, so the ingest returns exactly one line per row.
+    from_ansi(&wrap_text(text, width).join("\n"))
+}
+
+fn line_from_ansi(text: &str) -> Line<'static> {
+    let mut sgr = SgrState::default();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(len) = terminal_escape_sequence_len(rest) {
+            let (sequence, tail) = rest.split_at(len);
+            rest = tail;
+            match parse_osc8_sequence(sequence) {
+                // A hyperlink is painted as one cell carrying its escape sequence, so the run
+                // keeps the whole link in a single span.
+                Some(Some(_)) => {
+                    if let Some((label, close, tail)) = link_parts(rest) {
+                        push_run(&mut spans, &mut run, sgr.style());
+                        spans.push(span(sgr.style(), format!("{sequence}{label}{close}")));
+                        rest = tail;
+                    }
+                }
+                // A closing sequence without an open link carries no text.
+                Some(None) => {}
+                None => {
+                    if let Some(params) = sgr_params(sequence) {
+                        push_run(&mut spans, &mut run, sgr.style());
+                        sgr.apply(params);
+                    }
+                    // Any other sequence is zero-width and carries no text either.
+                }
+            }
+            continue;
+        }
+
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("a non-empty string has a grapheme");
+        let Some(tail) = rest.strip_prefix(grapheme) else {
+            break;
+        };
+        rest = tail;
+        // A tab paints the three columns the layout math gives it as unstyled blanks.
+        if grapheme == "\t" {
+            push_run(&mut spans, &mut run, sgr.style());
+            spans.push(span(
+                crate::theme::style(None, None),
+                " ".repeat(grapheme_width(grapheme)),
+            ));
+            continue;
+        }
+        run.push_str(grapheme);
+    }
+    push_run(&mut spans, &mut run, sgr.style());
+    line(spans)
+}
+
+fn push_run(spans: &mut Vec<Span<'static>>, run: &mut String, style: Style) {
+    if !run.is_empty() {
+        spans.push(span(style, std::mem::take(run)));
+    }
 }
 
 /// Display width of `line` in terminal columns.
@@ -186,6 +276,73 @@ mod tests {
 
         assert_eq!(text_of(&clipped), "abcd\u{200b}");
         assert_eq!(line_width(&clipped), 4);
+    }
+
+    fn text_of_line(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn from_ansi_splits_rows_and_maps_sgr_to_span_styles() {
+        init_test_theme();
+        let lines = from_ansi("\x1b[31mred\x1b[0m plain\n\x1b[1;4mbold\x1b[22;24m");
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(text_of_line(&lines[0]), "red plain");
+        assert_eq!(
+            lines[0].spans[0].style,
+            crate::theme::style(None, None).fg(ratatui::style::Color::Indexed(1))
+        );
+        assert_eq!(lines[0].spans[1].style, crate::theme::style(None, None));
+        assert_eq!(text_of_line(&lines[1]), "bold");
+        assert_eq!(
+            lines[1].spans[0].style,
+            crate::theme::style(None, None)
+                .add_modifier(ratatui::style::Modifier::BOLD)
+                .add_modifier(ratatui::style::Modifier::UNDERLINED)
+        );
+    }
+
+    #[test]
+    fn from_ansi_keeps_a_hyperlink_in_one_span() {
+        let link = "\x1b]8;;https://example.com\x1b\\click here\x1b]8;;\x1b\\";
+        let lines = from_ansi(&format!("a {link} b"));
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].spans.len(), 3);
+        assert_eq!(text_of_line(&lines[0]), format!("a {link} b"));
+    }
+
+    #[test]
+    fn from_ansi_paints_a_tab_as_three_unstyled_blanks() {
+        init_test_theme();
+        let lines = from_ansi("\x1b[41mab\tc\x1b[0m");
+
+        assert_eq!(lines[0].spans.len(), 3);
+        assert_eq!(text_of_line(&lines[0]), "ab   c");
+        assert_eq!(
+            lines[0].spans[1].style,
+            crate::theme::style(None, None),
+            "the tab columns stay unstyled, like the reset cells paint_row leaves there"
+        );
+    }
+
+    #[test]
+    fn wrap_ansi_keeps_one_row_per_wrapped_ansi_row() {
+        init_test_theme();
+        let wrapped = wrap_ansi("\x1b[31mhello world\x1b[0m", 6);
+
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(text_of_line(&wrapped[0]), "hello");
+        assert_eq!(text_of_line(&wrapped[1]), "world");
+        assert_eq!(
+            wrapped[1].spans[0].style,
+            crate::theme::style(None, None).fg(ratatui::style::Color::Indexed(1)),
+            "the continuation row carries the style"
+        );
     }
 
     #[test]

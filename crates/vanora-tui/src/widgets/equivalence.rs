@@ -5,19 +5,14 @@
 //! the `legacy_*` builders in the tests are frozen copies of the ANSI
 //! implementations those rows replaced.
 
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    text::Line,
-    widgets::{Paragraph, Widget},
-};
+use ratatui::{buffer::Buffer, layout::Rect, text::Line};
 
 use crate::paint;
 
-/// The cells `Paragraph` paints for `line` in a one-row area of `width`.
+/// The cells the production line painter paints for `line` in a one-row area of `width`.
 pub(crate) fn buffer_from_line(line: &Line<'static>, width: u16) -> Buffer {
     let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
-    Paragraph::new(line.clone()).render(Rect::new(0, 0, width, 1), &mut buffer);
+    paint::paint_text_line(&mut buffer, 0, line);
     buffer
 }
 
@@ -38,6 +33,24 @@ pub(crate) fn assert_same_row(label: &str, line: &Line<'static>, ansi: &str, wid
         &row_cells(&rendered, 0, width),
         &row_cells(&legacy, 0, width),
     );
+}
+
+/// Panics on the first cell where `lines` and the legacy ANSI `rows` disagree.
+///
+/// Extra rows on either side are a failure: the migrated pipeline has to produce the same rows the
+/// ANSI string wrapped into.
+#[track_caller]
+pub(crate) fn assert_same_rows(label: &str, lines: &[Line<'static>], rows: &[String], width: u16) {
+    assert_eq!(
+        lines.len(),
+        rows.len(),
+        "{label}: row count changed ({} lines vs {} ANSI rows)",
+        lines.len(),
+        rows.len()
+    );
+    for (index, (line, ansi)) in lines.iter().zip(rows).enumerate() {
+        assert_same_row(&format!("{label} row {index}"), line, ansi, width);
+    }
 }
 
 /// Panics on the first cell where the frame row `row` and `ansi` disagree.
@@ -272,6 +285,67 @@ mod tests {
             }
         }
         assert_eq!(cases, 18);
+    }
+
+    #[test]
+    fn wrap_ansi_paints_the_same_cells_as_wrap_text() {
+        init_test_theme();
+        let link = "\x1b]8;;https://example.com\x1b\\click here\x1b]8;;\x1b\\";
+        let fixtures: Vec<(&str, String)> = vec![
+            ("plain", "hello world".to_owned()),
+            ("word boundaries", "alpha beta gamma".to_owned()),
+            ("dropped wrap spaces", "one two three four five".to_owned()),
+            ("cjk", "日本語の文章です".to_owned()),
+            ("styled word wrap", "\x1b[31mhello world\x1b[0m".to_owned()),
+            (
+                "styled and bold",
+                "\x1b[1;4mmixed \x1b[31mstyled text that wraps\x1b[0m".to_owned(),
+            ),
+            ("hyperlink", format!("a {link} b")),
+            ("hyperlink wrap", link.to_owned()),
+            (
+                "tab in a styled code block",
+                "\x1b[48;5;236mfn main() {\n\tprintln!(\"tabs\");\n}\x1b[0m".to_owned(),
+            ),
+            ("wide graphemes", "日本語のテキストです".to_owned()),
+            ("emoji", "smile 😀 emoji 😀 wrap".to_owned()),
+            (
+                "embedded newlines",
+                "first line\nsecond line that wraps\n\nfourth".to_owned(),
+            ),
+            (
+                "transcript shaped",
+                format!(
+                    "\x1b[38;5;6m╭─ Session 1 ─╮\x1b[0m\n\n\x1b[2mthinking about\x1b[0m the next step\n\n{link}\n\n\x1b[48;5;236mcode\tblock\x1b[0m"
+                ),
+            ),
+            ("empty", String::new()),
+        ];
+
+        let mut cases = 0;
+        for (label, text) in &fixtures {
+            for width in [6usize, 10, 24, 40, 80] {
+                assert_same_rows(
+                    &format!("wrap_ansi {label} width {width}"),
+                    &crate::widgets::text::wrap_ansi(text, width),
+                    &crate::wrap_text(text, width),
+                    width as u16,
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 70);
+    }
+
+    #[test]
+    fn from_ansi_splits_rows_the_way_the_ansi_string_does() {
+        init_test_theme();
+        let text =
+            "\x1b[31mred\x1b[0m\n\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n\tafter";
+        let lines = crate::widgets::text::from_ansi(text);
+        let rows = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
+
+        assert_same_rows("from_ansi", &lines, &rows, 24);
     }
 
     #[test]

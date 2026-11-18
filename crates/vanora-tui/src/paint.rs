@@ -1,19 +1,24 @@
-//! Paints one styled ANSI row string into ratatui buffer cells.
+//! Paints styled rows into ratatui buffer cells.
 //!
-//! The TUI still builds every row as an ANSI string (`theme::foreground`,
-//! markdown rendering, ...). This module turns such a string into cells so
-//! ratatui's buffer diff can do the terminal work, without changing layout:
-//! the same graphemes land in the same columns.
+//! The TUI still builds most rows as ANSI strings (`theme::foreground`,
+//! markdown rendering, ...) and some as ratatui lines (the chrome rows, the
+//! transcript). Both are turned into cells here so ratatui's buffer diff can do
+//! the terminal work, without changing layout: the same graphemes land in the
+//! same columns, whichever path produced the row.
 
 use std::num::NonZeroU16;
 
 use ratatui::{
     buffer::{Buffer, Cell, CellDiffOption},
-    style::{Color, Modifier, Style},
+    style::Style,
+    text::Line,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{display_width, grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len};
+use crate::{
+    display_width, grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len,
+    widgets::ansi::{SgrState, link_parts, sgr_params},
+};
 
 /// Paints `text` into `row`, clipped to the buffer width, blanking the rest of
 /// the row so cells from a wider previous row cannot survive.
@@ -22,58 +27,118 @@ pub(crate) fn paint_row(buffer: &mut Buffer, row: u16, text: &str) {
     if row >= area.height {
         return;
     }
-    for column in 0..area.width {
+    blank_row(buffer, row);
+
+    let mut sgr = SgrState::default();
+    let mut column = 0u16;
+    // The SGR sequences split the row into runs that share one style; each run is
+    // written with the style in force where it starts.
+    let mut run_start = 0usize;
+    let mut cursor = 0usize;
+    while cursor < text.len() && column < area.width {
+        let rest = text.get(cursor..).unwrap_or_default();
+        let Some(len) = terminal_escape_sequence_len(rest) else {
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("a non-empty string has a grapheme");
+            cursor += grapheme.len();
+            continue;
+        };
+        let Some((sequence, _)) = rest.split_at_checked(len) else {
+            break;
+        };
+        if let Some(params) = sgr_params(sequence) {
+            column = write_run(
+                buffer,
+                row,
+                column,
+                text.get(run_start..cursor).unwrap_or_default(),
+                sgr.style(),
+            );
+            sgr.apply(params);
+            run_start = cursor + len;
+        }
+        cursor += len;
+    }
+    write_run(
+        buffer,
+        row,
+        column,
+        text.get(run_start..).unwrap_or_default(),
+        sgr.style(),
+    );
+}
+
+/// Paints `line` into `row` the same way `paint_row` paints an ANSI row.
+pub(crate) fn paint_text_line(buffer: &mut Buffer, row: u16, line: &Line<'_>) {
+    let area = buffer.area;
+    if row >= area.height {
+        return;
+    }
+    blank_row(buffer, row);
+
+    let mut column = 0u16;
+    for span in &line.spans {
+        if column >= area.width {
+            return;
+        }
+        let style = line.style.patch(span.style);
+        column = write_run(buffer, row, column, &span.content, style);
+    }
+}
+
+fn blank_row(buffer: &mut Buffer, row: u16) {
+    for column in 0..buffer.area.width {
         if let Some(cell) = cell_mut(buffer, row, column) {
             cell.reset();
         }
     }
+}
 
-    let mut sgr = SgrState::default();
-    let mut column = 0u16;
+/// Paints one style-homogeneous run of `text` from `column` on and returns the next free column.
+///
+/// The run may still carry zero-width escape sequences: an OSC 8 hyperlink is squeezed into one
+/// cell so the terminal applies the escape sequence with the link text and ratatui knows its
+/// width, and any other sequence is skipped. Paint stops at the buffer edge, so a wide grapheme is
+/// dropped rather than split.
+fn write_run(buffer: &mut Buffer, row: u16, column: u16, text: &str, style: Style) -> u16 {
+    let area = buffer.area;
+    let mut column = column;
     let mut rest = text;
     while !rest.is_empty() && column < area.width {
         if let Some(len) = terminal_escape_sequence_len(rest) {
             let (sequence, tail) = rest.split_at(len);
             rest = tail;
-            match parse_osc8_sequence(sequence) {
-                // A hyperlink is squeezed into one cell so the terminal applies the
-                // escape sequence with the link text and ratatui knows its width.
-                Some(Some(_)) => {
-                    let Some((label, close, tail)) = link_parts(rest) else {
-                        break;
-                    };
-                    let Ok(width) = u16::try_from(display_width(label)) else {
-                        break;
-                    };
-                    if width == 0 {
-                        // An empty label carries nothing to render.
-                        rest = tail;
-                        continue;
-                    }
-                    if column.saturating_add(width) > area.width {
-                        // The link does not fit: paint the label as plain text and let
-                        // the grapheme path clip it, so the row keeps its prefix.
-                        rest = label;
-                        continue;
-                    }
+            // A closing sequence without an open link carries no text, and so does an open link
+            // that never closes: without a label boundary the sequence is only zero-width.
+            if let Some(Some(_)) = parse_osc8_sequence(sequence)
+                && let Some((label, close, tail)) = link_parts(rest)
+            {
+                let Ok(width) = u16::try_from(display_width(label)) else {
+                    break;
+                };
+                if width == 0 {
+                    // An empty label carries nothing to render.
                     rest = tail;
-                    if let Some(cell) = cell_mut(buffer, row, column)
-                        && let Some(forced) = NonZeroU16::new(width)
-                    {
-                        cell.reset();
-                        cell.set_symbol(&format!("{sequence}{label}{close}"));
-                        cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
-                        cell.set_style(sgr.style());
-                    }
-                    column = column.saturating_add(width);
+                    continue;
                 }
-                // A closing sequence without an open link carries no text.
-                Some(None) => {}
-                None => {
-                    if let Some(params) = sgr_params(sequence) {
-                        sgr.apply(params);
-                    }
+                if column.saturating_add(width) > area.width {
+                    // The link does not fit: paint the label as plain text and let
+                    // the grapheme path clip it, so the row keeps its prefix.
+                    rest = label;
+                    continue;
                 }
+                rest = tail;
+                if let Some(cell) = cell_mut(buffer, row, column)
+                    && let Some(forced) = NonZeroU16::new(width)
+                {
+                    cell.reset();
+                    cell.set_symbol(&format!("{sequence}{label}{close}"));
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
+                    cell.set_style(style);
+                }
+                column = column.saturating_add(width);
             }
             continue;
         }
@@ -105,7 +170,7 @@ pub(crate) fn paint_row(buffer: &mut Buffer, row: u16, text: &str) {
         if let Some(cell) = cell_mut(buffer, row, column) {
             cell.reset();
             cell.set_symbol(grapheme);
-            cell.set_style(sgr.style());
+            cell.set_style(style);
         }
         let mut covered = 1u16;
         while covered < width {
@@ -116,24 +181,7 @@ pub(crate) fn paint_row(buffer: &mut Buffer, row: u16, text: &str) {
         }
         column = column.saturating_add(width);
     }
-}
-
-/// Splits the label, the closing sequence and the remaining text of a link.
-fn link_parts(text: &str) -> Option<(&str, &str, &str)> {
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let (label, rest) = text.split_at(cursor);
-        if let Some(len) = terminal_escape_sequence_len(rest) {
-            let (sequence, tail) = rest.split_at(len);
-            if matches!(parse_osc8_sequence(sequence), Some(None)) {
-                return Some((label, sequence, tail));
-            }
-            cursor += len;
-            continue;
-        }
-        cursor += rest.graphemes(true).next()?.len();
-    }
-    None
+    column
 }
 
 fn cell_mut(buffer: &mut Buffer, row: u16, column: u16) -> Option<&mut Cell> {
@@ -144,177 +192,13 @@ fn cell_mut(buffer: &mut Buffer, row: u16, column: u16) -> Option<&mut Cell> {
     buffer.cell_mut((area.x.saturating_add(column), area.y.saturating_add(row)))
 }
 
-/// The `\x1b[...m` parameters, or `None` for any other escape sequence.
-fn sgr_params(sequence: &str) -> Option<&str> {
-    let params = sequence.strip_prefix("\x1b[")?;
-    params.strip_suffix('m')
-}
-
-#[derive(Clone, Copy, Default)]
-struct SgrState {
-    fg: Option<Color>,
-    bg: Option<Color>,
-    modifiers: Modifier,
-}
-
-impl SgrState {
-    fn style(self) -> Style {
-        Style::new()
-            .fg(self.fg.unwrap_or(Color::Reset))
-            .bg(self.bg.unwrap_or(Color::Reset))
-            .add_modifier(self.modifiers)
-    }
-
-    fn apply(&mut self, params: &str) {
-        let mut codes = Vec::new();
-        for part in params.split(';') {
-            if part.is_empty() {
-                codes.push(0);
-                continue;
-            }
-            let Ok(code) = part.parse::<u16>() else {
-                return;
-            };
-            codes.push(code);
-        }
-        if codes.is_empty() {
-            codes.push(0);
-        }
-
-        let mut index = 0;
-        while index < codes.len() {
-            let code = codes[index];
-            index += 1;
-            let target_fg = match code {
-                0 => {
-                    *self = Self::default();
-                    continue;
-                }
-                1 => {
-                    self.modifiers.insert(Modifier::BOLD);
-                    continue;
-                }
-                2 => {
-                    self.modifiers.insert(Modifier::DIM);
-                    continue;
-                }
-                3 => {
-                    self.modifiers.insert(Modifier::ITALIC);
-                    continue;
-                }
-                4 => {
-                    self.modifiers.insert(Modifier::UNDERLINED);
-                    continue;
-                }
-                5 => {
-                    self.modifiers.insert(Modifier::SLOW_BLINK);
-                    continue;
-                }
-                7 => {
-                    self.modifiers.insert(Modifier::REVERSED);
-                    continue;
-                }
-                8 => {
-                    self.modifiers.insert(Modifier::HIDDEN);
-                    continue;
-                }
-                9 => {
-                    self.modifiers.insert(Modifier::CROSSED_OUT);
-                    continue;
-                }
-                22 => {
-                    self.modifiers.remove(Modifier::BOLD | Modifier::DIM);
-                    continue;
-                }
-                23 => {
-                    self.modifiers.remove(Modifier::ITALIC);
-                    continue;
-                }
-                24 => {
-                    self.modifiers.remove(Modifier::UNDERLINED);
-                    continue;
-                }
-                25 => {
-                    self.modifiers.remove(Modifier::SLOW_BLINK);
-                    continue;
-                }
-                27 => {
-                    self.modifiers.remove(Modifier::REVERSED);
-                    continue;
-                }
-                28 => {
-                    self.modifiers.remove(Modifier::HIDDEN);
-                    continue;
-                }
-                29 => {
-                    self.modifiers.remove(Modifier::CROSSED_OUT);
-                    continue;
-                }
-                30..=37 => {
-                    self.fg = Some(Color::Indexed((code - 30) as u8));
-                    continue;
-                }
-                39 => {
-                    self.fg = None;
-                    continue;
-                }
-                40..=47 => {
-                    self.bg = Some(Color::Indexed((code - 40) as u8));
-                    continue;
-                }
-                49 => {
-                    self.bg = None;
-                    continue;
-                }
-                90..=97 => {
-                    self.fg = Some(Color::Indexed((code - 90 + 8) as u8));
-                    continue;
-                }
-                100..=107 => {
-                    self.bg = Some(Color::Indexed((code - 100 + 8) as u8));
-                    continue;
-                }
-                38 | 48 => code == 38,
-                _ => continue,
-            };
-
-            let color = match codes.get(index).copied() {
-                Some(5) => {
-                    let value = codes.get(index + 1).copied();
-                    match value {
-                        Some(value) => {
-                            index += 2;
-                            Some(Color::Indexed(value as u8))
-                        }
-                        None => None,
-                    }
-                }
-                Some(2) => match (
-                    codes.get(index + 1).copied(),
-                    codes.get(index + 2).copied(),
-                    codes.get(index + 3).copied(),
-                ) {
-                    (Some(red), Some(green), Some(blue)) => {
-                        index += 4;
-                        Some(Color::Rgb(red as u8, green as u8, blue as u8))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            match color {
-                Some(color) if target_fg => self.fg = Some(color),
-                Some(color) => self.bg = Some(color),
-                // An incomplete color specification ends the sequence.
-                None => return,
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use ratatui::layout::Rect;
+    use ratatui::{
+        layout::Rect,
+        style::{Color, Modifier},
+        text::Span,
+    };
 
     use super::*;
 
@@ -450,5 +334,56 @@ mod tests {
         paint_row(&mut first, 1, row);
         paint_row(&mut second, 1, row);
         assert!(first.diff(&second).is_empty());
+    }
+
+    #[test]
+    fn a_text_line_paints_the_cells_its_ansi_row_paints() {
+        for row in [
+            "\x1b[38;5;6m╭· Session 1 ×╮\x1b[0m",
+            "\x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\!",
+            "a\tb",
+            "日本語x",
+            "\x1b[1;4mbold underline\x1b[0m",
+            "\x1b[48;2;1;2;3mbackground\x1b[0m rest",
+        ] {
+            let mut ansi_buffer = empty_buffer(24, 1);
+            paint_row(&mut ansi_buffer, 0, row);
+            let mut line_buffer = empty_buffer(24, 1);
+            let lines = crate::widgets::text::from_ansi(row);
+            paint_text_line(&mut line_buffer, 0, &lines[0]);
+
+            assert!(
+                ansi_buffer.diff(&line_buffer).is_empty(),
+                "{row:?} paints different cells as a line than as an ANSI row"
+            );
+            assert_eq!(
+                ansi_buffer[(0, 0)].diff_option,
+                line_buffer[(0, 0)].diff_option,
+                "{row:?} lost the forced cell width"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_line_blanks_the_rest_of_the_row() {
+        let mut buffer = empty_buffer(6, 1);
+        paint_row(&mut buffer, 0, "日本語");
+        let line = Line::from(vec![Span::raw("ab")]);
+
+        paint_text_line(&mut buffer, 0, &line);
+
+        assert_eq!(row_symbols(&buffer, 0), ["a", "b", " ", " ", " ", " "]);
+    }
+
+    #[test]
+    fn a_text_line_applies_the_line_style_under_the_span_style() {
+        let line = Line::from(vec![Span::styled("x", Style::new().bg(Color::Indexed(4)))])
+            .style(Style::new().fg(Color::Indexed(2)));
+        let mut buffer = empty_buffer(2, 1);
+
+        paint_text_line(&mut buffer, 0, &line);
+
+        assert_eq!(buffer[(0, 0)].fg, Color::Indexed(2));
+        assert_eq!(buffer[(0, 0)].bg, Color::Indexed(4));
     }
 }
