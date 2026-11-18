@@ -42,7 +42,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vanora_client::{
-    RemoteAccess, RemoteCreatedGrant, RemoteGrantPermission, RemoteModel, RemoteServerClient,
+    RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,
+    RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemoteServerClient,
     RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
     serialized_record_size,
 };
@@ -51,7 +52,7 @@ use vanora_core::{
     BashExecutionResult, CancellationToken, EntryId, GoalState, GoalStatus, LocalToolFileSystem,
     ModelConfig, ModelCycleDirection, PermissionMode, PromptTemplateCommand, PromptTemplates,
     ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig,
-    SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel,
+    ScopedModel, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog, ThinkingLevel,
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
     ToolPath, VanoraSettings,
     interaction::{
@@ -288,6 +289,7 @@ struct LocalSessionMode {
     model: String,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    scoped_model_options: Vec<ScopedModelOption>,
 }
 
 #[derive(Clone)]
@@ -313,6 +315,7 @@ impl SessionMode {
                 model: local.model.clone(),
                 model_autocomplete_items: local.model_autocomplete_items.clone(),
                 thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                scoped_model_options: local.scoped_model_options.clone(),
                 event_tx,
             })),
             Self::Remote(remote) => {
@@ -356,6 +359,7 @@ impl SessionMode {
                     model: local.model.clone(),
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    scoped_model_options: local.scoped_model_options.clone(),
                     event_tx,
                 });
                 tab.app.transcript.merge_history_after_header(transcript);
@@ -394,6 +398,7 @@ impl SessionMode {
                     model: local.model.clone(),
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
+                    scoped_model_options: local.scoped_model_options.clone(),
                     event_tx,
                 });
                 tab.app.transcript.merge_history_after_header(transcript);
@@ -537,6 +542,17 @@ enum UiEvent {
     },
     RemoteHistoryReloaded(Transcript),
     RemoteAuthorizationFailed(String),
+    DurableTasksLoaded {
+        result: std::result::Result<Vec<RemoteDurableTask>, String>,
+    },
+    DurableTaskDetailLoaded {
+        task_id: i64,
+        result: std::result::Result<(RemoteDurableTask, RemoteDurableEntriesPage), String>,
+    },
+    DurableEntriesPageLoaded {
+        task_id: i64,
+        result: std::result::Result<RemoteDurableEntriesPage, String>,
+    },
 }
 
 enum UiInteractionRequest {
@@ -879,6 +895,7 @@ enum SessionSettingRequest {
         skills: Arc<SkillCatalog>,
     },
     PromptCommandsRefresh,
+    ScopedModels(Vec<ScopedModel>),
 }
 
 struct PendingRemotePrompt {
@@ -897,6 +914,34 @@ struct ToolCallDetails {
     image_previews: Vec<String>,
     is_error: bool,
     duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ScopedModelOption {
+    provider: String,
+    model_id: String,
+    name: String,
+}
+
+impl ScopedModelOption {
+    fn key(&self) -> String {
+        scoped_model_key(&self.provider, &self.model_id)
+    }
+}
+
+struct ScopedModelsEditor {
+    items: Vec<ScopedModelsEditorItem>,
+    selected: usize,
+    enabled_ids: Option<Vec<String>>,
+    dirty: bool,
+}
+
+struct ScopedModelsEditorItem {
+    provider: String,
+    model_id: String,
+    key: String,
+    name: String,
+    current: bool,
 }
 
 struct ModelPicker {
@@ -2382,7 +2427,11 @@ fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
 }
 
 fn paste_clipboard(app: &mut App) -> bool {
-    if app.access_panel.is_some() || app.model_picker.is_some() {
+    if app.access_panel.is_some()
+        || app.model_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
+    {
         return false;
     }
     if app.is_view_only() {
@@ -2535,6 +2584,12 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     );
     app.transcript.push_str(
         "- `/tree` · `/fork` · `/resume` · `/clone` · `/reload` (themes, prompt templates, skills)\n",
+    );
+    app.transcript.push_str(
+        "- `/scoped-models` · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close\n",
+    );
+    app.transcript.push_str(
+        "- `/durable` (remote owner) · ↑/↓ select · Enter details · n next page · r refresh · Esc back/close · read-only\n",
     );
     app.transcript.end_markdown();
     app.transcript.push('\n');
@@ -2710,6 +2765,509 @@ fn handle_tui_settings_command(app: &mut App, prompt: &str) -> bool {
     }
     clear_submitted_command(app, prompt);
     true
+}
+
+fn scoped_model_key(provider: &str, model_id: &str) -> String {
+    format!("{provider}/{model_id}")
+}
+
+fn scoped_selection_is_enabled(enabled: Option<&[String]>, key: &str) -> bool {
+    enabled.is_none_or(|ids| ids.iter().any(|id| id == key))
+}
+
+fn scoped_selection_toggle(
+    enabled: Option<&[String]>,
+    all_ids: &[String],
+    key: &str,
+) -> Option<Vec<String>> {
+    let ids = match enabled {
+        None => all_ids
+            .iter()
+            .filter(|id| id.as_str() != key)
+            .cloned()
+            .collect::<Vec<_>>(),
+        Some(ids) => {
+            let mut ids = ids.to_vec();
+            if let Some(index) = ids.iter().position(|id| id == key) {
+                ids.remove(index);
+            } else {
+                ids.push(key.to_owned());
+            }
+            ids
+        }
+    };
+    if ids.len() == all_ids.len() && all_ids.iter().all(|id| ids.contains(id)) {
+        None
+    } else {
+        Some(ids)
+    }
+}
+
+fn scoped_selection_from_scope(
+    scope: &[ScopedModel],
+    options: &[ScopedModelOption],
+) -> Option<Vec<String>> {
+    if scope.is_empty() {
+        return None;
+    }
+    let all_ids = options
+        .iter()
+        .map(ScopedModelOption::key)
+        .collect::<Vec<_>>();
+    let enabled = scope
+        .iter()
+        .map(|model| scoped_model_key(&model.provider, &model.model_id))
+        .filter(|key| all_ids.iter().any(|id| id == key))
+        .collect::<Vec<_>>();
+    if enabled.len() == all_ids.len() && all_ids.iter().all(|id| enabled.contains(id)) {
+        None
+    } else {
+        Some(enabled)
+    }
+}
+
+fn scoped_scope_from_selection(
+    enabled: Option<&[String]>,
+    options: &[ScopedModelOption],
+) -> Vec<ScopedModel> {
+    let Some(ids) = enabled else {
+        return Vec::new();
+    };
+    let scope = ids
+        .iter()
+        .filter_map(|id| {
+            options.iter().find_map(|option| {
+                (option.key() == *id).then(|| ScopedModel {
+                    provider: option.provider.clone(),
+                    model_id: option.model_id.clone(),
+                    thinking_level: None,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    if scope.is_empty() || scope.len() == options.len() {
+        Vec::new()
+    } else {
+        scope
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ScopedModelsSave {
+    Clear,
+    Persist(Vec<String>),
+}
+
+fn scoped_models_save_action(
+    enabled: Option<&[String]>,
+    options: &[ScopedModelOption],
+) -> ScopedModelsSave {
+    let Some(ids) = enabled else {
+        return ScopedModelsSave::Clear;
+    };
+    let patterns = ids
+        .iter()
+        .filter(|id| options.iter().any(|option| option.key() == **id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if patterns.is_empty()
+        || options
+            .iter()
+            .all(|option| patterns.contains(&option.key()))
+    {
+        ScopedModelsSave::Clear
+    } else {
+        ScopedModelsSave::Persist(patterns)
+    }
+}
+
+fn scoped_selection_label(enabled: Option<&[String]>, total: usize) -> String {
+    match enabled {
+        None => format!("all {total} enabled"),
+        Some(ids) => format!("{}/{} enabled", ids.len(), total),
+    }
+}
+
+fn open_scoped_models_editor(app: &mut App) {
+    if app.remote_access.is_some() {
+        app.status = if app.is_view_only() {
+            "Model scope is server-side and unavailable for view-only remote tabs".to_owned()
+        } else {
+            "Model scope is server-side and unavailable from remote tabs".to_owned()
+        };
+        return;
+    }
+    if app.scoped_model_options.is_empty() {
+        app.status = "No authenticated chat models are available for this session".to_owned();
+        return;
+    }
+    let all_ids = app
+        .scoped_model_options
+        .iter()
+        .map(ScopedModelOption::key)
+        .collect::<Vec<_>>();
+    let enabled_ids = scoped_selection_from_scope(&app.scoped_models, &app.scoped_model_options);
+    let current_model = app.current_model_value.clone();
+    let items = app
+        .scoped_model_options
+        .iter()
+        .map(|option| ScopedModelsEditorItem {
+            provider: option.provider.clone(),
+            model_id: option.model_id.clone(),
+            key: option.key(),
+            name: option.name.clone(),
+            current: current_model.as_deref() == Some(option.key().as_str()),
+        })
+        .collect::<Vec<_>>();
+    let selected = items
+        .iter()
+        .position(|item| item.current)
+        .unwrap_or_default();
+    let label = scoped_selection_label(enabled_ids.as_deref(), all_ids.len());
+    app.scoped_models_editor = Some(ScopedModelsEditor {
+        items,
+        selected,
+        enabled_ids,
+        dirty: false,
+    });
+    app.cancel_prompt_autocomplete();
+    app.scroll_from_bottom = 0;
+    app.status = format!(
+        "Model scope · {label} · Space/Enter toggle · a all · c clear · s save · Esc close"
+    );
+}
+
+fn parse_tui_scoped_models_command(prompt: &str) -> Option<std::result::Result<(), String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/scoped-models")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    if argument.trim().is_empty() {
+        Some(Ok(()))
+    } else {
+        Some(Err("Use /scoped-models without arguments".to_owned()))
+    }
+}
+
+fn handle_tui_scoped_models_command(app: &mut App, prompt: &str) -> bool {
+    let Some(parsed) = parse_tui_scoped_models_command(prompt) else {
+        return false;
+    };
+    match parsed {
+        Ok(()) => open_scoped_models_editor(app),
+        Err(message) => app.status = message,
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn durable_task_status(task: &RemoteDurableTask) -> &str {
+    task.state
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn durable_task_row(task: &RemoteDurableTask) -> String {
+    let blocked = task
+        .blocked_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(|reason| format!(" · blocked: {}", sanitize_single_line(reason)))
+        .unwrap_or_default();
+    format!(
+        "#{} · {} v{} · {} · restarts {}{blocked}",
+        task.id,
+        sanitize_single_line(&task.kind),
+        task.version,
+        sanitize_single_line(durable_task_status(task)),
+        task.restarts
+    )
+}
+
+fn durable_entry_row(entry: &RemoteDurableEntry) -> String {
+    let by_task = entry
+        .by_task_id
+        .map(|task_id| format!(" · task #{task_id}"))
+        .unwrap_or_default();
+    let data = entry
+        .data
+        .as_ref()
+        .map(|data| format!(" · {}", sanitize_single_line(&data.to_string())))
+        .unwrap_or_default();
+    format!(
+        "#{} · {}{by_task}{data}",
+        entry.id,
+        sanitize_single_line(&entry.kind)
+    )
+}
+
+fn durable_detail_begin_next_page(detail: &mut DurableTaskDetail) -> Option<i64> {
+    if detail.loading {
+        return None;
+    }
+    let after = detail.next_after?;
+    detail.loading = true;
+    Some(after)
+}
+
+fn durable_detail_append_page(detail: &mut DurableTaskDetail, page: RemoteDurableEntriesPage) {
+    for entry in page.entries {
+        if !detail
+            .entries
+            .iter()
+            .any(|existing| existing.id == entry.id)
+        {
+            detail.entries.push(entry);
+        }
+    }
+    detail.next_after = page.next_after;
+    detail.loading = false;
+}
+
+fn request_durable_tasks(
+    client: RemoteServerClient,
+    tab_id: usize,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    tokio::spawn(async move {
+        let result = client
+            .list_durable_tasks()
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((tab_id, UiEvent::DurableTasksLoaded { result }));
+    });
+}
+
+fn request_durable_task_detail(
+    client: RemoteServerClient,
+    tab_id: usize,
+    task_id: i64,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    tokio::spawn(async move {
+        let result = async {
+            let task = client.get_durable_task(task_id).await?;
+            let page = client
+                .get_durable_conversation_entries_page(task.conversation_id, None, Some(50))
+                .await?;
+            Ok::<_, anyhow::Error>((task, page))
+        }
+        .await
+        .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((tab_id, UiEvent::DurableTaskDetailLoaded { task_id, result }));
+    });
+}
+
+fn request_durable_entries_page(
+    client: RemoteServerClient,
+    tab_id: usize,
+    task_id: i64,
+    conversation_id: i64,
+    after: i64,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    tokio::spawn(async move {
+        let result = client
+            .get_durable_conversation_entries_page(conversation_id, Some(after), Some(50))
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::DurableEntriesPageLoaded { task_id, result },
+        ));
+    });
+}
+
+fn parse_tui_durable_command(prompt: &str) -> Option<std::result::Result<(), String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/durable")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    if argument.trim().is_empty() {
+        Some(Ok(()))
+    } else {
+        Some(Err("Use /durable without arguments".to_owned()))
+    }
+}
+
+fn handle_tui_durable_command(
+    app: &mut App,
+    tab_id: usize,
+    remote: Option<(RemoteServerClient, RemoteAccess)>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_durable_command(prompt) else {
+        return false;
+    };
+    match parsed {
+        Err(message) => app.status = message,
+        Ok(()) => match remote {
+            Some((client, RemoteAccess::Owner)) => {
+                app.durable_panel = Some(DurablePanel {
+                    tasks: Vec::new(),
+                    selected: 0,
+                    loading: true,
+                    detail: None,
+                });
+                app.scroll_from_bottom = 0;
+                app.status = "Loading Durable tasks…".to_owned();
+                request_durable_tasks(client, tab_id, event_tx.clone());
+            }
+            Some((_, RemoteAccess::Grant { .. })) => {
+                app.status =
+                    "Durable is owner/server-only · grant tokens cannot view Durable tasks"
+                        .to_owned();
+            }
+            None => {
+                app.status =
+                    "Durable is owner/server-only · connect to a Vanora server as its owner"
+                        .to_owned();
+            }
+        },
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+fn render_durable_panel(panel: &DurablePanel) -> String {
+    let mut text = String::new();
+    if let Some(detail) = &panel.detail {
+        text.push_str(&theme::foreground(
+            "accent",
+            "\n── Durable task detail ──\n",
+        ));
+        for (label, value) in durable_detail_fields(detail) {
+            text.push_str(&format!("  {label}: {}\n", sanitize_terminal_text(&value)));
+        }
+        text.push_str(&theme::foreground("accent", "\n── Durable transcript ──\n"));
+        if detail.entries.is_empty() {
+            text.push_str(&theme::foreground(
+                "muted",
+                if detail.loading {
+                    "  Loading transcript…\n"
+                } else {
+                    "  No transcript entries on this page.\n"
+                },
+            ));
+        } else {
+            for entry in &detail.entries {
+                text.push_str(&format!("  {}\n", durable_entry_row(entry)));
+            }
+        }
+        if detail.loading && !detail.entries.is_empty() {
+            text.push_str(&theme::foreground("muted", "  Loading next page…\n"));
+        } else if detail.next_after.is_some() {
+            text.push_str(&theme::foreground(
+                "muted",
+                "  n load next transcript page\n",
+            ));
+        } else {
+            text.push_str(&theme::foreground("muted", "  End of transcript\n"));
+        }
+        text.push_str(&theme::foreground(
+            "muted",
+            "  Read-only · no submit, abort, or signal actions\n",
+        ));
+        return text;
+    }
+
+    text.push_str(&theme::foreground("accent", "\n── Durable tasks ──\n"));
+    if panel.tasks.is_empty() {
+        text.push_str(&theme::foreground(
+            "muted",
+            if panel.loading {
+                "  Loading Durable tasks…\n"
+            } else {
+                "  No Durable tasks.\n"
+            },
+        ));
+    } else {
+        const VISIBLE_TASKS: usize = 10;
+        let start = panel
+            .selected
+            .saturating_sub(VISIBLE_TASKS / 2)
+            .min(panel.tasks.len().saturating_sub(VISIBLE_TASKS));
+        for (index, task) in panel
+            .tasks
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_TASKS)
+        {
+            let marker = if index == panel.selected { "›" } else { " " };
+            let line = format!("{marker} {}", durable_task_row(task));
+            if index == panel.selected {
+                text.push_str(&theme::foreground("text", &line));
+            } else {
+                text.push_str(&theme::foreground("muted", &line));
+            }
+            text.push('\n');
+        }
+        if panel.tasks.len() > VISIBLE_TASKS {
+            text.push_str(&theme::foreground(
+                "muted",
+                &format!("  ({}/{})\n", panel.selected + 1, panel.tasks.len()),
+            ));
+        }
+    }
+    if panel.loading && !panel.tasks.is_empty() {
+        text.push_str(&theme::foreground("muted", "  Refreshing…\n"));
+    }
+    text.push_str(&theme::foreground(
+        "muted",
+        "  Read-only · no submit, abort, or signal actions\n",
+    ));
+    text
+}
+
+fn durable_detail_fields(detail: &DurableTaskDetail) -> Vec<(&'static str, String)> {
+    let task = &detail.task;
+    let mut fields = vec![
+        ("id", task.id.to_string()),
+        ("conversation", task.conversation_id.to_string()),
+        (
+            "kind",
+            format!("{} v{}", sanitize_single_line(&task.kind), task.version),
+        ),
+        ("status", durable_task_status(task).to_owned()),
+        ("restarts", task.restarts.to_string()),
+        ("background", task.background.to_string()),
+        ("abort requested", task.abort_requested.to_string()),
+    ];
+    if let Some(request_id) = &task.request_id {
+        fields.push(("request id", sanitize_single_line(request_id)));
+    }
+    if let Some(owner) = task.owner {
+        fields.push(("owner", owner.to_string()));
+    }
+    if let Some(reason) = &task.blocked_reason {
+        fields.push(("blocked", sanitize_single_line(reason)));
+    }
+    if let Some(reason) = &task.abort_reason {
+        fields.push(("abort reason", sanitize_single_line(reason)));
+    }
+    if let Some(abandon) = task.abandon_on_restart {
+        fields.push(("abandon on restart", abandon.to_string()));
+    }
+    if let Some(started) = task.started_at_ms {
+        fields.push(("started at", format!("{started} ms")));
+    }
+    if let Some(ended) = task.ended_at_ms {
+        fields.push(("ended at", format!("{ended} ms")));
+    }
+    fields.push(("input", sanitize_single_line(&task.input.to_string())));
+    fields.push(("state", sanitize_single_line(&task.state.to_string())));
+    if !task.memos.is_empty() {
+        fields.push((
+            "memos",
+            sanitize_single_line(&serde_json::to_string(&task.memos).unwrap_or_default()),
+        ));
+    }
+    fields
 }
 
 fn handle_tui_queue_mode_command(
@@ -4548,6 +5106,10 @@ struct App {
     theme_picker: Option<ThemePicker>,
     session_picker: Option<SessionPicker>,
     settings_picker: Option<SettingsPicker>,
+    scoped_models: Vec<ScopedModel>,
+    scoped_model_options: Vec<ScopedModelOption>,
+    scoped_models_editor: Option<ScopedModelsEditor>,
+    durable_panel: Option<DurablePanel>,
     pending_resume_session: Option<SessionId>,
     branch_picker: Option<BranchPicker>,
     pending_branch: Option<(SessionId, BranchPoint, Option<String>)>,
@@ -4566,6 +5128,20 @@ struct AccessPanel {
     created_token: Option<RemoteCreatedGrant>,
     revoke_confirmation: Option<String>,
     status: String,
+}
+
+struct DurablePanel {
+    tasks: Vec<RemoteDurableTask>,
+    selected: usize,
+    loading: bool,
+    detail: Option<DurableTaskDetail>,
+}
+
+struct DurableTaskDetail {
+    task: RemoteDurableTask,
+    entries: Vec<RemoteDurableEntry>,
+    next_after: Option<i64>,
+    loading: bool,
 }
 
 struct Tab {
@@ -4597,6 +5173,7 @@ struct NewTabParams {
     model: String,
     model_autocomplete_items: Vec<PromptAutocompleteItem>,
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
+    scoped_model_options: Vec<ScopedModelOption>,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 }
 
@@ -4611,6 +5188,7 @@ impl Tab {
             model,
             model_autocomplete_items,
             thinking_autocomplete_items,
+            scoped_model_options,
             event_tx,
         } = params;
         let autocomplete_root = settings.tool_dir.canonicalize().ok();
@@ -4638,6 +5216,8 @@ impl Tab {
         );
         app.model_autocomplete_items = model_autocomplete_items;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
+        app.scoped_model_options = scoped_model_options;
+        app.scoped_models = session.scoped_models().to_vec();
         app.prompt_resource_items = prompt_resource_items;
         app.current_model_value = Some(format!("{}/{}", provider.id(), model));
         app.session_name = session_name.clone();
@@ -5017,7 +5597,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /name · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
+            status: "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /settings · /scoped-models · /durable · /name · /model · /thinking · /theme · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -5052,6 +5632,10 @@ impl App {
             theme_picker: None,
             session_picker: None,
             settings_picker: None,
+            scoped_models: Vec::new(),
+            scoped_model_options: Vec::new(),
+            scoped_models_editor: None,
+            durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
             pending_branch: None,
@@ -6652,7 +7236,7 @@ impl App {
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status =
-                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
+                        "Enter to send · Ctrl+C clear · Ctrl+D exit · Shift+Tab thinking · Ctrl+P model · Ctrl+Shift+P back · Ctrl+L models · Ctrl+V paste · /scoped-models · /durable · /model · /thinking · /theme · /todos · /compact · /auto-compact · /auto-retry · /image · Ctrl+T tool details · Ctrl+O goal/TODO · Ctrl+N new · Ctrl+Tab switch · Ctrl+Shift+W close · Ctrl+W delete word".to_owned();
                 }
                 self.follow_output();
             }
@@ -6882,6 +7466,117 @@ impl App {
                     "Incompatible server protocol · update the Vanora client or server · {}",
                     sanitize_terminal_text(&message)
                 ));
+            }
+            UiEvent::DurableTasksLoaded { result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                panel.loading = false;
+                match result {
+                    Ok(tasks) => {
+                        panel.tasks = tasks;
+                        panel.selected = panel.selected.min(panel.tasks.len().saturating_sub(1));
+                        if panel.detail.is_none() {
+                            self.status = format!(
+                                "Durable tasks · {} task(s) · ↑/↓ select · Enter details · r refresh · Esc close",
+                                panel.tasks.len()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Could not load Durable tasks: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+            UiEvent::DurableTaskDetailLoaded { task_id, result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                if panel.detail.as_ref().map(|detail| detail.task.id) != Some(task_id) {
+                    return;
+                }
+                match result {
+                    Ok((task, page)) => {
+                        if let Some(detail) = panel.detail.as_mut() {
+                            detail.task = task;
+                            detail.entries.clear();
+                            detail.next_after = page.next_after;
+                            detail.loading = false;
+                            for entry in page.entries {
+                                if !detail
+                                    .entries
+                                    .iter()
+                                    .any(|existing| existing.id == entry.id)
+                                {
+                                    detail.entries.push(entry);
+                                }
+                            }
+                            self.scroll_from_bottom = 0;
+                            self.status = if detail.next_after.is_some() {
+                                format!(
+                                    "Durable task #{} · {} · {} transcript entr(y/ies) · n next page · Esc back",
+                                    detail.task.id,
+                                    durable_task_status(&detail.task),
+                                    detail.entries.len()
+                                )
+                            } else {
+                                format!(
+                                    "Durable task #{} · {} · {} transcript entr(y/ies) · end of transcript · Esc back",
+                                    detail.task.id,
+                                    durable_task_status(&detail.task),
+                                    detail.entries.len()
+                                )
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(detail) = panel.detail.as_mut() {
+                            detail.loading = false;
+                        }
+                        self.status = format!(
+                            "Could not load Durable task #{task_id}: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
+            }
+            UiEvent::DurableEntriesPageLoaded { task_id, result } => {
+                let Some(panel) = self.durable_panel.as_mut() else {
+                    return;
+                };
+                if panel.detail.as_ref().map(|detail| detail.task.id) != Some(task_id) {
+                    return;
+                }
+                let Some(detail) = panel.detail.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(page) => {
+                        let more = page.next_after.is_some();
+                        durable_detail_append_page(detail, page);
+                        self.status = if more {
+                            format!(
+                                "Durable transcript · {} entr(y/ies) · n next page · Esc back",
+                                detail.entries.len()
+                            )
+                        } else {
+                            format!(
+                                "Durable transcript · {} entr(y/ies) · end of transcript · Esc back",
+                                detail.entries.len()
+                            )
+                        };
+                    }
+                    Err(error) => {
+                        detail.loading = false;
+                        self.status = format!(
+                            "Could not load the next Durable transcript page: {}",
+                            sanitize_terminal_text(&error)
+                        );
+                    }
+                }
             }
         }
     }
@@ -8236,6 +8931,27 @@ pub async fn run() -> Result<()> {
         {
             model_autocomplete_items.push(current_model_item);
         }
+        let mut scoped_model_options = autocomplete_models
+            .iter()
+            .map(|record| ScopedModelOption {
+                provider: record.provider.clone(),
+                model_id: record.id.clone(),
+                name: record.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let current_scope_option = ScopedModelOption {
+            provider: provider.id().to_owned(),
+            model_id: model.clone(),
+            name: model_record
+                .as_ref()
+                .map_or_else(|| model.clone(), |record| record.name.clone()),
+        };
+        if !scoped_model_options
+            .iter()
+            .any(|option| option.key() == current_scope_option.key())
+        {
+            scoped_model_options.push(current_scope_option);
+        }
         let base_url = args.base_url.clone().or(auth.base_url);
         let api_key = auth.api_key;
         let mut request_options = auth.request_options;
@@ -8382,6 +9098,7 @@ pub async fn run() -> Result<()> {
             model: model.clone(),
             model_autocomplete_items: model_autocomplete_items.clone(),
             thinking_autocomplete_items: thinking_autocomplete_items.clone(),
+            scoped_model_options: scoped_model_options.clone(),
             event_tx: event_tx.clone(),
         });
         (
@@ -8392,6 +9109,7 @@ pub async fn run() -> Result<()> {
                 model,
                 model_autocomplete_items,
                 thinking_autocomplete_items,
+                scoped_model_options,
             })),
             tab,
             resumed_transcript,
@@ -8571,6 +9289,12 @@ pub async fn run() -> Result<()> {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
                             let session_id = tabs[active_tab].session_id;
+                            let remote_durable = match &mode {
+                                SessionMode::Remote(remote) => {
+                                    Some((remote.client.clone(), remote.access.clone()))
+                                }
+                                SessionMode::Local(_) => None,
+                            };
                             if handle_tui_todos_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
@@ -8619,6 +9343,17 @@ pub async fn run() -> Result<()> {
                                     &prompt,
                                 )
                                 || handle_tui_settings_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_scoped_models_command(
+                                    &mut tabs[active_tab].app,
+                                    &prompt,
+                                )
+                                || handle_tui_durable_command(
+                                    &mut tabs[active_tab].app,
+                                    tab_id,
+                                    remote_durable,
+                                    &event_tx,
+                                    &prompt,
+                                )
                                 || handle_tui_reload_command(
                                     &mut tabs[active_tab],
                                     &mut mode,
@@ -9152,6 +9887,100 @@ pub async fn run() -> Result<()> {
                                 SessionMode::Local(_) => {}
                             },
                         },
+                        Action::ApplyScopedModels(models) => match &mode {
+                            SessionMode::Local(_) => {
+                                if tabs[active_tab]
+                                    .setting_tx
+                                    .send(SessionSettingRequest::ScopedModels(models))
+                                    .is_err()
+                                {
+                                    tabs[active_tab].app.status =
+                                        "Session unavailable · model scope was not applied"
+                                            .to_owned();
+                                }
+                            }
+                            SessionMode::Remote(_) => {
+                                tabs[active_tab].app.status =
+                                    "Model scope is server-side and unavailable from remote tabs"
+                                        .to_owned();
+                            }
+                        },
+                        Action::SaveScopedModels(save) => {
+                            let result = match &save {
+                                ScopedModelsSave::Clear => vanora_core::clear_enabled_models(),
+                                ScopedModelsSave::Persist(patterns) => {
+                                    vanora_core::persist_enabled_models(patterns)
+                                }
+                            };
+                            match result {
+                                Ok(()) => {
+                                    if let Some(editor) =
+                                        tabs[active_tab].app.scoped_models_editor.as_mut()
+                                    {
+                                        editor.dirty = false;
+                                    }
+                                    if let SessionMode::Local(local) = &mut mode {
+                                        local.settings.scoped_models =
+                                            tabs[active_tab].app.scoped_models.clone();
+                                    }
+                                    tabs[active_tab].app.status = match &save {
+                                        ScopedModelsSave::Clear => {
+                                            "Model scope cleared · all authenticated models are available"
+                                                .to_owned()
+                                        }
+                                        ScopedModelsSave::Persist(patterns) => format!(
+                                            "Model scope saved · {} pattern(s)",
+                                            patterns.len()
+                                        ),
+                                    };
+                                }
+                                Err(error) => {
+                                    tabs[active_tab].app.status = format!(
+                                        "Could not save model scope: {}",
+                                        sanitize_terminal_text(&format!("{error:#}"))
+                                    );
+                                }
+                            }
+                        }
+                        Action::Durable(action) => match &mode {
+                            SessionMode::Remote(remote)
+                                if matches!(&remote.access, RemoteAccess::Owner) =>
+                            {
+                                let client = remote.client.clone();
+                                match action {
+                                    DurableAction::Refresh => request_durable_tasks(
+                                        client,
+                                        tabs[active_tab].id,
+                                        event_tx.clone(),
+                                    ),
+                                    DurableAction::OpenDetail(task_id) => {
+                                        request_durable_task_detail(
+                                            client,
+                                            tabs[active_tab].id,
+                                            task_id,
+                                            event_tx.clone(),
+                                        );
+                                    }
+                                    DurableAction::LoadNextPage {
+                                        task_id,
+                                        conversation_id,
+                                        after,
+                                    } => request_durable_entries_page(
+                                        client,
+                                        tabs[active_tab].id,
+                                        task_id,
+                                        conversation_id,
+                                        after,
+                                        event_tx.clone(),
+                                    ),
+                                }
+                            }
+                            _ => {
+                                tabs[active_tab].app.status =
+                                    "Durable is owner/server-only · this tab cannot access it"
+                                        .to_owned();
+                            }
+                        },
                         Action::None => {}
                     }
                     if let Some((source_id, point, prompt)) =
@@ -9226,6 +10055,8 @@ pub async fn run() -> Result<()> {
                 },
                 Event::Paste(text)
                     if tabs[active_tab].app.access_panel.is_none()
+                        && tabs[active_tab].app.scoped_models_editor.is_none()
+                        && tabs[active_tab].app.durable_panel.is_none()
                         && !tabs[active_tab].app.is_view_only()
                         && (tabs[active_tab].app.state == RunState::Editing
                             || (tabs[active_tab].app.state == RunState::Running
@@ -10407,7 +11238,8 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                             ));
                         }
                         SessionSettingRequest::ReloadResources { .. }
-                        | SessionSettingRequest::PromptCommandsRefresh => {}
+                        | SessionSettingRequest::PromptCommandsRefresh
+                        | SessionSettingRequest::ScopedModels(_) => {}
                     }
                 }
                 let status = remote_reconnect_status(
@@ -10928,6 +11760,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 announce: true,
                             }));
                         }
+                        SessionSettingRequest::ScopedModels(_) => {}
                         SessionSettingRequest::CycleThinkingLevel => {
                             pending_settings
                                 .insert(id.clone(), SessionSettingRequest::CycleThinkingLevel);
@@ -12937,6 +13770,9 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                             session.set_skill_catalog(skills);
                         }
                         SessionSettingRequest::PromptCommandsRefresh => {}
+                        SessionSettingRequest::ScopedModels(models) => {
+                            session.set_scoped_models(models);
+                        }
                     }
                 } else {
                     setting_channel_open = false;
@@ -13403,7 +14239,20 @@ enum Action {
     CollapseFocusedToolDetail,
     ToggleAccess,
     Access(AccessAction),
+    ApplyScopedModels(Vec<ScopedModel>),
+    SaveScopedModels(ScopedModelsSave),
+    Durable(DurableAction),
     Quit,
+}
+
+enum DurableAction {
+    Refresh,
+    OpenDetail(i64),
+    LoadNextPage {
+        task_id: i64,
+        conversation_id: i64,
+        after: i64,
+    },
 }
 
 enum AccessAction {
@@ -13535,6 +14384,8 @@ fn prompt_editor_active(app: &App) -> bool {
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.branch_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
     {
         return false;
     }
@@ -14019,6 +14870,12 @@ fn prompt_command_suggestions(
         ),
         ("copy", "Copy the last assistant message", "", false),
         (
+            "durable",
+            "Inspect server Durable tasks (owner only, read-only)",
+            "",
+            false,
+        ),
+        (
             "export",
             "Export the session as standalone HTML",
             "[path]",
@@ -14049,6 +14906,12 @@ fn prompt_command_suggestions(
         ("new", "Start a new session tab", "", false),
         ("quit", "Quit Vanora", "", false),
         ("resume", "Resume a saved session", "[session-id]", false),
+        (
+            "scoped-models",
+            "Enable or disable models for Ctrl+P cycling",
+            "",
+            false,
+        ),
         ("session", "Show session details and usage", "", false),
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
@@ -14532,6 +15395,202 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
         return Action::None;
     }
 
+    if let Some(mut editor) = app.scoped_models_editor.take() {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let all_ids = editor
+            .items
+            .iter()
+            .map(|item| item.key.clone())
+            .collect::<Vec<_>>();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = if editor.dirty {
+                    "Closed model scope editor · session changes are active but not saved with s"
+                        .to_owned()
+                } else {
+                    "Closed model scope editor".to_owned()
+                };
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !all_ids.is_empty() => {
+                editor.selected = if editor.selected == 0 {
+                    all_ids.len() - 1
+                } else {
+                    editor.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if !all_ids.is_empty() => {
+                editor.selected = (editor.selected + 1) % all_ids.len();
+            }
+            KeyCode::PageUp => {
+                editor.selected = editor.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                editor.selected = (editor.selected + 10).min(all_ids.len().saturating_sub(1));
+            }
+            KeyCode::Home => editor.selected = 0,
+            KeyCode::End => editor.selected = all_ids.len().saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') if all_ids.get(editor.selected).is_some() => {
+                let key = all_ids[editor.selected].clone();
+                editor.enabled_ids =
+                    scoped_selection_toggle(editor.enabled_ids.as_deref(), &all_ids, &key);
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models = scope.clone();
+                app.status = format!(
+                    "Model scope · {} · Space/Enter toggle · a all · c clear · s save · Esc close",
+                    scoped_selection_label(editor.enabled_ids.as_deref(), all_ids.len())
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+            KeyCode::Char('a') if plain => {
+                editor.enabled_ids = None;
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(None, &app.scoped_model_options);
+                app.scoped_models = scope.clone();
+                app.status = format!(
+                    "Model scope · all {} enabled · s save · Esc close",
+                    all_ids.len()
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+            KeyCode::Char('c') if plain => {
+                editor.enabled_ids = Some(Vec::new());
+                editor.dirty = true;
+                app.scoped_models.clear();
+                app.status =
+                    "Model scope · none selected · s clears the saved scope (all models remain available) · Esc close"
+                        .to_owned();
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(Vec::new());
+            }
+            KeyCode::Char('s') if plain => {
+                let save = scoped_models_save_action(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::SaveScopedModels(save);
+            }
+            _ => {}
+        }
+        app.scoped_models_editor = Some(editor);
+        return Action::None;
+    }
+
+    if let Some(mut panel) = app.durable_panel.take() {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if panel.detail.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    panel.detail = None;
+                    app.scroll_from_bottom = 0;
+                    app.status =
+                        "Durable tasks · ↑/↓ select · Enter details · r refresh · Esc close · read-only"
+                            .to_owned();
+                }
+                KeyCode::Char('r') if plain => {
+                    let task_id = panel.detail.as_ref().map(|detail| detail.task.id);
+                    if let (Some(detail), Some(task_id)) = (panel.detail.as_mut(), task_id) {
+                        detail.loading = true;
+                        app.status = format!("Reloading Durable task #{task_id}…");
+                        app.durable_panel = Some(panel);
+                        return Action::Durable(DurableAction::OpenDetail(task_id));
+                    }
+                }
+                KeyCode::Char('n') if plain => {
+                    let detail = panel.detail.as_mut().expect("detail checked above");
+                    if detail.loading {
+                        app.status = "Durable transcript page is already loading".to_owned();
+                    } else if let Some(after) = durable_detail_begin_next_page(detail) {
+                        let task_id = detail.task.id;
+                        let conversation_id = detail.task.conversation_id;
+                        app.status = format!("Loading Durable transcript after entry #{after}…");
+                        app.durable_panel = Some(panel);
+                        return Action::Durable(DurableAction::LoadNextPage {
+                            task_id,
+                            conversation_id,
+                            after,
+                        });
+                    } else {
+                        app.status = "No more Durable transcript entries".to_owned();
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(1);
+                }
+                KeyCode::PageUp => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                }
+                KeyCode::PageDown => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                }
+                KeyCode::Home => app.scroll_from_bottom = usize::MAX,
+                KeyCode::End => app.scroll_from_bottom = 0,
+                _ => {}
+            }
+            app.durable_panel = Some(panel);
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Closed Durable task panel".to_owned();
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !panel.tasks.is_empty() => {
+                panel.selected = if panel.selected == 0 {
+                    panel.tasks.len() - 1
+                } else {
+                    panel.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if !panel.tasks.is_empty() => {
+                panel.selected = (panel.selected + 1) % panel.tasks.len();
+            }
+            KeyCode::PageUp => panel.selected = panel.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                panel.selected = (panel.selected + 10).min(panel.tasks.len().saturating_sub(1));
+            }
+            KeyCode::Home => panel.selected = 0,
+            KeyCode::End => panel.selected = panel.tasks.len().saturating_sub(1),
+            KeyCode::Char('r') if plain => {
+                panel.loading = true;
+                app.status = "Refreshing Durable tasks…".to_owned();
+                app.durable_panel = Some(panel);
+                return Action::Durable(DurableAction::Refresh);
+            }
+            KeyCode::Enter if !panel.tasks.is_empty() => {
+                let task = panel.tasks[panel.selected].clone();
+                let task_id = task.id;
+                panel.detail = Some(DurableTaskDetail {
+                    task,
+                    entries: Vec::new(),
+                    next_after: None,
+                    loading: true,
+                });
+                app.scroll_from_bottom = 0;
+                app.status = format!("Loading Durable task #{task_id}…");
+                app.durable_panel = Some(panel);
+                return Action::Durable(DurableAction::OpenDetail(task_id));
+            }
+            _ => {}
+        }
+        app.durable_panel = Some(panel);
+        return Action::None;
+    }
+
     if let Some(mut picker) = app.model_picker.take() {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -14974,6 +16033,8 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     || parse_tui_thinking_command(&prompt).is_some()
                     || parse_tui_agent_setting_command(&prompt).is_some()
                     || parse_tui_manual_compaction_command(&prompt).is_some()
+                    || parse_tui_scoped_models_command(&prompt).is_some()
+                    || parse_tui_durable_command(&prompt).is_some()
                 {
                     Action::Submit(prompt)
                 } else {
@@ -16041,6 +17102,8 @@ fn draw(
         && app.session_picker.is_none()
         && app.settings_picker.is_none()
         && app.branch_picker.is_none()
+        && app.scoped_models_editor.is_none()
+        && app.durable_panel.is_none()
         && !app.show_todos
         && !app.is_view_only()
         && !app.has_pending_session_operation();
@@ -16056,6 +17119,8 @@ fn draw(
         && app.session_picker.is_none()
         && app.settings_picker.is_none()
         && app.branch_picker.is_none()
+        && app.scoped_models_editor.is_none()
+        && app.durable_panel.is_none()
         && !app.show_todos
         && !app.is_view_only()
         && app
@@ -16172,7 +17237,9 @@ fn draw(
     let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
 
     let (mut display_text, mut focused_detail_offset, mut tool_detail_offsets) =
-        if let Some(panel) = &app.access_panel {
+        if let Some(panel) = &app.durable_panel {
+            (render_durable_panel(panel), None, Vec::new())
+        } else if let Some(panel) = &app.access_panel {
             (render_access_panel(panel), None, Vec::new())
         } else {
             app.transcript.render(
@@ -16182,7 +17249,7 @@ fn draw(
                 app.workspace_root.as_deref(),
             )
         };
-    if app.access_panel.is_none() {
+    if app.access_panel.is_none() && app.durable_panel.is_none() {
         for call in app.streaming_tool_calls.values() {
             if app.show_streaming_tool_details {
                 let arguments = streaming_arguments_preview(&call.arguments);
@@ -16218,6 +17285,7 @@ fn draw(
         }
     }
     if app.access_panel.is_none()
+        && app.durable_panel.is_none()
         && let Some(request) = app.current_interaction()
     {
         display_text.push_str("\n── Agent interaction ──\n");
@@ -16488,13 +17556,73 @@ fn draw(
             }
         }
     }
-    if app.show_todos {
+    if let Some(editor) = &app.scoped_models_editor {
+        display_text.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
+        display_text.push_str(&theme::foreground(
+            "muted",
+            "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close\n",
+        ));
+        const VISIBLE_MODELS: usize = 10;
+        let start = editor
+            .selected
+            .saturating_sub(VISIBLE_MODELS / 2)
+            .min(editor.items.len().saturating_sub(VISIBLE_MODELS));
+        for (index, item) in editor
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(VISIBLE_MODELS)
+        {
+            let marker = if index == editor.selected { "›" } else { " " };
+            let checked = if scoped_selection_is_enabled(editor.enabled_ids.as_deref(), &item.key) {
+                "✓"
+            } else {
+                " "
+            };
+            let current = if item.current { " · current" } else { "" };
+            let name = if item.name.is_empty() || item.name == item.model_id {
+                String::new()
+            } else {
+                format!(" ({})", sanitize_single_line(&item.name))
+            };
+            let line = format!(
+                "{marker}{checked} {}{name} [{}]{current}",
+                item.model_id, item.provider
+            );
+            if index == editor.selected {
+                let padding = safe_width.saturating_sub(display_width(&line));
+                let line = format!("{line}{}", " ".repeat(padding));
+                display_text.push_str(&theme::foreground(
+                    "text",
+                    &theme::background("selectedBg", &line),
+                ));
+            } else {
+                display_text.push_str(&theme::foreground("muted", &line));
+            }
+            display_text.push('\n');
+        }
+        if editor.items.len() > VISIBLE_MODELS {
+            display_text.push_str(&theme::foreground(
+                "muted",
+                &format!("  ({}/{})\n", editor.selected + 1, editor.items.len()),
+            ));
+        }
+        display_text.push_str(&theme::foreground(
+            "muted",
+            &format!(
+                "  {}\n",
+                scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
+            ),
+        ));
+    }
+    if app.show_todos && app.durable_panel.is_none() {
         display_text = render_todos_panel(app);
         focused_detail_offset = None;
         tool_detail_offsets.clear();
     }
     let lines = wrap_text(&display_text, safe_width);
-    let scroll_from_bottom = if app.show_todos {
+    let scroll_from_bottom = if app.show_todos && app.durable_panel.is_none() {
         app.todos_scroll_from_bottom
             .min(lines.len().saturating_sub(output_rows))
     } else {
@@ -16570,7 +17698,17 @@ fn draw(
             format!("Tab {} ({kind})", tab.id)
         })
         .collect::<Vec<_>>();
-    let editor_hint = if app.model_picker.is_some() {
+    let editor_hint = if app.scoped_models_editor.is_some() {
+        " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close"
+    } else if app
+        .durable_panel
+        .as_ref()
+        .is_some_and(|panel| panel.detail.is_some())
+    {
+        " · ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only"
+    } else if app.durable_panel.is_some() {
+        " · ↑/↓ select · Enter details · r refresh · Esc close · read-only"
+    } else if app.model_picker.is_some() {
         " · type to filter · ↑/↓ select · Enter switch · Esc cancel"
     } else if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel"
@@ -16598,6 +17736,8 @@ fn draw(
         || app.settings_picker.is_some()
         || app.session_picker.is_some()
         || app.branch_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
     {
         ""
@@ -16729,6 +17869,26 @@ fn draw(
             stdout,
             MoveTo(0, input_row),
             Print(access_panel_controls(panel))
+        )?;
+    } else if app.scoped_models_editor.is_some() {
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground(
+                "muted",
+                " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close "
+            ))
+        )?;
+    } else if let Some(panel) = &app.durable_panel {
+        let hint = if panel.detail.is_some() {
+            " ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only · no submit/abort/signal "
+        } else {
+            " ↑/↓ select · Enter details · r refresh · Esc close · read-only · no submit/abort/signal "
+        };
+        queue!(
+            stdout,
+            MoveTo(0, input_row),
+            Print(theme::foreground("muted", hint))
         )?;
     } else if app.model_picker.is_some() {
         queue!(
@@ -20896,6 +22056,223 @@ mod tests {
         assert_eq!(items[0].description, "Plan work");
         assert_eq!(items[1].value, "skill:review");
         assert_eq!(items[1].label, "/skill:review");
+    }
+
+    fn scoped_option(provider: &str, model_id: &str, name: &str) -> ScopedModelOption {
+        ScopedModelOption {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn scoped_model_toggle_enable_all_clear_and_scope_building() {
+        let options = vec![
+            scoped_option("anthropic", "claude-sonnet", "Claude Sonnet"),
+            scoped_option("openai", "gpt-5", "GPT-5"),
+            scoped_option("openrouter", "vendor/model", "Vendor Model"),
+        ];
+        let all_ids = options
+            .iter()
+            .map(ScopedModelOption::key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            all_ids,
+            [
+                "anthropic/claude-sonnet",
+                "openai/gpt-5",
+                "openrouter/vendor/model"
+            ]
+        );
+        assert!(scoped_selection_is_enabled(None, &all_ids[0]));
+
+        let enabled = scoped_selection_toggle(None, &all_ids, &all_ids[1]);
+        assert_eq!(enabled, Some(vec![all_ids[0].clone(), all_ids[2].clone()]));
+        assert_eq!(
+            scoped_scope_from_selection(enabled.as_deref(), &options),
+            vec![
+                ScopedModel {
+                    provider: "anthropic".to_owned(),
+                    model_id: "claude-sonnet".to_owned(),
+                    thinking_level: None,
+                },
+                ScopedModel {
+                    provider: "openrouter".to_owned(),
+                    model_id: "vendor/model".to_owned(),
+                    thinking_level: None,
+                },
+            ]
+        );
+
+        let reenabled = scoped_selection_toggle(enabled.as_deref(), &all_ids, &all_ids[1]);
+        assert_eq!(reenabled, None);
+        assert!(scoped_scope_from_selection(reenabled.as_deref(), &options).is_empty());
+
+        let single = scoped_selection_toggle(Some(&[]), &all_ids, &all_ids[2]);
+        assert_eq!(single, Some(vec![all_ids[2].clone()]));
+        assert_eq!(
+            scoped_selection_label(single.as_deref(), all_ids.len()),
+            "1/3 enabled"
+        );
+
+        let scope = vec![ScopedModel {
+            provider: "openai".to_owned(),
+            model_id: "gpt-5".to_owned(),
+            thinking_level: None,
+        }];
+        assert_eq!(
+            scoped_selection_from_scope(&scope, &options),
+            Some(vec![all_ids[1].clone()])
+        );
+        assert_eq!(scoped_selection_from_scope(&[], &options), None);
+        assert!(scoped_scope_from_selection(Some(&[]), &options).is_empty());
+    }
+
+    #[test]
+    fn scoped_model_save_action_uses_patterns_or_clears_the_scope() {
+        let options = vec![
+            scoped_option("anthropic", "claude-sonnet", "Claude Sonnet"),
+            scoped_option("openai", "gpt-5", "GPT-5"),
+        ];
+        let all_ids = options
+            .iter()
+            .map(ScopedModelOption::key)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            scoped_models_save_action(None, &options),
+            ScopedModelsSave::Clear
+        );
+        assert_eq!(
+            scoped_models_save_action(Some(&[]), &options),
+            ScopedModelsSave::Clear
+        );
+        assert_eq!(
+            scoped_models_save_action(Some(&all_ids), &options),
+            ScopedModelsSave::Clear
+        );
+        assert_eq!(
+            scoped_models_save_action(Some(&[all_ids[0].clone()]), &options),
+            ScopedModelsSave::Persist(vec![all_ids[0].clone()])
+        );
+        assert_eq!(
+            scoped_models_save_action(
+                Some(&["unavailable/model".to_owned(), all_ids[1].clone()]),
+                &options
+            ),
+            ScopedModelsSave::Persist(vec![all_ids[1].clone()])
+        );
+    }
+
+    fn durable_task(id: i64) -> RemoteDurableTask {
+        RemoteDurableTask {
+            id,
+            conversation_id: 3,
+            request_id: Some("request-1".to_owned()),
+            kind: "vanora.agent".to_owned(),
+            version: 1,
+            input: json!({"prompt": "hello"}),
+            state: json!({"status": "running"}),
+            owner: Some(1),
+            background: false,
+            abort_requested: false,
+            abort_reason: None,
+            abandon_on_restart: None,
+            started_at_ms: Some(10),
+            ended_at_ms: None,
+            restarts: 2,
+            blocked_reason: Some("waiting for signal".to_owned()),
+            memos: BTreeMap::new(),
+        }
+    }
+
+    fn durable_entry(id: i64) -> RemoteDurableEntry {
+        RemoteDurableEntry {
+            id,
+            conversation_id: 3,
+            kind: "message".to_owned(),
+            model: None,
+            data: Some(json!({"text": format!("entry {id}")})),
+            head: None,
+            edits: Vec::new(),
+            by_task_id: Some(7),
+        }
+    }
+
+    #[test]
+    fn durable_task_and_entry_rows_show_status_and_optional_fields() {
+        let task = durable_task(7);
+        assert_eq!(durable_task_status(&task), "running");
+        assert_eq!(
+            durable_task_row(&task),
+            "#7 · vanora.agent v1 · running · restarts 2 · blocked: waiting for signal"
+        );
+
+        let mut task = task;
+        task.state = json!({});
+        task.blocked_reason = None;
+        assert_eq!(durable_task_status(&task), "unknown");
+        assert_eq!(
+            durable_task_row(&task),
+            "#7 · vanora.agent v1 · unknown · restarts 2"
+        );
+
+        assert_eq!(
+            durable_entry_row(&durable_entry(4)),
+            "#4 · message · task #7 · {\"text\":\"entry 4\"}"
+        );
+    }
+
+    #[test]
+    fn durable_page_navigation_tracks_next_after_and_deduplicates_entries() {
+        let mut detail = DurableTaskDetail {
+            task: durable_task(7),
+            entries: Vec::new(),
+            next_after: Some(2),
+            loading: false,
+        };
+        assert_eq!(durable_detail_begin_next_page(&mut detail), Some(2));
+        assert!(detail.loading);
+        assert_eq!(durable_detail_begin_next_page(&mut detail), None);
+
+        durable_detail_append_page(
+            &mut detail,
+            RemoteDurableEntriesPage {
+                entries: vec![durable_entry(3), durable_entry(4)],
+                next_after: Some(4),
+            },
+        );
+        assert_eq!(
+            detail
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+        assert_eq!(detail.next_after, Some(4));
+        assert!(!detail.loading);
+        assert_eq!(durable_detail_begin_next_page(&mut detail), Some(4));
+
+        durable_detail_append_page(
+            &mut detail,
+            RemoteDurableEntriesPage {
+                entries: vec![durable_entry(4), durable_entry(5)],
+                next_after: None,
+            },
+        );
+        assert_eq!(
+            detail
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        assert_eq!(detail.next_after, None);
+        assert!(!detail.loading);
+        assert_eq!(durable_detail_begin_next_page(&mut detail), None);
     }
 
     fn test_app() -> App {
