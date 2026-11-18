@@ -408,6 +408,7 @@ impl DurableStore {
                         started_at_ms: None,
                         ended_at_ms: None,
                         restarts: 0,
+                        blocked_reason: None,
                         memos: Default::default(),
                     };
                     let seq = next_seq(transaction)?;
@@ -569,6 +570,7 @@ impl DurableStore {
                 started_at_ms: None,
                 ended_at_ms: None,
                 restarts: 0,
+                blocked_reason: None,
                 memos: Default::default(),
             };
             let seq = next_seq(transaction)?;
@@ -600,10 +602,29 @@ impl DurableStore {
             task.version = version;
             task.input = input;
             task.state = TaskState::Running { checkpoint, wake };
+            task.blocked_reason = None;
             task.started_at_ms.get_or_insert_with(now_ms);
             let seq = next_seq(transaction)?;
             update_task(transaction, &task, seq)?;
             Ok(Some(task))
+        })
+    }
+
+    /// Persist why a pending task could not be prepared. Cleared when claimed.
+    pub(crate) fn set_task_blocked_reason(
+        &self,
+        id: DurableTaskId,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.transaction(|transaction| {
+            let mut task = load_task(transaction, id)?;
+            let reason = reason.map(str::to_owned);
+            if task.blocked_reason == reason {
+                return Ok(());
+            }
+            task.blocked_reason = reason;
+            let seq = next_seq(transaction)?;
+            update_task(transaction, &task, seq)
         })
     }
 

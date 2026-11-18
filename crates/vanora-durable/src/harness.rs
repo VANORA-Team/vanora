@@ -240,6 +240,7 @@ impl TaskRuntime {
             started_at_ms: None,
             ended_at_ms: None,
             restarts: 0,
+            blocked_reason: None,
             memos: Default::default(),
         };
         effects.children.push(child.clone());
@@ -621,6 +622,8 @@ impl Harness {
                     let prepared = match self.prepare_task(&candidate) {
                         Ok(prepared) => prepared,
                         Err(reason) => {
+                            self.store
+                                .set_task_blocked_reason(candidate.id, Some(&reason))?;
                             blocked.insert(
                                 candidate.id,
                                 BlockedTask {

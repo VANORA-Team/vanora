@@ -620,3 +620,36 @@ async fn abort_during_a_tool_call_keeps_the_completed_tool_result() {
         "a tool that already ran keeps its result entry after the abort"
     );
 }
+
+#[tokio::test]
+async fn a_missing_definition_blocks_until_it_is_registered() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (engine, _reached) = ScriptedEngine::new(vec![answer_step("finished")], None);
+    let (tools, _tool_reached) = ScriptedTools::new(None);
+    {
+        let harness = open(&path, engine.clone(), tools.clone());
+        submit(&harness, "blocked-1", json!({ "prompt": "finish" })).expect("submit");
+    }
+
+    let blocked =
+        Harness::open(&path, TaskRegistry::default(), RESTART_LIMIT).expect("open blocked");
+    let summary = blocked.run_until_idle(4).await.expect("run blocked");
+    assert_eq!(summary.blocked.len(), 1);
+    let task_id = summary.blocked[0].id;
+    assert!(summary.blocked[0].reason.contains("not registered"));
+    let record = task(&blocked, task_id);
+    assert!(
+        record
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not registered"))
+    );
+    drop(blocked);
+
+    let recovered = open(&path, engine, tools);
+    recovered.run_until_idle(4).await.expect("run recovered");
+    let record = task(&recovered, task_id);
+    assert!(record.state.is_terminal());
+    assert_eq!(record.blocked_reason, None);
+}
