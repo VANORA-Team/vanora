@@ -5,6 +5,7 @@
 //! cells, which `equivalence` checks row by row.
 
 pub(crate) mod ansi;
+pub(crate) mod composer;
 pub(crate) mod footer;
 pub(crate) mod header;
 pub(crate) mod progress;

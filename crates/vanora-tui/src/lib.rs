@@ -19406,29 +19406,6 @@ fn render_access_panel(panel: &AccessPanel) -> String {
     text
 }
 
-fn access_panel_controls(panel: &AccessPanel) -> String {
-    if panel.revoke_confirmation.is_some() {
-        return " y confirm revoke · n cancel · Esc close ".to_owned();
-    }
-    if panel.created_token.is_some() {
-        return " c dismiss visible token · Esc close ".to_owned();
-    }
-    match &panel.identity {
-        RemoteAccess::Owner => {
-            " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
-                .to_owned()
-        }
-        RemoteAccess::Grant {
-            permission: RemoteGrantPermission::View,
-            ..
-        } => " View-only guest · prompts and cancellation disabled · Esc close ".to_owned(),
-        RemoteAccess::Grant {
-            permission: RemoteGrantPermission::Full,
-            ..
-        } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn close_tab_at(
     index: usize,
@@ -19517,24 +19494,6 @@ async fn close_tab_at(
 }
 
 type DrawnRows = (Vec<(u64, u16)>, Vec<TabHit>);
-
-fn scroll_border(direction: char, hidden: usize, width: usize) -> String {
-    let label = format!(" {direction} {hidden} more ");
-    let label_width = display_width(&label);
-    if label_width + 2 <= width {
-        let left = (width - label_width) / 2;
-        format!(
-            "{}{}{}",
-            "─".repeat(left),
-            label,
-            "─".repeat(width - left - label_width)
-        )
-    } else {
-        let label = format!("─── {direction} {hidden} more ");
-        let remaining = width.saturating_sub(display_width(&label));
-        format!("{label}{}", "─".repeat(remaining))
-    }
-}
 
 /// Paints one screen row of styled text into the frame buffer.
 fn paint_row(frame: &mut Frame, row: usize, text: &str) {
@@ -19763,7 +19722,6 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
     let chat_bottom_row = status_row.saturating_sub(1);
     let mut transcript_start = 4usize;
     let keymap = app.keymap.current();
-    let access_key = keymap.display_keys(keymap::ACCESS_TOGGLE);
     paint_line(frame, 0, widgets::header::header(app));
     let (tab_strip, tab_hits) =
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
@@ -20334,244 +20292,61 @@ fn draw(app: &App, tabs: &[Tab], active_tab: usize, frame: &mut Frame) -> DrawnR
         );
     }
 
-    let border_token = thinking_theme_token(app.thinking_selection);
-    let border = |text: &str| theme::foreground(border_token, text);
-    let working_status = match app.state {
-        RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
-        RunState::Running => Some("Working…"),
-        RunState::Cancelling => Some("Cancelling…"),
-        RunState::AwaitingInteraction => Some("Waiting for your reply…"),
-        RunState::Connecting => Some("Connecting…"),
-        RunState::Uncertain => Some("Turn state uncertain…"),
-        _ => None,
-    };
-    let top_border = if let Some(working_status) = working_status {
-        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let spinner = SPINNER[app.spinner_frame % SPINNER.len()];
-        let fill = safe_width.saturating_sub(6 + display_width(working_status));
-        format!(
-            "{}{}{}{}",
-            border("── "),
-            border(spinner),
-            theme::foreground("muted", &format!(" {working_status} ")),
-            border(&"─".repeat(fill))
-        )
-    } else if hidden_above > 0 {
-        border(&scroll_border('↑', hidden_above, safe_width))
-    } else {
-        border(&"─".repeat(safe_width))
-    };
-    let bottom_border = if hidden_below > 0 {
-        border(&scroll_border('↓', hidden_below, safe_width))
-    } else {
-        border(&"─".repeat(safe_width))
-    };
-    paint_row(frame, editor_top_row, &top_border);
-    paint_row(frame, editor_bottom_row, &bottom_border);
+    paint_line(
+        frame,
+        editor_top_row,
+        widgets::composer::editor_top_border(app, safe_width, hidden_above),
+    );
+    paint_line(
+        frame,
+        editor_bottom_row,
+        widgets::composer::editor_bottom_border(app, safe_width, hidden_below),
+    );
 
     let input_row = editor_content_start;
     for row in 0..input_rows {
         paint_row(frame, editor_content_start.saturating_add(row), "");
     }
-    if let Some(panel) = &app.access_panel {
-        paint_row(frame, input_row, &access_panel_controls(panel));
-    } else if let Some(controls) = login::controls(app) {
-        paint_row(frame, input_row, &theme::foreground("muted", controls));
-    } else if app.scoped_models_editor.is_some() {
-        paint_row(
-            frame,
-            input_row,
-            &theme::foreground(
-                "muted",
-                " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close ",
-            ),
-        );
-    } else if let Some(panel) = &app.durable_panel {
-        let hint = if panel.detail.is_some() {
-            " ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only · no submit/abort/signal "
-        } else {
-            " ↑/↓ select · Enter details · r refresh · Esc close · read-only · no submit/abort/signal "
-        };
-        paint_row(frame, input_row, &theme::foreground("muted", hint));
-    } else if app.model_picker.is_some() {
-        paint_row(
-            frame,
-            input_row,
-            &theme::foreground(
-                "muted",
-                " type to filter · ↑/↓ select · Enter switch · Esc cancel ",
-            ),
-        );
-    } else if app.theme_picker.is_some() {
-        paint_row(
-            frame,
-            input_row,
-            &theme::foreground("muted", " ↑/↓ or j/k preview · Enter save · Esc cancel "),
-        );
-    } else if app.settings_picker.is_some() {
-        paint_row(
-            frame,
-            input_row,
-            &theme::foreground("muted", " ↑/↓ select · Enter/Space change · Esc close "),
-        );
-    } else if app.session_picker.is_some() {
-        paint_row(
-            frame,
-            input_row,
-            &theme::foreground("muted", " ↑/↓ select · Enter open · Esc cancel "),
-        );
-    } else if app.branch_picker.is_some() {
-        let hint = match app.branch_picker.as_ref().map(|picker| picker.kind) {
-            Some(BranchPickerKind::Tree) => {
-                " ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel "
-            }
-            _ => " ↑/↓ select · Enter open · Esc cancel ",
-        };
-        paint_row(frame, input_row, &theme::foreground("muted", hint));
-    } else if app.is_view_only() {
-        paint_row(
-            frame,
-            input_row,
-            &format!(" View-only guest · prompts and cancellation disabled · {access_key} access "),
-        );
+    if let Some(hint) = widgets::composer::hint_row(app) {
+        paint_line(frame, input_row, hint);
     } else {
         match app.state {
             RunState::Editing => {
                 if let Some(layout) = &prompt_layout {
-                    let scroll = layout
-                        .cursor_row
-                        .saturating_sub(input_rows.saturating_sub(1));
-                    for visible_row in 0..input_rows {
-                        let line_index = scroll + visible_row;
-                        let Some(line) = layout.lines.get(line_index) else {
-                            break;
-                        };
-                        let label = "";
-                        let line = sanitize_single_line(line);
-                        let line_width = display_width(&line);
-                        let (line, cursor_width) = if line_index == layout.cursor_row {
-                            render_prompt_line_with_fake_cursor(&line, layout.cursor_column)
-                        } else {
-                            (line, 0)
-                        };
-                        let padding = safe_width
-                            .saturating_sub(display_width(label) + line_width + cursor_width);
-                        let content = format!("{label}{line}{}", " ".repeat(padding));
-                        let content = theme::foreground("text", &content);
-                        paint_row(
-                            frame,
-                            editor_content_start.saturating_add(visible_row),
-                            &content,
-                        );
+                    for (offset, line) in
+                        widgets::composer::prompt_rows(layout, input_rows, safe_width)
+                            .into_iter()
+                            .enumerate()
+                    {
+                        paint_line(frame, editor_content_start.saturating_add(offset), line);
                     }
                 }
             }
             RunState::AwaitingInteraction => {
-                match app.current_interaction().map(UiInteractionRequest::kind) {
-                    Some(InteractionKind::Question { .. }) => {
-                        if let Some(layout) = &interaction_layout {
-                            let scroll = layout
-                                .cursor_row
-                                .saturating_sub(input_rows.saturating_sub(1));
-                            for visible_row in 0..input_rows {
-                                let line_index = scroll + visible_row;
-                                let Some(line) = layout.lines.get(line_index) else {
-                                    break;
-                                };
-                                let label = if line_index == 0 {
-                                    "? "
-                                } else if visible_row == 0 && scroll > 0 {
-                                    "↑ "
-                                } else {
-                                    "  "
-                                };
-                                let line = sanitize_single_line(line);
-                                let line_width = display_width(&line);
-                                let (line, cursor_width) = if line_index == layout.cursor_row {
-                                    render_prompt_line_with_fake_cursor(&line, layout.cursor_column)
-                                } else {
-                                    (line, 0)
-                                };
-                                let padding = safe_width.saturating_sub(
-                                    display_width(label) + line_width + cursor_width,
-                                );
-                                let content = format!("{label}{line}{}", " ".repeat(padding));
-                                paint_row(
-                                    frame,
-                                    editor_content_start.saturating_add(visible_row),
-                                    &content,
-                                );
-                            }
-                        }
+                if let Some(layout) = &interaction_layout {
+                    for (offset, line) in
+                        widgets::composer::interaction_rows(layout, input_rows, safe_width)
+                            .into_iter()
+                            .enumerate()
+                    {
+                        paint_line(frame, editor_content_start.saturating_add(offset), line);
                     }
-                    Some(InteractionKind::Permission { .. }) => {
-                        paint_row(
-                            frame,
-                            input_row,
-                            " a Allow once · s Allow session · d Deny · Esc cancel ",
-                        );
-                    }
-                    None => {}
                 }
             }
-            _ => {
-                paint_row(
-                    frame,
-                    input_row,
-                    &format!(
-                        " {} new · {} switch · {} close · Ctrl+W delete word · Esc/q close ",
-                        keymap.display_keys(keymap::TAB_NEW),
-                        keymap.display_keys(keymap::TAB_NEXT),
-                        keymap.display_keys(keymap::TAB_CLOSE),
-                    ),
-                );
-            }
+            _ => {}
         }
     }
-    if autocomplete_rows > 0
-        && let Some(menu) = &app.prompt_autocomplete_menu
+    for (offset, line) in widgets::composer::autocomplete_rows(app, autocomplete_rows, safe_width)
+        .into_iter()
+        .enumerate()
     {
-        let visible_items = autocomplete_rows.min(menu.items.len()).min(5);
-        let visible_start = menu
-            .selected
-            .saturating_sub(visible_items / 2)
-            .min(menu.items.len().saturating_sub(visible_items));
-        for (row, index) in (visible_start..menu.items.len())
-            .take(visible_items)
-            .enumerate()
-        {
-            let item = &menu.items[index];
-            let marker = if index == menu.selected { "›" } else { " " };
-            let line = format!(
-                " {marker} {}  {}",
-                sanitize_single_line(&item.label),
-                sanitize_single_line(&item.description)
-            );
-            let padding = safe_width.saturating_sub(display_width(&line));
-            let line = format!("{line}{}", " ".repeat(padding));
-            let line = if index == menu.selected {
-                theme::foreground("text", &theme::background("selectedBg", &line))
-            } else {
-                theme::foreground("muted", &line)
-            };
-            paint_row(
-                frame,
-                editor_content_start
-                    .saturating_add(input_rows)
-                    .saturating_add(row),
-                &line,
-            );
-        }
-        if autocomplete_rows > visible_items {
-            let line = format!("  ({}/{})", menu.selected + 1, menu.items.len());
-            paint_row(
-                frame,
-                editor_content_start
-                    .saturating_add(input_rows)
-                    .saturating_add(visible_items),
-                &theme::foreground("muted", &line),
-            );
-        }
+        paint_line(
+            frame,
+            editor_content_start
+                .saturating_add(input_rows)
+                .saturating_add(offset),
+            line,
+        );
     }
     if footer_rows > 0 {
         let lines = widgets::footer::footer_lines(app, tabs, active_tab, safe_width);
@@ -23556,31 +23331,6 @@ fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayou
         cursor_column,
         cursor_positions,
     }
-}
-
-fn render_prompt_line_with_fake_cursor(line: &str, cursor_column: usize) -> (String, usize) {
-    let mut rendered = String::with_capacity(line.len() + 16);
-    let mut column = 0usize;
-    let mut cursor_rendered = false;
-    for grapheme in line.graphemes(true) {
-        if !cursor_rendered && column == cursor_column {
-            // Pi renders a reverse-video block cursor so its position remains visible while the
-            // terminal hardware cursor stays hidden for the full-screen UI.
-            rendered.push_str("\x1b[7m");
-            rendered.push_str(grapheme);
-            rendered.push_str("\x1b[27m");
-            cursor_rendered = true;
-        } else {
-            rendered.push_str(grapheme);
-        }
-        column = column.saturating_add(grapheme.width());
-    }
-    let mut cursor_width = 0;
-    if !cursor_rendered && column == cursor_column {
-        rendered.push_str("\x1b[7m \x1b[27m");
-        cursor_width = 1;
-    }
-    (rendered, cursor_width)
 }
 
 pub(crate) fn display_width(text: &str) -> usize {
