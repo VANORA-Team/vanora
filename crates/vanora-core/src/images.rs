@@ -537,24 +537,29 @@ pub async fn generate_images(
         );
         return result;
     }
-    let Some(choices) = raw_choices.as_array() else {
-        fail_or_abort(
-            &mut result,
-            options,
-            "OpenRouter Images response choices is not an array",
-        );
-        return result;
+    // Pi indexes `imageResponse.choices[0]`, so arrays, objects with a `"0"` property, and
+    // strings all follow JavaScript property lookup rather than requiring an array. A missing
+    // property (or a falsy first value) simply leaves the output empty.
+    let first_choice = match raw_choices {
+        Value::Array(choices) => choices.first(),
+        Value::Object(object) => object.get("0"),
+        Value::String(choices) => {
+            if choices.is_empty() {
+                None
+            } else {
+                // The first character is truthy, but a string has no `message` property.
+                fail_or_abort(
+                    &mut result,
+                    options,
+                    "Cannot read properties of undefined (reading 'content')",
+                );
+                return result;
+            }
+        }
+        _ => None,
     };
 
-    if let Some(choice) = choices.first() {
-        if choice.is_null() {
-            fail_or_abort(
-                &mut result,
-                options,
-                "Cannot read properties of null (reading 'message')",
-            );
-            return result;
-        }
+    if let Some(choice) = first_choice.filter(|choice| is_javascript_truthy(choice)) {
         let Some(message) = choice.get("message") else {
             fail_or_abort(
                 &mut result,
@@ -1501,4 +1506,484 @@ fn timestamp_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestRequest {
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl TestRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn body_json(&self) -> Value {
+            serde_json::from_slice(&self.body).expect("request body is JSON")
+        }
+    }
+
+    struct TestResponse {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl TestResponse {
+        fn json(body: &Value) -> Self {
+            Self::json_status(200, body)
+        }
+
+        fn json_status(status: u16, body: &Value) -> Self {
+            Self {
+                status,
+                headers: BTreeMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: serde_json::to_vec(body).expect("test JSON serializes"),
+            }
+        }
+
+        fn with_header(mut self, name: &str, value: &str) -> Self {
+            self.headers.insert(name.to_owned(), value.to_owned());
+            self
+        }
+    }
+
+    /// A one-connection-per-script-entry HTTP/1.1 server bound to loopback.
+    struct TestHttpServer {
+        url: String,
+        requests: Arc<Mutex<Vec<TestRequest>>>,
+        _task: JoinHandle<()>,
+    }
+
+    impl TestHttpServer {
+        async fn start(responses: Vec<TestResponse>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test HTTP server");
+            let address = listener.local_addr().expect("read test server address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let task = tokio::spawn(async move {
+                for response in responses {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let request = read_test_request(&mut stream).await;
+                    captured
+                        .lock()
+                        .expect("request log is not poisoned")
+                        .push(request);
+                    write_test_response(&mut stream, response).await;
+                }
+            });
+            Self {
+                url: format!("http://{address}/v1"),
+                requests,
+                _task: task,
+            }
+        }
+
+        fn requests(&self) -> Vec<TestRequest> {
+            self.requests
+                .lock()
+                .expect("request log is not poisoned")
+                .clone()
+        }
+
+        fn request(&self, index: usize) -> TestRequest {
+            self.requests()
+                .get(index)
+                .unwrap_or_else(|| panic!("missing captured request {index}"))
+                .clone()
+        }
+    }
+
+    async fn read_test_request(stream: &mut TcpStream) -> TestRequest {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            let count = stream
+                .read(&mut chunk)
+                .await
+                .expect("read test HTTP request");
+            assert!(count > 0, "connection closed before request headers");
+            buffer.extend_from_slice(&chunk[..count]);
+        };
+        let header_text = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().expect("request line");
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .expect("request path")
+            .to_owned();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buffer.len() < body_start + content_length {
+            let count = stream
+                .read(&mut chunk)
+                .await
+                .expect("read test HTTP request body");
+            assert!(count > 0, "connection closed before request body");
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+        TestRequest {
+            path,
+            headers,
+            body: buffer[body_start..body_start + content_length].to_vec(),
+        }
+    }
+
+    async fn write_test_response(stream: &mut TcpStream, response: TestResponse) {
+        let reason = match response.status {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            _ => "Test Status",
+        };
+        let mut head = format!("HTTP/1.1 {} {reason}\r\n", response.status);
+        for (name, value) in &response.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            response.body.len()
+        ));
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("write test HTTP response headers");
+        stream
+            .write_all(&response.body)
+            .await
+            .expect("write test HTTP response body");
+        stream.shutdown().await.expect("close test HTTP response");
+    }
+
+    fn model(base_url: &str) -> ImagesModel {
+        ImagesModel {
+            provider: "openrouter".to_owned(),
+            api: OPENROUTER_IMAGES_API.to_owned(),
+            id: "image-test".to_owned(),
+            name: "Image Test".to_owned(),
+            base_url: base_url.to_owned(),
+            input: vec![ImagesInputModality::Text],
+            output: vec![ImageModality::Image],
+            cost: ImageModelCost::default(),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    fn context() -> ImagesContext {
+        ImagesContext {
+            input: vec![ImagesInputContent::Text {
+                text: "draw a cat".to_owned(),
+            }],
+        }
+    }
+
+    fn options() -> ImagesOptions {
+        ImagesOptions {
+            api_key: Some("secret".to_owned()),
+            ..ImagesOptions::default()
+        }
+    }
+
+    fn success_body(id: &str) -> Value {
+        json!({
+            "id": id,
+            "choices": [{
+                "message": {
+                    "content": "hello",
+                    "images": [{
+                        "image_url": {"url": "data:image/png;base64,QUJD"}
+                    }]
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 1}
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn request_headers_auth_and_attribution_follow_pi() {
+        let server = TestHttpServer::start(vec![TestResponse::json(&success_body("img-1"))]).await;
+        let mut images_model = model(&server.url);
+        images_model.headers = BTreeMap::from([
+            ("x-model-header".to_owned(), "model".to_owned()),
+            ("x-removed".to_owned(), "gone".to_owned()),
+            ("content-type".to_owned(), "text/plain".to_owned()),
+        ]);
+        let options = ImagesOptions {
+            identity: Some(ClassifierClientIdentity {
+                user_agent: Some(crate::classifier::ClassifierUserAgent::Custom(
+                    "vanora-test-agent".to_owned(),
+                )),
+                version: None,
+                attribution: Some(crate::classifier::ClassifierAttribution {
+                    name: "Vanora".to_owned(),
+                    url: "https://vanora.test".to_owned(),
+                    categories: vec!["cli".to_owned(), "agent".to_owned()],
+                }),
+            }),
+            headers: BTreeMap::from([
+                ("x-model-header".to_owned(), Some("request".to_owned())),
+                ("x-removed".to_owned(), None),
+                ("x-extra".to_owned(), Some("yes".to_owned())),
+            ]),
+            ..options()
+        };
+        let result = generate_images(&images_model, &context(), &options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(result.response_id.as_deref(), Some("img-1"));
+        assert_eq!(
+            result.output[0],
+            ImagesOutputContent::Text {
+                text: "hello".to_owned()
+            }
+        );
+        assert_eq!(
+            result.output[1],
+            ImagesOutputContent::Image {
+                mime_type: "image/png".to_owned(),
+                data: "QUJD".to_owned()
+            }
+        );
+
+        let request = server.request(0);
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(request.header("authorization"), Some("Bearer secret"));
+        assert_eq!(request.header("accept"), Some("application/json"));
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/json"),
+            "the SDK's JSON encoder overrides model/caller content types"
+        );
+        assert_eq!(request.header("user-agent"), Some("vanora-test-agent"));
+        assert_eq!(request.header("http-referer"), Some("https://vanora.test"));
+        assert_eq!(request.header("x-openrouter-title"), Some("Vanora"));
+        assert_eq!(request.header("x-openrouter-categories"), Some("cli,agent"));
+        assert_eq!(request.header("x-model-header"), Some("request"));
+        assert_eq!(request.header("x-removed"), None);
+        assert_eq!(request.header("x-extra"), Some("yes"));
+        assert_eq!(
+            request.body_json(),
+            json!({
+                "model": "image-test",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "draw a cat"}]}],
+                "stream": false,
+                "modalities": ["image"]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn plus_json_content_types_are_accepted_and_non_string_ids_are_ignored() {
+        let mut response = TestResponse::json(&success_body("img-1"));
+        response.headers.insert(
+            "content-type".to_owned(),
+            "application/vnd.test+json; charset=utf-8".to_owned(),
+        );
+        let server = TestHttpServer::start(vec![response]).await;
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(result.response_id.as_deref(), Some("img-1"));
+        let usage = result.usage.expect("usage is parsed");
+        assert_eq!(usage.input, 6);
+        assert_eq!(usage.cache_read, 3);
+        assert_eq!(usage.cache_write, 1);
+        assert_eq!(usage.output, 2);
+        assert_eq!(usage.total_tokens, 12);
+
+        let server = TestHttpServer::start(vec![TestResponse::json(&json!({
+            "id": 42,
+            "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        }))])
+        .await;
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(result.response_id, None);
+        assert!(result.output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retries_honor_retry_after_and_x_should_retry() {
+        let server = TestHttpServer::start(vec![
+            TestResponse::json_status(429, &json!({"error": {"message": "rate limited"}}))
+                .with_header("retry-after-ms", "0"),
+            TestResponse::json(&success_body("img-2")),
+        ])
+        .await;
+        let retry_options = ImagesOptions {
+            max_retries: Some(1),
+            ..options()
+        };
+        let result = generate_images(&model(&server.url), &context(), &retry_options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(server.requests().len(), 2, "429 is retried");
+
+        let server = TestHttpServer::start(vec![
+            TestResponse::json_status(500, &json!({"error": {"message": "server down"}}))
+                .with_header("x-should-retry", "false"),
+            TestResponse::json(&success_body("never-used")),
+        ])
+        .await;
+        let retry_options = ImagesOptions {
+            max_retries: Some(2),
+            ..options()
+        };
+        let result = generate_images(&model(&server.url), &context(), &retry_options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("500: {\"message\":\"server down\"}")
+        );
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "x-should-retry: false prevents retries"
+        );
+
+        let server = TestHttpServer::start(vec![
+            TestResponse::json_status(400, &json!({"error": {"message": "bad request"}}))
+                .with_header("x-should-retry", "true")
+                .with_header("retry-after-ms", "0"),
+            TestResponse::json(&success_body("img-3")),
+        ])
+        .await;
+        let retry_options = ImagesOptions {
+            max_retries: Some(1),
+            ..options()
+        };
+        let result = generate_images(&model(&server.url), &context(), &retry_options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(server.requests().len(), 2, "x-should-retry: true retries");
+
+        let server = TestHttpServer::start(vec![
+            TestResponse::json_status(429, &json!({"error": {"message": "rate limited"}}))
+                .with_header("retry-after", "120"),
+        ])
+        .await;
+        let retry_options = ImagesOptions {
+            max_retries: Some(1),
+            max_retry_delay: Some(Duration::from_secs(1)),
+            ..options()
+        };
+        let result = generate_images(&model(&server.url), &context(), &retry_options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Server requested 120s retry delay (max: 1s). 429 rate limited")
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn choices_follow_javascript_property_lookup() {
+        let bodies = [
+            json!({"id": "null-choice", "choices": [null]}),
+            json!({"id": "object-choices", "choices": {}}),
+            json!({"id": "indexed-object", "choices": {"0": {"message": {"content": "first"}}}}),
+            json!({"id": "numeric-choices", "choices": 5}),
+            json!({"id": "false-choice", "choices": [false]}),
+            json!({"id": "null-choices", "choices": null}),
+            json!({"id": "string-choices", "choices": "abc"}),
+            json!({"id": "null-message", "choices": [{"message": null}]}),
+        ];
+        let server = TestHttpServer::start(bodies.iter().map(TestResponse::json).collect()).await;
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert!(result.output.is_empty(), "null first choice adds no output");
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert!(
+            result.output.is_empty(),
+            "object choices index to undefined"
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(
+            result.output,
+            vec![ImagesOutputContent::Text {
+                text: "first".to_owned()
+            }]
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert!(
+            result.output.is_empty(),
+            "number property lookup is undefined"
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert!(
+            result.output.is_empty(),
+            "falsy first choice adds no output"
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cannot read properties of null (reading '0')")
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cannot read properties of undefined (reading 'content')")
+        );
+
+        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cannot read properties of null (reading 'content')")
+        );
+        assert_eq!(server.requests().len(), bodies.len());
+    }
 }

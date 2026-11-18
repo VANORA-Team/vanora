@@ -287,11 +287,14 @@ async fn post(
         if retry_index >= max_retries || !should_retry {
             return Err(message);
         }
+        // Pi validates the server-requested delay against the raw provider error message
+        // ("llama.cpp returned <status>"), not the formatted error body.
+        let provider_error_message = format!("{LABEL} returned {}", status.as_u16());
         retry_sleep(
             retry_index,
             retry_after,
             request.options.max_retry_delay,
-            &message,
+            &provider_error_message,
             request.options.signal.as_ref(),
         )
         .await?;
@@ -1084,5 +1087,465 @@ fn answer_from_probabilities(
                 confidence: peak_confidence(probabilities),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Map;
+
+    use super::*;
+    use crate::classifier::test_support::{MockResponse, MockTransport};
+
+    fn model(base_url: &str) -> ClassifierModel {
+        ClassifierModel {
+            id: "llama-test".to_owned(),
+            name: "llama.cpp Test".to_owned(),
+            api: ClassifierApi::LlamaCppClassify,
+            provider: "llama-cpp".to_owned(),
+            base_url: base_url.to_owned(),
+            input: vec![crate::classifier::ClassifierInputModality::Text],
+            context_window: 8_192,
+            cost: crate::classifier::ClassifierCost::default(),
+            headers: BTreeMap::new(),
+            compat: None,
+        }
+    }
+
+    fn bool_question(when_true: &str, when_false: &str) -> ClassifierQuestion {
+        ClassifierQuestion::Bool {
+            instructions: "Is it true?".to_owned(),
+            criteria: crate::classifier::ClassifierBoolCriteria::new(when_true, when_false),
+        }
+    }
+
+    fn choice_question(instructions: &str, criteria: &[(&str, &str)]) -> ClassifierQuestion {
+        ClassifierQuestion::Choice {
+            instructions: instructions.to_owned(),
+            criteria: criteria
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn test_context(questions: Vec<(&str, ClassifierQuestion)>) -> ClassifierContext {
+        let mut state = Map::new();
+        state.insert("b".to_owned(), json!(2));
+        state.insert("a".to_owned(), json!(1));
+        ClassifierContext {
+            state,
+            images: Vec::new(),
+            questions: questions
+                .into_iter()
+                .map(|(id, question)| (id.to_owned(), question))
+                .collect(),
+        }
+    }
+
+    fn options(transport: std::sync::Arc<MockTransport>) -> ClassifierOptions {
+        ClassifierOptions {
+            http_transport: Some(transport),
+            ..ClassifierOptions::default()
+        }
+    }
+
+    fn tokenize_value(content: &str) -> Value {
+        match content {
+            "\n" => json!({"tokens": [10]}),
+            "\nA" => json!({"tokens": [10, {"id": 65}]}),
+            "\nB" => json!({"tokens": [10, {"id": 66}]}),
+            "A" => json!({"tokens": [{"id": 65}]}),
+            "B" => json!({"tokens": [{"id": 66}]}),
+            other => panic!("unexpected tokenize content: {other:?}"),
+        }
+    }
+
+    fn completion(entries: &[(u64, f64)]) -> Value {
+        json!({
+            "completion_probabilities": [{
+                "top_logprobs": entries.iter()
+                    .map(|(id, logprob)| json!({"id": id, "logprob": logprob}))
+                    .collect::<Vec<_>>()
+            }]
+        })
+    }
+
+    fn request_body(request: &crate::ProviderHttpRequest) -> Value {
+        serde_json::from_slice(
+            request
+                .body
+                .as_deref()
+                .expect("llama.cpp request has a body"),
+        )
+        .expect("llama.cpp request body is JSON")
+    }
+
+    fn standard_transport(
+        completion_body: impl Fn(u64) -> Value + Send + Sync + 'static,
+    ) -> std::sync::Arc<MockTransport> {
+        MockTransport::with_handler(move |request| {
+            if request.url.ends_with("/tokenize") {
+                let body = request_body(request);
+                MockResponse::json(&tokenize_value(
+                    body["content"]
+                        .as_str()
+                        .expect("tokenize content is a string"),
+                ))
+            } else if request.url.ends_with("/apply-template") {
+                MockResponse::json(&json!({"prompt": "PROMPT"}))
+            } else if request.url.ends_with("/completion") {
+                let body = request_body(request);
+                MockResponse::json(&completion_body(
+                    body["n_probs"]
+                        .as_u64()
+                        .expect("completion depth is a number"),
+                ))
+            } else {
+                MockResponse::new(404, "unknown llama.cpp endpoint")
+            }
+        })
+    }
+
+    #[test]
+    fn prompt_and_label_mapping_match_pi() {
+        let context = test_context(vec![
+            (
+                "pick",
+                choice_question("Pick one", &[("alpha", "first"), ("beta", "second")]),
+            ),
+            (
+                "grade",
+                ClassifierQuestion::Score {
+                    instructions: "Grade it".to_owned(),
+                    criteria: vec!["low".to_owned(), "high".to_owned()],
+                },
+            ),
+            ("flag", bool_question("yes", "no")),
+        ]);
+
+        let rendered = render_question(&context, "pick").expect("choice question renders");
+        assert_eq!(rendered.labels, vec!["A", "B"]);
+        assert_eq!(rendered.keys, vec!["alpha", "beta"]);
+        assert!(
+            rendered
+                .content
+                .starts_with("State:\n{\n \"b\": 2,\n \"a\": 1\n}")
+        );
+        assert!(
+            rendered
+                .content
+                .contains("Task: answer each of the following questions about the state.")
+        );
+        assert!(
+            rendered
+                .content
+                .contains("Question: Pick one\n\nOptions:\n- alpha: first\n- beta: second")
+        );
+        assert!(rendered.content.contains(
+            "Question: Pick one\n\nOptions:\nA. alpha: first\nB. beta: second\n\nAnswer with one letter."
+        ));
+
+        let rendered = render_question(&context, "grade").expect("score question renders");
+        assert_eq!(rendered.labels, vec!["0", "1"]);
+        assert_eq!(rendered.keys, vec!["0", "1"]);
+        assert!(rendered.content.contains(
+            "Question: Grade it\n\nLevels:\n0. low\n1. high\n\nAnswer with one level number."
+        ));
+
+        let rendered = render_question(&context, "flag").expect("bool question renders");
+        assert_eq!(rendered.labels, vec!["Yes", "No"]);
+        assert_eq!(rendered.keys, vec!["true", "false"]);
+        assert!(rendered.content.contains(
+            "Question: Is it true?\n\nYes means: yes\nNo means: no\n\nAnswer Yes or No."
+        ));
+
+        let single = test_context(vec![("flag", bool_question("yes", "no"))]);
+        assert!(
+            render_overview(&single)
+                .expect("overview renders")
+                .starts_with("Task: answer the following question about the state.")
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_uses_the_rendered_prompt_and_label_logprobs() {
+        let transport = standard_transport(|_depth| completion(&[(65, -0.1), (66, -0.1)]));
+        let context = test_context(vec![(
+            "pick",
+            choice_question("Pick one", &[("alpha", "first"), ("beta", "second")]),
+        )]);
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-prompt.test/v1"),
+                &context,
+                &options(transport.clone()),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        match result.answers.get("pick") {
+            Some(ClassifierAnswer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            }) => {
+                assert_eq!(choice, "alpha");
+                assert_eq!(probabilities.len(), 2);
+                assert!((probabilities["alpha"] - 0.5).abs() < 1e-12);
+                assert!((probabilities["beta"] - 0.5).abs() < 1e-12);
+                assert!(confidence.abs() < 1e-12);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        let expected_content = render_question(&context, "pick")
+            .expect("question renders")
+            .content;
+        let requests = transport.requests();
+        let template = requests
+            .iter()
+            .find(|request| request.url.ends_with("/apply-template"))
+            .expect("apply-template was called");
+        let template_body = request_body(template);
+        assert_eq!(template_body["messages"][0]["content"], SYSTEM_PROMPT);
+        assert_eq!(template_body["messages"][1]["content"], expected_content);
+        assert_eq!(
+            template_body["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+
+        let completion_request = requests
+            .iter()
+            .find(|request| request.url.ends_with("/completion"))
+            .expect("completion was called");
+        let completion_body = request_body(completion_request);
+        assert_eq!(completion_body["prompt"], "PROMPT");
+        assert_eq!(completion_body["n_predict"], 1);
+        assert_eq!(completion_body["n_probs"], 256);
+        assert_eq!(completion_body["post_sampling_probs"], false);
+        assert_eq!(completion_body["cache_prompt"], true);
+        assert_eq!(completion_body["temperature"], 0);
+
+        let tokenize_contents = requests
+            .iter()
+            .filter(|request| request.url.ends_with("/tokenize"))
+            .map(|request| {
+                request_body(request)["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(tokenize_contents.iter().any(|content| content == "\n"));
+        assert!(tokenize_contents.iter().any(|content| content == "\nA"));
+        assert!(tokenize_contents.iter().any(|content| content == "\nB"));
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.url.ends_with("/tokenize"))
+                .all(|request| {
+                    let body = request_body(request);
+                    body["add_special"] == false && body["parse_special"] == false
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn label_tokens_are_cached_per_server_and_model() {
+        let tokenize_calls = std::sync::Arc::new(Mutex::new(0_usize));
+        let counter = tokenize_calls.clone();
+        let transport = MockTransport::with_handler(move |request| {
+            if request.url.ends_with("/tokenize") {
+                *counter.lock().expect("counter is not poisoned") += 1;
+                let body = request_body(request);
+                MockResponse::json(&tokenize_value(body["content"].as_str().unwrap()))
+            } else if request.url.ends_with("/apply-template") {
+                MockResponse::json(&json!({"prompt": "PROMPT"}))
+            } else if request.url.ends_with("/completion") {
+                MockResponse::json(&completion(&[(65, -0.1), (66, -0.2)]))
+            } else {
+                MockResponse::new(404, "unknown llama.cpp endpoint")
+            }
+        });
+        let context = test_context(vec![
+            (
+                "first",
+                choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+            ),
+            (
+                "second",
+                choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+            ),
+        ]);
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-cache.test/v1"),
+                &context,
+                &options(transport),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(result.answers.len(), 2);
+        assert_eq!(
+            *tokenize_calls.lock().expect("counter is not poisoned"),
+            4,
+            "labels are tokenized once for both questions"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_labels_escalate_the_readout_depth() {
+        let depths = std::sync::Arc::new(Mutex::new(Vec::<u64>::new()));
+        let recorded = depths.clone();
+        let transport = standard_transport(move |depth| {
+            recorded
+                .lock()
+                .expect("depth log is not poisoned")
+                .push(depth);
+            if depth < 4096 {
+                completion(&[(65, -2.0)])
+            } else {
+                completion(&[(65, -2.0), (66, -0.1)])
+            }
+        });
+        let context = test_context(vec![(
+            "pick",
+            choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+        )]);
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-readout.test/v1"),
+                &context,
+                &options(transport),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            result.answers.get("pick").and_then(|answer| match answer {
+                ClassifierAnswer::Choice { choice, .. } => Some(choice.as_str()),
+                _ => None,
+            }),
+            Some("beta")
+        );
+        assert_eq!(
+            *depths.lock().expect("depth log is not poisoned"),
+            vec![256, 4096]
+        );
+    }
+
+    #[tokio::test]
+    async fn labels_missing_after_escalation_and_underflowed_probabilities_are_errors() {
+        let missing = standard_transport(|_depth| completion(&[(65, -2.0)]));
+        let context = test_context(vec![(
+            "q",
+            choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+        )]);
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-missing.test/v1"),
+                &context,
+                &options(missing.clone()),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("llama.cpp did not rank labels B for q within the top 32768 tokens")
+        );
+        let depths = missing
+            .requests()
+            .iter()
+            .filter(|request| request.url.ends_with("/completion"))
+            .map(|request| request_body(request)["n_probs"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(depths, vec![256, 4096, 32768]);
+
+        let underflow = standard_transport(|_depth| completion(&[(65, -1e31), (66, -1e31)]));
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-underflow.test/v1"),
+                &context,
+                &options(underflow),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("llama-test gave no probability to any answer label for q")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_label_tokens_and_empty_questions_are_handled() {
+        let transport = MockTransport::with_handler(|request| {
+            if request.url.ends_with("/tokenize") {
+                let body = request_body(request);
+                match body["content"].as_str().unwrap() {
+                    "\n" => MockResponse::json(&json!({"tokens": [10]})),
+                    "\nA" | "\nB" => MockResponse::json(&json!({"tokens": [10, 65]})),
+                    "A" | "B" => MockResponse::json(&json!({"tokens": [65]})),
+                    other => panic!("unexpected tokenize content: {other:?}"),
+                }
+            } else if request.url.ends_with("/apply-template") {
+                MockResponse::json(&json!({"prompt": "PROMPT"}))
+            } else {
+                MockResponse::json(&completion(&[(65, -0.1)]))
+            }
+        });
+        let context = test_context(vec![(
+            "q",
+            choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+        )]);
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-duplicate.test/v1"),
+                &context,
+                &options(transport),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Labels share a token for llama-test: A, B")
+        );
+
+        let empty = MockTransport::with_responses(Vec::new());
+        let result = LlamaCppClassifier
+            .classify(
+                &model("http://llama-empty.test/v1"),
+                &test_context(vec![]),
+                &options(empty.clone()),
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert!(result.answers.is_empty());
+        assert_eq!(empty.request_count(), 0, "empty questions make no requests");
+    }
+
+    #[tokio::test]
+    async fn retry_delay_errors_use_the_raw_provider_message() {
+        let transport = MockTransport::with_handler(|request| {
+            if request.url.ends_with("/tokenize") {
+                MockResponse::new(429, "busy").with_header("retry-after", "120")
+            } else {
+                MockResponse::json(&json!({"prompt": "PROMPT"}))
+            }
+        });
+        let context = test_context(vec![("flag", bool_question("yes", "no"))]);
+        let options = ClassifierOptions {
+            max_retries: Some(1),
+            max_retry_delay: Some(Duration::from_secs(1)),
+            ..options(transport.clone())
+        };
+        let result = LlamaCppClassifier
+            .classify(&model("http://llama-retry.test/v1"), &context, &options)
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Server requested 120s retry delay (max: 1s). llama.cpp returned 429"),
+            "retry delay errors use the provider error message, not the formatted body"
+        );
+        assert_eq!(transport.request_count(), 1);
     }
 }

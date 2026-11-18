@@ -358,3 +358,322 @@ fn timeout_error(timeout: Option<Duration>) -> ClassifierRequestError {
 fn transport_error(message: String) -> ClassifierRequestError {
     ClassifierRequestError::new(ClassifierRequestErrorKind::Transport, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use reqwest::{
+        Client,
+        header::{HeaderMap, HeaderValue},
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::classifier::test_support::{MockResponse, MockTransport};
+    use crate::classifier::{
+        ClassifierApi, ClassifierCost, ClassifierInputModality, ClassifierPayloadHook,
+        ClassifierPayloadHookFuture, ClassifierResponseHook, ClassifierResponseHookFuture,
+    };
+
+    fn model() -> ClassifierModel {
+        ClassifierModel {
+            id: "transport-test".to_owned(),
+            name: "Transport Test".to_owned(),
+            api: ClassifierApi::OpenAiDecisions,
+            provider: "openai".to_owned(),
+            base_url: "https://transport.test/v1".to_owned(),
+            input: vec![ClassifierInputModality::Text],
+            context_window: 8_192,
+            cost: ClassifierCost::default(),
+            headers: BTreeMap::new(),
+            compat: None,
+        }
+    }
+
+    fn payload_hook(
+        hook: impl for<'a> Fn(&'a mut Value, &'a ClassifierModel) -> ClassifierPayloadHookFuture<'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> ClassifierPayloadHook {
+        Arc::new(hook)
+    }
+
+    fn response_hook(
+        hook: impl for<'a> Fn(
+            &'a crate::ProviderResponse,
+            &'a ClassifierModel,
+        ) -> ClassifierResponseHookFuture<'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> ClassifierResponseHook {
+        Arc::new(hook)
+    }
+
+    fn options(transport: Arc<MockTransport>) -> ClassifierOptions {
+        ClassifierOptions {
+            api_key: Some("test-key".to_owned()),
+            http_transport: Some(transport),
+            ..ClassifierOptions::default()
+        }
+    }
+
+    async fn post(
+        options: &ClassifierOptions,
+        payload: Value,
+    ) -> Result<Value, ClassifierRequestError> {
+        let model = model();
+        let prepared = prepare_classifier_payload(&model, options, payload).await?;
+        post_classifier_json(
+            &Client::new(),
+            "Test API",
+            "https://transport.test/v1/messages",
+            &HeaderMap::new(),
+            &model,
+            options,
+            &prepared,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn payload_hook_mutation_is_encoded_and_replacement_is_used() {
+        let options = ClassifierOptions {
+            on_payload: Some(payload_hook(|payload, _model| {
+                Box::pin(async move {
+                    payload["mutated"] = json!(true);
+                    Ok(None)
+                })
+            })),
+            ..ClassifierOptions::default()
+        };
+        let prepared = prepare_classifier_payload(&model(), &options, json!({"base": 1}))
+            .await
+            .expect("mutation hook succeeds");
+        assert_eq!(
+            prepared.body,
+            br#"{"base":1,"mutated":true}"#.to_vec(),
+            "in-place mutation must be encoded"
+        );
+
+        let options = ClassifierOptions {
+            on_payload: Some(payload_hook(|_payload, _model| {
+                Box::pin(async move { Ok(Some(json!({"replacement": 2}))) })
+            })),
+            ..ClassifierOptions::default()
+        };
+        let prepared = prepare_classifier_payload(&model(), &options, json!({"base": 1}))
+            .await
+            .expect("replacement hook succeeds");
+        assert_eq!(prepared.body, br#"{"replacement":2}"#.to_vec());
+    }
+
+    #[tokio::test]
+    async fn payload_hook_error_reports_the_deepest_cause_without_sending() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({}))]);
+        let options = ClassifierOptions {
+            http_transport: Some(transport.clone()),
+            on_payload: Some(payload_hook(|_payload, _model| {
+                Box::pin(async move {
+                    Err(anyhow::Error::new(std::io::Error::other("inner detail"))
+                        .context("payload hook failed"))
+                })
+            })),
+            ..ClassifierOptions::default()
+        };
+        let error = post(&options, json!({"base": 1}))
+            .await
+            .expect_err("payload hook error fails the request");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Hook);
+        assert!(
+            error.message.contains("inner detail"),
+            "unexpected message: {}",
+            error.message
+        );
+        assert_eq!(transport.request_count(), 0, "hook errors must not send");
+    }
+
+    #[tokio::test]
+    async fn response_hook_runs_only_after_successful_json_parsing() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        let hook = response_hook(move |response, _model| {
+            let recorder = recorder.clone();
+            let status = response.status;
+            Box::pin(async move {
+                recorder
+                    .lock()
+                    .expect("hook log is not poisoned")
+                    .push(status);
+                Ok(())
+            })
+        });
+
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(500, "server exploded"),
+            MockResponse::new(200, "not-json"),
+            MockResponse::new(201, r#"{"ok":true}"#),
+        ]);
+        let options = ClassifierOptions {
+            on_response: Some(hook),
+            ..options(transport.clone())
+        };
+
+        let error = post(&options, json!({}))
+            .await
+            .expect_err("non-success response fails");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::HttpStatus);
+        assert!(calls.lock().expect("hook log is not poisoned").is_empty());
+
+        let error = post(&options, json!({}))
+            .await
+            .expect_err("invalid JSON fails");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::InvalidJson);
+        assert!(
+            calls.lock().expect("hook log is not poisoned").is_empty(),
+            "response hook must not run for invalid JSON"
+        );
+
+        let body = post(&options, json!({}))
+            .await
+            .expect("valid response succeeds");
+        assert_eq!(body, json!({"ok": true}));
+        assert_eq!(
+            calls.lock().expect("hook log is not poisoned").as_slice(),
+            &[201]
+        );
+    }
+
+    #[tokio::test]
+    async fn response_hook_error_is_reported_after_parsing() {
+        let options = ClassifierOptions {
+            on_response: Some(response_hook(|_response, _model| {
+                Box::pin(async { Err(anyhow::anyhow!("response observer failed")) })
+            })),
+            ..options(MockTransport::with_responses(vec![MockResponse::json(
+                &json!({"ok": true}),
+            )]))
+        };
+        let error = post(&options, json!({}))
+            .await
+            .expect_err("response hook error fails the request");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Hook);
+        assert_eq!(error.message, "response observer failed");
+    }
+
+    #[tokio::test]
+    async fn invalid_json_retains_response_metadata_and_body() {
+        let transport = MockTransport::with_responses(vec![MockResponse::new(200, "{not json")]);
+        let error = post(&options(transport), json!({}))
+            .await
+            .expect_err("invalid JSON fails");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::InvalidJson);
+        let response = error.response.expect("response metadata is retained");
+        assert_eq!(response.status, 200);
+        assert_eq!(error.body.as_deref(), Some("{not json"));
+    }
+
+    #[tokio::test]
+    async fn leading_bom_is_stripped_before_json_parsing() {
+        let transport =
+            MockTransport::with_responses(vec![MockResponse::new(200, "\u{feff}{\"ok\":true}")]);
+        let body = post(&options(transport), json!({}))
+            .await
+            .expect("BOM-prefixed JSON parses");
+        assert_eq!(body, json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn invalid_request_header_fails_before_the_transport_runs() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({}))]);
+        let model = model();
+        let options = options(transport.clone());
+        let prepared = prepare_classifier_payload(&model, &options, json!({}))
+            .await
+            .expect("payload encodes");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-bad",
+            HeaderValue::from_bytes(b"bad\xffvalue").expect("opaque header bytes are accepted"),
+        );
+        let error = post_classifier_json(
+            &Client::new(),
+            "Test API",
+            "https://transport.test/v1/messages",
+            &headers,
+            &model,
+            &options,
+            &prepared,
+        )
+        .await
+        .expect_err("invalid header value fails");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Header);
+        assert!(
+            error
+                .message
+                .contains("invalid classifier request header x-bad"),
+            "unexpected message: {}",
+            error.message
+        );
+        assert_eq!(transport.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_abort_interrupt_a_stalled_response_body() {
+        let transport = MockTransport::with_responses(vec![MockResponse::stalled(200)]);
+        let request_options = ClassifierOptions {
+            timeout: Some(Duration::from_millis(10)),
+            ..options(transport.clone())
+        };
+        let error = post(&request_options, json!({}))
+            .await
+            .expect_err("stalled body times out");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Timeout);
+        assert_eq!(error.message, "Request timed out after 10ms");
+        assert_eq!(
+            error.response.expect("timeout retains metadata").status,
+            200
+        );
+
+        let transport = MockTransport::with_responses(vec![MockResponse::stalled(200)]);
+        let signal = crate::classifier::ClassifierSignal::new();
+        let abort_signal = signal.clone();
+        let aborter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            abort_signal.abort();
+        });
+        let request_options = ClassifierOptions {
+            signal: Some(signal),
+            ..options(transport)
+        };
+        let error = post(&request_options, json!({}))
+            .await
+            .expect_err("aborted body read fails");
+        aborter.await.expect("abort task completes");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Aborted);
+        assert_eq!(error.message, "Request aborted");
+    }
+
+    #[tokio::test]
+    async fn transport_body_error_is_reported_with_response_metadata() {
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::stalled(200).with_body_error("socket closed"),
+        ]);
+        let error = post(&options(transport), json!({}))
+            .await
+            .expect_err("body transport error fails");
+        assert_eq!(error.kind, ClassifierRequestErrorKind::Transport);
+        assert!(
+            error.message.contains("socket closed"),
+            "unexpected message: {}",
+            error.message
+        );
+        assert_eq!(error.response.expect("metadata is retained").status, 200);
+    }
+}

@@ -141,8 +141,7 @@ async fn classify_request(
                     &message,
                     options.signal.as_ref(),
                 )
-                .await
-                .map_err(|error| format!("{error}. {message}"))?;
+                .await?;
                 retry_index += 1;
                 continue;
             }
@@ -172,7 +171,7 @@ async fn classify_request(
         if retry_index >= max_retries || !retryable {
             return Err(message);
         }
-        let provider_error_message = format!("{LABEL} returned {status}");
+        let provider_error_message = format!("{LABEL} returned {}", status.as_u16());
         pause_before_retry(
             retry_index,
             retry_after,
@@ -627,6 +626,7 @@ fn parse_http_month(value: &str) -> Option<i64> {
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
+    let status = status.as_u16();
     let body = truncate_error_body(body.trim_matches(is_javascript_trim_whitespace));
     if body.is_empty() {
         format!("{LABEL} error ({status}): {LABEL} returned {status}")
@@ -726,5 +726,414 @@ async fn pause_before_retry(
             tokio::time::sleep(delay).await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use serde_json::{Map, json};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::classifier::test_support::{MockResponse, MockTransport};
+
+    fn model() -> ClassifierModel {
+        ClassifierModel {
+            id: "gpt-decisions".to_owned(),
+            name: "Decisions".to_owned(),
+            api: ClassifierApi::OpenAiDecisions,
+            provider: "openai".to_owned(),
+            base_url: "https://openai.test/v1".to_owned(),
+            input: vec![
+                crate::classifier::ClassifierInputModality::Text,
+                crate::classifier::ClassifierInputModality::Image,
+            ],
+            context_window: 128_000,
+            cost: crate::classifier::ClassifierCost::default(),
+            headers: BTreeMap::new(),
+            compat: None,
+        }
+    }
+
+    fn bool_question(instructions: &str, when_true: &str, when_false: &str) -> ClassifierQuestion {
+        ClassifierQuestion::Bool {
+            instructions: instructions.to_owned(),
+            criteria: crate::classifier::ClassifierBoolCriteria::new(when_true, when_false),
+        }
+    }
+
+    fn choice_question(instructions: &str, criteria: &[(&str, &str)]) -> ClassifierQuestion {
+        let criteria = criteria
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        ClassifierQuestion::Choice {
+            instructions: instructions.to_owned(),
+            criteria,
+        }
+    }
+
+    fn score_question(instructions: &str, criteria: &[&str]) -> ClassifierQuestion {
+        ClassifierQuestion::Score {
+            instructions: instructions.to_owned(),
+            criteria: criteria.iter().map(|value| (*value).to_owned()).collect(),
+        }
+    }
+
+    fn test_context(questions: Vec<(&str, ClassifierQuestion)>) -> ClassifierContext {
+        let mut state = Map::new();
+        state.insert("b".to_owned(), json!(2));
+        state.insert("a".to_owned(), json!(1));
+        ClassifierContext {
+            state,
+            images: Vec::new(),
+            questions: questions
+                .into_iter()
+                .map(|(id, question)| (id.to_owned(), question))
+                .collect(),
+        }
+    }
+
+    fn options(transport: std::sync::Arc<MockTransport>) -> ClassifierOptions {
+        ClassifierOptions {
+            api_key: Some("test-key".to_owned()),
+            http_transport: Some(transport),
+            ..ClassifierOptions::default()
+        }
+    }
+
+    fn answers_body() -> Value {
+        json!({
+            "answers": [
+                {"type": "predicate", "name": "is_bad", "probability": 0.8},
+                {
+                    "type": "choice",
+                    "name": "pick",
+                    "choice": "beta",
+                    "probabilities": [
+                        {"value": "beta", "probability": 0.25},
+                        {"value": "alpha", "probability": 0.75}
+                    ],
+                    "confidence": 0.5
+                },
+                {"type": "score", "name": "grade", "score": 1.25, "confidence": 0.75}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+    }
+
+    #[tokio::test]
+    async fn payload_maps_state_questions_and_images() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&answers_body())]);
+        let context = test_context(vec![
+            (
+                "is_bad",
+                bool_question("Is the state bad?", "the state is bad", "the state is good"),
+            ),
+            (
+                "pick",
+                choice_question("Pick one", &[("beta", "second"), ("alpha", "")]),
+            ),
+            ("grade", score_question("Grade it", &["low", "high"])),
+        ]);
+        OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+
+        let request = transport.request(0);
+        assert_eq!(request.method, crate::ProviderHttpMethod::Post);
+        assert_eq!(request.url, "https://openai.test/v1/decisions");
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer test-key")
+        );
+        assert_eq!(
+            request.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            transport.request_body(0),
+            json!({
+                "model": "gpt-decisions",
+                "input": "{\"b\":2,\"a\":1}",
+                "questions": [
+                    {
+                        "type": "predicate",
+                        "name": "is_bad",
+                        "instructions": "Is the state bad?\n\nTrue means: the state is bad\nFalse means: the state is good"
+                    },
+                    {
+                        "type": "choice",
+                        "name": "pick",
+                        "instructions": "Pick one",
+                        "choices": [
+                            {"value": "beta", "description": "second"},
+                            {"value": "alpha"}
+                        ]
+                    },
+                    {
+                        "type": "score",
+                        "name": "grade",
+                        "instructions": "Grade it",
+                        "levels": [{"label": "low"}, {"label": "high"}]
+                    }
+                ]
+            })
+        );
+
+        let image_transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "answers": [{"type": "predicate", "name": "is_bad", "probability": 0.5}]
+        }))]);
+        let mut image_context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        image_context
+            .images
+            .push(crate::classifier::ClassifierImage {
+                data: "QUJD".to_owned(),
+                mime_type: "image/png".to_owned(),
+            });
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &image_context, &options(image_transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            image_transport.request_body(0)["input"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "{\"b\":2,\"a\":1}"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}
+                ]
+            }])
+        );
+
+        let too_many = MockTransport::with_responses(vec![MockResponse::json(&json!({}))]);
+        image_context.images = (0..129)
+            .map(|_| crate::classifier::ClassifierImage {
+                data: "QUJD".to_owned(),
+                mime_type: "image/png".to_owned(),
+            })
+            .collect();
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &image_context, &options(too_many.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("OpenAI Decisions accepts at most 128 images, got 129")
+        );
+        assert_eq!(too_many.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn answers_and_usage_are_mapped_without_losing_billed_usage_on_errors() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&answers_body())]);
+        let context = test_context(vec![
+            ("is_bad", bool_question("Bad?", "", "")),
+            (
+                "pick",
+                choice_question("Pick", &[("alpha", ""), ("beta", "")]),
+            ),
+            ("grade", score_question("Grade", &["low", "high"])),
+        ]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            result.answers.get("is_bad"),
+            Some(&ClassifierAnswer::Bool { probability: 0.8 })
+        );
+        match result.answers.get("pick") {
+            Some(ClassifierAnswer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            }) => {
+                assert_eq!(choice, "beta");
+                assert_eq!(
+                    probabilities.keys().cloned().collect::<Vec<_>>(),
+                    vec!["beta", "alpha"]
+                );
+                assert_eq!(probabilities.get("alpha"), Some(&0.75));
+                assert_eq!(*confidence, 0.5);
+            }
+            other => panic!("unexpected choice answer: {other:?}"),
+        }
+        assert_eq!(
+            result.answers.get("grade"),
+            Some(&ClassifierAnswer::Score {
+                score: 1.25,
+                confidence: 0.75
+            })
+        );
+        let usage = result.usage.expect("usage is parsed");
+        assert_eq!(usage.input, 10.0);
+        assert_eq!(usage.output, 5.0);
+        assert_eq!(usage.total_tokens, 15.0);
+
+        let refusal = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "answers": [{"type": "refusal", "name": "is_bad"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }))]);
+        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(refusal))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("OpenAI Decisions refused to answer is_bad")
+        );
+        assert!(result.answers.is_empty());
+        let usage = result.usage.expect("refusals retain billed usage");
+        assert_eq!(usage.total_tokens, 15.0);
+
+        let malformed = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "answers": [{"type": "predicate", "name": "is_bad", "probability": 0.8}],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }))]);
+        let context = test_context(vec![
+            ("is_bad", bool_question("Bad?", "", "")),
+            ("grade", score_question("Grade", &["low", "high"])),
+        ]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(malformed))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("OpenAI Decisions did not return an answer for grade")
+        );
+        assert!(result.answers.is_empty());
+        assert_eq!(
+            result
+                .usage
+                .expect("malformed answers retain usage")
+                .total_tokens,
+            15.0
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_timeout_is_not_retried() {
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(504, "gateway timeout"),
+            MockResponse::json(&json!({
+                "answers": [{"type": "predicate", "name": "is_bad", "probability": 0.5}]
+            })),
+        ]);
+        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        let options = ClassifierOptions {
+            max_retries: Some(3),
+            ..options(transport.clone())
+        };
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options)
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some(
+                "OpenAI Decisions error (504): the request timed out at the gateway. Very large inputs (above roughly 600K tokens) currently exceed its time limit."
+            )
+        );
+        assert_eq!(transport.request_count(), 1, "504 must not retry");
+    }
+
+    #[tokio::test]
+    async fn retryable_statuses_and_x_should_retry_follow_the_provider_policy() {
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(429, "rate limited").with_header("retry-after-ms", "0"),
+            MockResponse::json(&json!({
+                "answers": [{"type": "predicate", "name": "is_bad", "probability": 0.5}]
+            })),
+        ]);
+        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(transport.request_count(), 2, "429 is retried");
+
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(500, "server down").with_header("x-should-retry", "false"),
+            MockResponse::json(&json!({})),
+        ]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("OpenAI Decisions error (500): server down")
+        );
+        assert_eq!(transport.request_count(), 1, "x-should-retry: false wins");
+
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(400, "bad request")
+                .with_header("x-should-retry", "true")
+                .with_header("retry-after-ms", "0"),
+            MockResponse::json(&json!({
+                "answers": [{"type": "predicate", "name": "is_bad", "probability": 0.5}]
+            })),
+        ]);
+        let result = OpenAiDecisionsClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(transport.request_count(), 2, "x-should-retry: true wins");
+    }
+
+    #[test]
+    fn retryable_status_classification_matches_pi() {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(is_retryable(status), "{status} should be retryable");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(!is_retryable(status), "{status} should not be retryable");
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_during_timeout_retry_reports_request_aborted() {
+        let (notify, mut received) = mpsc::unbounded_channel();
+        let transport = MockTransport::with_handler(move |_| {
+            let _ = notify.send(());
+            MockResponse::stalled(200)
+        });
+        let signal = ClassifierSignal::new();
+        let options = ClassifierOptions {
+            signal: Some(signal.clone()),
+            timeout: Some(Duration::from_millis(5)),
+            max_retries: Some(1),
+            ..options(transport)
+        };
+        let model = model();
+        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        let task = tokio::spawn(async move {
+            OpenAiDecisionsClassifier
+                .classify(&model, &context, &options)
+                .await
+        });
+        received.recv().await.expect("first attempt is sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        signal.abort();
+        let result = task.await.expect("classification task completes");
+        assert_eq!(result.stop_reason, ClassifierStopReason::Aborted);
+        assert_eq!(result.error_message.as_deref(), Some("Request aborted"));
     }
 }

@@ -852,3 +852,375 @@ fn truncate_error_body(body: &str, max_chars: usize) -> String {
         format!("{}... [truncated {rest} chars]", &body[..end])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Map, json};
+
+    use super::*;
+    use crate::classifier::test_support::{MockResponse, MockTransport};
+
+    fn model() -> ClassifierModel {
+        ClassifierModel {
+            id: "@cf/cloudflare/clef".to_owned(),
+            name: "Clef".to_owned(),
+            api: ClassifierApi::CloudflareWorkersAiSystemOne,
+            provider: "cloudflare".to_owned(),
+            base_url: "https://cf.test/client/v4/accounts/acct/ai".to_owned(),
+            input: vec![
+                crate::classifier::ClassifierInputModality::Text,
+                crate::classifier::ClassifierInputModality::Image,
+            ],
+            context_window: 8_192,
+            cost: crate::classifier::ClassifierCost::default(),
+            headers: BTreeMap::new(),
+            compat: None,
+        }
+    }
+
+    fn bool_question(when_true: &str, when_false: &str) -> ClassifierQuestion {
+        ClassifierQuestion::Bool {
+            instructions: "Is it true?".to_owned(),
+            criteria: crate::classifier::ClassifierBoolCriteria::new(when_true, when_false),
+        }
+    }
+
+    fn test_context(questions: Vec<(&str, ClassifierQuestion)>) -> ClassifierContext {
+        let mut state = Map::new();
+        state.insert("b".to_owned(), json!(2));
+        state.insert("a".to_owned(), json!(1));
+        ClassifierContext {
+            state,
+            images: Vec::new(),
+            questions: questions
+                .into_iter()
+                .map(|(id, question)| (id.to_owned(), question))
+                .collect(),
+        }
+    }
+
+    fn options(transport: std::sync::Arc<MockTransport>) -> ClassifierOptions {
+        ClassifierOptions {
+            api_key: Some("test-key".to_owned()),
+            http_transport: Some(transport),
+            ..ClassifierOptions::default()
+        }
+    }
+
+    fn one_image() -> Vec<crate::classifier::ClassifierImage> {
+        vec![crate::classifier::ClassifierImage {
+            data: "QUJD".to_owned(),
+            mime_type: "image/png".to_owned(),
+        }]
+    }
+
+    fn direct_response() -> Value {
+        json!({
+            "success": true,
+            "result": {
+                "model": "@cf/cloudflare/clef",
+                "answers": {
+                    "flag": {"type": "noul", "noul": 0.75},
+                    "pick": {
+                        "type": "choice",
+                        "choice": "beta",
+                        "probabilities": {"beta": 0.25, "alpha": 0.75},
+                        "confidence": 0.5
+                    },
+                    "grade": {"type": "score", "score": 1.25, "confidence": 0.75}
+                },
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn clef_direct_envelope_maps_noul_choice_and_score_answers() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&direct_response())]);
+        let mut choice_criteria = crate::classifier::ClassifierOrderedMap::new();
+        choice_criteria.insert("beta".to_owned(), "second".to_owned());
+        choice_criteria.insert("alpha".to_owned(), String::new());
+        let context = test_context(vec![
+            ("flag", bool_question("yes", "no")),
+            (
+                "pick",
+                ClassifierQuestion::Choice {
+                    instructions: "Pick".to_owned(),
+                    criteria: choice_criteria,
+                },
+            ),
+            (
+                "grade",
+                ClassifierQuestion::Score {
+                    instructions: "Grade".to_owned(),
+                    criteria: vec!["low".to_owned(), "high".to_owned()],
+                },
+            ),
+        ]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            result.answers.get("flag"),
+            Some(&ClassifierAnswer::Bool { probability: 0.75 })
+        );
+        match result.answers.get("pick") {
+            Some(ClassifierAnswer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            }) => {
+                assert_eq!(choice, "beta");
+                assert_eq!(
+                    probabilities.keys().cloned().collect::<Vec<_>>(),
+                    vec!["beta", "alpha"]
+                );
+                assert_eq!(*confidence, 0.5);
+            }
+            other => panic!("unexpected choice answer: {other:?}"),
+        }
+        assert_eq!(
+            result.answers.get("grade"),
+            Some(&ClassifierAnswer::Score {
+                score: 1.25,
+                confidence: 0.75
+            })
+        );
+        assert_eq!(result.usage.expect("usage is parsed").total_tokens, 120.0);
+
+        let request = transport.request(0);
+        assert_eq!(
+            request.url,
+            "https://cf.test/client/v4/accounts/acct/ai/run"
+        );
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer test-key")
+        );
+        let body = transport.request_body(0);
+        assert_eq!(body["model"], "@cf/cloudflare/clef");
+        assert_eq!(body["input"]["state"], json!({"b": 2, "a": 1}));
+        assert_eq!(body["input"]["questions"]["flag"]["type"], "noul");
+        assert_eq!(
+            body["input"]["questions"]["flag"]["criteria"],
+            json!({"true": "yes", "false": "no"})
+        );
+    }
+
+    #[tokio::test]
+    async fn wrapped_envelopes_and_cloudflare_errors_are_handled() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "success": true,
+            "result": {
+                "state": "Completed",
+                "result": {
+                    "answers": {"flag": {"type": "noul", "noul": 0.5}},
+                    "usage": {"input_tokens": 3, "output_tokens": 2}
+                }
+            }
+        }))]);
+        let context = test_context(vec![("flag", bool_question("yes", "no"))]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            result.answers.get("flag"),
+            Some(&ClassifierAnswer::Bool { probability: 0.5 })
+        );
+        assert_eq!(
+            result.usage.expect("wrapped usage is parsed").total_tokens,
+            5.0
+        );
+
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "success": false,
+            "errors": [{"message": "boom"}, {"message": "second"}]
+        }))]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI error: boom; second")
+        );
+
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "success": true,
+            "result": {"state": "Failed"}
+        }))]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI run did not complete (state: Failed)")
+        );
+
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "success": true,
+            "result": {"state": "Completed"}
+        }))]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI returned an unexpected response")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_modes_and_environment_placeholders_are_resolved() {
+        let success = || {
+            MockResponse::json(&json!({
+                "success": true,
+                "result": {"answers": {"flag": {"type": "noul", "noul": 0.5}}}
+            }))
+        };
+
+        let transport = MockTransport::with_responses(vec![success()]);
+        let mut context = test_context(vec![("flag", bool_question("yes", "no"))]);
+        context.images = one_image();
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert!(
+            !transport
+                .request(0)
+                .headers
+                .contains_key("typesafe-danger-zone-images")
+        );
+        let body = transport.request_body(0);
+        assert_eq!(body["input"]["state"], json!({"b": 2, "a": 1}));
+        assert_eq!(
+            body["input"]["images"],
+            json!(["data:image/png;base64,QUJD"])
+        );
+        assert!(body["input"].get("assets").is_none());
+
+        let mut assets_model = model();
+        assets_model.id = "typesafe/jev".to_owned();
+        let transport = MockTransport::with_responses(vec![success()]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&assets_model, &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        let body = transport.request_body(0);
+        assert_eq!(
+            body["input"]["state"],
+            json!(["<image-1>", {"b": 2, "a": 1}])
+        );
+        assert_eq!(
+            body["input"]["assets"],
+            json!({
+                "<image-1>": {"type": "image", "format": "png", "data_base64": "QUJD"}
+            })
+        );
+
+        let mut placeholder_model = model();
+        placeholder_model.base_url =
+            "https://cf.test/accounts/{CLOUDFLARE_ACCOUNT_ID}/gateways/{CLOUDFLARE_GATEWAY_ID}/ai"
+                .to_owned();
+        let transport = MockTransport::with_responses(vec![success()]);
+        let placeholder_options = ClassifierOptions {
+            env: BTreeMap::from([
+                ("CLOUDFLARE_ACCOUNT_ID".to_owned(), "acct-1".to_owned()),
+                ("CLOUDFLARE_GATEWAY_ID".to_owned(), "gw-1".to_owned()),
+            ]),
+            ..options(transport.clone())
+        };
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&placeholder_model, &context, &placeholder_options)
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(
+            transport.request(0).url,
+            "https://cf.test/accounts/acct-1/gateways/gw-1/ai/run"
+        );
+
+        let mut too_many = context.clone();
+        too_many.images = (0..5).map(|_| one_image()[0].clone()).collect();
+        let transport = MockTransport::with_responses(vec![success()]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &too_many, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI accepts at most 4 images for @cf/cloudflare/clef, got 5")
+        );
+        assert_eq!(transport.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn answer_errors_retain_usage_and_http_retries_follow_the_policy() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "success": true,
+            "result": {
+                "answers": {
+                    "pick": {"type": "choice", "choice": "alpha", "probabilities": {"alpha": 1.0}}
+                },
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            }
+        }))]);
+        let mut criteria = crate::classifier::ClassifierOrderedMap::new();
+        criteria.insert("alpha".to_owned(), String::new());
+        criteria.insert("beta".to_owned(), String::new());
+        let context = test_context(vec![(
+            "pick",
+            ClassifierQuestion::Choice {
+                instructions: "Pick".to_owned(),
+                criteria,
+            },
+        )]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI returned an invalid confidence for pick")
+        );
+        assert_eq!(
+            result
+                .usage
+                .expect("malformed answers retain usage")
+                .total_tokens,
+            120.0
+        );
+
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(429, "rate limited").with_header("retry-after-ms", "0"),
+            MockResponse::json(&json!({
+                "success": true,
+                "result": {"answers": {"flag": {"type": "noul", "noul": 0.5}}}
+            })),
+        ]);
+        let context = test_context(vec![("flag", bool_question("yes", "no"))]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(transport.request_count(), 2);
+
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(500, "server down").with_header("x-should-retry", "false"),
+            MockResponse::json(&json!({})),
+        ]);
+        let result = CloudflareWorkersAiSystemOneClassifier
+            .classify(&model(), &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("Cloudflare Workers AI error (500): server down")
+        );
+        assert_eq!(transport.request_count(), 1);
+    }
+}

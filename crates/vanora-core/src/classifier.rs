@@ -815,3 +815,182 @@ fn token_count(value: Option<&Value>) -> f64 {
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or_default()
 }
+
+/// Deterministic in-process HTTP substitutes used by classifier adapter tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use serde_json::Value;
+
+    use crate::{
+        ProviderBodySender, ProviderHttpRequest, ProviderHttpResponse, ProviderResponse,
+        ProviderResponseBody, ProviderTransport, ProviderTransportError,
+    };
+
+    /// One scripted response returned by [`MockTransport`].
+    #[derive(Clone, Debug)]
+    pub(crate) struct MockResponse {
+        pub status: u16,
+        pub headers: BTreeMap<String, String>,
+        pub body: Vec<u8>,
+        pub body_error: Option<String>,
+        pub stall: bool,
+    }
+
+    impl MockResponse {
+        pub(crate) fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status,
+                headers: BTreeMap::new(),
+                body: body.into(),
+                body_error: None,
+                stall: false,
+            }
+        }
+
+        pub(crate) fn json(body: &Value) -> Self {
+            Self::new(200, serde_json::to_vec(body).expect("test JSON serializes"))
+        }
+
+        pub(crate) fn with_header(
+            mut self,
+            name: impl Into<String>,
+            value: impl Into<String>,
+        ) -> Self {
+            self.headers.insert(name.into(), value.into());
+            self
+        }
+
+        pub(crate) fn with_body_error(mut self, message: impl Into<String>) -> Self {
+            self.body_error = Some(message.into());
+            self
+        }
+
+        /// Keep the response body open without producing chunks until the caller times out or
+        /// aborts.
+        pub(crate) fn stalled(status: u16) -> Self {
+            Self {
+                status,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                body_error: None,
+                stall: true,
+            }
+        }
+    }
+
+    type Handler = Box<dyn Fn(&ProviderHttpRequest) -> MockResponse + Send + Sync>;
+
+    /// Captures every provider request and answers from a handler or a response queue.
+    pub(crate) struct MockTransport {
+        handler: Handler,
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+        open_bodies: Mutex<Vec<ProviderBodySender>>,
+    }
+
+    impl MockTransport {
+        pub(crate) fn with_handler(
+            handler: impl Fn(&ProviderHttpRequest) -> MockResponse + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                handler: Box::new(handler),
+                requests: Mutex::new(Vec::new()),
+                open_bodies: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub(crate) fn with_responses(responses: Vec<MockResponse>) -> Arc<Self> {
+            let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+            Self::with_handler(move |_| {
+                responses
+                    .lock()
+                    .expect("response queue is not poisoned")
+                    .pop_front()
+                    .unwrap_or_else(|| MockResponse::new(599, "no scripted test response"))
+            })
+        }
+
+        pub(crate) fn request_count(&self) -> usize {
+            self.requests
+                .lock()
+                .expect("request log is not poisoned")
+                .len()
+        }
+
+        pub(crate) fn requests(&self) -> Vec<ProviderHttpRequest> {
+            self.requests
+                .lock()
+                .expect("request log is not poisoned")
+                .clone()
+        }
+
+        pub(crate) fn request(&self, index: usize) -> ProviderHttpRequest {
+            self.requests()
+                .get(index)
+                .unwrap_or_else(|| panic!("missing captured request {index}"))
+                .clone()
+        }
+
+        pub(crate) fn request_body(&self, index: usize) -> Value {
+            let request = self.request(index);
+            serde_json::from_slice(
+                request
+                    .body
+                    .as_deref()
+                    .expect("captured request has a JSON body"),
+            )
+            .expect("captured request body is valid JSON")
+        }
+    }
+
+    impl ProviderTransport for MockTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProviderHttpResponse>> + Send + 'a>>
+        {
+            let response = (self.handler)(&request);
+            self.requests
+                .lock()
+                .expect("request log is not poisoned")
+                .push(request);
+            let metadata = ProviderResponse {
+                status: response.status,
+                status_text: None,
+                headers: response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+            };
+            let (sender, body) = ProviderResponseBody::channel(1);
+            match response.body_error {
+                Some(message) => Box::pin(async move {
+                    let _ = sender.send(Err(ProviderTransportError(message))).await;
+                    Ok(ProviderHttpResponse { metadata, body })
+                }),
+                None if response.stall => {
+                    self.open_bodies
+                        .lock()
+                        .expect("open body list is not poisoned")
+                        .push(sender);
+                    Box::pin(async move { Ok(ProviderHttpResponse { metadata, body }) })
+                }
+                None => {
+                    let body_bytes = response.body;
+                    Box::pin(async move {
+                        let _ = sender.send(Ok(body_bytes)).await;
+                        drop(sender);
+                        Ok(ProviderHttpResponse { metadata, body })
+                    })
+                }
+            }
+        }
+    }
+}
