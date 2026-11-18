@@ -621,6 +621,36 @@ pub struct GetEntriesResult {
     pub leaf_id: Option<String>,
 }
 
+/// Default number of entries requested in a session history page.
+pub const DEFAULT_SESSION_HISTORY_PAGE_ENTRIES: usize = 50;
+/// Maximum number of entries accepted in a session history page request.
+pub const MAX_SESSION_HISTORY_PAGE_ENTRIES: usize = 200;
+
+/// Marks a snapshot with only the recent entries on its active branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecentHistory {
+    /// Fetch older ancestors strictly before this entry. Its absence means
+    /// the recent entries already reach the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_before: Option<String>,
+}
+
+/// A page of ancestors preceding an entry on a saved session branch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHistoryPageResponse {
+    pub protocol_version: u32,
+    pub session_id: String,
+    /// The requested anchor, excluded from this page.
+    pub before: String,
+    /// A contiguous window in ancestor-to-descendant order.
+    pub entries: Vec<Value>,
+    /// The first returned entry when older ancestors remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_before: Option<String>,
+}
+
 /// Transient activity of a prompt run captured at the session snapshot cursor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -774,7 +804,11 @@ pub struct SessionSnapshotResponse {
     /// Most recent settled compaction attempt available at this cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_compaction: Option<SessionCompactionSummary>,
-    /// Entries in append order and the ID of the active leaf.
+    /// Present when `entries` contains only a recent active-branch window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_history: Option<SessionRecentHistory>,
+    /// Entries in append order and the ID of the active leaf. In a recent
+    /// snapshot the entries instead follow the active branch through its leaf.
     #[serde(flatten)]
     pub entries: GetEntriesResult,
 }
@@ -1147,6 +1181,28 @@ pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Err
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn root_reaching_recent_snapshot_keeps_its_window_marker() {
+        let mut wire = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "cursor": 42,
+            "state": {"sessionId": "existing-session"},
+            "entries": [],
+        });
+        let snapshot: SessionSnapshotResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert!(snapshot.recent_history.is_none());
+        wire["recentHistory"] = json!({});
+        let snapshot: SessionSnapshotResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            snapshot.recent_history,
+            Some(SessionRecentHistory::default())
+        );
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["recentHistory"],
+            json!({})
+        );
+    }
 
     #[test]
     fn compaction_fields_preserve_legacy_snapshots_and_explicit_idle_state() {

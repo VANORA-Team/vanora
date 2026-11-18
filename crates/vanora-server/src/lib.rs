@@ -12,6 +12,7 @@ mod durable;
 mod grants;
 mod rpc_request_store;
 mod session_export;
+mod session_history;
 mod session_requests;
 
 use active_run::ActiveRun;
@@ -25,6 +26,7 @@ use rpc_request_store::{
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     future::Future,
+    num::NonZeroUsize,
     path::PathBuf,
     pin::Pin,
     str::FromStr,
@@ -83,8 +85,8 @@ use vanora_protocol::{
     RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash,
     SessionActiveCompaction, SessionActiveRun, SessionArchiveResponse, SessionBashSummary,
     SessionCompactionSummary, SessionEventEnvelope, SessionEventType, SessionListItem,
-    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, SessionStatsTokens,
-    StreamingBehavior, serialized_json_size,
+    SessionRecentHistory, SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse,
+    SessionStatsTokens, StreamingBehavior, serialized_json_size,
 };
 
 const EVENT_CAPACITY: usize = 256;
@@ -221,7 +223,10 @@ struct EventJournalSnapshot {
 
 enum WorkerRequest {
     Rpc(WorkerRpcRequest),
-    Snapshot(oneshot::Sender<Result<SessionSnapshotResponse>>),
+    Snapshot {
+        recent_limit: Option<NonZeroUsize>,
+        reply: oneshot::Sender<Result<SessionSnapshotResponse>>,
+    },
 }
 
 struct WorkerRpcRequest {
@@ -240,9 +245,17 @@ impl WorkerRequest {
     ) -> Option<WorkerRpcRequest> {
         match self {
             Self::Rpc(request) => Some(request),
-            Self::Snapshot(reply) => {
+            Self::Snapshot {
+                recent_limit,
+                reply,
+            } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(capture_session_snapshot(reader, queue, events));
+                    let _ = reply.send(capture_session_snapshot(
+                        reader,
+                        queue,
+                        events,
+                        recent_limit,
+                    ));
                 }
                 None
             }
@@ -1965,9 +1978,19 @@ impl SessionHandle {
 
     /// Capture state, history, and the event cursor at one point in the worker.
     pub async fn snapshot(&self) -> Result<SessionSnapshotResponse> {
+        self.snapshot_with_history_limit(None).await
+    }
+
+    async fn snapshot_with_history_limit(
+        &self,
+        recent_limit: Option<NonZeroUsize>,
+    ) -> Result<SessionSnapshotResponse> {
         let (reply, snapshot) = oneshot::channel();
         self.commands
-            .send(WorkerRequest::Snapshot(reply))
+            .send(WorkerRequest::Snapshot {
+                recent_limit,
+                reply,
+            })
             .await
             .context("session worker is no longer available")?;
         snapshot
@@ -2125,6 +2148,14 @@ async fn serve_inner(
         .route(
             "/v2/sessions/{session_id}/snapshot",
             get(get_session_snapshot),
+        )
+        .route(
+            "/v2/sessions/{session_id}/snapshot/recent",
+            get(session_history::get_recent_snapshot),
+        )
+        .route(
+            "/v2/sessions/{session_id}/history",
+            get(session_history::get_older_page),
         )
         .route(
             "/v2/sessions/{session_id}/export.html",
@@ -2801,6 +2832,7 @@ fn parse_session_id(raw_session_id: &str) -> Result<SessionId, StatusCode> {
 
 enum SessionHttpError {
     InvalidSessionId,
+    EntryNotFound,
     Status(StatusCode),
     Access(SessionAccessError),
 }
@@ -2820,6 +2852,12 @@ impl IntoResponse for SessionHttpError {
                 "Invalid session ID",
                 false,
             ),
+            Self::EntryNotFound => session_http_error_response(
+                StatusCode::NOT_FOUND,
+                "session_entry_not_found",
+                "The history cursor was not found in this session",
+                false,
+            ),
             Self::Status(status) => status.into_response(),
             Self::Access(error) => session_access_error_response(error),
         }
@@ -2831,9 +2869,18 @@ async fn get_session_snapshot(
     Path(raw_session_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, SessionHttpError> {
+    read_http_session_snapshot(state, raw_session_id, headers, None).await
+}
+
+async fn read_http_session_snapshot(
+    state: ServerState,
+    raw_session_id: String,
+    headers: HeaderMap,
+    recent_limit: Option<NonZeroUsize>,
+) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
     let session = attach_http_session(&state, &principal, &raw_session_id).await?;
-    let snapshot = session.snapshot().await;
+    let snapshot = session.snapshot_with_history_limit(recent_limit).await;
     // A grant can expire or be revoked while the worker is producing data.
     recheck_session_grant(&principal, session.session_id(), &state.grants)?;
     let snapshot =
@@ -2868,6 +2915,56 @@ fn authorize_http_session_id(
         return Err(StatusCode::FORBIDDEN.into());
     }
     Ok(session_id)
+}
+
+async fn read_saved_http_session<T: Send + 'static>(
+    state: &ServerState,
+    principal: &AuthenticatedPrincipal,
+    session_id: SessionId,
+    read: impl FnOnce(SessionSnapshot) -> Result<T, SessionHttpError> + Send + 'static,
+) -> Result<T, SessionHttpError> {
+    let sessions = state.sessions.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        ensure_active_saved_session(&sessions, session_id)?;
+        let snapshot = sessions
+            .store
+            .load(session_id)
+            .map_err(SessionAccessError::from)
+            .map_err(saved_session_access_error)?;
+        read(snapshot)
+    })
+    .await;
+    // Reading saved history can outlast a grant or overlap archival.
+    recheck_session_grant(principal, session_id, &state.grants)?;
+    ensure_active_saved_session(&state.sessions, session_id)?;
+    result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
+}
+
+fn ensure_active_saved_session(
+    sessions: &SessionManager,
+    session_id: SessionId,
+) -> Result<(), SessionHttpError> {
+    match sessions.archived_at(session_id) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(SessionHttpError::Access(SessionAccessError::Archived(
+            session_id,
+        ))),
+        Err(error) => Err(saved_session_access_error(SessionAccessError::Failed(
+            error,
+        ))),
+    }
+}
+
+fn saved_session_access_error(error: SessionAccessError) -> SessionHttpError {
+    match error {
+        SessionAccessError::Failed(error) => {
+            eprintln!("vanora: read saved session: {error:#}");
+            SessionHttpError::Access(SessionAccessError::Failed(anyhow::anyhow!(
+                "could not read the saved session"
+            )))
+        }
+        error => SessionHttpError::Access(error),
+    }
 }
 
 fn recheck_session_grant(
@@ -4125,7 +4222,7 @@ async fn wait_for_worker_shutdown(shutdown: &mut watch::Receiver<bool>) {
 fn reject_worker_request(request: WorkerRequest, reason: &str) {
     let request = match request {
         WorkerRequest::Rpc(request) => request,
-        WorkerRequest::Snapshot(reply) => {
+        WorkerRequest::Snapshot { reply, .. } => {
             let _ = reply.send(Err(anyhow::Error::msg(reason.to_owned())));
             return;
         }
@@ -5554,13 +5651,25 @@ fn capture_session_snapshot(
     reader: Option<&SessionReadHandle>,
     queue: &AgentQueueHandle,
     events: &SessionEventHub,
+    recent_limit: Option<NonZeroUsize>,
 ) -> Result<SessionSnapshotResponse> {
     // Persistent writes and cursor-bearing events originate in this worker.
     // Its other futures cannot advance while this synchronous read runs.
     // Pending interactions are cursorless and sent separately on attach.
-    let snapshot = reader
-        .context("session snapshot requires a persistent session")?
-        .load_flat()?;
+    let reader = reader.context("session snapshot requires a persistent session")?;
+    let (snapshot, recent_history) = match recent_limit {
+        Some(limit) => {
+            let (snapshot, older_before) =
+                reader.load_recent_active(limit, session_history::TARGET_PAGE_BYTES)?;
+            (
+                snapshot,
+                Some(SessionRecentHistory {
+                    older_before: older_before.map(|id| id.to_string()),
+                }),
+            )
+        }
+        None => (reader.load_flat()?, None),
+    };
     let activity = events.snapshot_activity();
     let state = session_state_from_snapshot(
         &snapshot,
@@ -5582,6 +5691,7 @@ fn capture_session_snapshot(
         last_bash: activity.last_bash,
         active_compaction: activity.active_compaction,
         last_compaction: activity.last_compaction,
+        recent_history,
     })
 }
 

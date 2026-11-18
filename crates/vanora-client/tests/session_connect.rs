@@ -19,8 +19,8 @@ use vanora_client::{
     RemoteSessionUpdate,
 };
 use vanora_protocol::{
-    MAX_RPC_REQUEST_ID_BYTES, PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord,
-    SessionRunOutcome, SessionRunSummary,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
 };
 
 const SESSION_ID: &str = "session-id";
@@ -659,6 +659,104 @@ async fn session_request_methods_validate_request_ids_before_sending() {
     }
 }
 
+fn recent_snapshot_response(cursor: u64, leaf: &str) -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": cursor,
+        "state": {"sessionId": SESSION_ID, "messageCount": 3},
+        "entries": [
+            {"id": "middle", "parent_id": "root", "kind": "message", "data": "middle message"},
+            {"id": leaf, "parent_id": "middle", "kind": "message", "data": leaf},
+        ],
+        "leafId": leaf,
+        "recentHistory": {"olderBefore": "middle"},
+    })
+}
+
+#[tokio::test]
+async fn history_pages_follow_the_relay_prefix_and_preserve_typed_anchor_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/relay/host", listener.local_addr().unwrap());
+    let client = RemoteServerClient::new(&url, "test-token").unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(
+            request.starts_with("GET /relay/host/v2/sessions/session-id/snapshot/recent?limit=2 ")
+        );
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &recent_snapshot_response(41, "leaf").to_string(),
+        )
+        .await;
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(
+            request.starts_with(
+                "GET /relay/host/v2/sessions/session-id/history?before=middle&limit=2 "
+            )
+        );
+        let page = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "sessionId": SESSION_ID,
+            "before": "middle",
+            "entries": [{"id": "root", "parent_id": null, "kind": "message", "data": "root message"}],
+        });
+        respond(
+            &mut stream,
+            "200 OK",
+            "content-type: application/json\r\n",
+            &page.to_string(),
+        )
+        .await;
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(
+            request.starts_with(
+                "GET /relay/host/v2/sessions/session-id/history?before=missing&limit=2 "
+            )
+        );
+        respond(
+            &mut stream,
+            "404 Not Found",
+            "x-vanora-error-code: session_entry_not_found\r\n",
+            "",
+        )
+        .await;
+    });
+
+    assert!(client.session_snapshot_recent(SESSION_ID, 0).await.is_err());
+    assert!(
+        client
+            .session_history_before(SESSION_ID, "middle", MAX_SESSION_HISTORY_PAGE_ENTRIES + 1)
+            .await
+            .is_err()
+    );
+    let snapshot = client.session_snapshot_recent(SESSION_ID, 2).await.unwrap();
+    assert_eq!(snapshot.entries.entries.len(), 2);
+    assert_eq!(snapshot.state.message_count, 3);
+    let older_before = snapshot.recent_history.unwrap().older_before.unwrap();
+    let page = client
+        .session_history_before(SESSION_ID, &older_before, 2)
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0]["id"], "root");
+    assert!(page.older_before.is_none());
+    let error = client
+        .session_history_before(SESSION_ID, "missing", 2)
+        .await
+        .unwrap_err();
+    let error = error.downcast_ref::<RemoteServerHttpError>().unwrap();
+    assert_eq!(error.status(), 404);
+    assert_eq!(
+        error.code(),
+        Some(RemoteServerHttpErrorCode::SessionEntryNotFound)
+    );
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn send_snapshot(
     listener: &TcpListener,
     cursor: u64,
@@ -776,6 +874,100 @@ async fn expect_ready(
     assert!(
         matches!(next_status(coordinator).await, Some(RemoteSessionConnectionStatus::Ready { cursor: Some(received), continuity: actual }) if received == cursor && actual == continuity)
     );
+}
+
+#[tokio::test]
+async fn recent_coordinator_fetches_a_window_before_initial_and_recovered_events() {
+    let (listener, client) = listener_and_client().await;
+    assert!(RemoteSessionCoordinator::spawn_recent(client.clone(), SESSION_ID, None, 0).is_err());
+    let server = tokio::spawn(async move {
+        for (cursor, leaf) in [(41, "original"), (72, "recovered")] {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/snapshot/recent?limit=2 "));
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &recent_snapshot_response(cursor, leaf).to_string(),
+            )
+            .await;
+            let mut socket = accept_websocket(&listener, Some(cursor)).await;
+            socket_event(&mut socket, cursor + 1, "retained").await;
+            socket_event(&mut socket, cursor + 1, "server_event_stream_ready").await;
+            if cursor == 41 {
+                socket_event(&mut socket, cursor + 3, "server_resync_required").await;
+            } else {
+                assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+            }
+        }
+    });
+    let mut coordinator =
+        RemoteSessionCoordinator::spawn_recent(client, SESSION_ID, None, 2).unwrap();
+    for (cursor, leaf, continuity) in [
+        (41, "original", RemoteSessionContinuity::Initial),
+        (72, "recovered", RemoteSessionContinuity::Recovered),
+    ] {
+        expect_open(&mut coordinator, Some(cursor)).await;
+        let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+            panic!("expected recent history before replayed events");
+        };
+        assert_eq!(snapshot.cursor, Some(cursor));
+        assert_eq!(snapshot.state.message_count, 3);
+        assert_eq!(snapshot.tree.leaf_id.as_deref(), Some(leaf));
+        assert!(snapshot.tree.tree.is_empty());
+        assert_eq!(
+            snapshot.messages.messages,
+            vec![json!("middle message"), json!(leaf)]
+        );
+        assert_eq!(snapshot.flat_entries.unwrap().entries.len(), 2);
+        assert_eq!(
+            snapshot.recent_history.unwrap().older_before.as_deref(),
+            Some("middle")
+        );
+        expect_event(&mut coordinator, cursor + 1, "retained").await;
+        expect_ready(&mut coordinator, cursor + 1, continuity).await;
+        if cursor == 41 {
+            assert!(matches!(
+                require_update(&mut coordinator).await,
+                RemoteSessionUpdate::PendingInteractionsReset
+            ));
+            assert!(matches!(
+                next_status(&mut coordinator).await,
+                Some(RemoteSessionConnectionStatus::Resyncing { cursor: Some(42) })
+            ));
+        }
+    }
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recent_coordinator_reports_a_missing_recent_endpoint() {
+    let (listener, client) = listener_and_client().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, request) = accept_session_request(&listener).await;
+        assert!(request.starts_with("GET /v2/sessions/session-id/snapshot/recent?limit=2 "));
+        respond(&mut stream, "404 Not Found", "", "").await;
+    });
+    let mut coordinator =
+        RemoteSessionCoordinator::spawn_recent(client, SESSION_ID, None, 2).unwrap();
+    assert!(matches!(
+        next_status(&mut coordinator).await,
+        Some(RemoteSessionConnectionStatus::Connecting { .. })
+    ));
+    let RemoteSessionUpdate::SnapshotFailed { error } = require_update(&mut coordinator).await
+    else {
+        panic!("expected the endpoint error before any unbounded snapshot or WebSocket attempt");
+    };
+    assert!(error.contains("HTTP 404"), "{error}");
+    coordinator.close().await.unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

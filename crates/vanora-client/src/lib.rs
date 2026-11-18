@@ -27,11 +27,12 @@ use tokio_tungstenite::{
 use vanora_protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
     PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    SessionArchiveResponse, SessionListItem, SessionSnapshotResponse, serialized_json_size,
+    SessionArchiveResponse, SessionListItem, serialized_json_size,
 };
 
 mod coordinator;
 mod durable;
+mod history;
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
@@ -107,6 +108,7 @@ impl Error for RemoteServerHttpError {}
 #[non_exhaustive]
 pub enum RemoteServerHttpErrorCode {
     SessionNotFound,
+    SessionEntryNotFound,
     SessionArchived,
     SessionRestoreFailed,
     RequestIdConflict,
@@ -116,6 +118,7 @@ impl RemoteServerHttpErrorCode {
     fn from_wire(status: StatusCode, code: &str) -> Option<Self> {
         match (status, code) {
             (StatusCode::NOT_FOUND, "session_not_found") => Some(Self::SessionNotFound),
+            (StatusCode::NOT_FOUND, "session_entry_not_found") => Some(Self::SessionEntryNotFound),
             (StatusCode::CONFLICT, "session_archived") => Some(Self::SessionArchived),
             (StatusCode::CONFLICT, "request_id_conflict") => Some(Self::RequestIdConflict),
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
@@ -129,6 +132,7 @@ impl RemoteServerHttpErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionNotFound => "session_not_found",
+            Self::SessionEntryNotFound => "session_entry_not_found",
             Self::SessionArchived => "session_archived",
             Self::SessionRestoreFailed => "session_restore_failed",
             Self::RequestIdConflict => "request_id_conflict",
@@ -491,25 +495,6 @@ impl RemoteServerClient {
             .await
             .context("fork Vanora server session with a request ID")?;
         response.into_forked_session(session_id)
-    }
-
-    /// Read session state and persisted entries at one event cursor.
-    /// Connect with [`Self::connect_session_after`] and the returned cursor to
-    /// receive the events that followed the snapshot.
-    pub async fn session_snapshot(&self, session_id: &str) -> Result<SessionSnapshotResponse> {
-        if session_id.is_empty() {
-            bail!("Vanora session ID must not be empty");
-        }
-        let url = self.endpoint(&["v2", "sessions", session_id, "snapshot"])?;
-        let snapshot: SessionSnapshotResponse = self
-            .get_json(self.http.get(url))
-            .await
-            .context("read Vanora server session snapshot")?;
-        check_protocol_version(snapshot.protocol_version)?;
-        if snapshot.state.session_id.as_deref() != Some(session_id) {
-            bail!("Vanora server returned a snapshot for a different session");
-        }
-        Ok(snapshot)
     }
 
     /// Download a saved session as standalone HTML into a caller-owned writer.

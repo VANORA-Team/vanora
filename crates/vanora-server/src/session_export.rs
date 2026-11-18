@@ -8,11 +8,10 @@ use axum::{
 };
 use futures_util::stream;
 use tokio::sync::mpsc;
-use vanora_core::{SessionId, SessionSnapshot, write_session_html};
+use vanora_core::{SessionSnapshot, write_session_html};
 
 use super::{
-    ServerState, SessionAccessError, SessionHttpError, SessionManager, authenticate,
-    authorize_http_session_id, recheck_session_grant,
+    ServerState, SessionHttpError, authenticate, authorize_http_session_id, read_saved_http_session,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -27,23 +26,7 @@ pub(super) async fn download_html(
     let principal = authenticate(&headers, &state)?;
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
 
-    let sessions = state.sessions.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        ensure_active(&sessions, session_id)?;
-        sessions
-            .store
-            .load(session_id)
-            .map_err(SessionAccessError::from)
-    })
-    .await;
-
-    // Loading a large transcript can outlast a grant or overlap archival.
-    // Authorize disclosure again before starting the response body.
-    recheck_session_grant(&principal, session_id, &state.grants)?;
-    ensure_active(&state.sessions, session_id).map_err(export_access_error)?;
-    let snapshot = snapshot
-        .map_err(|error| export_access_error(SessionAccessError::Failed(error.into())))?
-        .map_err(export_access_error)?;
+    let snapshot = read_saved_http_session(&state, &principal, session_id, Ok).await?;
 
     let disposition = HeaderValue::from_str(&format!(
         "attachment; filename=\"vanora-session-{session_id}.html\""
@@ -66,29 +49,6 @@ pub(super) async fn download_html(
         HeaderValue::from_static(DOWNLOAD_CSP),
     );
     Ok(response)
-}
-
-fn ensure_active(
-    sessions: &SessionManager,
-    session_id: SessionId,
-) -> Result<(), SessionAccessError> {
-    match sessions.archived_at(session_id) {
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(SessionAccessError::Archived(session_id)),
-        Err(error) => Err(SessionAccessError::Failed(error)),
-    }
-}
-
-fn export_access_error(error: SessionAccessError) -> SessionHttpError {
-    match error {
-        SessionAccessError::Failed(error) => {
-            eprintln!("vanora: prepare session HTML download: {error:#}");
-            SessionHttpError::Access(SessionAccessError::Failed(anyhow::anyhow!(
-                "could not read the saved session"
-            )))
-        }
-        error => SessionHttpError::Access(error),
-    }
 }
 
 fn html_body(snapshot: SessionSnapshot) -> Body {

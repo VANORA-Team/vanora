@@ -27,13 +27,14 @@ use vanora_protocol::{
     GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
     RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveCompaction, SessionActiveRun,
-    SessionBashSummary, SessionCompactionSummary, SessionRunSummary, SessionSnapshotResponse,
-    serialized_json_size,
+    SessionBashSummary, SessionCompactionSummary, SessionRecentHistory, SessionRunSummary,
+    SessionSnapshotResponse, serialized_json_size,
 };
 
 use crate::{
     RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionConnection,
-    RemoteSessionReader, RemoteSessionWriter, serialized_record_size,
+    RemoteSessionReader, RemoteSessionWriter, history::validate_history_page_limit,
+    serialized_record_size,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -49,10 +50,9 @@ static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Owns one reconnecting remote session stream.
 ///
-/// Create it with [`RemoteSessionCoordinator::spawn`], then continuously drain
-/// [`Self::next_update`]. Both command and update channels are bounded, so a
-/// slow App naturally backpressures the actor. No records are silently
-/// discarded by a full update queue; the server's cursor journal can request
+/// Create it with [`Self::spawn`] or [`Self::spawn_recent`], then continuously
+/// drain [`Self::next_update`]. Bounded command and update channels apply
+/// backpressure when the App is slow. The server's cursor journal can request
 /// a snapshot if the connection subsequently falls behind.
 pub struct RemoteSessionCoordinator {
     commands: mpsc::Sender<ActorCommand>,
@@ -71,7 +71,31 @@ impl RemoteSessionCoordinator {
         session_id: impl Into<String>,
         after_cursor: Option<u64>,
     ) -> Result<Self> {
-        let session_id = session_id.into();
+        Self::spawn_with_snapshot(client, session_id.into(), after_cursor, None)
+    }
+
+    /// Start the actor with a recent active-branch page in each fresh snapshot.
+    ///
+    /// Pass `after_cursor` only with the matching local session state. A server
+    /// with the recent snapshot endpoint is required for initial load and
+    /// resync. Use [`RemoteServerClient::session_history_before`] to page back
+    /// from [`RemoteSessionSnapshot::recent_history`].
+    pub fn spawn_recent(
+        client: RemoteServerClient,
+        session_id: impl Into<String>,
+        after_cursor: Option<u64>,
+        limit: usize,
+    ) -> Result<Self> {
+        validate_history_page_limit(limit)?;
+        Self::spawn_with_snapshot(client, session_id.into(), after_cursor, Some(limit))
+    }
+
+    fn spawn_with_snapshot(
+        client: RemoteServerClient,
+        session_id: String,
+        after_cursor: Option<u64>,
+        recent_history_limit: Option<usize>,
+    ) -> Result<Self> {
         if session_id.is_empty() {
             bail!("Vanora session ID must not be empty");
         }
@@ -83,6 +107,7 @@ impl RemoteSessionCoordinator {
             client,
             session_id,
             after_cursor,
+            recent_history_limit,
             command_rx,
             update_tx,
         ));
@@ -279,14 +304,17 @@ pub struct RemoteSessionSnapshot {
     pub session_id: String,
     pub cursor: Option<u64>,
     pub state: RpcSessionState,
+    /// Active-branch messages. In recent mode this contains the messages from
+    /// the current page, and `state.message_count` counts the full active branch.
     pub messages: GetMessagesResult,
-    /// Nested entries and the active leaf. For deep HTTP snapshots,
-    /// use [`Self::flat_entries`] and read the leaf here or in the flat history.
-    /// The nested list is empty in that case.
+    /// Nested entries and the active leaf. Recent and deep snapshots have an
+    /// empty nested list and carry their entries in [`Self::flat_entries`].
     pub tree: GetTreeResult,
-    /// Complete append-ordered entries and the active leaf when a projected
-    /// HTTP history has more than 128 entries along a branch.
+    /// The recent active-branch page or the complete append-ordered entries
+    /// of a full HTTP snapshot with more than 128 entries along one branch.
     pub flat_entries: Option<GetEntriesResult>,
+    /// Present in recent mode. Use its `older_before` cursor to load ancestors.
+    pub recent_history: Option<SessionRecentHistory>,
     /// Replace displayed prompt activity with this state before applying later events.
     pub active_run: Option<SessionActiveRun>,
     /// Most recent terminal prompt run recorded at the snapshot cursor.
@@ -352,16 +380,22 @@ async fn open_session(
     client: &RemoteServerClient,
     session_id: &str,
     cursor: Option<u64>,
+    recent_history_limit: Option<usize>,
 ) -> Result<OpenSession, SessionOpenError> {
     let snapshot = if cursor.is_none() {
-        match client.session_snapshot(session_id).await {
+        let response = match recent_history_limit {
+            Some(limit) => client.session_snapshot_recent(session_id, limit).await,
+            None => client.session_snapshot(session_id).await,
+        };
+        match response {
             Ok(snapshot) => {
                 Some(project_snapshot(session_id, snapshot).map_err(SessionOpenError::Snapshot)?)
             }
             Err(error)
-                if error
-                    .downcast_ref::<RemoteServerHttpError>()
-                    .is_some_and(|http| http.status() == 404 && http.code().is_none()) =>
+                if recent_history_limit.is_none()
+                    && error
+                        .downcast_ref::<RemoteServerHttpError>()
+                        .is_some_and(|http| http.status() == 404 && http.code().is_none()) =>
             {
                 // A v4 server predating the snapshot route can still be used
                 // with the three legacy WebSocket reads.
@@ -388,8 +422,43 @@ fn project_snapshot(
     session_id: &str,
     response: SessionSnapshotResponse,
 ) -> Result<RemoteSessionSnapshot> {
-    let entries = response.entries.entries;
-    let leaf_id = response.entries.leaf_id;
+    let (messages, tree, flat_entries) = if response.recent_history.is_some() {
+        let messages = response
+            .entries
+            .entries
+            .iter()
+            .filter(|entry| entry["kind"] == "message")
+            .map(|entry| entry["data"].clone())
+            .collect();
+        let tree = GetTreeResult {
+            tree: Vec::new(),
+            leaf_id: response.entries.leaf_id.clone(),
+        };
+        (GetMessagesResult { messages }, tree, Some(response.entries))
+    } else {
+        project_full_history(response.entries, response.state.message_count)?
+    };
+    Ok(RemoteSessionSnapshot {
+        session_id: session_id.to_owned(),
+        cursor: Some(response.cursor),
+        state: response.state,
+        messages,
+        tree,
+        flat_entries,
+        recent_history: response.recent_history,
+        active_run: response.active_run,
+        last_run: response.last_run,
+        active_bash: response.active_bash,
+        last_bash: response.last_bash,
+        active_compaction: response.active_compaction,
+        last_compaction: response.last_compaction,
+    })
+}
+
+fn project_full_history(
+    GetEntriesResult { entries, leaf_id }: GetEntriesResult,
+    message_count: usize,
+) -> Result<(GetMessagesResult, GetTreeResult, Option<GetEntriesResult>)> {
     let mut indices = HashMap::<&str, (usize, usize)>::with_capacity(entries.len());
     let mut parents = Vec::with_capacity(entries.len());
     let mut can_nest = true;
@@ -436,7 +505,7 @@ fn project_snapshot(
         }
         current = parents[index];
     }
-    if response.state.message_count != messages.len() {
+    if message_count != messages.len() {
         bail!("session snapshot message count does not match its active branch");
     }
     messages.reverse();
@@ -470,26 +539,18 @@ fn project_snapshot(
         )
     };
 
-    Ok(RemoteSessionSnapshot {
-        session_id: session_id.to_owned(),
-        cursor: Some(response.cursor),
-        state: response.state,
-        messages: GetMessagesResult { messages },
-        tree: GetTreeResult { tree, leaf_id },
+    Ok((
+        GetMessagesResult { messages },
+        GetTreeResult { tree, leaf_id },
         flat_entries,
-        active_run: response.active_run,
-        last_run: response.last_run,
-        active_bash: response.active_bash,
-        last_bash: response.last_bash,
-        active_compaction: response.active_compaction,
-        last_compaction: response.last_compaction,
-    })
+    ))
 }
 
 async fn run_actor(
     client: RemoteServerClient,
     session_id: String,
     mut cursor: Option<u64>,
+    recent_history_limit: Option<usize>,
     mut commands: mpsc::Receiver<ActorCommand>,
     updates: mpsc::Sender<RemoteSessionUpdate>,
 ) {
@@ -516,7 +577,7 @@ async fn run_actor(
         } else {
             RemoteSessionContinuity::Initial
         };
-        let connect = open_session(&client, &session_id, cursor);
+        let connect = open_session(&client, &session_id, cursor, recent_history_limit);
         tokio::pin!(connect);
         let connection = loop {
             tokio::select! {
@@ -1109,6 +1170,7 @@ fn legacy_snapshot_response(
         messages: progress.messages.expect("complete snapshot has messages"),
         tree: progress.tree.expect("complete snapshot has tree"),
         flat_entries: None,
+        recent_history: None,
         active_run: None,
         last_run: None,
         active_bash: None,
