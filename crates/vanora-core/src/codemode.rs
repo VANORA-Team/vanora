@@ -225,6 +225,68 @@ fn validate_store(store: &CodeModeStore) -> Result<()> {
     Ok(())
 }
 
+async fn authorize_model_call(
+    operation: &str,
+    arguments: &Value,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    if permission_mode == PermissionMode::Allow {
+        return Ok(());
+    }
+    if permission_mode == PermissionMode::ReadOnly {
+        bail!("models.{operation} is disabled in read-only permission mode");
+    }
+    let permission_key = format!("models.{operation}");
+    if session_allowed_tools.contains(&permission_key) {
+        return Ok(());
+    }
+
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "models.{operation} requires permission, but no interaction frontend is connected"
+        )
+    })?;
+    let model = arguments
+        .as_array()
+        .and_then(|arguments| arguments.first())
+        .and_then(|model| {
+            let provider = model.get("provider").and_then(Value::as_str)?;
+            let id = model.get("id").and_then(Value::as_str)?;
+            Some(format!("{provider}/{id}"))
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let input = serde_json::json!({
+        "operation": operation,
+        "model": model,
+    });
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        response = interaction.request(InteractionKind::Permission {
+            tool_name: format!("models.{operation}"),
+            input,
+        }) => response,
+    }
+    .context("model permission request failed; refusing to run the model call")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.insert(permission_key);
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied permission to run models.{operation}")
+        }
+        InteractionResponse::Answer(_) => {
+            bail!("models.{operation} permission request received an answer")
+        }
+    }
+}
+
 async fn authorize_store_writes(
     writes: &StoreWrites,
     permission_mode: PermissionMode,
@@ -1600,6 +1662,29 @@ pub(crate) async fn execute(
                         started_at,
                     });
                     model_call_count += 1;
+                    if let Err(error) = authorize_model_call(
+                        &model.operation,
+                        &model.arguments,
+                        permission_mode,
+                        interaction,
+                        session_allowed_tools,
+                        cancellation,
+                    )
+                    .await
+                    {
+                        let result = ToolResult::text(
+                            format!("model permission error: {error:#}"),
+                            true,
+                        );
+                        let reply = finish_nested_result(
+                            &mut calls[index],
+                            result,
+                            started_at,
+                            cancellation.is_cancelled(),
+                        );
+                        let _ = model.reply.send(reply);
+                        continue;
+                    }
                     Some(index)
                 } else {
                     None
