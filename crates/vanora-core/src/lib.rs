@@ -1286,6 +1286,90 @@ pub enum ModelCycleDirection {
     Backward,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingModelSwitch {
+    provider_id: String,
+    model_id: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingSwitchState {
+    model: Option<PendingModelSwitch>,
+    thinking: Option<ThinkingSelection>,
+}
+
+/// Cloneable slot used by RPC frontends to request a model or thinking switch
+/// while the session is owned by an in-flight agent run. The agent applies the
+/// stored request at the next turn boundary, before its next provider request.
+#[derive(Clone, Debug, Default)]
+pub struct PendingSwitchHandle {
+    state: Arc<Mutex<PendingSwitchState>>,
+}
+
+impl PendingSwitchHandle {
+    /// Validate that the model exists in the configured catalog and remember it
+    /// for the next turn. Credential resolution is deferred until the switch is
+    /// applied, so auth failures surface on the next provider request.
+    pub fn request_model(&self, provider_id: &str, model_id: &str) -> Result<Value> {
+        let model_config = ModelConfig::load_default()?;
+        let model = model_config
+            .chat_models(provider_id)?
+            .into_iter()
+            .find(|model| model.id == model_id)
+            .or_else(|| model_catalog::find_model(provider_id, model_id))
+            .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+        let value = model.to_pi_model_value()?;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model = Some(PendingModelSwitch {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        });
+        Ok(value)
+    }
+
+    /// Remember a thinking selection for the next turn. Protocol decoding
+    /// already restricts level names to the supported set.
+    pub fn request_thinking(&self, selection: ThinkingSelection) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thinking = Some(selection);
+    }
+
+    fn has_pending(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.model.is_some() || state.thinking.is_some()
+    }
+
+    fn take(&self) -> PendingSwitchState {
+        std::mem::take(
+            &mut *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn clear_model(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model = None;
+    }
+
+    fn clear_thinking(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thinking = None;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RuntimeProviderOverrides {
     api_key: Option<String>,
@@ -1487,6 +1571,32 @@ fn thinking_selection_from_name(name: &str) -> ThinkingSelection {
     }
 }
 
+fn normalized_thinking_selection(
+    selection: ThinkingSelection,
+    model: Option<&ModelRecord>,
+) -> ThinkingSelection {
+    let ThinkingSelection::Level(level) = selection else {
+        return selection;
+    };
+    let supported = model
+        .map(supported_thinking_levels)
+        .unwrap_or_else(|| vec!["off"]);
+    let level = clamp_thinking_level(thinking_level_name(level), &supported);
+    thinking_selection_from_name(level)
+}
+
+fn model_record_for_identity(provider_id: &str, model_id: &str) -> Result<Option<ModelRecord>> {
+    let model_config = ModelConfig::load_default()?;
+    if let Some(model) = model_config
+        .chat_models(provider_id)?
+        .into_iter()
+        .find(|model| model.id == model_id)
+    {
+        return Ok(Some(model));
+    }
+    Ok(model_catalog::find_model(provider_id, model_id))
+}
+
 fn provider_env_value(options: &ProviderRequestOptions, names: &[&str]) -> Option<String> {
     options
         .env
@@ -1547,6 +1657,164 @@ async fn configured_model_for_selection(
         .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
     let auth = apply_configured_model_auth(&available.provider, model_id, available.auth).await?;
     Ok((available.provider, model, auth))
+}
+
+struct PreparedModelSwitch {
+    provider: ProviderKind,
+    api: ProviderApi,
+    model_id: String,
+    model_value: Value,
+    provider_client: provider::ProviderClient,
+    subagent_config: SubagentConfig,
+    request_options: ProviderRequestOptions,
+    configured_reasoning: Option<ThinkingLevel>,
+}
+
+async fn prepare_model_switch(
+    provider_id: &str,
+    model_id: &str,
+    request_options: &ProviderRequestOptions,
+    thinking_selection: ThinkingSelection,
+    runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
+    subagent_config: &SubagentConfig,
+) -> Result<PreparedModelSwitch> {
+    let runtime_overrides = runtime_provider_overrides.get(provider_id);
+    let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
+    let base_url_override = runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
+    let model_config = ModelConfig::load_default()?;
+    let (provider, model, auth) = configured_model_for_selection(
+        &model_config,
+        provider_id,
+        model_id,
+        explicit_api_key,
+        base_url_override,
+    )
+    .await?;
+    let api = model.api.parse::<ProviderApi>()?;
+    if !provider.chat_apis().contains(&api) {
+        anyhow::bail!("provider {} does not use chat API {api}", provider.id());
+    }
+    let base_url = base_url_override
+        .map(str::to_owned)
+        .or(auth.base_url.clone());
+    let configured_reasoning = auth.request_options.reasoning;
+    let mut request_options = merge_provider_request_options(request_options, auth.request_options);
+    apply_thinking_selection(
+        &mut request_options,
+        thinking_selection,
+        configured_reasoning,
+    );
+    let project_from_auth = provider_env_value(
+        &request_options,
+        &["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"],
+    );
+    let location_from_auth = provider_env_value(&request_options, &["GOOGLE_CLOUD_LOCATION"]);
+    let google_cloud_project = runtime_overrides
+        .and_then(|overrides| overrides.google_cloud_project.clone())
+        .or(project_from_auth)
+        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+        .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
+    let google_cloud_location = runtime_overrides
+        .and_then(|overrides| overrides.google_cloud_location.clone())
+        .or(location_from_auth)
+        .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+    let provider_client = provider::ProviderClient::new(
+        provider.clone(),
+        Some(api),
+        model_id,
+        auth.api_key.clone(),
+        base_url.clone(),
+        google_cloud_project.clone(),
+        google_cloud_location.clone(),
+    )?;
+    let model_value = model.to_pi_model_value()?;
+
+    let mut subagent_config = subagent_config.clone();
+    subagent_config.provider = provider.clone();
+    subagent_config.api = Some(api);
+    subagent_config.model = model_id.to_owned();
+    subagent_config.api_key = auth.api_key;
+    subagent_config.api_key_override =
+        runtime_overrides.and_then(|overrides| overrides.api_key.clone());
+    subagent_config.base_url = base_url;
+    subagent_config.base_url_override =
+        runtime_overrides.and_then(|overrides| overrides.base_url.clone());
+    subagent_config.google_cloud_project = google_cloud_project;
+    subagent_config.google_cloud_location = google_cloud_location;
+    subagent_config.request_options = request_options.clone();
+    subagent_config.provider_overrides = runtime_provider_overrides.clone();
+
+    Ok(PreparedModelSwitch {
+        provider,
+        api,
+        model_id: model_id.to_owned(),
+        model_value,
+        provider_client,
+        subagent_config,
+        request_options,
+        configured_reasoning,
+    })
+}
+
+/// Apply model and thinking switches queued while a run owned the session.
+/// This runs at a turn boundary, before the next provider request is built.
+#[allow(clippy::too_many_arguments)]
+async fn apply_pending_switches(
+    provider: &mut provider::ProviderClient,
+    subagent_config: &mut SubagentConfig,
+    request_options: &mut ProviderRequestOptions,
+    thinking_selection: &mut ThinkingSelection,
+    configured_reasoning: &mut Option<ThinkingLevel>,
+    runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    pending: &PendingSwitchHandle,
+) -> Result<()> {
+    let state = pending.take();
+    if let Some(request) = state.model {
+        let switch = prepare_model_switch(
+            &request.provider_id,
+            &request.model_id,
+            request_options,
+            *thinking_selection,
+            runtime_provider_overrides,
+            subagent_config,
+        )
+        .await?;
+        let identity = provider.history_identity();
+        if identity.0 != switch.provider.id()
+            || identity.1 != switch.api.as_str()
+            || identity.2 != switch.model_id
+        {
+            append_session_entry(
+                persistence,
+                read_snapshot,
+                "model_change",
+                serde_json::json!({
+                    "provider": switch.provider.id(),
+                    "modelId": switch.model_id,
+                }),
+            )?;
+            *provider = switch.provider_client;
+            *subagent_config = switch.subagent_config;
+            *configured_reasoning = switch.configured_reasoning;
+            *request_options = switch.request_options;
+        }
+    }
+    if let Some(selection) = state.thinking {
+        let (provider_id, _, model_id) = provider.history_identity();
+        let model = model_record_for_identity(provider_id, model_id)?;
+        let selection = normalized_thinking_selection(selection, model.as_ref());
+        if *thinking_selection != selection {
+            if let Some(data) = thinking_selection_entry(selection) {
+                append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
+            }
+            *thinking_selection = selection;
+            apply_thinking_selection(request_options, selection, *configured_reasoning);
+            subagent_config.request_options.reasoning = request_options.reasoning;
+        }
+    }
+    Ok(())
 }
 
 fn thinking_selection_entry(selection: ThinkingSelection) -> Option<Value> {
@@ -2194,6 +2462,7 @@ pub struct AgentSession {
     retry_control: RetryControlHandle,
     bash_control: BashControlHandle,
     queue: AgentQueueHandle,
+    pending_switch: PendingSwitchHandle,
     mcp: mcp::McpClientManager,
 }
 
@@ -3235,6 +3504,7 @@ impl AgentSession {
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
             queue: AgentQueueHandle::new(defaults),
+            pending_switch: PendingSwitchHandle::default(),
             mcp,
         };
         session.persist_current_thinking_selection()?;
@@ -3326,35 +3596,19 @@ impl AgentSession {
 
     /// Set reasoning effort for subsequent provider requests.
     ///
-    /// This is an idle-session operation: changing request options while an
-    /// agent run is in flight would otherwise make different turns in the same
-    /// run observe different values. RPC frontends reject the command while
-    /// busy and can retry after the run settles.
+    /// When the session is idle this persists and applies the selection
+    /// immediately. While a run is active the selection is validated and
+    /// stored on the shared pending-switch slot; the agent applies it at the
+    /// next turn boundary before building its provider request.
     pub fn set_thinking_selection(&mut self, selection: ThinkingSelection) -> Result<()> {
         if self.queue.snapshot().running {
-            anyhow::bail!("cannot set thinking level while the session is running");
+            self.pending_switch.request_thinking(selection);
+            return Ok(());
         }
 
-        let selection = match selection {
-            ThinkingSelection::Level(level) => {
-                let supported = self
-                    .current_model_record()?
-                    .map(|model| supported_thinking_levels(&model))
-                    .unwrap_or_else(|| vec!["off"]);
-                let level = clamp_thinking_level(thinking_level_name(level), &supported);
-                match level {
-                    "off" => ThinkingSelection::Off,
-                    "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
-                    "low" => ThinkingSelection::Level(ThinkingLevel::Low),
-                    "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
-                    "high" => ThinkingSelection::Level(ThinkingLevel::High),
-                    "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
-                    "max" => ThinkingSelection::Level(ThinkingLevel::Max),
-                    _ => unreachable!("Pi thinking level helper returned a known level"),
-                }
-            }
-            ThinkingSelection::Unspecified | ThinkingSelection::Off => selection,
-        };
+        self.pending_switch.clear_thinking();
+        let selection =
+            normalized_thinking_selection(selection, self.current_model_record()?.as_ref());
         if self.thinking_selection == selection {
             return Ok(());
         }
@@ -3600,113 +3854,56 @@ impl AgentSession {
 
     fn current_model_record(&self) -> Result<Option<ModelRecord>> {
         let (provider_id, _, model_id) = self.provider.history_identity();
-        let model_config = ModelConfig::load_default()?;
-        if let Some(model) = model_config
-            .chat_models(provider_id)?
-            .into_iter()
-            .find(|model| model.id == model_id)
-        {
-            return Ok(Some(model));
-        }
-        Ok(model_catalog::find_model(provider_id, model_id))
+        model_record_for_identity(provider_id, model_id)
     }
 
     /// Switch subsequent requests to a configured chat model.
     ///
-    /// The credential is resolved from the current Vanora/Pi provider auth
-    /// sources each time. Only provider/model identity is written to the
-    /// active session branch, and persistence succeeds before the runtime
-    /// swaps its current provider client.
+    /// When idle, the credential is resolved from the current Vanora/Pi
+    /// provider auth sources each time. Only provider/model identity is written
+    /// to the active session branch, and persistence succeeds before the runtime
+    /// swaps its current provider client. While a run is active the validated
+    /// request is queued for the next turn boundary instead of being persisted
+    /// immediately.
     pub async fn set_model(&mut self, provider_id: &str, model_id: &str) -> Result<Value> {
         let queue = self.queue.snapshot();
-        if queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty() {
+        if queue.running {
+            return self.pending_switch.request_model(provider_id, model_id);
+        }
+        if !queue.steering.is_empty() || !queue.follow_up.is_empty() {
             anyhow::bail!("cannot set model while the session is running");
         }
 
-        let runtime_overrides = self.runtime_provider_overrides.get(provider_id);
-        let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
-        let base_url_override =
-            runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
-        let model_config = ModelConfig::load_default()?;
-        let (provider, model, auth) = configured_model_for_selection(
-            &model_config,
+        self.pending_switch.clear_model();
+        let switch = prepare_model_switch(
             provider_id,
             model_id,
-            explicit_api_key,
-            base_url_override,
+            &self.request_options,
+            self.thinking_selection,
+            &self.runtime_provider_overrides,
+            &self.subagent_config,
         )
         .await?;
-        let api = model.api.parse::<ProviderApi>()?;
-        if !provider.chat_apis().contains(&api) {
-            anyhow::bail!("provider {} does not use chat API {api}", provider.id());
-        }
-        let base_url = base_url_override
-            .map(str::to_owned)
-            .or(auth.base_url.clone());
-        let configured_reasoning = auth.request_options.reasoning;
-        let mut request_options =
-            merge_provider_request_options(&self.request_options, auth.request_options);
-        apply_thinking_selection(
-            &mut request_options,
-            self.thinking_selection,
-            configured_reasoning,
-        );
-        let project_from_auth = provider_env_value(
-            &request_options,
-            &["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"],
-        );
-        let location_from_auth = provider_env_value(&request_options, &["GOOGLE_CLOUD_LOCATION"]);
-        let google_cloud_project = runtime_overrides
-            .and_then(|overrides| overrides.google_cloud_project.clone())
-            .or(project_from_auth)
-            .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
-            .or_else(|| std::env::var("GCLOUD_PROJECT").ok());
-        let google_cloud_location = runtime_overrides
-            .and_then(|overrides| overrides.google_cloud_location.clone())
-            .or(location_from_auth)
-            .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
-        let provider_client = provider::ProviderClient::new(
-            provider.clone(),
-            Some(api),
-            model_id,
-            auth.api_key.clone(),
-            base_url.clone(),
-            google_cloud_project.clone(),
-            google_cloud_location.clone(),
-        )?;
-        let model_value = model.to_pi_model_value()?;
         let identity = self.provider.history_identity();
-        if identity.0 == provider.id() && identity.1 == api.as_str() && identity.2 == model_id {
-            return Ok(model_value);
+        if identity.0 == switch.provider.id()
+            && identity.1 == switch.api.as_str()
+            && identity.2 == switch.model_id
+        {
+            return Ok(switch.model_value);
         }
 
         append_session_entry(
             self.persistence.as_ref(),
             &self.read_snapshot,
             "model_change",
-            serde_json::json!({ "provider": provider.id(), "modelId": model_id }),
+            serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
         )?;
 
-        let mut subagent_config = self.subagent_config.clone();
-        subagent_config.provider = provider;
-        subagent_config.api = Some(api);
-        subagent_config.model = model_id.to_owned();
-        subagent_config.api_key = auth.api_key;
-        subagent_config.api_key_override =
-            runtime_overrides.and_then(|overrides| overrides.api_key.clone());
-        subagent_config.base_url = base_url;
-        subagent_config.base_url_override =
-            runtime_overrides.and_then(|overrides| overrides.base_url.clone());
-        subagent_config.google_cloud_project = google_cloud_project;
-        subagent_config.google_cloud_location = google_cloud_location;
-        subagent_config.request_options = request_options.clone();
-        subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
-
-        self.provider = provider_client;
-        self.subagent_config = subagent_config;
-        self.configured_reasoning = configured_reasoning;
-        self.request_options = request_options;
-        Ok(model_value)
+        self.provider = switch.provider_client;
+        self.subagent_config = switch.subagent_config;
+        self.configured_reasoning = switch.configured_reasoning;
+        self.request_options = switch.request_options;
+        Ok(switch.model_value)
     }
 
     /// Return the Pi-shaped description of the model selected for this
@@ -4137,6 +4334,13 @@ impl AgentSession {
         self.queue.clone()
     }
 
+    /// Return a cloneable slot for model/thinking switches requested while a
+    /// run owns the mutable session. The agent applies them at its next turn
+    /// boundary before building a provider request.
+    pub fn pending_switch_handle(&self) -> PendingSwitchHandle {
+        self.pending_switch.clone()
+    }
+
     /// Configure resources for future user prompts and queued commands.
     pub fn set_prompt_templates(&mut self, templates: Arc<PromptTemplates>) {
         self.queue
@@ -4356,6 +4560,10 @@ impl AgentSession {
                 subagent_config,
                 background_subagents,
                 request_options,
+                configured_reasoning,
+                thinking_selection,
+                runtime_provider_overrides,
+                pending_switch,
                 bash_control,
                 ..
             } = self;
@@ -4443,8 +4651,24 @@ impl AgentSession {
                 text: prompt,
                 images,
             });
+            let mut start_turn = 1;
+            let mut start_with_follow_up = false;
             loop {
-                let cancelled = agent::run_prompt_with_queue(
+                if pending_switch.has_pending() {
+                    apply_pending_switches(
+                        provider,
+                        subagent_config,
+                        request_options,
+                        thinking_selection,
+                        configured_reasoning,
+                        runtime_provider_overrides,
+                        persistence,
+                        read_snapshot,
+                        pending_switch,
+                    )
+                    .await?;
+                }
+                let outcome = agent::run_prompt_with_queue(
                     provider,
                     messages,
                     tool_dir,
@@ -4478,9 +4702,25 @@ impl AgentSession {
                     retry_excluded_messages,
                     &mut persist_retry_exclusion,
                     &session_message_entry_ids,
+                    start_turn,
+                    start_with_follow_up,
+                    Some(pending_switch),
                     &mut tracked_sink,
                 )
                 .await?;
+                let cancelled = match outcome {
+                    agent::RunPromptOutcome::Completed(cancelled) => cancelled,
+                    agent::RunPromptOutcome::PendingSwitch {
+                        next_turn,
+                        allow_follow_up,
+                    } => {
+                        start_turn = next_turn;
+                        start_with_follow_up = allow_follow_up;
+                        continue;
+                    }
+                };
+                start_turn = 1;
+                start_with_follow_up = false;
                 if cancelled {
                     // Pi emits `agent_end` after an aborted run as well. Keep
                     // that completion marker before releasing idle waiters so

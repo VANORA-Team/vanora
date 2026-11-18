@@ -5450,6 +5450,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
     let (interaction_client, interaction_receiver) =
         InteractionClient::channel_with_allocator(interaction_ids.clone());
     agent.set_interaction_client(interaction_client);
+    let pending_switch = agent.pending_switch_handle();
     let interaction_task = tokio::spawn(forward_interactions(
         interaction_receiver,
         events.clone(),
@@ -5554,6 +5555,7 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
                                 abort_responses: &mut abort_responses,
                                 pending_compaction: &mut pending_compaction,
                                 model_snapshot,
+                                pending_switch: &pending_switch,
                             })
                             .await;
                             events.publish_queue_state(queue.status());
@@ -5620,6 +5622,7 @@ struct HandleRunningCommandParams<'a> {
     abort_responses: &'a mut AbortResponses,
     pending_compaction: &'a mut Option<PendingManualCompaction>,
     model_snapshot: &'a RpcModelSnapshot,
+    pending_switch: &'a vanora_core::PendingSwitchHandle,
 }
 
 async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
@@ -5637,6 +5640,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         abort_responses,
         pending_compaction,
         model_snapshot,
+        pending_switch,
     } = params;
     match command {
         RpcCommand::Prompt {
@@ -5780,25 +5784,31 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 RpcResponse::success(id, "set_follow_up_mode", None),
             );
         }
-        RpcCommand::SetThinkingLevel { id, .. } => send_failure(
-            response,
-            id,
-            "set_thinking_level",
-            "cannot set thinking level while the session is running; retry after it settles",
-        ),
+        RpcCommand::SetThinkingLevel { id, level } => {
+            pending_switch.request_thinking(core_thinking_selection(level));
+            send_response(
+                response,
+                RpcResponse::success(id, "set_thinking_level", None),
+            );
+        }
         RpcCommand::CycleThinkingLevel { id } => send_failure(
             response,
             id,
             "cycle_thinking_level",
             "cannot cycle thinking level while the session is running; retry after it settles",
         ),
-        RpcCommand::SetModel { id, .. } => send_failure(
-            response,
+        RpcCommand::SetModel {
             id,
-            "set_model",
-            "cannot set model while the session is running; retry after it settles",
-        ),
-        RpcCommand::CycleModel { id } => send_failure(
+            provider,
+            model_id,
+        } => match pending_switch.request_model(&provider, &model_id) {
+            Ok(model) => send_response(
+                response,
+                RpcResponse::success(id, "set_model", Some(public_model_info(model))),
+            ),
+            Err(error) => send_failure(response, id, "set_model", format!("{error:#}")),
+        },
+        RpcCommand::CycleModel { id, .. } => send_failure(
             response,
             id,
             "cycle_model",

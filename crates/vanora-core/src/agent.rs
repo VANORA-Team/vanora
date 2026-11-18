@@ -21,9 +21,9 @@ use serde_json::Value;
 use crate::codemode::{CodeModeStore, StoreWrites};
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, CodeModeMode, GoalState,
-    InteractionClient, PermissionMode, ProviderRequestOptions, ProviderResponse, ProviderUsage,
-    RetryControlHandle, SubagentConfig, TodoState, ToolCommandExecutor, ToolExecutionMode,
-    ToolWorkspace,
+    InteractionClient, PendingSwitchHandle, PermissionMode, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, RetryControlHandle, SubagentConfig, TodoState,
+    ToolCommandExecutor, ToolExecutionMode, ToolWorkspace,
     mcp::McpClientManager,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
@@ -677,6 +677,17 @@ fn mid_convo_updates(
     Some(vec![update])
 }
 
+/// Result of one queued agent pass. `PendingSwitch` returns control to the
+/// session so it can apply a queued model/thinking switch and resume at the
+/// same turn number before the next provider request.
+pub(crate) enum RunPromptOutcome {
+    Completed(bool),
+    PendingSwitch {
+        next_turn: usize,
+        allow_follow_up: bool,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt<F>(
     provider: &ProviderClient,
@@ -713,7 +724,7 @@ where
     let compaction_active = AtomicBool::new(false);
     let mut persist_codemode_store = |_writes: &StoreWrites| Ok(());
     let mut persist_retry_exclusion = |_message_index: usize, _reason: &str| Ok(());
-    run_prompt_inner(
+    match run_prompt_inner(
         provider,
         messages,
         tool_dir,
@@ -747,9 +758,18 @@ where
         &mut retry_excluded_messages,
         &mut persist_retry_exclusion,
         None,
+        1,
+        false,
+        None,
         sink,
     )
-    .await
+    .await?
+    {
+        RunPromptOutcome::Completed(cancelled) => Ok(cancelled),
+        RunPromptOutcome::PendingSwitch { .. } => {
+            unreachable!("run_prompt does not install a pending-switch handle")
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -787,8 +807,11 @@ pub(crate) async fn run_prompt_with_queue<F>(
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
     message_entry_ids: &Mutex<Vec<crate::EntryId>>,
+    start_turn: usize,
+    start_with_follow_up: bool,
+    pending_switch: Option<&PendingSwitchHandle>,
     sink: &mut F,
-) -> Result<bool>
+) -> Result<RunPromptOutcome>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
@@ -826,6 +849,9 @@ where
         retry_excluded_messages,
         persist_retry_exclusion,
         Some(message_entry_ids),
+        start_turn,
+        start_with_follow_up,
+        pending_switch,
         sink,
     )
     .await
@@ -866,8 +892,11 @@ async fn run_prompt_inner<F>(
     retry_excluded_messages: &mut HashSet<usize>,
     persist_retry_exclusion: &mut impl FnMut(usize, &str) -> Result<()>,
     message_entry_ids: Option<&Mutex<Vec<crate::EntryId>>>,
+    start_turn: usize,
+    start_with_follow_up: bool,
+    pending_switch: Option<&PendingSwitchHandle>,
     sink: &mut F,
-) -> Result<bool>
+) -> Result<RunPromptOutcome>
 where
     F: FnMut(AgentEvent) -> Result<()>,
 {
@@ -896,17 +925,29 @@ where
     // Computed once per turn so a retried request resends the same update instead of
     // losing it, and cleared when the turn advances.
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
-    let mut turn = 1;
+    let mut turn = start_turn;
     loop {
+        if let Some(pending) = pending_switch
+            && pending.has_pending()
+            && queued_for_turn.is_empty()
+            && pending_wire_messages.is_empty()
+        {
+            return Ok(RunPromptOutcome::PendingSwitch {
+                next_turn: turn,
+                allow_follow_up: false,
+            });
+        }
         pending_mid_convo = None;
         // Pi drains steering at the initial request boundary and after every
         // completed assistant/tool turn, but never aborts the in-flight model
         // request merely because new steering arrived.
         if let Some(queue) = queue {
             if queued_for_turn.is_empty() {
+                let allow_follow_up = (turn == 1 && continuing_assistant_tail)
+                    || (turn == start_turn && start_with_follow_up);
                 queued_for_turn = queue
                     .take_inputs_for_turn(
-                        turn == 1 && continuing_assistant_tail,
+                        allow_follow_up,
                         provider.model_image_resize(),
                         cancellation,
                     )
@@ -919,9 +960,9 @@ where
             {
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
-                    return Ok(true);
+                    return Ok(RunPromptOutcome::Completed(true));
                 }
-                return Ok(false);
+                return Ok(RunPromptOutcome::Completed(false));
             }
             for message in queued_for_turn.drain(..) {
                 let message = message.into_message();
@@ -946,7 +987,7 @@ where
                 persist,
                 sink,
             )
-            .map(|()| true);
+            .map(|()| RunPromptOutcome::Completed(true));
         }
 
         let mut compaction_events = |event| {
@@ -983,7 +1024,7 @@ where
                 persist,
                 sink,
             )
-            .map(|()| true);
+            .map(|()| RunPromptOutcome::Completed(true));
         }
         let context_messages = compaction::project_context_excluding(
             messages,
@@ -1116,7 +1157,7 @@ where
                 persist,
                 sink,
             )
-            .map(|()| true);
+            .map(|()| RunPromptOutcome::Completed(true));
         };
         let (retry_error_message, source_error) = match &completion {
             Err(error) => (Some(format!("{error:#}")), Some(error)),
@@ -1263,8 +1304,12 @@ where
                         turn = turn.saturating_add(1);
                         continue;
                     }
-                    OverflowRecoveryOutcome::Cancelled => return Ok(true),
-                    OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+                    OverflowRecoveryOutcome::Cancelled => {
+                        return Ok(RunPromptOutcome::Completed(true));
+                    }
+                    OverflowRecoveryOutcome::NotCompacted => {
+                        return Ok(RunPromptOutcome::Completed(false));
+                    }
                 }
             }
             if stop_reason.as_deref() == Some("error")
@@ -1312,7 +1357,7 @@ where
                             final_error: Some("Request was aborted".to_owned()),
                         })?;
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(true);
+                        return Ok(RunPromptOutcome::Completed(true));
                     }
                     1 => {
                         sink(AgentEvent::AutoRetryEnd {
@@ -1320,7 +1365,7 @@ where
                             attempt: retry_attempt,
                             final_error: Some("Retry was aborted".to_owned()),
                         })?;
-                        return Ok(false);
+                        return Ok(RunPromptOutcome::Completed(false));
                     }
                     _ => {}
                 }
@@ -1345,7 +1390,7 @@ where
                 message: Some(assistant_event_value),
                 tool_results: Vec::new(),
             })?;
-            return Ok(false);
+            return Ok(RunPromptOutcome::Completed(false));
         }
         if retry_attempt > 0 {
             sink(AgentEvent::AutoRetryEnd {
@@ -1394,8 +1439,12 @@ where
                         turn = turn.saturating_add(1);
                         continue;
                     }
-                    OverflowRecoveryOutcome::Cancelled => return Ok(true),
-                    OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+                    OverflowRecoveryOutcome::Cancelled => {
+                        return Ok(RunPromptOutcome::Completed(true));
+                    }
+                    OverflowRecoveryOutcome::NotCompacted => {
+                        return Ok(RunPromptOutcome::Completed(false));
+                    }
                 }
             }
             let reported_context_overflow = stop_reason.as_deref() == Some("stop")
@@ -1440,7 +1489,7 @@ where
                     }
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(true);
+                        return Ok(RunPromptOutcome::Completed(true));
                     }
                     compaction::CompactionOutcome::Unchanged => sink(AgentEvent::Warning {
                         message: "The context usage exceeded the model window, but there was no conversation context to compact.".to_owned(),
@@ -1479,9 +1528,20 @@ where
                     | compaction::CompactionOutcome::Compacted(_) => {}
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(true);
+                        return Ok(RunPromptOutcome::Completed(true));
                     }
                 }
+            }
+            if let Some(pending) = pending_switch
+                && pending.has_pending()
+                && queued_for_turn.is_empty()
+                && pending_wire_messages.is_empty()
+                && queue.is_some_and(AgentQueueHandle::has_pending)
+            {
+                return Ok(RunPromptOutcome::PendingSwitch {
+                    next_turn: turn.saturating_add(1),
+                    allow_follow_up: true,
+                });
             }
             if let Some(queue) = queue {
                 // Select once for this turn, including in OneAtATime mode.
@@ -1494,10 +1554,10 @@ where
                 }
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
-                    return Ok(true);
+                    return Ok(RunPromptOutcome::Completed(true));
                 }
             }
-            return Ok(false);
+            return Ok(RunPromptOutcome::Completed(false));
         }
 
         let mut tool_result_values = Vec::new();
@@ -1543,7 +1603,7 @@ where
                         persist,
                         sink,
                     )?;
-                    return Ok(true);
+                    return Ok(RunPromptOutcome::Completed(true));
                 }
 
                 sink(AgentEvent::ToolCallStart {
@@ -1609,7 +1669,7 @@ where
                     persist,
                     sink,
                 )?;
-                return Ok(true);
+                return Ok(RunPromptOutcome::Completed(true));
             }
         } else {
             for (index, call) in tool_calls.iter().enumerate() {
@@ -1632,7 +1692,7 @@ where
                         persist,
                         sink,
                     )?;
-                    return Ok(true);
+                    return Ok(RunPromptOutcome::Completed(true));
                 }
 
                 sink(AgentEvent::ToolCallStart {
@@ -1776,7 +1836,7 @@ where
                         persist,
                         sink,
                     )?;
-                    return Ok(true);
+                    return Ok(RunPromptOutcome::Completed(true));
                 };
                 let duration_ms = tool_execution_started_at.map(|started_at| {
                     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
@@ -1857,7 +1917,7 @@ where
                 persist,
                 sink,
             )?;
-            return Ok(true);
+            return Ok(RunPromptOutcome::Completed(true));
         }
 
         sink(AgentEvent::TurnEnd {
@@ -1898,8 +1958,10 @@ where
                     turn = turn.saturating_add(1);
                     continue;
                 }
-                OverflowRecoveryOutcome::Cancelled => return Ok(true),
-                OverflowRecoveryOutcome::NotCompacted => return Ok(false),
+                OverflowRecoveryOutcome::Cancelled => return Ok(RunPromptOutcome::Completed(true)),
+                OverflowRecoveryOutcome::NotCompacted => {
+                    return Ok(RunPromptOutcome::Completed(false));
+                }
             }
         }
         turn = turn.saturating_add(1);
