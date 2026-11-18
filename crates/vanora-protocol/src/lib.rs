@@ -184,6 +184,9 @@ pub enum RpcCommand {
     CycleModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Direction defaults to forward for clients that predate reverse cycling.
+        #[serde(default, skip_serializing_if = "is_forward_cycle_direction")]
+        direction: RpcCycleDirection,
     },
     GetAvailableModels {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,7 +338,7 @@ impl RpcCommand {
             | Self::SetFollowUpMode { id, .. }
             | Self::SetThinkingLevel { id, .. }
             | Self::SetModel { id, .. }
-            | Self::CycleModel { id }
+            | Self::CycleModel { id, .. }
             | Self::GetAvailableModels { id }
             | Self::CycleThinkingLevel { id }
             | Self::GetAvailableThinkingLevels { id }
@@ -421,6 +424,19 @@ pub enum RpcThinkingLevel {
     High,
     Xhigh,
     Max,
+}
+
+/// Direction used by `cycle_model` to walk the ordered model list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RpcCycleDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
+fn is_forward_cycle_direction(direction: &RpcCycleDirection) -> bool {
+    *direction == RpcCycleDirection::Forward
 }
 
 /// How to handle a prompt received while the agent is streaming.
@@ -1419,6 +1435,40 @@ mod tests {
         assert_eq!(
             serde_json::to_value(snapshot).unwrap()["state"]["isCompacting"],
             false
+        );
+    }
+    #[test]
+    fn cycle_model_direction_defaults_to_forward_and_round_trips_backward() {
+        let forward: RpcCommand =
+            serde_json::from_value(json!({"type": "cycle_model", "id": "forward"})).unwrap();
+        assert!(matches!(
+            forward,
+            RpcCommand::CycleModel {
+                direction: RpcCycleDirection::Forward,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::to_value(forward)
+                .unwrap()
+                .get("direction")
+                .is_none()
+        );
+
+        let backward: RpcCommand = serde_json::from_value(
+            json!({"type": "cycle_model", "id": "backward", "direction": "backward"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            backward,
+            RpcCommand::CycleModel {
+                direction: RpcCycleDirection::Backward,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(backward).unwrap()["direction"],
+            json!("backward")
         );
     }
 }

@@ -1278,6 +1278,14 @@ pub enum ThinkingSelection {
     Level(ThinkingLevel),
 }
 
+/// Direction used when cycling through the ordered authenticated model list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelCycleDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
 #[derive(Clone, Debug, Default)]
 struct RuntimeProviderOverrides {
     api_key: Option<String>,
@@ -1309,6 +1317,25 @@ fn supported_thinking_levels(model: &ModelRecord) -> Vec<&'static str> {
             true
         })
         .collect()
+}
+
+fn model_cycle_index(
+    model_count: usize,
+    current_index: Option<usize>,
+    direction: ModelCycleDirection,
+) -> Option<usize> {
+    match (model_count, current_index) {
+        (0, _) => None,
+        (1, Some(_)) => None,
+        (_, Some(index)) => Some(match direction {
+            ModelCycleDirection::Forward => (index + 1) % model_count,
+            ModelCycleDirection::Backward => (index + model_count - 1) % model_count,
+        }),
+        (_, None) => Some(match direction {
+            ModelCycleDirection::Forward => 0,
+            ModelCycleDirection::Backward => model_count - 1,
+        }),
+    }
 }
 
 fn clamp_thinking_level<'a>(requested: &str, available: &'a [&'a str]) -> &'a str {
@@ -1445,6 +1472,19 @@ fn apply_thinking_selection(
         ThinkingSelection::Off => None,
         ThinkingSelection::Level(level) => Some(level),
     };
+}
+
+fn thinking_selection_from_name(name: &str) -> ThinkingSelection {
+    match name {
+        "off" => ThinkingSelection::Off,
+        "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        "low" => ThinkingSelection::Level(ThinkingLevel::Low),
+        "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
+        "high" => ThinkingSelection::Level(ThinkingLevel::High),
+        "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        "max" => ThinkingSelection::Level(ThinkingLevel::Max),
+        _ => unreachable!("Pi thinking level helper returned a known level"),
+    }
 }
 
 fn provider_env_value(options: &ProviderRequestOptions, names: &[&str]) -> Option<String> {
@@ -3456,6 +3496,20 @@ impl AgentSession {
     /// Cycle to the next authenticated model in Pi provider/model order.
     /// Returns the RPC payload, or `None` when there is no next model.
     pub async fn cycle_model(&mut self) -> Result<Option<Value>> {
+        self.cycle_model_with_direction(ModelCycleDirection::Forward)
+            .await
+    }
+
+    /// Cycle the active model forward or backward through the ordered list of
+    /// authenticated models. The thinking level is inherited and clamped to the
+    /// selected model's supported levels, wrapping at either end of the list.
+    pub async fn cycle_model_with_direction(
+        &mut self,
+        direction: ModelCycleDirection,
+    ) -> Result<Option<Value>> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot cycle model while the session is running");
+        }
         let providers = self.configured_model_snapshot().await?;
         let models: Vec<_> = providers
             .iter()
@@ -3470,11 +3524,8 @@ impl AgentSession {
         let current_index = models.iter().position(|(provider, model)| {
             *provider == current_provider && model.id == current_model
         });
-        let next_index = match (models.len(), current_index) {
-            (0, _) => return Ok(None),
-            (1, Some(_)) => return Ok(None),
-            (_, Some(index)) => (index + 1) % models.len(),
-            (_, None) => 0,
+        let Some(next_index) = model_cycle_index(models.len(), current_index, direction) else {
+            return Ok(None);
         };
         let (provider_id, next_model) = models[next_index];
         let inherited_level = match self.thinking_selection {
@@ -3491,16 +3542,7 @@ impl AgentSession {
         let levels = self.available_thinking_levels()?;
         let available: Vec<_> = levels.iter().map(String::as_str).collect();
         let thinking_level = clamp_thinking_level(inherited_level, &available);
-        self.set_thinking_selection(match thinking_level {
-            "off" => ThinkingSelection::Off,
-            "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
-            "low" => ThinkingSelection::Level(ThinkingLevel::Low),
-            "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
-            "high" => ThinkingSelection::Level(ThinkingLevel::High),
-            "xhigh" => ThinkingSelection::Level(ThinkingLevel::Xhigh),
-            "max" => ThinkingSelection::Level(ThinkingLevel::Max),
-            _ => unreachable!("Pi thinking level helper returned a known level"),
-        })?;
+        self.set_thinking_selection(thinking_selection_from_name(thinking_level))?;
         let thinking_level = self
             .request_options
             .reasoning
@@ -5040,5 +5082,41 @@ mod session_initialization_tests {
         assert_eq!(resumed.thinking_selection(), ThinkingSelection::Off);
         assert_eq!(store.load(target).unwrap(), fork);
         assert_eq!(store.load(id).unwrap(), source);
+    }
+}
+
+#[cfg(test)]
+mod model_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn backward_cycle_returns_the_previous_model_and_wraps() {
+        let models = ["model-a", "model-b", "model-c"];
+
+        let previous = model_cycle_index(models.len(), Some(1), ModelCycleDirection::Backward)
+            .map(|index| models[index]);
+        assert_eq!(previous, Some("model-a"));
+
+        let wrapped = model_cycle_index(models.len(), Some(0), ModelCycleDirection::Backward)
+            .map(|index| models[index]);
+        assert_eq!(wrapped, Some("model-c"));
+
+        let forward = model_cycle_index(models.len(), Some(2), ModelCycleDirection::Forward)
+            .map(|index| models[index]);
+        assert_eq!(forward, Some("model-a"));
+
+        assert_eq!(
+            model_cycle_index(1, Some(0), ModelCycleDirection::Backward),
+            None
+        );
+    }
+
+    #[test]
+    fn backward_cycle_clamps_thinking_to_the_previous_model_levels() {
+        let previous_model_levels = ["off", "minimal", "low"];
+        assert_eq!(clamp_thinking_level("high", &previous_model_levels), "low");
+        assert_eq!(clamp_thinking_level("xhigh", &previous_model_levels), "low");
+        assert_eq!(clamp_thinking_level("off", &previous_model_levels), "off");
+        assert_eq!(clamp_thinking_level("high", &["off"]), "off");
     }
 }

@@ -69,10 +69,10 @@ use vanora_core::{
     CancellationToken, EntryId, ImageContent, InteractionClient, InteractionEvent,
     InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
     InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
-    ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
-    RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionNameHandle,
-    SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig, SessionStore,
-    SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
+    ModelCycleDirection, ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
+    RetryControlHandle, RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId,
+    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig,
+    SessionStore, SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
     configured_chat_models_with_config, parse_image_contents,
 };
 use vanora_durable::{
@@ -85,8 +85,8 @@ use vanora_protocol::{
     InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
     InteractionResponse as ProtocolInteractionResponse, MAX_RPC_REQUEST_ID_BYTES,
     MAX_RPC_TREE_JSON_DEPTH, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
-    PROTOCOL_VERSION, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash,
+    PROTOCOL_VERSION, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode,
+    RpcResponse, RpcSessionState, RpcThinkingLevel, RpcWebSocketInput, SessionActiveBash,
     SessionActiveCompaction, SessionActiveRun, SessionArchiveResponse, SessionBashSummary,
     SessionCompactionSummary, SessionEventEnvelope, SessionEventType, SessionListItem,
     SessionRecentHistory, SessionRunOutcome, SessionRunSummary, SessionSettingChange,
@@ -5044,6 +5044,13 @@ fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     }
 }
 
+fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
+    match direction {
+        RpcCycleDirection::Forward => ModelCycleDirection::Forward,
+        RpcCycleDirection::Backward => ModelCycleDirection::Backward,
+    }
+}
+
 fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
     match level {
         RpcThinkingLevel::Off => ThinkingSelection::Off,
@@ -5213,10 +5220,13 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "set_model", format!("{error:#}")))),
             }
         }
-        RpcCommand::CycleModel { id } => {
+        RpcCommand::CycleModel { id, direction } => {
             let previous = agent.model_info().ok().map(public_model_info);
             let previous_thinking_selection = agent.thinking_selection();
-            match agent.cycle_model().await {
+            match agent
+                .cycle_model_with_direction(core_cycle_direction(direction))
+                .await
+            {
                 Ok(mut result) => {
                     model_snapshot.refresh(agent).await;
                     if let Some(result) = result.as_mut()

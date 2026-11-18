@@ -9294,6 +9294,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::CycleModel {
                                     id: Some(id),
+                                    direction: Default::default(),
                                 }))
                                 .await?;
                         }

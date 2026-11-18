@@ -14,18 +14,19 @@ use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
     CancellationToken, InteractionEvent, InteractionIdAllocator,
     InteractionKind as CoreInteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, PromptBehavior,
-    QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelCycleDirection,
+    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle,
+    SessionForkPosition, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
+    SessionTreeOrder, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, InteractionKind, InteractionReplyStatus,
     InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
     InteractionResolvedType, InteractionResponse, MAX_RPC_TREE_JSON_DEPTH, RpcCommand,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcThinkingLevel,
-    SessionStatsTokens, StreamingBehavior, parse_input_record, serialize_jsonl_record,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcThinkingLevel, SessionStatsTokens, StreamingBehavior, parse_input_record,
+    serialize_jsonl_record,
 };
 
 use crate::json_events::PiJsonEventMapper;
@@ -474,6 +475,13 @@ fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     match mode {
         QueueMode::All => RpcQueueMode::All,
         QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
+    match direction {
+        RpcCycleDirection::Forward => ModelCycleDirection::Forward,
+        RpcCycleDirection::Backward => ModelCycleDirection::Backward,
     }
 }
 
@@ -1109,9 +1117,12 @@ async fn handle_idle_command(
                 Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
             }
         }
-        RpcCommand::CycleModel { id } => {
+        RpcCommand::CycleModel { id, direction } => {
             let previous = agent.thinking_selection();
-            match agent.cycle_model().await {
+            match agent
+                .cycle_model_with_direction(core_cycle_direction(direction))
+                .await
+            {
                 Ok(result) => {
                     write_thinking_level_change(output, previous, agent.thinking_selection())?;
                     model_snapshot.refresh(agent).await;
