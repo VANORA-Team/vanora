@@ -184,7 +184,8 @@ fields. If a file contains malformed JSON, Vanora uses the other layer.
       "maxRetryDelayMs": 60000,
       "timeoutMs": 120000
     }
-  }
+  },
+  "enabledModels": ["claude-sonnet", "openai/gpt-6.1-sol", "github-copilot/*", "sonnet:high"]
 }
 ```
 
@@ -210,6 +211,15 @@ provider HTTP retries and request timeouts; they do not control agent-level
 automatic retry, which uses `retry.enabled`. When a key is absent, the provider
 adapter default remains in effect (including the 60,000 ms default cap for
 server-requested delays).
+
+`enabledModels` restricts the models that Ctrl+P cycles through. Patterns may be
+`provider/model`, `provider/*`, a bare model or provider reference, or any of
+those with a `:thinking` suffix that pins the reasoning level for that entry.
+Patterns resolve in declaration order against the authenticated models; duplicate
+matches keep the first entry, and patterns that match nothing are reported on
+stderr. `--models <patterns>` (comma-separated, repeatable) overrides the setting
+for one invocation. An absent or empty list cycles every authenticated model.
+The TUI `/scoped-models` editor and `--models` flag update the same scope.
 
 ## Prompt templates
 
