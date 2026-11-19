@@ -36,6 +36,23 @@ pub(crate) const TREE_FILTER_CYCLE_FORWARD: &str = "app.tree.filter.cycleForward
 pub(crate) const TREE_FILTER_CYCLE_BACKWARD: &str = "app.tree.filter.cycleBackward";
 pub(crate) const TREE_EDIT_LABEL: &str = "app.tree.editLabel";
 pub(crate) const TREE_TOGGLE_LABEL_TIMESTAMP: &str = "app.tree.toggleLabelTimestamp";
+// Pi drives its alternate screen with these actions. Vanora paints one scrolling document
+// instead, so the ids drive transcript scrolling and are listed for remapping even where the
+// behaviour has not landed yet (prompt jumps and search).
+pub(crate) const ALT_SCREEN_PAGE_UP: &str = "tui.altScreen.pageUp";
+pub(crate) const ALT_SCREEN_PAGE_DOWN: &str = "tui.altScreen.pageDown";
+pub(crate) const ALT_SCREEN_HALF_PAGE_UP: &str = "tui.altScreen.halfPageUp";
+pub(crate) const ALT_SCREEN_HALF_PAGE_DOWN: &str = "tui.altScreen.halfPageDown";
+pub(crate) const ALT_SCREEN_LINE_UP: &str = "tui.altScreen.lineUp";
+pub(crate) const ALT_SCREEN_LINE_DOWN: &str = "tui.altScreen.lineDown";
+pub(crate) const ALT_SCREEN_TOP: &str = "tui.altScreen.top";
+pub(crate) const ALT_SCREEN_BOTTOM: &str = "tui.altScreen.bottom";
+pub(crate) const ALT_SCREEN_PREVIOUS_PROMPT: &str = "tui.altScreen.previousPrompt";
+pub(crate) const ALT_SCREEN_NEXT_PROMPT: &str = "tui.altScreen.nextPrompt";
+pub(crate) const ALT_SCREEN_SEARCH: &str = "tui.altScreen.search";
+pub(crate) const ALT_SCREEN_SEARCH_NEXT: &str = "tui.altScreen.searchNext";
+pub(crate) const ALT_SCREEN_SEARCH_PREVIOUS: &str = "tui.altScreen.searchPrevious";
+pub(crate) const ALT_SCREEN_SEARCH_CLOSE: &str = "tui.altScreen.searchClose";
 pub(crate) const EDITOR_CURSOR_UP: &str = "tui.editor.cursorUp";
 pub(crate) const EDITOR_CURSOR_DOWN: &str = "tui.editor.cursorDown";
 pub(crate) const EDITOR_HISTORY_PREVIOUS: &str = "tui.editor.historyPrevious";
@@ -476,6 +493,62 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         KeyBindingDefinition {
             action: ACCESS_TOGGLE,
             default_keys: vec!["ctrl+shift+a"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_PAGE_UP,
+            default_keys: vec!["pageUp"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_PAGE_DOWN,
+            default_keys: vec!["pageDown"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_HALF_PAGE_UP,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_HALF_PAGE_DOWN,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_LINE_UP,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_LINE_DOWN,
+            default_keys: Vec::new(),
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_TOP,
+            default_keys: vec!["ctrl+home"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_BOTTOM,
+            default_keys: vec!["ctrl+end"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_PREVIOUS_PROMPT,
+            default_keys: vec!["ctrl+shift+up", "ctrl+up"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_NEXT_PROMPT,
+            default_keys: vec!["ctrl+shift+down", "ctrl+down"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_SEARCH,
+            default_keys: vec!["ctrl+shift+f"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_SEARCH_NEXT,
+            default_keys: vec!["enter", "ctrl+g"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_SEARCH_PREVIOUS,
+            default_keys: vec!["shift+enter", "ctrl+shift+g"],
+        },
+        KeyBindingDefinition {
+            action: ALT_SCREEN_SEARCH_CLOSE,
+            default_keys: vec!["escape"],
         },
     ]
 }
@@ -1255,6 +1328,58 @@ mod tests {
         assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
         assert_eq!(keymap.action_keys(SELECT_CONFIRM), ["F5"]);
         assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F6"]);
+    }
+
+    #[test]
+    fn alt_screen_actions_use_pi_defaults() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        assert_eq!(keymap.action_keys(ALT_SCREEN_PAGE_UP), ["PageUp"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_PAGE_DOWN), ["PageDown"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_TOP), ["Ctrl+Home"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_BOTTOM), ["Ctrl+End"]);
+        assert_eq!(
+            keymap.action_keys(ALT_SCREEN_PREVIOUS_PROMPT),
+            ["Ctrl+Shift+Up", "Ctrl+Up"]
+        );
+        assert_eq!(
+            keymap.action_keys(ALT_SCREEN_NEXT_PROMPT),
+            ["Ctrl+Shift+Down", "Ctrl+Down"]
+        );
+        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH), ["Ctrl+Shift+F"]);
+        assert_eq!(
+            keymap.action_keys(ALT_SCREEN_SEARCH_NEXT),
+            ["Enter", "Ctrl+G"]
+        );
+        assert_eq!(
+            keymap.action_keys(ALT_SCREEN_SEARCH_PREVIOUS),
+            ["Shift+Enter", "Ctrl+Shift+G"]
+        );
+        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH_CLOSE), ["Esc"]);
+        // Pi leaves the fine-grained steps to the user.
+        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_UP).is_empty());
+        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
+        assert!(keymap.action_keys(ALT_SCREEN_LINE_UP).is_empty());
+        assert!(keymap.action_keys(ALT_SCREEN_LINE_DOWN).is_empty());
+        assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn alt_screen_actions_accept_user_overrides() {
+        let path = temp_keybindings_path("alt-screen");
+        let text = r#"{
+            "tui.altScreen.bottom": "ctrl+shift+end",
+            "tui.altScreen.lineUp": "alt+k",
+            "tui.altScreen.halfPageDown": []
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_BOTTOM), ["Ctrl+Shift+End"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_LINE_UP), ["Alt+K"]);
+        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
+        assert!(
+            keymap.diagnostics().is_empty(),
+            "{:?}",
+            keymap.diagnostics()
+        );
     }
 
     #[test]

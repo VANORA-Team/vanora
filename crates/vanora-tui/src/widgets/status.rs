@@ -136,6 +136,17 @@ pub(crate) fn status_line(
     } else {
         app_status
     };
+    // The hint names a key that only works while the transcript owns the scroll keys. The row it
+    // trails always carries the tool-detail hint, so it never has to open the row itself.
+    let app_status = if app.scroll_from_bottom > 0 && crate::transcript_scroll_active(app) {
+        format!(
+            "{app_status} · ↓ {} more · {} latest",
+            app.scroll_from_bottom,
+            keymap.display_keys(keymap::ALT_SCREEN_BOTTOM)
+        )
+    } else {
+        app_status
+    };
     let status_lower = app_status.to_ascii_lowercase();
     let status = if pending_other_tabs.is_empty() {
         if app_status.starts_with(' ') {

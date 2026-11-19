@@ -308,7 +308,51 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 42);
+        assert_eq!(cases, 45);
+    }
+
+    #[test]
+    fn status_row_counts_the_rows_scrolled_away_from_the_latest_message() {
+        init_test_theme();
+        let tabs = vec![idle_tab(1)];
+        let row = |app: &App| status::status_line(app, &tabs, 0, 200).to_string();
+
+        let mut scrolled = test_app();
+        scrolled.status = "Press Enter".to_owned();
+        scrolled.scroll_from_bottom = 7;
+        let scrolled_row = row(&scrolled);
+        assert!(
+            scrolled_row.contains(" · ↓ 7 more · Ctrl+End latest"),
+            "a scrolled transcript points back at the latest row: {scrolled_row:?}"
+        );
+
+        // The tool-detail hint already says "latest tool", so the count is what identifies the
+        // jump back to the newest message.
+        let mut latest = test_app();
+        latest.status = "Press Enter".to_owned();
+        assert!(
+            !row(&latest).contains("Ctrl+End"),
+            "the hint stays out of the row at the latest message"
+        );
+
+        let mut empty_status = test_app();
+        empty_status.scroll_from_bottom = 3;
+        assert!(
+            row(&empty_status)
+                .trim_end()
+                .ends_with(" · ↓ 3 more · Ctrl+End latest"),
+            "the hint trails a row whose status is empty: {:?}",
+            row(&empty_status)
+        );
+
+        let mut todos = test_app();
+        todos.status = "Press Enter".to_owned();
+        todos.scroll_from_bottom = 7;
+        todos.show_todos = true;
+        assert!(
+            !row(&todos).contains("Ctrl+End"),
+            "a panel that took the scroll keys hides the hint"
+        );
     }
 
     #[test]
@@ -916,6 +960,9 @@ mod tests {
             items: Vec::new(),
             selected: 0,
         });
+        let mut scrolled = test_app();
+        scrolled.status = "Press Enter".to_owned();
+        scrolled.scroll_from_bottom = 7;
 
         vec![
             ("success".to_owned(), success, vec![idle_tab(1)], 0),
@@ -970,6 +1017,7 @@ mod tests {
                 vec![idle_tab(1), waiting_tab(2, question())],
                 0,
             ),
+            ("scrolled".to_owned(), scrolled, vec![idle_tab(1)], 0),
         ]
     }
 
@@ -1482,6 +1530,15 @@ mod tests {
             } else {
                 format!("PLAN · {body}")
             }
+        } else {
+            app_status
+        };
+        let app_status = if app.scroll_from_bottom > 0 && crate::transcript_scroll_active(app) {
+            format!(
+                "{app_status} · ↓ {} more · {} latest",
+                app.scroll_from_bottom,
+                keymap.display_keys(keymap::ALT_SCREEN_BOTTOM)
+            )
         } else {
             app_status
         };

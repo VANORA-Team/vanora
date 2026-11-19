@@ -7131,6 +7131,9 @@ struct App {
     reveal_focused_tool_detail: bool,
     show_streaming_tool_details: bool,
     scroll_from_bottom: usize,
+    /// The transcript rows the last painted frame had room for, which is what a page step
+    /// scrolls by.
+    transcript_rows: usize,
     /// The transcript drag selection, in screen cells of the last painted frame.
     transcript_selection: Option<TranscriptSelection>,
     pending_interactions: VecDeque<UiInteractionRequest>,
@@ -7806,6 +7809,7 @@ impl App {
             reveal_focused_tool_detail: false,
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
+            transcript_rows: 10,
             transcript_selection: None,
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
@@ -13395,6 +13399,17 @@ pub async fn run() -> Result<()> {
                 if last_rows.selection_expired {
                     tabs[active_tab].app.transcript_selection = None;
                 }
+                // The frame is where the transcript's size is known: remember the painted rows so
+                // a page step scrolls a screenful, and keep the offset inside the document so the
+                // status row counts rows the reader really moved past.
+                {
+                    let app = &mut tabs[active_tab].app;
+                    let top = last_rows
+                        .document_rows
+                        .saturating_sub(last_rows.painted_rows);
+                    app.transcript_rows = last_rows.painted_rows.max(1);
+                    app.scroll_from_bottom = app.scroll_from_bottom.min(top);
+                }
                 clock.mark(Instant::now());
                 dirty = false;
                 // The graphics sequences follow the frame, under the lock that makes the frame
@@ -18042,6 +18057,42 @@ fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
+/// Whether the transcript owns the scroll keys: the base prompt editor is active and no overlay
+/// panel has replaced the transcript with a scrollable body of its own.
+fn transcript_scroll_active(app: &App) -> bool {
+    prompt_editor_active(app) && !app.show_todos && !app.show_goal
+}
+
+/// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
+///
+/// The page steps use the transcript rows of the last painted frame. Prompt jumps and search are
+/// listed in the keymap for remapping but have no behaviour yet, so they report no scroll.
+fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
+    let rows = app.transcript_rows.max(1);
+    let scroll = app.scroll_from_bottom;
+    if keymap.matches(key, keymap::ALT_SCREEN_PAGE_UP) {
+        Some(scroll.saturating_add(rows))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_PAGE_DOWN) {
+        Some(scroll.saturating_sub(rows))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_UP) {
+        Some(scroll.saturating_add((rows / 2).max(1)))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_DOWN) {
+        Some(scroll.saturating_sub((rows / 2).max(1)))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_LINE_UP) {
+        Some(scroll.saturating_add(1))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_LINE_DOWN) {
+        Some(scroll.saturating_sub(1))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_TOP) {
+        // The transcript window clamps an oversized offset to the first row, and the frame that
+        // paints it trims the offset back to the real document length.
+        Some(usize::MAX)
+    } else if keymap.matches(key, keymap::ALT_SCREEN_BOTTOM) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Translate configured Pi selection actions to the canonical keys handled by
 /// pickers. Canonical selection keys that were remapped away become no-ops so a
 /// user override fully replaces the old key instead of shadowing it.
@@ -20102,6 +20153,10 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     // Tab and global shortcuts only apply to the base prompt editor. Panels,
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
+        if let Some(scrolled) = alt_screen_scroll(app, &keymap, &key) {
+            app.scroll_from_bottom = scrolled;
+            return Action::None;
+        }
         if keymap.matches(&key, keymap::TAB_NEXT) {
             return Action::NextTab;
         }
@@ -21289,6 +21344,10 @@ struct DrawnRows {
     tabs: Vec<TabHit>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
     transcript: TranscriptRows,
+    /// The transcript rows the frame had room for.
+    painted_rows: usize,
+    /// The document rows the painted transcript rows were cut from.
+    document_rows: usize,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -21303,6 +21362,8 @@ struct TranscriptHitRows {
     images: Vec<ImagePlacement>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
     transcript: TranscriptRows,
+    /// The document rows the painted window was cut from.
+    document_rows: usize,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -21866,6 +21927,7 @@ fn draw_transcript_lines(
         .transcript_selection
         .filter(|selection| selectable && selection.window_start == start);
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
+    hits.document_rows = total;
     if selectable {
         hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
         hits.transcript.first_line = start;
@@ -22334,6 +22396,8 @@ fn draw(
         images,
         tabs: tab_hits,
         transcript: transcript_rows,
+        painted_rows: output_rows,
+        document_rows: hits.document_rows,
         selection_expired,
     }
 }
@@ -23915,6 +23979,95 @@ mod tests {
             ),
             Action::CloseTab
         ));
+    }
+
+    #[test]
+    fn alt_screen_scroll_actions_step_by_the_painted_transcript_rows() {
+        let mut app = test_app();
+        app.transcript_rows = 12;
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::PageUp, KeyModifiers::NONE), 80),
+            Action::None
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, 12,
+            "a page step scrolls one screenful"
+        );
+        handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::NONE), 80);
+        assert_eq!(app.scroll_from_bottom, 0);
+        handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.scroll_from_bottom, 0,
+            "scrolling below the latest row stays at the bottom"
+        );
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Home, KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert_eq!(app.scroll_from_bottom, usize::MAX);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::End, KeyModifiers::CONTROL), 80),
+            Action::None
+        ));
+        assert_eq!(app.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn alt_screen_line_and_half_page_steps_follow_user_bindings() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-alt-screen-scroll-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"tui.altScreen.lineUp":"alt+k","tui.altScreen.halfPageDown":"alt+j"}"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+        app.transcript_rows = 9;
+        app.scroll_from_bottom = 5;
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(app.scroll_from_bottom, 6, "a line step moves one row");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(
+            app.scroll_from_bottom, 2,
+            "a half page step moves half the painted rows"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn open_panels_and_interactions_keep_page_keys_off_the_transcript() {
+        let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+
+        let mut todos = test_app();
+        todos.transcript_rows = 12;
+        todos.show_todos = true;
+        handle_key(&mut todos, page_up, 80);
+        assert_eq!(todos.scroll_from_bottom, 0, "the TODO panel owns PageUp");
+        assert_eq!(todos.todos_scroll_from_bottom, 5);
+
+        let mut interaction = test_app();
+        interaction.transcript_rows = 12;
+        interaction.state = RunState::AwaitingInteraction;
+        handle_key(&mut interaction, page_up, 80);
+        assert_eq!(
+            interaction.scroll_from_bottom, 0,
+            "an open interaction owns PageUp"
+        );
     }
 
     #[test]
