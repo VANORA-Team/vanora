@@ -3449,6 +3449,7 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
                     id: summary.id,
                     name: summary
                         .display_name
+                        .or(summary.first_message_preview)
                         .unwrap_or_else(|| "(unnamed)".to_owned()),
                     entries: summary.entry_count,
                 })
@@ -3539,7 +3540,7 @@ fn handle_tui_fork_command(
             continue;
         }
         let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
-        if !matches!(message_type, Some("user" | "user_with_images")) {
+        if !matches!(message_type, Some("user" | "user_with_images" | "user_at")) {
             continue;
         }
         let payload = entry.data.get("payload");
@@ -6123,11 +6124,23 @@ fn request_thinking_selection(
     }
 }
 
-fn thinking_save_status(app: &App) -> String {
-    format!(
-        "Thinking level is {} for this session. Saving it as the defaultThinkingLevel setting is not supported: the TUI has no settings-file writer. Add defaultThinkingLevel to ~/.vanora/settings.json manually.",
-        thinking_selection_label(app.thinking_selection)
-    )
+fn thinking_save_status(app: &App, settings_path: &Path) -> String {
+    let selection = app.thinking_selection;
+    if selection == ThinkingSelection::Unspecified {
+        return format!(
+            "Thinking level is {} for this session · choose an explicit level before saving it as the defaultThinkingLevel setting",
+            thinking_selection_label(selection)
+        );
+    }
+    let level = thinking_selection_label(selection);
+    match preferences::persist_nested_value(settings_path, &["defaultThinkingLevel"], json!(level))
+    {
+        Ok(()) => format!("Thinking level {level} · saved as the defaultThinkingLevel setting"),
+        Err(error) => format!(
+            "Thinking level {level} · settings save failed: {}",
+            sanitize_terminal_text(&format!("{error:#}"))
+        ),
+    }
 }
 
 fn default_status_hint(keymap: &keymap::Keymap) -> String {
@@ -6368,6 +6381,25 @@ fn handle_tui_agent_setting_command(
         }
     }
     true
+}
+
+/// Record an accepted auto-compaction/auto-retry change as its settings.json
+/// default; the TUI keeps its own copy and does not reload from the file.
+fn save_agent_setting_default(app: &mut App, setting: AutoAgentSetting, enabled: bool) {
+    let section = match setting {
+        AutoAgentSetting::Compaction => "compaction",
+        AutoAgentSetting::Retry => "retry",
+    };
+    if let Err(error) = preferences::persist_nested_value(
+        &theme::settings_path(),
+        &[section, "enabled"],
+        json!(enabled),
+    ) {
+        app.status.push_str(&format!(
+            " · settings save failed: {}",
+            sanitize_terminal_text(&format!("{error:#}"))
+        ));
+    }
 }
 
 fn parse_tui_manual_compaction_command(prompt: &str) -> Option<ManualCompactionRequest> {
@@ -12196,6 +12228,13 @@ pub async fn run() -> Result<()> {
                                         "Session unavailable · press Esc or q to close".to_owned();
                                 }
                             }
+                            // Command handlers that bail out before touching the
+                            // editor leave the submitted text in place; clear it
+                            // unless the handler replaced it, e.g. `/goal edit`
+                            // prefills the objective into the prompt.
+                            if prompt.starts_with('/') {
+                                clear_submitted_command(&mut tabs[active_tab].app, &prompt);
+                            }
                             if let Some(session_id) =
                                 tabs[active_tab].app.pending_resume_session.take()
                             {
@@ -12566,6 +12605,11 @@ pub async fn run() -> Result<()> {
                                             && let Some(setting) =
                                                 tabs[active_tab].app.agent_setting_pending
                                         {
+                                            save_agent_setting_default(
+                                                &mut tabs[active_tab].app,
+                                                setting,
+                                                enabled,
+                                            );
                                             let source_tab_id = tabs[active_tab].id;
                                             tabs[active_tab].app.agent_setting_sync_owner =
                                                 Some(source_tab_id);
@@ -12773,7 +12817,7 @@ pub async fn run() -> Result<()> {
                         }
                         Action::SaveThinkingLevel => {
                             let app = &mut tabs[active_tab].app;
-                            app.status = thinking_save_status(app);
+                            app.status = thinking_save_status(app, &theme::settings_path());
                         }
                         Action::QueueFollowUp => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
@@ -13490,7 +13534,9 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
         };
         let payload = entry.data.get("payload");
         match kind {
-            "user" | "user_with_images" => {
+            // `user_at` is the timed variant of `user`: its payload is
+            // `{"text": …}` and it never carries images.
+            "user" | "user_with_images" | "user_at" => {
                 let text = payload.and_then(serde_json::Value::as_str).or_else(|| {
                     payload
                         .and_then(|value| value.get("text"))
@@ -21989,7 +22035,7 @@ fn draw(
         paint_line(frame, input_row, hint);
     } else {
         match app.state {
-            RunState::Editing => {
+            RunState::Editing | RunState::Running => {
                 if let Some(layout) = &prompt_layout {
                     let rows =
                         widgets::composer::prompt_rows(layout, input_rows, prompt_input_width);
@@ -25615,14 +25661,27 @@ mod tests {
     }
 
     #[test]
-    fn saving_thinking_reports_missing_settings_writer() {
+    fn saving_thinking_writes_default_thinking_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+
         let mut app = test_app();
         app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
-        let status = thinking_save_status(&app);
-        assert!(status.contains("Thinking level is high for this session"));
-        assert!(status.contains("not supported"));
-        assert!(status.contains("no settings-file writer"));
-        assert!(status.contains("~/.vanora/settings.json"));
+        let status = thinking_save_status(&app, &path);
+        assert!(status.contains("Thinking level high"));
+        assert!(status.contains("saved as the defaultThinkingLevel setting"));
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultThinkingLevel"], "high");
+        assert_eq!(value["theme"], "light");
+
+        app.thinking_selection = ThinkingSelection::Unspecified;
+        let status = thinking_save_status(&app, &path);
+        assert!(status.contains("provider default"));
+        assert!(status.contains("defaultThinkingLevel"));
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultThinkingLevel"], "high");
     }
 
     #[test]
