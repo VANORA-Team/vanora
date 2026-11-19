@@ -18,7 +18,7 @@ use crate::{
     terminal_escape_sequence_len, terminal_hyperlink_target, terminal_supports_hyperlinks, theme,
     widgets::{
         ansi::{SgrState, sgr_params},
-        text,
+        mermaid, text,
     },
 };
 
@@ -439,6 +439,37 @@ fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width
         }
 
         if let Some((fence_char, fence_len, language)) = parse_markdown_fence(line) {
+            let language_name = language
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            // Only a fence completed in this segment can be replaced; an incomplete or
+            // unsupported one keeps the streaming code-block path below.
+            if language_name == "mermaid"
+                && let Some(close_index) =
+                    fence_closer_index(&lines, index + 1, fence_char, fence_len)
+                && let Some(rendered) = mermaid::render(
+                    &lines[index + 1..close_index].join("\n"),
+                    layout.width.saturating_sub(2),
+                )
+            {
+                block_spacing(rows, &mut last_was_paragraph);
+                layout.lists.clear();
+                let close_has_newline = close_index + 1 < lines.len();
+                let count = rendered.len();
+                for (row_index, line) in rendered.into_iter().enumerate() {
+                    let mut row = Styled::default();
+                    row.plain("  ");
+                    row.extend_spans(line.spans);
+                    rows.push(row.spans, row_index + 1 < count || close_has_newline);
+                }
+                if close_index + 1 < lines.len() && !lines[close_index + 1].is_empty() {
+                    rows.push(Vec::new(), true);
+                }
+                index = close_index + 1;
+                continue;
+            }
             block_spacing(rows, &mut last_was_paragraph);
             let opening = format!("```{language}");
             let mut row = Styled::default();
@@ -448,11 +479,7 @@ fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width
             layout.fence = Some(MarkdownFenceLayout {
                 character: fence_char,
                 minimum_length: fence_len,
-                language: language
-                    .split(|character: char| character.is_whitespace() || character == ',')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
+                language: language_name,
                 in_block_comment: false,
             });
             index += 1;
@@ -1742,6 +1769,15 @@ fn is_closing_fence(line: &str, fence_char: char, minimum_len: usize) -> bool {
         return false;
     };
     candidate == fence_char && length >= minimum_len && trailing.is_empty()
+}
+
+fn fence_closer_index(
+    lines: &[&str],
+    start: usize,
+    fence_char: char,
+    minimum_len: usize,
+) -> Option<usize> {
+    (start..lines.len()).find(|&index| is_closing_fence(lines[index], fence_char, minimum_len))
 }
 
 fn is_partial_closing_fence_prefix(line: &str, fence_char: char, minimum_len: usize) -> bool {
@@ -5720,7 +5756,7 @@ mod tests {
     ];
 
     /// pi 1.5.2 `Markdown` rows, captured with an unstyled theme at 40 and 80 columns.
-    const PI_MARKDOWN: [(&str, &[&str], &[&str]); 18] = [
+    const PI_MARKDOWN: [(&str, &[&str], &[&str]); 17] = [
         // inline symbols
         (
             "Inline $\\alpha + \\beta = \\gamma$ math.\n",
@@ -5842,12 +5878,6 @@ mod tests {
                 "                             b",
             ],
         ),
-        // mermaid fence
-        (
-            "```mermaid\ngraph TD\n  A --> B\n```\n",
-            &["```mermaid", "  graph TD", "    A --> B", "```"],
-            &["```mermaid", "  graph TD", "    A --> B", "```"],
-        ),
     ];
 
     #[test]
@@ -5871,7 +5901,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_latex_and_mermaid_paint_the_rows_pi_paints() {
+    fn markdown_latex_paints_the_rows_pi_paints() {
         for (document, narrow, wide) in PI_MARKDOWN {
             for (width, expected) in [(40, narrow), (80, wide)] {
                 assert_eq!(
@@ -5881,6 +5911,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn markdown_mermaid_td_renders_vertical_boxes() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\ngraph TD\n  A[Start] --> B{Ready?}\n```\n", 40);
+        assert_eq!(
+            lines,
+            [
+                "  ┌───────┐",
+                "  │ Start │",
+                "  └───────┘",
+                "      │",
+                "      ▼",
+                "  ┌────────┐",
+                "  │ Ready? │",
+                "  └────────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_mermaid_td_renders_edge_labels_on_the_connector() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\ngraph TD\nA -- go --> B\n```\n", 40);
+        assert_eq!(
+            lines,
+            [
+                "  ┌───┐",
+                "  │ A │",
+                "  └───┘",
+                "    │ go",
+                "    ▼",
+                "  ┌───┐",
+                "  │ B │",
+                "  └───┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_mermaid_lr_renders_horizontal_boxes() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\nflowchart LR\nA[Start] --> B[End]\n```\n", 40);
+        assert_eq!(
+            lines,
+            [
+                "  ┌───────┐   ┌─────┐",
+                "  │ Start │──▶│ End │",
+                "  └───────┘   └─────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_mermaid_lr_renders_edge_labels() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\ngraph LR\nA -->|yes| B\n```\n", 40);
+        assert_eq!(
+            lines,
+            [
+                "  ┌───┐        ┌───┐",
+                "  │ A │─ yes ─▶│ B │",
+                "  └───┘        └───┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_mermaid_lr_falls_back_to_vertical_when_too_wide() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\nflowchart LR\nA[Start] --> B[End]\n```\n", 12);
+        assert_eq!(
+            lines,
+            [
+                "  ┌───────┐",
+                "  │ Start │",
+                "  └───────┘",
+                "      │",
+                "      ▼",
+                "  ┌─────┐",
+                "  │ End │",
+                "  └─────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_unsupported_mermaid_keeps_the_code_block() {
+        init_test_theme();
+        let lines = painted_lines("```mermaid\nsequenceDiagram\nA->>B: hi\n```\n", 80);
+        assert_eq!(
+            lines,
+            ["```mermaid", "  sequenceDiagram", "  A->>B: hi", "```"]
+        );
     }
 
     #[test]
