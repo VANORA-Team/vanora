@@ -109,8 +109,9 @@ pub(crate) fn status_line(
     let app_status = if let Some(panel) = &app.access_panel {
         panel.status.clone()
     } else if app.is_view_only() {
+        let view_only_separator = if app.status.is_empty() { "" } else { " · " };
         format!(
-            "{} · view-only · {access_key} access{tool_detail_hint}",
+            "{}{view_only_separator}view-only · {access_key} access{tool_detail_hint}",
             app.status
         )
     } else if app.provider_label == "Remote server" {
@@ -122,19 +123,34 @@ pub(crate) fn status_line(
         format!("{}{editor_hint}{tool_detail_hint}", app.status)
     };
     let app_status = if app.plan_active {
-        format!("PLAN · {app_status}")
+        let body = app_status
+            .strip_prefix(" · ")
+            .or_else(|| app_status.strip_prefix(' '))
+            .unwrap_or(&app_status);
+        if body.is_empty() {
+            "PLAN".to_owned()
+        } else {
+            format!("PLAN · {body}")
+        }
     } else {
         app_status
     };
     let status = if pending_other_tabs.is_empty() {
-        format!(" {}", app_status)
-    } else {
-        format!(
-            " Reply needed: {} · {} to switch · {}",
-            pending_other_tabs.join(", "),
-            keymap.display_keys(keymap::TAB_NEXT),
+        if app_status.starts_with(' ') {
             app_status
-        )
+        } else {
+            format!(" {app_status}")
+        }
+    } else {
+        let pending = pending_other_tabs.join(", ");
+        let switch = keymap.display_keys(keymap::TAB_NEXT);
+        if app_status.is_empty() {
+            format!(" Reply needed: {pending} · {switch} to switch")
+        } else if app_status.starts_with(" · ") {
+            format!(" Reply needed: {pending} · {switch} to switch{app_status}")
+        } else {
+            format!(" Reply needed: {pending} · {switch} to switch · {app_status}")
+        }
     };
     let status_lower = app_status.to_ascii_lowercase();
     let status_token = if status_lower.contains("error")

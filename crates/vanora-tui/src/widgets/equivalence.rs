@@ -446,7 +446,7 @@ mod tests {
             "the autocomplete row keeps its hint: {autocomplete_row:?}"
         );
         assert!(
-            autocomplete_row.starts_with("  ↑/↓ select"),
+            autocomplete_row.starts_with(" ↑/↓ select"),
             "a hint without status text drops the separator and keeps its leading space: {autocomplete_row:?}"
         );
 
@@ -457,6 +457,29 @@ mod tests {
         assert!(
             statused_row.starts_with(" Session tree · ↑/↓ move"),
             "status text still leads the row and keeps the separator: {statused_row:?}"
+        );
+    }
+
+    #[test]
+    fn plan_prefix_and_editor_hint_share_one_separator() {
+        init_test_theme();
+        let tabs = vec![idle_tab(1)];
+        let row = |app: &App| status::status_line(app, &tabs, 0, 200).to_string();
+
+        let mut plan = test_app();
+        plan.plan_active = true;
+        plan.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+            items: Vec::new(),
+            selected: 0,
+        });
+        let plan_row = row(&plan);
+        assert!(
+            plan_row.starts_with(" PLAN · ↑/↓ select"),
+            "the plan prefix leads the hint with one separator: {plan_row:?}"
+        );
+        assert!(
+            !plan_row.contains(" ·  · "),
+            "the plan prefix does not double the hint separator: {plan_row:?}"
         );
     }
 
@@ -1405,8 +1428,9 @@ mod tests {
         let app_status = if let Some(panel) = &app.access_panel {
             panel.status.clone()
         } else if app.is_view_only() {
+            let view_only_separator = if app.status.is_empty() { "" } else { " · " };
             format!(
-                "{} · view-only · {access_key} access{tool_detail_hint}",
+                "{}{view_only_separator}view-only · {access_key} access{tool_detail_hint}",
                 app.status
             )
         } else if app.provider_label == "Remote server" {
@@ -1418,19 +1442,34 @@ mod tests {
             format!("{}{editor_hint}{tool_detail_hint}", app.status)
         };
         let app_status = if app.plan_active {
-            format!("PLAN · {app_status}")
+            let body = app_status
+                .strip_prefix(" · ")
+                .or_else(|| app_status.strip_prefix(' '))
+                .unwrap_or(&app_status);
+            if body.is_empty() {
+                "PLAN".to_owned()
+            } else {
+                format!("PLAN · {body}")
+            }
         } else {
             app_status
         };
         let status = if pending_other_tabs.is_empty() {
-            format!(" {}", app_status)
-        } else {
-            format!(
-                " Reply needed: {} · {} to switch · {}",
-                pending_other_tabs.join(", "),
-                keymap.display_keys(keymap::TAB_NEXT),
+            if app_status.starts_with(' ') {
                 app_status
-            )
+            } else {
+                format!(" {app_status}")
+            }
+        } else {
+            let pending = pending_other_tabs.join(", ");
+            let switch = keymap.display_keys(keymap::TAB_NEXT);
+            if app_status.is_empty() {
+                format!(" Reply needed: {pending} · {switch} to switch")
+            } else if app_status.starts_with(" · ") {
+                format!(" Reply needed: {pending} · {switch} to switch{app_status}")
+            } else {
+                format!(" Reply needed: {pending} · {switch} to switch · {app_status}")
+            }
         };
         let status_lower = app_status.to_ascii_lowercase();
         let status_token = if status_lower.contains("error")
