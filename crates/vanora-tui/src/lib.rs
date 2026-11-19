@@ -1919,6 +1919,7 @@ impl Transcript {
     ) -> (String, Option<usize>, Vec<(u64, usize)>) {
         let key = RenderKey::new(
             expanded_details,
+            false,
             focused_detail,
             width,
             workspace_root,
@@ -1957,6 +1958,7 @@ impl Transcript {
     ) -> R {
         let key = RenderKey::new(
             request.expanded,
+            request.all_tool_details_expanded,
             request.focused,
             request.width,
             request.workspace_root,
@@ -2279,12 +2281,14 @@ struct RenderKey {
     tool_details_key: String,
     workspace_root: Option<PathBuf>,
     expanded: Vec<u64>,
+    all_tool_details_expanded: bool,
     focused: Option<u64>,
 }
 
 impl RenderKey {
     fn new(
         expanded_details: &HashSet<u64>,
+        all_tool_details_expanded: bool,
         focused_detail: Option<u64>,
         width: usize,
         workspace_root: Option<&Path>,
@@ -2303,12 +2307,13 @@ impl RenderKey {
             tool_details_key: tool_details_key.to_owned(),
             workspace_root: workspace_root.map(Path::to_path_buf),
             expanded,
+            all_tool_details_expanded,
             focused: focused_detail,
         }
     }
 
     fn is_expanded(&self, detail_id: u64) -> bool {
-        self.expanded.binary_search(&detail_id).is_ok()
+        self.all_tool_details_expanded || self.expanded.binary_search(&detail_id).is_ok()
     }
 
     /// Whether thinking run `run` renders its content, `hide_thinking` flipped by its own toggle.
@@ -2614,6 +2619,7 @@ impl RenderCache {
 /// Inputs that change what the transcript renders; any difference rebuilds the block cache.
 pub(crate) struct TranscriptRenderRequest<'a> {
     pub(crate) expanded: &'a HashSet<u64>,
+    pub(crate) all_tool_details_expanded: bool,
     pub(crate) focused: Option<u64>,
     pub(crate) width: usize,
     pub(crate) workspace_root: Option<&'a Path>,
@@ -3141,7 +3147,8 @@ fn transcript_image_marker(index: usize) -> String {
 fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image_marker: &str) {
     transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
     transcript.begin_markdown();
-    let mut content = String::new();
+    // Markdown's paddingY=1: a blank band row above and below the message text.
+    let mut content = String::from("\n");
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
             content.push('\n');
@@ -3557,6 +3564,19 @@ fn parse_render_number(value: &Value) -> Option<f64> {
     }
 }
 
+/// The delay before the next automatic retry attempt, as the status row counts it down.
+#[derive(Clone, Copy)]
+struct RetryStatus {
+    attempt: u32,
+    max_attempts: u32,
+    deadline: Instant,
+    remaining_secs: u64,
+}
+
+fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> String {
+    format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -3571,6 +3591,7 @@ struct App {
     thinking_switch_uncertain: bool,
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
+    retry_status: Option<RetryStatus>,
     agent_setting_pending: Option<AutoAgentSetting>,
     agent_setting_sync_id: Option<u64>,
     agent_setting_sync_owner: Option<usize>,
@@ -3675,6 +3696,7 @@ struct App {
     show_goal: bool,
     goal_scroll_from_bottom: usize,
     expanded_tool_details: HashSet<u64>,
+    all_tool_details_expanded: bool,
     tool_detail_focus: Option<usize>,
     reveal_focused_tool_detail: bool,
     show_streaming_tool_details: bool,
@@ -4287,6 +4309,7 @@ impl App {
             thinking_switch_uncertain: false,
             auto_compaction_enabled: true,
             auto_retry_enabled: true,
+            retry_status: None,
             agent_setting_pending: None,
             agent_setting_sync_id: None,
             agent_setting_sync_owner: None,
@@ -4379,6 +4402,7 @@ impl App {
             show_goal: false,
             goal_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
+            all_tool_details_expanded: false,
             tool_detail_focus: None,
             reveal_focused_tool_detail: false,
             show_streaming_tool_details: false,
@@ -4876,10 +4900,53 @@ impl App {
         "Completed · enter another prompt".to_owned()
     }
 
+    fn start_retry_status(&mut self, attempt: u32, max_attempts: u32, delay_ms: u64) {
+        let remaining_secs = delay_ms.div_ceil(1000);
+        self.retry_status = Some(RetryStatus {
+            attempt,
+            max_attempts,
+            deadline: Instant::now() + Duration::from_millis(delay_ms),
+            remaining_secs,
+        });
+        self.status = retry_status_text(attempt, max_attempts, remaining_secs);
+    }
+
+    /// Refreshes the retry countdown once the remaining whole seconds change.
+    ///
+    /// Returns whether the status row changed, so the event loop can paint it. A
+    /// countdown that reached zero is dropped here; the next agent event owns the
+    /// status row from then on.
+    fn refresh_retry_status(&mut self, now: Instant) -> bool {
+        let Some(retry) = self.retry_status else {
+            return false;
+        };
+        let remaining = retry.deadline.saturating_duration_since(now);
+        let remaining_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        if remaining_secs == 0 {
+            self.retry_status = None;
+            self.status = format!("Retrying ({}/{})…", retry.attempt, retry.max_attempts);
+            return true;
+        }
+        if remaining_secs == retry.remaining_secs {
+            return false;
+        }
+        self.retry_status = Some(RetryStatus {
+            remaining_secs,
+            ..retry
+        });
+        self.status = retry_status_text(retry.attempt, retry.max_attempts, remaining_secs);
+        true
+    }
+
+    fn clear_retry_status(&mut self) {
+        self.retry_status = None;
+    }
+
     #[allow(unreachable_patterns)]
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
+                self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;
                 self.notification_assistant_text = None;
@@ -4964,10 +5031,7 @@ impl App {
                     self.streaming_tool_calls.clear();
                     self.assistant_markdown_open = false;
                 }
-                self.status = format!(
-                    "Retrying request {attempt}/{max_attempts} in {} ms…",
-                    delay_ms
-                );
+                self.start_retry_status(attempt, max_attempts, delay_ms);
                 self.follow_output();
             }
             AgentEvent::AutoRetryEnd {
@@ -4975,6 +5039,7 @@ impl App {
                 final_error,
                 ..
             } => {
+                self.clear_retry_status();
                 self.retry_stream_start_offset = None;
                 self.status = if success {
                     "Provider request recovered".to_owned()
@@ -5118,6 +5183,7 @@ impl App {
                 }
             }
             AgentEvent::AgentCancelled => {
+                self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -5312,7 +5378,6 @@ impl App {
         }
         self.transcript.begin_theme_style("thinkingText", None);
         self.transcript.begin_thinking();
-        self.transcript.push_str("[thinking]\n");
     }
 
     fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
@@ -5355,7 +5420,7 @@ impl App {
         if !self.transcript.ends_with('\n') {
             self.transcript.push('\n');
         }
-        self.transcript.push_str("[/thinking]\n\n");
+        self.transcript.push('\n');
         self.transcript.end_thinking();
         self.transcript.end_theme_style();
         self.finish_assistant_markdown();
@@ -6671,36 +6736,17 @@ impl App {
             .and_then(|index| self.tool_detail_ids().get(index).copied())
     }
 
-    fn toggle_tool_details(&mut self) {
-        let ids = self.tool_detail_ids();
-        let selected = self
-            .tool_detail_focus
-            .and_then(|index| ids.get(index).copied());
+    /// Flips every tool card at once; F4 still browses and flips one card at a time.
+    fn toggle_all_tool_details(&mut self) {
+        self.all_tool_details_expanded = !self.all_tool_details_expanded;
+        self.expanded_tool_details.clear();
+        self.show_streaming_tool_details = self.all_tool_details_expanded;
         let key = self.keymap.current().display_keys(keymap::TOOLS_EXPAND);
-        if let Some(id) = selected {
-            if !self.expanded_tool_details.remove(&id) {
-                self.expanded_tool_details.insert(id);
-                self.status = format!("Tool details shown · {key} to hide · F4 to browse calls");
-            } else {
-                self.status = format!("Tool details hidden · {key} to show · F4 to browse calls");
-            }
-        } else if !self.streaming_tool_calls.is_empty() {
-            self.show_streaming_tool_details = !self.show_streaming_tool_details;
-            self.status = if self.show_streaming_tool_details {
-                format!("Streaming tool details shown · {key} to hide")
-            } else {
-                format!("Streaming tool details hidden · {key} to show")
-            };
-        } else if let Some(id) = ids.last().copied() {
-            if !self.expanded_tool_details.remove(&id) {
-                self.expanded_tool_details.insert(id);
-                self.status = format!("Tool details shown · {key} to hide · F4 to browse calls");
-            } else {
-                self.status = format!("Tool details hidden · {key} to show · F4 to browse calls");
-            }
+        self.status = if self.all_tool_details_expanded {
+            format!("Tool output: expanded · {key} to collapse · F4 browse calls")
         } else {
-            self.status = "No tool call details available".to_owned();
-        }
+            format!("Tool output: collapsed · {key} to expand · F4 browse calls")
+        };
     }
 
     fn focus_tool_details(&mut self) {
@@ -8555,6 +8601,12 @@ pub async fn run() -> Result<()> {
                 changed = true;
             }
         }
+        let now = Instant::now();
+        for tab in &mut tabs {
+            if tab.app.refresh_retry_status(now) {
+                changed = true;
+            }
+        }
         let mut unresolved_agent_settings = Vec::new();
         for tab in &mut tabs {
             if tab.worker.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -9045,6 +9097,7 @@ pub async fn run() -> Result<()> {
                             } else if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
+                                tabs[active_tab].app.clear_retry_status();
                                 tabs[active_tab].app.abandon_interactions();
                                 tabs[active_tab].app.state = RunState::Cancelling;
                                 tabs[active_tab].app.status =
@@ -9811,7 +9864,7 @@ pub async fn run() -> Result<()> {
                             };
                         }
                         Action::ToggleToolDetails => {
-                            tabs[active_tab].app.toggle_tool_details();
+                            tabs[active_tab].app.toggle_all_tool_details();
                         }
                         Action::ToggleThinkingBlocks => {
                             let app = &mut tabs[active_tab].app;
@@ -10854,12 +10907,11 @@ fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
     }
     transcript.begin_theme_style("thinkingText", None);
     transcript.begin_thinking();
-    transcript.push_str("[thinking]\n");
     transcript.push_str(&thinking);
     if !transcript.ends_with('\n') {
         transcript.push('\n');
     }
-    transcript.push_str("[/thinking]\n");
+    transcript.push('\n');
     transcript.end_thinking();
     transcript.end_theme_style();
     transcript.begin_markdown();
@@ -16429,6 +16481,7 @@ fn draw(
         let tool_details_key = keymap.display_keys(keymap::TOOLS_EXPAND);
         let request = TranscriptRenderRequest {
             expanded: &app.expanded_tool_details,
+            all_tool_details_expanded: app.all_tool_details_expanded,
             focused: app.focused_tool_detail_id(),
             width: output_width,
             workspace_root: app.workspace_root.as_deref(),
@@ -18202,6 +18255,7 @@ mod tests {
         let mut frame = terminal.get_frame();
         let request = TranscriptRenderRequest {
             expanded: &app.expanded_tool_details,
+            all_tool_details_expanded: app.all_tool_details_expanded,
             focused: None,
             width: usize::from(width),
             workspace_root: None,
@@ -18248,16 +18302,19 @@ mod tests {
         let second = message_row("second prompt");
         assert_eq!(
             hits.user_prompts,
-            vec![first + 1, second + 1],
-            "one prompt row per user message, in document rows"
+            vec![first, second],
+            "one prompt row per user message starts on its top padding row, in document rows"
         );
-        assert!(bands[first] && bands[second], "both rows start a band");
+        assert!(
+            bands[first - 1] && bands[second - 1],
+            "both messages open with a blank band row above the text"
+        );
         assert!(
             bands[first + 1..second].iter().any(|band| *band),
             "the first message's band covers more rows than the row it reports"
         );
         assert!(
-            !bands[second - 1],
+            !bands[second - 2],
             "the reply between the messages is out of the band"
         );
     }
@@ -18426,13 +18483,104 @@ mod tests {
     }
 
     #[test]
+    fn retry_status_counts_down_and_clears_at_the_deadline() {
+        let mut app = test_app();
+        app.start_retry_status(2, 3, 2_500);
+        let retry = app.retry_status.expect("the retry countdown is tracked");
+        assert_eq!(app.status, "Retrying (2/3) in 3s… · Esc cancel");
+
+        assert!(app.refresh_retry_status(retry.deadline - Duration::from_millis(2_000)));
+        assert_eq!(app.status, "Retrying (2/3) in 1s… · Esc cancel");
+        assert!(
+            !app.refresh_retry_status(retry.deadline - Duration::from_millis(1_900)),
+            "the status row is only repainted when the remaining second changes"
+        );
+
+        assert!(app.refresh_retry_status(retry.deadline));
+        assert!(
+            app.retry_status.is_none(),
+            "the countdown is dropped at zero"
+        );
+        assert_eq!(app.status, "Retrying (2/3)…");
+
+        app.start_retry_status(1, 3, 1_000);
+        app.clear_retry_status();
+        assert!(app.retry_status.is_none());
+    }
+
+    #[test]
+    fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
+        init_test_theme();
+        let mut app = test_app();
+        let mut transcript = Transcript::default();
+        push_tool_call(
+            &mut transcript,
+            "call-1",
+            "one",
+            "line one\nline two\nline three\nfourth output line\n",
+        );
+        push_tool_call(&mut transcript, "call-2", "two", "second tool output\n");
+        app.transcript = transcript;
+
+        app.toggle_all_tool_details();
+        assert!(app.all_tool_details_expanded);
+        assert_eq!(
+            app.status,
+            "Tool output: expanded · Ctrl+O to collapse · F4 browse calls"
+        );
+        let expanded_request = TranscriptRenderRequest {
+            expanded: &app.expanded_tool_details,
+            all_tool_details_expanded: app.all_tool_details_expanded,
+            focused: None,
+            width: 80,
+            workspace_root: None,
+            hide_thinking: false,
+            toggled_thinking: &app.toggled_thinking_runs,
+            tool_details_key: "Ctrl+O",
+        };
+        let expanded = app.transcript.with_rendered(&expanded_request, |rendered| {
+            (0..rendered.line_count())
+                .map(|index| line_text(rendered.line(index)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(expanded.contains("fourth output line"));
+
+        app.toggle_all_tool_details();
+        assert!(!app.all_tool_details_expanded);
+        assert_eq!(
+            app.status,
+            "Tool output: collapsed · Ctrl+O to expand · F4 browse calls"
+        );
+        let collapsed_request = TranscriptRenderRequest {
+            expanded: &app.expanded_tool_details,
+            all_tool_details_expanded: app.all_tool_details_expanded,
+            focused: None,
+            width: 80,
+            workspace_root: None,
+            hide_thinking: false,
+            toggled_thinking: &app.toggled_thinking_runs,
+            tool_details_key: "Ctrl+O",
+        };
+        let collapsed = app
+            .transcript
+            .with_rendered(&collapsed_request, |rendered| {
+                (0..rendered.line_count())
+                    .map(|index| line_text(rendered.line(index)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        assert!(!collapsed.contains("fourth output line"));
+    }
+
+    #[test]
     fn thinking_blocks_can_be_hidden_in_the_rendered_transcript() {
         init_test_theme();
         let mut transcript = Transcript::default();
         transcript.push_str("before\n");
         transcript.begin_theme_style("thinkingText", None);
         transcript.begin_thinking();
-        transcript.push_str("[thinking]\nprivate reasoning\n[/thinking]\n");
+        transcript.push_str("private reasoning\n");
         transcript.end_thinking();
         transcript.end_theme_style();
         transcript.push_str("after\n");
@@ -18442,12 +18590,15 @@ mod tests {
         let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
         assert!(shown.contains("private reasoning"));
         assert!(!shown.contains("Thinking…"));
+        assert!(!shown.contains("[thinking]"));
+        assert!(!shown.contains("[/thinking]"));
         assert!(shown.contains("before"));
         assert!(shown.contains("after"));
 
         let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
         assert!(!hidden.contains("private reasoning"));
         assert!(!hidden.contains("[thinking]"));
+        assert!(!hidden.contains("[/thinking]"));
         assert!(hidden.contains("Thinking…"));
         assert!(hidden.contains("before"));
         assert!(hidden.contains("after"));
@@ -18456,9 +18607,8 @@ mod tests {
     fn push_thinking_run(transcript: &mut Transcript, reasoning: &str) {
         transcript.begin_theme_style("thinkingText", None);
         transcript.begin_thinking();
-        transcript.push_str("[thinking]\n");
         transcript.push_str(reasoning);
-        transcript.push_str("\n[/thinking]\n\n");
+        transcript.push_str("\n\n");
         transcript.end_thinking();
         transcript.end_theme_style();
     }
@@ -18489,9 +18639,9 @@ mod tests {
         );
         assert_eq!(
             collapsed_hits.iter().filter(|(run, _)| *run == 1).count(),
-            4,
-            "an expanded run reports its bracket, content and closer rows plus the blank row the \
-             previous theme reset joins it to"
+            2,
+            "an expanded run reports its content row and the blank row the previous theme reset \
+             joins it to"
         );
         let label = rows
             .iter()
@@ -18534,6 +18684,7 @@ mod tests {
         transcript.with_rendered(
             &TranscriptRenderRequest {
                 expanded: &HashSet::new(),
+                all_tool_details_expanded: false,
                 focused: None,
                 width: 80,
                 workspace_root: None,
@@ -18911,6 +19062,7 @@ mod tests {
             let rows = transcript.with_rendered(
                 &TranscriptRenderRequest {
                     expanded: &expanded,
+                    all_tool_details_expanded: false,
                     focused: None,
                     width: usize::from(width),
                     workspace_root: None,
@@ -18943,6 +19095,14 @@ mod tests {
                     );
                 }
             }
+            let opens_with_padding = rows[0]
+                .spans
+                .iter()
+                .all(|span| span.content.trim().is_empty());
+            assert!(
+                opens_with_padding,
+                "{text:?}: the message opens with a blank band row"
+            );
             let last_message_row = rows[reply - 1]
                 .spans
                 .iter()
@@ -19039,6 +19199,7 @@ mod tests {
         let cached_lines = transcript.with_rendered(
             &TranscriptRenderRequest {
                 expanded,
+                all_tool_details_expanded: false,
                 focused,
                 width,
                 workspace_root: None,
@@ -19122,7 +19283,7 @@ mod tests {
         thinking.push_str("before\n");
         thinking.begin_theme_style("thinkingText", None);
         thinking.begin_thinking();
-        thinking.push_str("[thinking]\nprivate reasoning that wraps when narrow\n[/thinking]\n");
+        thinking.push_str("private reasoning that wraps when narrow\n");
         thinking.end_thinking();
         thinking.end_theme_style();
         thinking.push_str("after\n");
@@ -19220,6 +19381,7 @@ mod tests {
                             let lines = transcript.with_rendered(
                                 &TranscriptRenderRequest {
                                     expanded,
+                                    all_tool_details_expanded: false,
                                     focused: *focused,
                                     width,
                                     workspace_root: None,
@@ -19272,6 +19434,7 @@ mod tests {
                             let cached = transcript.with_rendered(
                                 &TranscriptRenderRequest {
                                     expanded,
+                                    all_tool_details_expanded: false,
                                     focused: *focused,
                                     width,
                                     workspace_root: None,
@@ -19463,6 +19626,7 @@ mod tests {
                 .rows(width);
                 let request = TranscriptRenderRequest {
                     expanded: &expanded,
+                    all_tool_details_expanded: false,
                     focused: None,
                     width,
                     workspace_root: None,
@@ -19538,6 +19702,7 @@ mod tests {
         let (tool_lines, focused_line) = transcript.with_rendered(
             &TranscriptRenderRequest {
                 expanded: &expanded,
+                all_tool_details_expanded: false,
                 focused: Some(2),
                 width,
                 workspace_root: None,
@@ -24488,6 +24653,7 @@ mod tests {
             .with_rendered(
                 &TranscriptRenderRequest {
                     expanded: &HashSet::from([detail_id]),
+                    all_tool_details_expanded: false,
                     focused: None,
                     width: 38,
                     workspace_root: None,
@@ -24525,6 +24691,7 @@ mod tests {
         let body = transcript.with_rendered(
             &TranscriptRenderRequest {
                 expanded: &HashSet::new(),
+                all_tool_details_expanded: false,
                 focused: None,
                 width: 40,
                 workspace_root: None,
