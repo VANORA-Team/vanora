@@ -172,6 +172,45 @@ fn persist_value(path: &Path, key: &str, value: Value) -> Result<()> {
     theme::persist_settings_value(path, key, value)
 }
 
+fn read_settings_value(path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(json!({}));
+    }
+    let metadata = fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+    if metadata.len() > MAX_SETTINGS_BYTES {
+        anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
+    }
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
+}
+
+/// Merge one nested settings key path such as `compaction.enabled` into the
+/// user settings file, preserving unrelated keys at every level.
+pub(crate) fn persist_nested_value(path: &Path, keys: &[&str], value: Value) -> Result<()> {
+    let (leaf, sections) = keys
+        .split_last()
+        .context("Vanora settings key path is empty")?;
+    let mut settings = read_settings_value(path)?;
+    let mut current = &mut settings;
+    for section in sections {
+        current = current
+            .as_object_mut()
+            .with_context(|| format!("Vanora settings {section} must contain a JSON object"))?
+            .entry((*section).to_owned())
+            .or_insert_with(|| json!({}));
+    }
+    current
+        .as_object_mut()
+        .with_context(|| format!("Vanora settings {leaf} must contain a JSON object"))?
+        .insert((*leaf).to_owned(), value);
+    let top = sections.first().copied().unwrap_or(*leaf);
+    let section = settings
+        .get(top)
+        .cloned()
+        .context("Vanora settings key path lost its top-level section")?;
+    persist_value(path, top, section)
+}
+
 pub(crate) fn set_editor_padding_x(value: usize) -> Result<()> {
     let value = value.min(3);
     persist(EDITOR_PADDING_X, json!(value), |preferences| {
@@ -203,19 +242,7 @@ pub(crate) fn set_task_completion_notification_mode(
         guard.task_completion_notification_mode = value;
     }
     if let Some(path) = SETTINGS_PATH.get() {
-        let settings = if path.exists() {
-            let metadata =
-                fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
-            if metadata.len() > MAX_SETTINGS_BYTES {
-                anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
-            }
-            let content =
-                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            serde_json::from_str::<Value>(&content)
-                .with_context(|| format!("parse {}", path.display()))?
-        } else {
-            json!({})
-        };
+        let settings = read_settings_value(path)?;
         let mut notifications = settings
             .get(NOTIFICATIONS)
             .cloned()
@@ -306,6 +333,35 @@ mod tests {
                 task_completion_notification_mode: TaskCompletionNotificationMode::Background,
             }
         );
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn saving_a_nested_setting_creates_the_file_and_preserves_siblings() {
+        let path = temp_settings_path("nested");
+        persist_nested_value(&path, &["compaction", "enabled"], json!(false)).unwrap();
+        persist_nested_value(&path, &["compaction", "reserveTokens"], json!(4096)).unwrap();
+        persist_nested_value(&path, &["retry", "enabled"], json!(true)).unwrap();
+        persist_nested_value(&path, &["defaultThinkingLevel"], json!("high")).unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["compaction"]["enabled"], false);
+        assert_eq!(value["compaction"]["reserveTokens"], 4096);
+        assert_eq!(value["retry"]["enabled"], true);
+        assert_eq!(value["defaultThinkingLevel"], "high");
+
+        fs::write(
+            &path,
+            r#"{"theme":"light","compaction":{"enabled":true,"reserveTokens":8}}"#,
+        )
+        .unwrap();
+        persist_nested_value(&path, &["compaction", "enabled"], json!(false)).unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["compaction"]["enabled"], false);
+        assert_eq!(value["compaction"]["reserveTokens"], 8);
 
         let _ = fs::remove_file(path);
     }
