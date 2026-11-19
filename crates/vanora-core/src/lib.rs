@@ -7382,6 +7382,26 @@ module.exports = function (vanora) {
         assert_eq!(unknown.as_deref(), Some("/missing Ada"));
     }
 
+    #[tokio::test]
+    async fn plugin_actions_read_session_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        session.set_settings(Arc::new(VanoraSettings {
+            default_model: Some("model-x".to_owned()),
+            ..VanoraSettings::default()
+        }));
+        let actions = session.plugin_actions(&CancellationToken::new());
+        let value = actions
+            .call(
+                "settings.get",
+                json!({"key": "defaultModel"}),
+                &plugins::PluginPermissions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value, json!("model-x"));
+    }
+
     #[test]
     fn frontend_goal_actions_persist_and_accept_codex_objective_keys() {
         let directory = tempfile::tempdir().unwrap();
