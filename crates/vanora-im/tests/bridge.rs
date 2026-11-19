@@ -308,6 +308,16 @@ impl Harness {
     }
 
     async fn ingest_as(&self, sender: &str, event_id: &str, text: &str) {
+        self.ingest_full(sender, event_id, text, Vec::new()).await;
+    }
+
+    async fn ingest_full(
+        &self,
+        sender: &str,
+        event_id: &str,
+        text: &str,
+        attachments: Vec<vanora_channel::Attachment>,
+    ) {
         let channel = self
             .bridge
             .channels()
@@ -334,7 +344,7 @@ impl Harness {
                         },
                         message_id: None,
                         text: text.to_owned(),
-                        attachments: Vec::new(),
+                        attachments,
                         reply_to: None,
                         mention: false,
                         timestamp_ms: 0,
@@ -563,5 +573,50 @@ async fn non_owners_cannot_prompt_the_agent() {
     sleep(Duration::from_millis(300)).await;
     assert!(requests.lock().expect("requests").is_empty());
     assert!(harness.actions().is_empty());
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn image_paths_outside_the_spool_are_not_read() {
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(slow_text_reply))
+        .with_state(requests.clone());
+    let mut harness = Harness::start(routes, PermissionMode::default()).await;
+    let attachment = vanora_channel::Attachment {
+        kind: vanora_channel::AttachmentKind::Image,
+        name: "secret.png".to_owned(),
+        mime: Some("image/png".to_owned()),
+        size: 16,
+        path: Some("/etc/passwd".into()),
+        data: None,
+    };
+    harness
+        .ingest_full("owner", "m1", "look at this", vec![attachment])
+        .await;
+    harness
+        .wait_for("the final answer", |actions| {
+            actions
+                .iter()
+                .any(|action| action["type"] == "edit" && final_text(action))
+        })
+        .await;
+    let requests = requests.lock().expect("requests");
+    let user = requests[0]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("user message")
+        .to_string();
+    assert!(
+        !user.contains("image_url"),
+        "the path outside the spool became an image: {user}"
+    );
+    assert!(
+        user.contains("secret.png"),
+        "the rejected attachment is reported: {user}"
+    );
+    drop(requests);
     harness.stop().await;
 }
