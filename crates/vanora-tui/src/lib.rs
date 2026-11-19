@@ -3458,15 +3458,12 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
             if items.is_empty() {
                 app.status = "No saved sessions found".to_owned();
             } else {
-                let rename_hint = app.keymap.current().display_keys(keymap::SESSION_RENAME);
                 app.session_picker = Some(SessionPicker {
                     items,
                     selected: 0,
                     rename: None,
                 });
-                app.status = format!(
-                    "Resume session · ↑/↓ select · Enter open · {rename_hint} rename · Esc cancel"
-                );
+                app.status = "Resume session".to_owned();
             }
         }
         Err(error) => {
@@ -3574,7 +3571,7 @@ fn handle_tui_fork_command(
         selected: 0,
         tree: None,
     });
-    app.status = "Fork session · ↑/↓ select · Enter open · Esc cancel".to_owned();
+    app.status = "Fork session".to_owned();
     clear_submitted_command(app, prompt);
     true
 }
@@ -4244,8 +4241,7 @@ fn open_branch_tree(
         selected,
         tree: Some(tree),
     });
-    app.status = "Session tree · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · s summarize and navigate · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
-        .to_owned();
+    app.status = "Session tree".to_owned();
 }
 
 fn handle_tui_tree_command(
@@ -4802,7 +4798,7 @@ fn handle_tui_theme_command(app: &mut App, prompt: &str) -> bool {
                 .unwrap_or(0);
             app.theme_picker = Some(ThemePicker { items, selected });
             app.scroll_from_bottom = 0;
-            app.status = "Choose a theme · ↑/↓ preview · Enter save · Esc cancel".to_owned();
+            app.status = "Choose a theme".to_owned();
             clear_submitted_command(app, prompt);
         }
         Ok(ThemeCommand::Reload) => match theme::reload_custom_themes() {
@@ -4906,7 +4902,7 @@ fn open_settings_picker(app: &mut App) {
     app.settings_picker = Some(SettingsPicker { items, selected: 0 });
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
-    app.status = "Settings · ↑/↓ select · Enter/Space change · Esc close".to_owned();
+    app.status = "Settings".to_owned();
 }
 
 fn handle_tui_settings_command(app: &mut App, prompt: &str) -> bool {
@@ -5091,9 +5087,7 @@ fn open_scoped_models_editor(app: &mut App) {
     });
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
-    app.status = format!(
-        "Model scope · {label} · Space/Enter toggle · a all · c clear · s save · Esc close"
-    );
+    app.status = format!("Model scope · {label}");
 }
 
 fn parse_tui_scoped_models_command(prompt: &str) -> Option<std::result::Result<(), String>> {
@@ -5904,8 +5898,7 @@ fn open_model_picker(app: &mut App) {
     });
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
-    app.status =
-        "Select a model · type to filter · ↑/↓ select · Enter switch · Esc cancel".to_owned();
+    app.status = "Select a model".to_owned();
 }
 
 fn select_tui_model(
@@ -9811,10 +9804,7 @@ impl App {
                         panel.tasks = tasks;
                         panel.selected = panel.selected.min(panel.tasks.len().saturating_sub(1));
                         if panel.detail.is_none() {
-                            self.status = format!(
-                                "Durable tasks · {} task(s) · ↑/↓ select · Enter details · r refresh · Esc close",
-                                panel.tasks.len()
-                            );
+                            self.status = format!("Durable tasks · {} task(s)", panel.tasks.len());
                         }
                     }
                     Err(error) => {
@@ -9851,14 +9841,14 @@ impl App {
                             self.scroll_from_bottom = 0;
                             self.status = if detail.next_after.is_some() {
                                 format!(
-                                    "Durable task #{} · {} · {} transcript entr(y/ies) · n next page · Esc back",
+                                    "Durable task #{} · {} · {} transcript entr(y/ies)",
                                     detail.task.id,
                                     durable_task_status(&detail.task),
                                     detail.entries.len()
                                 )
                             } else {
                                 format!(
-                                    "Durable task #{} · {} · {} transcript entr(y/ies) · end of transcript · Esc back",
+                                    "Durable task #{} · {} · {} transcript entr(y/ies) · end of transcript",
                                     detail.task.id,
                                     durable_task_status(&detail.task),
                                     detail.entries.len()
@@ -9892,13 +9882,10 @@ impl App {
                         let more = page.next_after.is_some();
                         durable_detail_append_page(detail, page);
                         self.status = if more {
-                            format!(
-                                "Durable transcript · {} entr(y/ies) · n next page · Esc back",
-                                detail.entries.len()
-                            )
+                            format!("Durable transcript · {} entr(y/ies)", detail.entries.len())
                         } else {
                             format!(
-                                "Durable transcript · {} entr(y/ies) · end of transcript · Esc back",
+                                "Durable transcript · {} entr(y/ies) · end of transcript",
                                 detail.entries.len()
                             )
                         };
@@ -19092,7 +19079,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 );
                 app.scoped_models = scope.clone();
                 app.status = format!(
-                    "Model scope · {} · Space/Enter toggle · a all · c clear · s save · Esc close",
+                    "Model scope · {}",
                     scoped_selection_label(editor.enabled_ids.as_deref(), all_ids.len())
                 );
                 app.scoped_models_editor = Some(editor);
@@ -19103,10 +19090,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 editor.dirty = true;
                 let scope = scoped_scope_from_selection(None, &app.scoped_model_options);
                 app.scoped_models = scope.clone();
-                app.status = format!(
-                    "Model scope · all {} enabled · s save · Esc close",
-                    all_ids.len()
-                );
+                app.status = format!("Model scope · all {} enabled", all_ids.len());
                 app.scoped_models_editor = Some(editor);
                 return Action::ApplyScopedModels(scope);
             }
@@ -19114,9 +19098,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 editor.enabled_ids = Some(Vec::new());
                 editor.dirty = true;
                 app.scoped_models.clear();
-                app.status =
-                    "Model scope · none selected · s clears the saved scope (all models remain available) · Esc close"
-                        .to_owned();
+                app.status = "Model scope · none selected · all models remain available".to_owned();
                 app.scoped_models_editor = Some(editor);
                 return Action::ApplyScopedModels(Vec::new());
             }
