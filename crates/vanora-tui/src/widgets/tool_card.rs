@@ -159,11 +159,16 @@ fn collapsed(
         )
     };
 
-    let title = format!(
+    let mut title = format!(
         "{}{}",
         if focused { "› " } else { "  " },
         tool_call_summary(detail, workspace_root)
     );
+    if detail.name == "bash"
+        && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
+    {
+        title.push_str(&format!(" (timeout {timeout}s)"));
+    }
     let mut lines = vec![styled_row(card.row("toolTitle"), title)];
     if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
         lines.extend(collapsed_edit_preview(&detail.input, tool_details_key));
