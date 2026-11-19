@@ -1013,6 +1013,32 @@ fn stored_credentials_in(
     Ok(merged)
 }
 
+/// Credential kind stored for `provider_id`, when the store supplies one.
+///
+/// Provider auth prefers a stored credential over configured and environment
+/// keys, so this is the kind of credential a provider uses unless the caller
+/// passed an explicit API key. `None` means the credential came from another
+/// source, whose kind the store does not record.
+pub(crate) fn stored_credential_type(provider_id: &str) -> Result<Option<String>> {
+    stored_credential_type_in(
+        &vanora_auth_path()?,
+        &legacy_vanora_auth_path()?,
+        provider_id,
+    )
+}
+
+fn stored_credential_type_in(
+    current_path: &Path,
+    legacy_path: &Path,
+    provider_id: &str,
+) -> Result<Option<String>> {
+    Ok(stored_credentials_in(current_path, legacy_path)?
+        .get(provider_id)
+        .and_then(|credential| credential.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 /// Replace one provider's credential under the auth-file lock, preserving the
 /// other entries and only publishing the complete file through an atomic rename.
 pub(crate) async fn store_provider_credential_at(
@@ -1825,5 +1851,33 @@ mod tests {
         let merged = stored_credentials_in(&current, &legacy).unwrap();
         assert_eq!(merged["alpha"]["key"], json!("current"));
         assert_eq!(merged["beta"]["key"], json!("legacy"));
+    }
+
+    #[test]
+    fn stored_credential_type_reports_the_stored_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent").join("auth.json");
+        write(
+            &legacy,
+            json!({"alpha": {"type": "oauth", "access": "token", "expires": 1}}),
+        );
+        write(
+            &current,
+            json!({"beta": {"type": "api_key", "key": "stored"}}),
+        );
+
+        assert_eq!(
+            stored_credential_type_in(&current, &legacy, "alpha").unwrap(),
+            Some("oauth".to_owned())
+        );
+        assert_eq!(
+            stored_credential_type_in(&current, &legacy, "beta").unwrap(),
+            Some("api_key".to_owned())
+        );
+        assert_eq!(
+            stored_credential_type_in(&current, &legacy, "gamma").unwrap(),
+            None
+        );
     }
 }

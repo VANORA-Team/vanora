@@ -24,6 +24,9 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 const MAX_SESSION_HEADER_SCAN_BYTES: u64 = 1024 * 1024;
 
+/// Source label for diagnostics about an imported session stream.
+const IMPORT_SOURCE_LABEL: &str = "<session import>";
+
 /// Identifier for a persisted session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -953,6 +956,30 @@ impl SessionStore {
         std::io::copy(&mut file, writer).map_err(SessionError::Export)
     }
 
+    /// Import a session written by [`SessionStore::export_jsonl`].
+    ///
+    /// The stream is validated exactly like a stored session file and then
+    /// written into this store unchanged, so the returned snapshot can be
+    /// loaded and resumed by its ID: the exported session ID, creation time,
+    /// metadata (including the `cwd` header), entries, and active leaf are all
+    /// preserved. An ID this store already contains fails with
+    /// [`SessionError::SessionAlreadyExists`], matching
+    /// [`SessionStore::create_with_id`].
+    pub fn import_jsonl(&self, reader: impl Read) -> Result<SessionSnapshot, SessionError> {
+        let snapshot =
+            Self::read_records(BufReader::new(reader), Path::new(IMPORT_SOURCE_LABEL), None)?;
+        let id = snapshot.id;
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let path = self.session_path(id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(SessionError::SessionAlreadyExists(id)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(SessionError::io(path, source)),
+        }
+        self.persist(&snapshot)?;
+        Ok(snapshot)
+    }
+
     /// Set the display name stored at `metadata.name`.
     ///
     /// This only updates object metadata. Scalar and array metadata return
@@ -1108,7 +1135,18 @@ impl SessionStore {
                 SessionError::io(path.to_path_buf(), source)
             }
         })?;
-        let mut reader = BufReader::new(file);
+        Self::read_records(BufReader::new(file), path, expected_id)
+    }
+
+    /// Validate one session JSONL record sequence.
+    ///
+    /// `path` only labels diagnostics: stored files and imported streams are
+    /// read through the same validator.
+    fn read_records(
+        mut reader: impl BufRead,
+        path: &Path,
+        expected_id: Option<SessionId>,
+    ) -> Result<SessionSnapshot, SessionError> {
         let mut line = String::new();
         let mut line_number = 0usize;
         let mut snapshot: Option<SessionSnapshot> = None;
@@ -2153,6 +2191,98 @@ mod tests {
         assert_eq!(log.matches("\"type\":\"active_leaf\"").count(), 1);
         let snapshot = store.load(session.id).unwrap();
         assert_eq!(snapshot.entries.len(), 2);
+    }
+
+    #[test]
+    fn imported_export_preserves_id_cwd_entries_and_active_leaf() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let source = SessionStore::project(source_directory.path());
+        let metadata = SessionMetadata::new(json!({
+            "provider": "openai",
+            "api": "openai-responses",
+            "model": "gpt-4o-mini",
+            "cwd": source_directory.path(),
+        }));
+        let created = source.create(metadata.clone()).unwrap();
+        let first = source
+            .append(
+                created.id,
+                "message",
+                json!({"role": "user", "content": "hi"}),
+            )
+            .unwrap();
+        let second = source
+            .append(
+                created.id,
+                "thinking_level_change",
+                json!({"thinkingLevel": "high"}),
+            )
+            .unwrap();
+        let mut export = Vec::new();
+        source.export_jsonl(created.id, &mut export).unwrap();
+
+        let target_directory = tempfile::tempdir().unwrap();
+        let target = SessionStore::from_data_dir(target_directory.path());
+        let imported = target.import_jsonl(export.as_slice()).unwrap();
+
+        assert_eq!(imported.id, created.id);
+        assert_eq!(imported.metadata, metadata);
+        assert_eq!(imported.cwd(), Some(source_directory.path()));
+        assert_eq!(imported.active_leaf, Some(second.id));
+        assert_eq!(imported.entries.len(), 2);
+        assert_eq!(imported.entries[0].id, first.id);
+        // The imported file is usable by the resume path: loading by ID reads
+        // the same snapshot the source store held.
+        assert_eq!(
+            target.load(imported.id).unwrap(),
+            source.load(created.id).unwrap()
+        );
+    }
+
+    #[test]
+    fn importing_an_existing_session_id_is_rejected() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let source = SessionStore::project(source_directory.path());
+        let created = source.create(SessionMetadata::empty()).unwrap();
+        let mut export = Vec::new();
+        source.export_jsonl(created.id, &mut export).unwrap();
+
+        let imported = source.import_jsonl(export.as_slice());
+        assert!(
+            matches!(imported, Err(SessionError::SessionAlreadyExists(id)) if id == created.id),
+            "unexpected result: {imported:?}"
+        );
+    }
+
+    #[test]
+    fn import_rejects_a_file_that_is_not_a_session_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+
+        let error = store
+            .import_jsonl(b"{\"type\":\"session\",\"version\":1}\n".as_slice())
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::InvalidJsonLine { .. }),
+            "unexpected foreign-format error: {error}"
+        );
+
+        // A well-formed header record with an unsupported schema version is
+        // rejected before anything is written.
+        let unsupported = concat!(
+            "{\"type\":\"header\",\"version\":999,",
+            "\"id\":\"00000000-0000-0000-0000-000000000000\",",
+            "\"created_at_ms\":1,\"metadata\":{}}\n"
+        );
+        let error = store.import_jsonl(unsupported.as_bytes()).unwrap_err();
+        assert!(
+            matches!(error, SessionError::UnsupportedVersion { version: 999, .. }),
+            "unexpected version error: {error}"
+        );
+        assert!(
+            store.list_session_ids().unwrap().is_empty(),
+            "a rejected import must not create a session file"
+        );
     }
 
     #[test]

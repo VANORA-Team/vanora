@@ -1778,43 +1778,60 @@ pub fn persisted_model_selection(
     }))
 }
 
-fn model_info_value(provider: &str, model_id: &str, api_override: Option<&str>) -> Result<Value> {
+fn model_info_value(
+    provider: &str,
+    model_id: &str,
+    api_override: Option<&str>,
+    credential_type: Option<&str>,
+) -> Result<Value> {
     let model_config = ModelConfig::load_default()?;
-    if let Some(model) = model_config
+    let model = model_config
         .chat_models(provider)?
         .into_iter()
         .find(|model| model.id == model_id)
-    {
-        let mut value = model.to_pi_model_value()?;
-        if let Some(api) = api_override
-            && let Some(object) = value.as_object_mut()
-        {
+        .or_else(|| model_catalog::find_model(provider, model_id));
+    let mut value = match model {
+        Some(model) => model.to_pi_model_value()?,
+        None => serde_json::json!({
+            "id": model_id,
+            "name": model_id,
+            "provider": provider,
+        }),
+    };
+    if let Some(object) = value.as_object_mut() {
+        if let Some(api) = api_override {
             object.insert("api".to_owned(), Value::String(api.to_owned()));
         }
-        return Ok(value);
-    }
-
-    if let Some(model) = model_catalog::find_model(provider, model_id) {
-        let mut value = model.to_pi_model_value()?;
-        if let Some(api) = api_override
-            && let Some(object) = value.as_object_mut()
-        {
-            object.insert("api".to_owned(), Value::String(api.to_owned()));
+        // Pi's model value has no credential field; the session adds the kind
+        // of credential it resolved so frontends can mark subscriptions.
+        if let Some(credential_type) = credential_type {
+            object.insert(
+                "credentialType".to_owned(),
+                Value::String(credential_type.to_owned()),
+            );
         }
-        return Ok(value);
     }
+    Ok(value)
+}
 
-    let mut model = serde_json::json!({
-        "id": model_id,
-        "name": model_id,
-        "provider": provider,
-    });
-    if let Some(api) = api_override
-        && let Some(object) = model.as_object_mut()
-    {
-        object.insert("api".to_owned(), Value::String(api.to_owned()));
+/// Credential kind in use for `provider_id`, when it can be determined.
+///
+/// An explicit API-key override replaces stored credentials and nothing records
+/// its kind, so it stays unknown instead of being guessed. Otherwise the kind
+/// the auth resolver reported wins, and the credential store supplies it when
+/// the resolver reported none.
+fn session_credential_type(
+    provider_id: &str,
+    has_explicit_api_key: bool,
+    resolved: Option<&str>,
+) -> Result<Option<String>> {
+    if has_explicit_api_key {
+        return Ok(None);
     }
-    Ok(model)
+    if let Some(resolved) = resolved {
+        return Ok(Some(resolved.to_owned()));
+    }
+    provider::stored_credential_type(provider_id)
 }
 
 fn apply_thinking_selection(
@@ -1940,6 +1957,7 @@ struct PreparedModelSwitch {
     subagent_config: SubagentConfig,
     request_options: ProviderRequestOptions,
     configured_reasoning: Option<ThinkingLevel>,
+    credential_type: Option<String>,
 }
 
 async fn prepare_model_switch(
@@ -1952,6 +1970,7 @@ async fn prepare_model_switch(
 ) -> Result<PreparedModelSwitch> {
     let runtime_overrides = runtime_provider_overrides.get(provider_id);
     let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
+    let has_explicit_api_key = explicit_api_key.is_some();
     let base_url_override = runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
     let model_config = ModelConfig::load_default()?;
     let (provider, model, auth) = configured_model_for_selection(
@@ -1962,6 +1981,11 @@ async fn prepare_model_switch(
         base_url_override,
     )
     .await?;
+    let credential_type = session_credential_type(
+        provider.id(),
+        has_explicit_api_key,
+        auth.credential_type.as_deref(),
+    )?;
     let api = model.api.parse::<ProviderApi>()?;
     if !provider.chat_apis().contains(&api) {
         anyhow::bail!("provider {} does not use chat API {api}", provider.id());
@@ -2026,6 +2050,7 @@ async fn prepare_model_switch(
         subagent_config,
         request_options,
         configured_reasoning,
+        credential_type,
     })
 }
 
@@ -2095,6 +2120,7 @@ async fn apply_model_switch(
     request_options: &mut ProviderRequestOptions,
     thinking_selection: &mut ThinkingSelection,
     configured_reasoning: &mut Option<ThinkingLevel>,
+    credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
@@ -2139,6 +2165,7 @@ async fn apply_model_switch(
         *subagent_config = switch.subagent_config;
         *configured_reasoning = switch.configured_reasoning;
         *request_options = switch.request_options;
+        *credential_type = switch.credential_type;
     }
     if effective_selection != *thinking_selection {
         if let Some(data) = thinking_selection_entry(effective_selection) {
@@ -2164,6 +2191,7 @@ async fn apply_pending_switches(
     request_options: &mut ProviderRequestOptions,
     thinking_selection: &mut ThinkingSelection,
     configured_reasoning: &mut Option<ThinkingLevel>,
+    credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
@@ -2188,6 +2216,7 @@ async fn apply_pending_switches(
             request_options,
             thinking_selection,
             configured_reasoning,
+            credential_type,
             runtime_provider_overrides,
             persistence,
             read_snapshot,
@@ -2212,6 +2241,7 @@ async fn apply_pending_switches(
                 request_options,
                 thinking_selection,
                 configured_reasoning,
+                credential_type,
                 runtime_provider_overrides,
                 persistence,
                 read_snapshot,
@@ -2278,7 +2308,12 @@ async fn apply_pending_switches(
         {
             None
         } else {
-            Some(model_info_value(provider_id, model_id, Some(api))?)
+            Some(model_info_value(
+                provider_id,
+                model_id,
+                Some(api),
+                credential_type.as_deref(),
+            )?)
         }
     };
     if let Some(model) = current_model {
@@ -2969,6 +3004,9 @@ impl RpcBashExecutionTask {
 /// through this object; conversation state remains in the shared core.
 pub struct AgentSession {
     provider: provider::ProviderClient,
+    /// Credential kind resolved for the session's provider, such as `oauth` or
+    /// `api_key`. `None` when nothing records it, such as an explicit API key.
+    credential_type: Option<String>,
     tool_dir: PathBuf,
     system_prompt: String,
     /// Whether construction was allowed to discover AGENTS.md/CLAUDE.md.
@@ -3888,6 +3926,7 @@ impl SessionReadHandle {
                     &selection.provider,
                     &selection.model_id,
                     selection.api.as_deref(),
+                    None,
                 )
             })
             .transpose()?;
@@ -4345,6 +4384,11 @@ impl AgentSession {
         subagent_config.codemode_mode = defaults.codemode_mode;
         subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
         let provider = subagent_config.provider_client(None)?;
+        let credential_type = session_credential_type(
+            config.provider.id(),
+            config.api_key_override.is_some(),
+            None,
+        )?;
         let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
             &provider, defaults, None, &tool_dir,
         ))));
@@ -4365,6 +4409,7 @@ impl AgentSession {
             .join("tasks.json");
         let session = Self {
             provider,
+            credential_type,
             tool_dir,
             system_prompt,
             context_files_enabled,
@@ -4793,6 +4838,7 @@ impl AgentSession {
         self.configured_reasoning = switch.configured_reasoning;
         self.request_options = switch.request_options;
         self.thinking_selection = effective_selection;
+        self.credential_type = switch.credential_type;
         Ok(switch.model_value)
     }
 
@@ -4800,7 +4846,7 @@ impl AgentSession {
     /// session's subsequent requests.
     pub fn model_info(&self) -> Result<Value> {
         let (provider, api, model) = self.provider.history_identity();
-        model_info_value(provider, model, Some(api))
+        model_info_value(provider, model, Some(api), self.credential_type.as_deref())
     }
 
     /// Models configured for Ctrl+P-style model cycling, in resolution order.
@@ -5992,6 +6038,7 @@ impl AgentSession {
         let result = async {
             let Self {
                 provider,
+                credential_type,
                 tool_dir,
                 tool_workspace,
                 command_executor,
@@ -6125,6 +6172,7 @@ impl AgentSession {
                         request_options,
                         thinking_selection,
                         configured_reasoning,
+                        credential_type,
                         runtime_provider_overrides,
                         persistence,
                         read_snapshot,
@@ -6638,6 +6686,7 @@ mod session_initialization_tests {
             &mut session.request_options,
             &mut session.thinking_selection,
             &mut session.configured_reasoning,
+            &mut session.credential_type,
             &session.runtime_provider_overrides,
             session.persistence.as_ref(),
             &session.read_snapshot,
@@ -7493,6 +7542,7 @@ mod session_initialization_tests {
             &mut session.request_options,
             &mut session.thinking_selection,
             &mut session.configured_reasoning,
+            &mut session.credential_type,
             &session.runtime_provider_overrides,
             session.persistence.as_ref(),
             &session.read_snapshot,
@@ -7911,6 +7961,50 @@ mod session_initialization_tests {
                 .system_prompt_with_skills()
                 .contains("second instructions")
         );
+    }
+
+    #[test]
+    fn session_credential_type_prefers_the_resolved_kind_and_never_guesses_an_explicit_key() {
+        assert_eq!(
+            session_credential_type("openai", false, Some("oauth")).unwrap(),
+            Some("oauth".to_owned())
+        );
+        assert_eq!(
+            session_credential_type("openai", true, Some("oauth")).unwrap(),
+            None,
+            "an explicit API key replaces the stored credential, so its kind stays unknown"
+        );
+    }
+
+    #[test]
+    fn model_info_adds_the_credential_kind_only_when_it_is_known() {
+        let known = model_info_value(
+            "openai",
+            "gpt-4o-mini",
+            Some("openai-responses"),
+            Some("oauth"),
+        )
+        .unwrap();
+        assert_eq!(known["id"], "gpt-4o-mini");
+        assert_eq!(known["api"], "openai-responses");
+        assert_eq!(known["credentialType"], "oauth");
+
+        let unknown =
+            model_info_value("openai", "gpt-4o-mini", Some("openai-responses"), None).unwrap();
+        assert_eq!(unknown["id"], "gpt-4o-mini");
+        assert!(unknown.get("credentialType").is_none());
+    }
+
+    #[test]
+    fn session_model_info_omits_the_credential_kind_for_an_explicit_api_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.api_key_override = Some("test-key".to_owned());
+        let session = AgentSession::new(config).unwrap();
+
+        let info = session.model_info().unwrap();
+        assert_eq!(info["id"], "gpt-4o-mini");
+        assert!(info.get("credentialType").is_none());
     }
 }
 
