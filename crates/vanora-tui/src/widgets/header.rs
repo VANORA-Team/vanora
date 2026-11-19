@@ -6,8 +6,12 @@ use ratatui::text::Line;
 use crate::{App, keymap, theme, widgets::text};
 
 /// The five rows that open the transcript: the Vanora wordmark with the version, the compact key
-/// hints, the startup-help hint, a blank row, and the onboarding line.
+/// hints, the startup-help hint, a blank row, and the onboarding line. `quietStartup` returns no
+/// rows so the progress summary follows the tab strip directly.
 pub(crate) fn header(app: &App) -> Vec<Line<'static>> {
+    if app.quiet_startup {
+        return Vec::new();
+    }
     let version = env!("CARGO_PKG_VERSION");
     let keymap = app.keymap.current();
     let hint = format!(

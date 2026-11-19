@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use vanora_core::TaskCompletionNotificationMode;
 
-use crate::theme;
+use crate::{SessionTreeFilter, theme};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const EDITOR_PADDING_X: &str = "editorPaddingX";
@@ -23,6 +23,48 @@ const DEFAULT_MODEL: &str = "defaultModel";
 const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
 const NOTIFICATIONS: &str = "notifications";
 const TASK_COMPLETION: &str = "taskCompletion";
+const HIDE_THINKING_BLOCK: &str = "hideThinkingBlock";
+const QUIET_STARTUP: &str = "quietStartup";
+const DOUBLE_ESCAPE_ACTION: &str = "doubleEscapeAction";
+const TREE_FILTER_MODE: &str = "treeFilterMode";
+const ENABLE_SKILL_COMMANDS: &str = "enableSkillCommands";
+
+/// What pressing Escape twice in an empty editor opens. Pi stores this as
+/// `doubleEscapeAction` with the values `none`, `tree`, and `fork`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DoubleEscapeAction {
+    Disabled,
+    #[default]
+    Tree,
+    Fork,
+}
+
+impl DoubleEscapeAction {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::Disabled),
+            "tree" => Some(Self::Tree),
+            "fork" => Some(Self::Fork),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "none",
+            Self::Tree => "tree",
+            Self::Fork => "fork",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Disabled => Self::Tree,
+            Self::Tree => Self::Fork,
+            Self::Fork => Self::Disabled,
+        }
+    }
+}
 
 /// Rendering preferences that apply to every TUI tab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +73,11 @@ pub(crate) struct TuiPreferences {
     pub(crate) output_pad: usize,
     pub(crate) autocomplete_max_visible: usize,
     pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
+    pub(crate) hide_thinking_block: bool,
+    pub(crate) quiet_startup: bool,
+    pub(crate) double_escape_action: DoubleEscapeAction,
+    pub(crate) tree_filter_mode: SessionTreeFilter,
+    pub(crate) enable_skill_commands: bool,
 }
 
 impl Default for TuiPreferences {
@@ -40,6 +87,11 @@ impl Default for TuiPreferences {
             output_pad: 1,
             autocomplete_max_visible: 5,
             task_completion_notification_mode: TaskCompletionNotificationMode::Background,
+            hide_thinking_block: false,
+            quiet_startup: false,
+            double_escape_action: DoubleEscapeAction::Tree,
+            tree_filter_mode: SessionTreeFilter::Default,
+            enable_skill_commands: true,
         }
     }
 }
@@ -66,11 +118,33 @@ impl TuiPreferences {
             .and_then(Value::as_str)
             .and_then(TaskCompletionNotificationMode::parse)
             .unwrap_or(defaults.task_completion_notification_mode);
+        let hide_thinking_block =
+            bool_setting(value.get(HIDE_THINKING_BLOCK), defaults.hide_thinking_block);
+        let quiet_startup = bool_setting(value.get(QUIET_STARTUP), defaults.quiet_startup);
+        let double_escape_action = value
+            .get(DOUBLE_ESCAPE_ACTION)
+            .and_then(Value::as_str)
+            .and_then(DoubleEscapeAction::parse)
+            .unwrap_or(defaults.double_escape_action);
+        let tree_filter_mode = value
+            .get(TREE_FILTER_MODE)
+            .and_then(Value::as_str)
+            .and_then(SessionTreeFilter::parse)
+            .unwrap_or(defaults.tree_filter_mode);
+        let enable_skill_commands = bool_setting(
+            value.get(ENABLE_SKILL_COMMANDS),
+            defaults.enable_skill_commands,
+        );
         Self {
             editor_padding_x,
             output_pad,
             autocomplete_max_visible,
             task_completion_notification_mode,
+            hide_thinking_block,
+            quiet_startup,
+            double_escape_action,
+            tree_filter_mode,
+            enable_skill_commands,
         }
     }
 
@@ -124,6 +198,30 @@ impl TuiPreferences {
     pub(crate) fn next_task_completion_notification_mode(self) -> TaskCompletionNotificationMode {
         self.task_completion_notification_mode.next()
     }
+
+    pub(crate) fn next_hide_thinking_block(self) -> bool {
+        !self.hide_thinking_block
+    }
+
+    pub(crate) fn next_quiet_startup(self) -> bool {
+        !self.quiet_startup
+    }
+
+    pub(crate) fn next_double_escape_action(self) -> DoubleEscapeAction {
+        self.double_escape_action.next()
+    }
+
+    pub(crate) fn next_tree_filter_mode(self) -> SessionTreeFilter {
+        self.tree_filter_mode.next()
+    }
+
+    pub(crate) fn next_enable_skill_commands(self) -> bool {
+        !self.enable_skill_commands
+    }
+}
+
+fn bool_setting(value: Option<&Value>, fallback: bool) -> bool {
+    value.and_then(Value::as_bool).unwrap_or(fallback)
 }
 
 fn numeric_setting(value: Option<&Value>, fallback: usize) -> usize {
@@ -244,6 +342,36 @@ pub(crate) fn set_autocomplete_max_visible(value: usize) -> Result<()> {
     })
 }
 
+pub(crate) fn set_hide_thinking_block(value: bool) -> Result<()> {
+    persist(HIDE_THINKING_BLOCK, json!(value), |preferences| {
+        preferences.hide_thinking_block = value;
+    })
+}
+
+pub(crate) fn set_quiet_startup(value: bool) -> Result<()> {
+    persist(QUIET_STARTUP, json!(value), |preferences| {
+        preferences.quiet_startup = value;
+    })
+}
+
+pub(crate) fn set_double_escape_action(value: DoubleEscapeAction) -> Result<()> {
+    persist(DOUBLE_ESCAPE_ACTION, json!(value.as_str()), |preferences| {
+        preferences.double_escape_action = value;
+    })
+}
+
+pub(crate) fn set_tree_filter_mode(value: SessionTreeFilter) -> Result<()> {
+    persist(TREE_FILTER_MODE, json!(value.label()), |preferences| {
+        preferences.tree_filter_mode = value;
+    })
+}
+
+pub(crate) fn set_enable_skill_commands(value: bool) -> Result<()> {
+    persist(ENABLE_SKILL_COMMANDS, json!(value), |preferences| {
+        preferences.enable_skill_commands = value;
+    })
+}
+
 pub(crate) fn set_task_completion_notification_mode(
     value: TaskCompletionNotificationMode,
 ) -> Result<()> {
@@ -294,12 +422,22 @@ mod tests {
             defaults.task_completion_notification_mode,
             TaskCompletionNotificationMode::Background
         );
+        assert!(!defaults.hide_thinking_block);
+        assert!(!defaults.quiet_startup);
+        assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
+        assert_eq!(defaults.tree_filter_mode, SessionTreeFilter::Default);
+        assert!(defaults.enable_skill_commands);
 
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
             "outputPad": 2,
             "autocompleteMaxVisible": 100,
-            "notifications": {"taskCompletion": "always"}
+            "notifications": {"taskCompletion": "always"},
+            "hideThinkingBlock": true,
+            "quietStartup": true,
+            "doubleEscapeAction": "fork",
+            "treeFilterMode": "user-only",
+            "enableSkillCommands": false
         }));
         assert_eq!(clamped.editor_padding_x, 3);
         assert_eq!(clamped.output_pad, 1);
@@ -308,6 +446,24 @@ mod tests {
             clamped.task_completion_notification_mode,
             TaskCompletionNotificationMode::Always
         );
+        assert!(clamped.hide_thinking_block);
+        assert!(clamped.quiet_startup);
+        assert_eq!(clamped.double_escape_action, DoubleEscapeAction::Fork);
+        assert_eq!(clamped.tree_filter_mode, SessionTreeFilter::UserOnly);
+        assert!(!clamped.enable_skill_commands);
+
+        let invalid = TuiPreferences::from_json(&json!({
+            "hideThinkingBlock": "yes",
+            "quietStartup": 1,
+            "doubleEscapeAction": "explode",
+            "treeFilterMode": "everything",
+            "enableSkillCommands": "no"
+        }));
+        assert!(!invalid.hide_thinking_block);
+        assert!(!invalid.quiet_startup);
+        assert_eq!(invalid.double_escape_action, DoubleEscapeAction::Tree);
+        assert_eq!(invalid.tree_filter_mode, SessionTreeFilter::Default);
+        assert!(invalid.enable_skill_commands);
 
         let low = TuiPreferences::from_json(&json!({
             "editorPaddingX": 0.0 - 4.0,
@@ -343,6 +499,7 @@ mod tests {
                 output_pad: 0,
                 autocomplete_max_visible: 20,
                 task_completion_notification_mode: TaskCompletionNotificationMode::Background,
+                ..TuiPreferences::default()
             }
         );
 
@@ -415,6 +572,45 @@ mod tests {
         for expected in [5, 7, 10, 15, 20, 3] {
             preferences.autocomplete_max_visible = preferences.next_autocomplete_max_visible();
             assert_eq!(preferences.autocomplete_max_visible, expected);
+        }
+
+        assert!(preferences.next_hide_thinking_block());
+        assert!(preferences.next_quiet_startup());
+        assert!(!preferences.next_enable_skill_commands());
+
+        for expected in [
+            DoubleEscapeAction::Fork,
+            DoubleEscapeAction::Disabled,
+            DoubleEscapeAction::Tree,
+        ] {
+            preferences.double_escape_action = preferences.next_double_escape_action();
+            assert_eq!(preferences.double_escape_action, expected);
+        }
+        assert_eq!(
+            DoubleEscapeAction::Disabled.as_str(),
+            "none",
+            "Pi stores the disabled action as none"
+        );
+
+        for (value, expected) in [
+            ("default", SessionTreeFilter::Default),
+            ("no-tools", SessionTreeFilter::NoTools),
+            ("user-only", SessionTreeFilter::UserOnly),
+            ("labeled-only", SessionTreeFilter::LabeledOnly),
+            ("all", SessionTreeFilter::All),
+        ] {
+            assert_eq!(SessionTreeFilter::parse(value), Some(expected));
+        }
+        assert_eq!(SessionTreeFilter::parse("everything"), None);
+        for expected in [
+            SessionTreeFilter::NoTools,
+            SessionTreeFilter::UserOnly,
+            SessionTreeFilter::LabeledOnly,
+            SessionTreeFilter::All,
+            SessionTreeFilter::Default,
+        ] {
+            preferences.tree_filter_mode = preferences.next_tree_filter_mode();
+            assert_eq!(preferences.tree_filter_mode, expected);
         }
     }
 }

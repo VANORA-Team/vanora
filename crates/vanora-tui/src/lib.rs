@@ -1257,6 +1257,17 @@ enum SessionTreeFilter {
 }
 
 impl SessionTreeFilter {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "default" => Some(Self::Default),
+            "no-tools" => Some(Self::NoTools),
+            "user-only" => Some(Self::UserOnly),
+            "labeled-only" => Some(Self::LabeledOnly),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -1316,6 +1327,11 @@ enum SettingsRow {
     EditorPadding,
     OutputPadding,
     AutocompleteMaxVisible,
+    HideThinking,
+    QuietStartup,
+    DoubleEscape,
+    TreeFilter,
+    SkillCommands,
 }
 
 impl SettingsRow {
@@ -1332,6 +1348,11 @@ impl SettingsRow {
             Self::EditorPadding => "Editor padding",
             Self::OutputPadding => "Output padding",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
+            Self::HideThinking => "Hide thinking blocks",
+            Self::QuietStartup => "Quiet startup",
+            Self::DoubleEscape => "Double-Escape action",
+            Self::TreeFilter => "Tree filter",
+            Self::SkillCommands => "Skill commands",
         }
     }
 
@@ -1356,6 +1377,17 @@ impl SettingsRow {
                 "Horizontal padding for messages, tool output, and command output"
             }
             Self::AutocompleteMaxVisible => "Max visible items in autocomplete dropdown (3-20)",
+            Self::HideThinking => {
+                "Start with thinking blocks hidden; the thinking toggle flips them"
+            }
+            Self::QuietStartup => "Hide the startup logo, key hints, and onboarding rows",
+            Self::DoubleEscape => {
+                "Action for pressing Escape twice in an empty editor: none, tree, or fork"
+            }
+            Self::TreeFilter => {
+                "Initial session tree filter: default, no-tools, user-only, labeled-only, or all"
+            }
+            Self::SkillCommands => "List /skill:* commands in prompt autocomplete",
         }
     }
 }
@@ -4279,14 +4311,15 @@ fn open_branch_tree(
         app.status = "No session entries to show".to_owned();
         return;
     }
-    let tree = match session_tree_state_from_values(&snapshot.tree, snapshot.active_leaf.as_deref())
-    {
-        Ok(tree) => tree,
-        Err(error) => {
-            app.status = format!("Could not read session tree: {error}");
-            return;
-        }
-    };
+    let mut tree =
+        match session_tree_state_from_values(&snapshot.tree, snapshot.active_leaf.as_deref()) {
+            Ok(tree) => tree,
+            Err(error) => {
+                app.status = format!("Could not read session tree: {error}");
+                return;
+            }
+        };
+    tree.filter = app.tree_filter_mode;
     let items = flatten_session_tree(&tree);
     if items.is_empty() {
         app.status = "No session entries to show".to_owned();
@@ -4924,7 +4957,30 @@ fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::EditorPadding,
         SettingsRow::OutputPadding,
         SettingsRow::AutocompleteMaxVisible,
+        SettingsRow::HideThinking,
+        SettingsRow::QuietStartup,
+        SettingsRow::DoubleEscape,
+        SettingsRow::TreeFilter,
+        SettingsRow::SkillCommands,
     ]
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
+    preferences::TuiPreferences {
+        editor_padding_x: app.editor_padding_x,
+        output_pad: app.output_pad,
+        autocomplete_max_visible: app.autocomplete_max_visible,
+        task_completion_notification_mode: app.task_completion_notification_mode,
+        hide_thinking_block: !app.show_thinking_blocks,
+        quiet_startup: app.quiet_startup,
+        double_escape_action: app.double_escape_action,
+        tree_filter_mode: app.tree_filter_mode,
+        enable_skill_commands: app.enable_skill_commands,
+    }
 }
 
 fn settings_row_value(app: &App, row: SettingsRow) -> String {
@@ -4957,6 +5013,11 @@ fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::EditorPadding => app.editor_padding_x.to_string(),
         SettingsRow::OutputPadding => app.output_pad.to_string(),
         SettingsRow::AutocompleteMaxVisible => app.autocomplete_max_visible.to_string(),
+        SettingsRow::HideThinking => on_off(!app.show_thinking_blocks).to_owned(),
+        SettingsRow::QuietStartup => on_off(app.quiet_startup).to_owned(),
+        SettingsRow::DoubleEscape => app.double_escape_action.as_str().to_owned(),
+        SettingsRow::TreeFilter => app.tree_filter_mode.label().to_owned(),
+        SettingsRow::SkillCommands => on_off(app.enable_skill_commands).to_owned(),
     }
 }
 
@@ -5641,8 +5702,11 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
             );
             let template_count = templates.commands().count();
             let skill_count = skills.iter().count();
-            let mut autocomplete_items =
-                prompt_resource_autocomplete_items(templates.commands(), skills.iter());
+            let mut autocomplete_items = prompt_resource_autocomplete_items(
+                templates.commands(),
+                skills.iter(),
+                app.enable_skill_commands,
+            );
             autocomplete_items.extend(global_plugin_prompt_autocomplete_items());
             let autocomplete_count = autocomplete_items.len();
             app.prompt_resource_items = autocomplete_items;
@@ -6995,6 +7059,10 @@ struct App {
     editor_padding_x: usize,
     output_pad: usize,
     autocomplete_max_visible: usize,
+    quiet_startup: bool,
+    double_escape_action: preferences::DoubleEscapeAction,
+    tree_filter_mode: SessionTreeFilter,
+    enable_skill_commands: bool,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
     toggled_thinking_runs: HashSet<usize>,
     cursor: usize,
@@ -7181,6 +7249,7 @@ impl Tab {
         let mut prompt_resource_items = prompt_resource_autocomplete_items(
             settings.prompt_templates.commands(),
             settings.skills.iter(),
+            preferences::current().enable_skill_commands,
         );
         prompt_resource_items.extend(global_plugin_prompt_autocomplete_items());
         let session_reader = session.session_read_handle();
@@ -7668,10 +7737,14 @@ impl App {
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
             keymap,
-            show_thinking_blocks: true,
+            show_thinking_blocks: !tui_preferences.hide_thinking_block,
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,
             autocomplete_max_visible: tui_preferences.autocomplete_max_visible,
+            quiet_startup: tui_preferences.quiet_startup,
+            double_escape_action: tui_preferences.double_escape_action,
+            tree_filter_mode: tui_preferences.tree_filter_mode,
+            enable_skill_commands: tui_preferences.enable_skill_commands,
             toggled_thinking_runs: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
@@ -12713,17 +12786,8 @@ pub async fn run() -> Result<()> {
                                     }
                                 }
                                 SettingsRow::TaskCompletionNotifications => {
-                                    let value = preferences::TuiPreferences {
-                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
-                                        output_pad: tabs[active_tab].app.output_pad,
-                                        autocomplete_max_visible: tabs[active_tab]
-                                            .app
-                                            .autocomplete_max_visible,
-                                        task_completion_notification_mode: tabs[active_tab]
-                                            .app
-                                            .task_completion_notification_mode,
-                                    }
-                                    .next_task_completion_notification_mode();
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_task_completion_notification_mode();
                                     tabs[active_tab].app.task_completion_notification_mode = value;
                                     tabs[active_tab].app.status =
                                         match preferences::set_task_completion_notification_mode(
@@ -12762,17 +12826,8 @@ pub async fn run() -> Result<()> {
                                     );
                                 }
                                 SettingsRow::EditorPadding => {
-                                    let current = preferences::TuiPreferences {
-                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
-                                        output_pad: tabs[active_tab].app.output_pad,
-                                        autocomplete_max_visible: tabs[active_tab]
-                                            .app
-                                            .autocomplete_max_visible,
-                                        task_completion_notification_mode: tabs[active_tab]
-                                            .app
-                                            .task_completion_notification_mode,
-                                    };
-                                    let value = current.next_editor_padding_x();
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_editor_padding_x();
                                     tabs[active_tab].app.editor_padding_x = value;
                                     tabs[active_tab].app.status =
                                         match preferences::set_editor_padding_x(value) {
@@ -12784,17 +12839,8 @@ pub async fn run() -> Result<()> {
                                         };
                                 }
                                 SettingsRow::OutputPadding => {
-                                    let current = preferences::TuiPreferences {
-                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
-                                        output_pad: tabs[active_tab].app.output_pad,
-                                        autocomplete_max_visible: tabs[active_tab]
-                                            .app
-                                            .autocomplete_max_visible,
-                                        task_completion_notification_mode: tabs[active_tab]
-                                            .app
-                                            .task_completion_notification_mode,
-                                    };
-                                    let value = current.next_output_pad();
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_output_pad();
                                     tabs[active_tab].app.output_pad = value;
                                     tabs[active_tab].app.status =
                                         match preferences::set_output_pad(value) {
@@ -12806,17 +12852,8 @@ pub async fn run() -> Result<()> {
                                         };
                                 }
                                 SettingsRow::AutocompleteMaxVisible => {
-                                    let current = preferences::TuiPreferences {
-                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
-                                        output_pad: tabs[active_tab].app.output_pad,
-                                        autocomplete_max_visible: tabs[active_tab]
-                                            .app
-                                            .autocomplete_max_visible,
-                                        task_completion_notification_mode: tabs[active_tab]
-                                            .app
-                                            .task_completion_notification_mode,
-                                    };
-                                    let value = current.next_autocomplete_max_visible();
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_autocomplete_max_visible();
                                     tabs[active_tab].app.autocomplete_max_visible = value;
                                     tabs[active_tab].app.status =
                                         match preferences::set_autocomplete_max_visible(value) {
@@ -12828,6 +12865,98 @@ pub async fn run() -> Result<()> {
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
+                                }
+                                SettingsRow::HideThinking => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_hide_thinking_block();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.show_thinking_blocks = !value;
+                                    app.toggled_thinking_runs.clear();
+                                    app.status = match preferences::set_hide_thinking_block(value) {
+                                        Ok(()) => {
+                                            format!("Hide thinking blocks: {}", on_off(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Hide thinking blocks: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::QuietStartup => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_quiet_startup();
+                                    tabs[active_tab].app.quiet_startup = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_quiet_startup(value) {
+                                            Ok(()) => {
+                                                format!("Quiet startup: {}", on_off(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Quiet startup: {} · could not save: {}",
+                                                on_off(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::DoubleEscape => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_double_escape_action();
+                                    tabs[active_tab].app.double_escape_action = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_double_escape_action(value) {
+                                            Ok(()) => {
+                                                format!("Double-Escape action: {}", value.as_str())
+                                            }
+                                            Err(error) => format!(
+                                                "Double-Escape action: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::TreeFilter => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_tree_filter_mode();
+                                    tabs[active_tab].app.tree_filter_mode = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_tree_filter_mode(value) {
+                                            Ok(()) => {
+                                                format!("Tree filter: {}", value.label())
+                                            }
+                                            Err(error) => format!(
+                                                "Tree filter: {} · could not save: {}",
+                                                value.label(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::SkillCommands => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_enable_skill_commands();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.enable_skill_commands = value;
+                                    if let SessionMode::Local(local) = &mode {
+                                        app.prompt_resource_items =
+                                            prompt_resource_autocomplete_items(
+                                                local.settings.prompt_templates.commands(),
+                                                local.settings.skills.iter(),
+                                                value,
+                                            );
+                                        app.prompt_resource_items
+                                            .extend(global_plugin_prompt_autocomplete_items());
+                                    }
+                                    app.status = match preferences::set_enable_skill_commands(value)
+                                    {
+                                        Ok(()) => {
+                                            format!("Skill commands: {}", on_off(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Skill commands: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
                                 }
                             }
                         }
@@ -18111,6 +18240,7 @@ fn remote_model_autocomplete_items(
 fn prompt_resource_autocomplete_items<'a>(
     templates: impl Iterator<Item = &'a PromptTemplateCommand>,
     skills: impl Iterator<Item = &'a Skill>,
+    include_skill_commands: bool,
 ) -> Vec<PromptAutocompleteItem> {
     let templates = templates.map(|command| {
         let description = match command.argument_hint.as_deref() {
@@ -18128,16 +18258,18 @@ fn prompt_resource_autocomplete_items<'a>(
             is_directory: false,
         }
     });
-    let skills = skills.map(|skill| PromptAutocompleteItem {
-        value: format!("skill:{}", skill.name),
-        label: format!("/skill:{}", skill.name),
-        description: if skill.description.is_empty() {
-            "Skill".to_owned()
-        } else {
-            skill.description.clone()
-        },
-        is_directory: false,
-    });
+    let skills = skills
+        .filter(|_| include_skill_commands)
+        .map(|skill| PromptAutocompleteItem {
+            value: format!("skill:{}", skill.name),
+            label: format!("/skill:{}", skill.name),
+            description: if skill.description.is_empty() {
+                "Skill".to_owned()
+            } else {
+                skill.description.clone()
+            },
+            is_directory: false,
+        });
     templates.chain(skills).collect()
 }
 
@@ -20417,7 +20549,11 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                             now.duration_since(last) < Duration::from_millis(500)
                         }) {
                             app.last_escape = None;
-                            return Action::OpenTree;
+                            return match app.double_escape_action {
+                                preferences::DoubleEscapeAction::Disabled => Action::None,
+                                preferences::DoubleEscapeAction::Tree => Action::OpenTree,
+                                preferences::DoubleEscapeAction::Fork => Action::OpenFork,
+                            };
                         }
                         app.last_escape = Some(now);
                     }
@@ -25761,6 +25897,38 @@ mod tests {
     }
 
     #[test]
+    fn double_escape_runs_the_configured_action() {
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let double_escape = |action| {
+            let mut app = test_app();
+            app.double_escape_action = action;
+            handle_key(&mut app, escape(), 80);
+            handle_key(&mut app, escape(), 80)
+        };
+        assert!(matches!(
+            double_escape(preferences::DoubleEscapeAction::Disabled),
+            Action::None
+        ));
+        assert!(matches!(
+            double_escape(preferences::DoubleEscapeAction::Tree),
+            Action::OpenTree
+        ));
+        assert!(matches!(
+            double_escape(preferences::DoubleEscapeAction::Fork),
+            Action::OpenFork
+        ));
+    }
+
+    #[test]
+    fn quiet_startup_hides_the_header_rows() {
+        init_test_theme();
+        let mut app = test_app();
+        assert_eq!(widgets::header::header(&app).len(), 5);
+        app.quiet_startup = true;
+        assert!(widgets::header::header(&app).is_empty());
+    }
+
+    #[test]
     fn thinking_without_argument_opens_a_model_level_picker() {
         let mut app = test_app();
         app.thinking_autocomplete_items = prompt_model_thinking_items(true, None);
@@ -26500,8 +26668,14 @@ mod tests {
                 SettingsRow::EditorPadding,
                 SettingsRow::OutputPadding,
                 SettingsRow::AutocompleteMaxVisible,
+                SettingsRow::HideThinking,
+                SettingsRow::QuietStartup,
+                SettingsRow::DoubleEscape,
+                SettingsRow::TreeFilter,
+                SettingsRow::SkillCommands,
             ]
         );
+        assert_eq!(available_settings_rows(&app).len(), 16);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -26522,6 +26696,24 @@ mod tests {
             settings_row_value(&app, SettingsRow::AutocompleteMaxVisible),
             "5"
         );
+        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
+        assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
+        assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "on");
+        app.show_thinking_blocks = false;
+        app.quiet_startup = true;
+        app.double_escape_action = preferences::DoubleEscapeAction::Fork;
+        app.tree_filter_mode = SessionTreeFilter::NoTools;
+        app.enable_skill_commands = false;
+        assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::TreeFilter),
+            "no-tools"
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "off");
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
         assert_eq!(queue_mode_label(QueueMode::All), "all");
@@ -26761,11 +26953,22 @@ mod tests {
         )
         .unwrap();
         let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
-        let items = prompt_resource_autocomplete_items(templates.commands(), catalog.iter());
+        let items = prompt_resource_autocomplete_items(templates.commands(), catalog.iter(), true);
         assert!(items.iter().any(|item| item.value == "plan"));
         assert!(items.iter().any(|item| item.value == "ship"));
         assert!(items.iter().any(|item| item.value == "skill:review"));
         assert!(items.iter().any(|item| item.value == "skill:ship"));
+
+        let without_skills =
+            prompt_resource_autocomplete_items(templates.commands(), catalog.iter(), false);
+        assert!(without_skills.iter().any(|item| item.value == "plan"));
+        assert!(without_skills.iter().any(|item| item.value == "ship"));
+        assert!(
+            !without_skills
+                .iter()
+                .any(|item| item.value.starts_with("skill:")),
+            "disable_skill_commands drops skill completions but keeps prompt templates"
+        );
 
         std::fs::remove_dir_all(&base).unwrap();
     }
