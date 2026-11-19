@@ -26,11 +26,11 @@ use crate::{
     SubagentConfig, TodoState,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
-    plugins::{PluginActions, PluginManager},
     permissions::{
         Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionRules, PlanState,
         RuleAction, SessionPermissions, classify_tool, decide, is_protected_path,
     },
+    plugins::{PluginActions, PluginManager},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
