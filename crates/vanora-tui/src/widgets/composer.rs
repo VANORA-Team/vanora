@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     AccessPanel, App, InteractionKind, PromptLayout, RemoteAccess, RemoteGrantPermission, RunState,
-    display_width, keymap, login, sanitize_single_line, theme, thinking_theme_token, widgets::text,
+    display_width, keymap, sanitize_single_line, theme, thinking_theme_token, widgets::text,
 };
 
 /// The spinner glyphs the working-status border cycles through.
@@ -102,55 +102,15 @@ pub(crate) fn interaction_rows(
 
 /// The row under the editor content for every state that shows a hint instead of input.
 ///
-/// The pickers and panels own their overlays but not this one-line hint, so only their
-/// presence is read here. The editor while editing or running, and the question input row,
-/// are not hints: they return `None` and the caller paints the input layout instead.
+/// Only the access-panel controls, the interaction keys and the tab keys are painted here.
+/// The status row (`widgets::status::status_line`) already spells out the login, picker and
+/// panel keys, and view-only mode names itself there, so those states fall through to the
+/// state match below and the caller paints the prompt or interaction rows instead. The editor
+/// while editing or running, and the question input row, are not hints either: they return
+/// `None` and the caller paints the input layout.
 pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
     if let Some(panel) = &app.access_panel {
         return Some(text::line(vec![text::plain(access_panel_controls(panel))]));
-    }
-    if let Some(controls) = login::controls(app) {
-        return Some(text::line(vec![text::span(theme::fg("muted"), controls)]));
-    }
-    if app.scoped_models_editor.is_some() {
-        return Some(muted(
-            " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close ",
-        ));
-    }
-    if let Some(panel) = &app.durable_panel {
-        return Some(muted(if panel.detail.is_some() {
-            " ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only · no submit/abort/signal "
-        } else {
-            " ↑/↓ select · Enter details · r refresh · Esc close · read-only · no submit/abort/signal "
-        }));
-    }
-    if app.model_picker.is_some() {
-        return Some(muted(
-            " type to filter · ↑/↓ select · Enter switch · Esc cancel ",
-        ));
-    }
-    if app.theme_picker.is_some() {
-        return Some(muted(" ↑/↓ or j/k preview · Enter save · Esc cancel "));
-    }
-    if app.settings_picker.is_some() {
-        return Some(muted(" ↑/↓ select · Enter/Space change · Esc close "));
-    }
-    if app.session_picker.is_some() {
-        return Some(muted(" ↑/↓ select · Enter open · Esc cancel "));
-    }
-    if let Some(picker) = &app.branch_picker {
-        return Some(muted(match picker.kind {
-            crate::BranchPickerKind::Tree => {
-                " ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel "
-            }
-            _ => " ↑/↓ select · Enter open · Esc cancel ",
-        }));
-    }
-    if app.is_view_only() {
-        let access_key = app.keymap.current().display_keys(keymap::ACCESS_TOGGLE);
-        return Some(text::line(vec![text::plain(format!(
-            " View-only guest · prompts and cancellation disabled · {access_key} access "
-        ))]));
     }
     match app.state {
         RunState::Editing | RunState::Running => None,
@@ -539,13 +499,18 @@ mod tests {
     fn hint_rows_paint_the_same_cells_as_the_ansi_rows() {
         init_test_theme();
         let mut cases = 0;
-        for (label, app) in hint_fixtures() {
+        for (label, app, paints_hint) in hint_fixtures() {
             let line = hint_row(&app);
             let legacy = legacy_hint_row(&app);
             assert_eq!(
                 line.is_some(),
+                paints_hint,
+                "{label}: the composer hint row appeared or disappeared"
+            );
+            assert_eq!(
                 legacy.is_some(),
-                "{label}: the hint appeared or disappeared"
+                paints_hint,
+                "{label}: the legacy hint row disagrees with the composer"
             );
             let (Some(line), Some(legacy)) = (line, legacy) else {
                 continue;
@@ -560,7 +525,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 17 * 3);
+        assert_eq!(cases, 7 * 3);
     }
 
     #[test]
@@ -725,7 +690,12 @@ mod tests {
         }
     }
 
-    fn hint_fixtures() -> Vec<(&'static str, App)> {
+    /// Fixture states paired with whether the composer still paints a hint row for them.
+    ///
+    /// The scoped-models editor, the durable panel, the pickers and view-only mode leave their
+    /// keys to the status row (`widgets::status::status_line`), so the composer paints no hint
+    /// row for them; the question, waiting and editing states paint the input rows instead.
+    fn hint_fixtures() -> Vec<(&'static str, App, bool)> {
         let access_panel = |identity: RemoteAccess,
                             created_token: Option<RemoteCreatedGrant>,
                             revoke_confirmation: Option<String>| {
@@ -875,38 +845,51 @@ mod tests {
             (
                 "access panel owner",
                 access_panel(RemoteAccess::Owner, None, None),
+                true,
             ),
             (
                 "access panel view grant",
                 access_panel(view_grant.clone(), None, None),
+                true,
             ),
             (
                 "access panel full grant",
                 access_panel(full_grant, None, None),
+                true,
             ),
             (
                 "access panel created token",
                 access_panel(RemoteAccess::Owner, Some(created_token), None),
+                true,
             ),
             (
                 "access panel revoke confirmation",
                 access_panel(RemoteAccess::Owner, None, Some("grant".to_owned())),
+                true,
             ),
-            ("scoped models editor", scoped),
-            ("durable panel list", durable_list),
-            ("durable panel detail", durable_detail),
-            ("model picker", model_picker),
-            ("theme picker", theme_picker),
-            ("settings picker", settings_picker),
-            ("session picker", session_picker),
-            ("branch picker fork", branch_picker(BranchPickerKind::Fork)),
-            ("branch picker tree", branch_picker(BranchPickerKind::Tree)),
-            ("view-only guest", view_only),
-            ("permission interaction", permission),
-            ("tab hint", connecting),
-            ("question interaction", question),
-            ("waiting without a hint", waiting),
-            ("editing input", editing),
+            ("scoped models editor", scoped, false),
+            ("durable panel list", durable_list, false),
+            ("durable panel detail", durable_detail, false),
+            ("model picker", model_picker, false),
+            ("theme picker", theme_picker, false),
+            ("settings picker", settings_picker, false),
+            ("session picker", session_picker, false),
+            (
+                "branch picker fork",
+                branch_picker(BranchPickerKind::Fork),
+                false,
+            ),
+            (
+                "branch picker tree",
+                branch_picker(BranchPickerKind::Tree),
+                false,
+            ),
+            ("view-only guest", view_only, false),
+            ("permission interaction", permission, true),
+            ("tab hint", connecting, true),
+            ("question interaction", question, false),
+            ("waiting without a hint", waiting, false),
+            ("editing input", editing, false),
         ]
     }
 
@@ -1048,43 +1031,8 @@ mod tests {
 
     fn legacy_hint_row(app: &App) -> Option<String> {
         let keymap_keys = app.keymap.current();
-        let access_key = keymap_keys.display_keys(keymap::ACCESS_TOGGLE);
-        let muted = |hint: &str| theme::foreground("muted", hint);
         if let Some(panel) = &app.access_panel {
             Some(legacy_access_panel_controls(panel))
-        } else if let Some(controls) = login::controls(app) {
-            Some(muted(controls))
-        } else if app.scoped_models_editor.is_some() {
-            Some(muted(
-                " ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close ",
-            ))
-        } else if let Some(panel) = &app.durable_panel {
-            Some(muted(if panel.detail.is_some() {
-                " ↑/↓/PgUp/PgDn scroll · n next page · r reload · Esc back · read-only · no submit/abort/signal "
-            } else {
-                " ↑/↓ select · Enter details · r refresh · Esc close · read-only · no submit/abort/signal "
-            }))
-        } else if app.model_picker.is_some() {
-            Some(muted(
-                " type to filter · ↑/↓ select · Enter switch · Esc cancel ",
-            ))
-        } else if app.theme_picker.is_some() {
-            Some(muted(" ↑/↓ or j/k preview · Enter save · Esc cancel "))
-        } else if app.settings_picker.is_some() {
-            Some(muted(" ↑/↓ select · Enter/Space change · Esc close "))
-        } else if app.session_picker.is_some() {
-            Some(muted(" ↑/↓ select · Enter open · Esc cancel "))
-        } else if let Some(picker) = &app.branch_picker {
-            Some(muted(match picker.kind {
-                BranchPickerKind::Tree => {
-                    " ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel "
-                }
-                BranchPickerKind::Fork => " ↑/↓ select · Enter open · Esc cancel ",
-            }))
-        } else if app.is_view_only() {
-            Some(format!(
-                " View-only guest · prompts and cancellation disabled · {access_key} access "
-            ))
         } else {
             match app.state {
                 RunState::Editing | RunState::Running => None,
