@@ -1966,6 +1966,11 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::BlockImages,
         SettingsRow::HardwareCursor,
         SettingsRow::TerminalProgress,
+        SettingsRow::Scrollbar,
+        SettingsRow::CopyOnSelect,
+        SettingsRow::WheelScroll,
+        SettingsRow::Mermaid,
+        SettingsRow::CodeIndent,
     ]
 }
 
@@ -1974,6 +1979,7 @@ pub(crate) fn on_off(value: bool) -> &'static str {
 }
 
 pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
+    let markdown = preferences::current();
     preferences::TuiPreferences {
         editor_padding_x: app.editor_padding_x,
         output_pad: app.output_pad,
@@ -1990,6 +1996,11 @@ pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         block_images: app.block_images,
         show_hardware_cursor: app.show_hardware_cursor,
         show_terminal_progress: app.show_terminal_progress,
+        fullscreen_scrollbar: app.scrollbar_mode,
+        fullscreen_copy_on_select: app.copy_on_select,
+        fullscreen_wheel_scroll_lines: app.wheel_scroll_lines,
+        markdown_mermaid: markdown.markdown_mermaid,
+        markdown_code_block_indent: markdown.markdown_code_block_indent,
     }
 }
 
@@ -2034,6 +2045,16 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::BlockImages => on_off(app.block_images).to_owned(),
         SettingsRow::HardwareCursor => on_off(app.show_hardware_cursor).to_owned(),
         SettingsRow::TerminalProgress => on_off(app.show_terminal_progress).to_owned(),
+        SettingsRow::Scrollbar => app.scrollbar_mode.as_str().to_owned(),
+        SettingsRow::CopyOnSelect => on_off(app.copy_on_select).to_owned(),
+        SettingsRow::WheelScroll => match app.wheel_scroll_lines {
+            Some(lines) => lines.to_string(),
+            None => "auto".to_owned(),
+        },
+        SettingsRow::Mermaid => preferences::current().markdown_mermaid.as_str().to_owned(),
+        SettingsRow::CodeIndent => {
+            format!("{:?}", preferences::markdown_code_block_indent())
+        }
     }
 }
 

@@ -36,6 +36,83 @@ const IMAGES: &str = "images";
 const AUTO_RESIZE: &str = "autoResize";
 const BLOCK_IMAGES: &str = "blockImages";
 const SHOW_HARDWARE_CURSOR: &str = "showHardwareCursor";
+const FULLSCREEN_SCROLLBAR: &str = "fullscreenScrollbar";
+const FULLSCREEN_COPY_ON_SELECT: &str = "fullscreenCopyOnSelect";
+const FULLSCREEN_WHEEL_SCROLL_LINES: &str = "fullscreenWheelScrollLines";
+const MARKDOWN: &str = "markdown";
+const MERMAID: &str = "mermaid";
+const CODE_BLOCK_INDENT: &str = "codeBlockIndent";
+
+/// Whether the fullscreen transcript draws its scrollbar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ScrollbarMode {
+    /// Draw the scrollbar only while the rows overflow the viewport.
+    #[default]
+    Auto,
+    /// Always draw the track, with a full-height thumb when the rows fit.
+    Always,
+    /// Never draw the scrollbar.
+    Hidden,
+}
+
+impl ScrollbarMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Always,
+            Self::Always => Self::Hidden,
+            Self::Hidden => Self::Auto,
+        }
+    }
+}
+
+/// How the markdown renderer treats fenced mermaid diagrams.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MarkdownMermaidMode {
+    #[default]
+    Streaming,
+    Off,
+}
+
+impl MarkdownMermaidMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "streaming" => Some(Self::Streaming),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Off => "off",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Streaming => Self::Off,
+            Self::Off => Self::Streaming,
+        }
+    }
+}
 
 /// What pressing Escape twice in an empty editor opens. Pi stores this as
 /// `doubleEscapeAction` with the values `none`, `tree`, and `fork`.
@@ -75,7 +152,7 @@ impl DoubleEscapeAction {
 }
 
 /// Rendering preferences that apply to every TUI tab.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TuiPreferences {
     pub(crate) editor_padding_x: usize,
     pub(crate) output_pad: usize,
@@ -93,6 +170,16 @@ pub(crate) struct TuiPreferences {
     pub(crate) show_hardware_cursor: bool,
     /// `terminal.showTerminalProgress`: report runs through the terminal's OSC 9;4 indicator.
     pub(crate) show_terminal_progress: bool,
+    /// `fullscreenScrollbar`: draw the transcript scrollbar automatically, always, or never.
+    pub(crate) fullscreen_scrollbar: ScrollbarMode,
+    /// `fullscreenCopyOnSelect`: copy a mouse selection to the clipboard when the drag ends.
+    pub(crate) fullscreen_copy_on_select: bool,
+    /// `fullscreenWheelScrollLines`: transcript rows per wheel notch; `None` means automatic.
+    pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
+    /// `markdown.mermaid`: render supported mermaid fences as diagrams, or keep them as code.
+    pub(crate) markdown_mermaid: MarkdownMermaidMode,
+    /// `markdown.codeBlockIndent`: the spaces in front of fenced code lines.
+    pub(crate) markdown_code_block_indent: String,
 }
 
 impl Default for TuiPreferences {
@@ -113,6 +200,11 @@ impl Default for TuiPreferences {
             block_images: false,
             show_hardware_cursor: false,
             show_terminal_progress: false,
+            fullscreen_scrollbar: ScrollbarMode::Auto,
+            fullscreen_copy_on_select: true,
+            fullscreen_wheel_scroll_lines: None,
+            markdown_mermaid: MarkdownMermaidMode::Streaming,
+            markdown_code_block_indent: "  ".to_owned(),
         }
     }
 }
@@ -183,6 +275,36 @@ impl TuiPreferences {
             terminal.and_then(|section| section.get(SHOW_TERMINAL_PROGRESS)),
             defaults.show_terminal_progress,
         );
+        let fullscreen_scrollbar = value
+            .get(FULLSCREEN_SCROLLBAR)
+            .and_then(Value::as_str)
+            .and_then(ScrollbarMode::parse)
+            .unwrap_or(defaults.fullscreen_scrollbar);
+        let fullscreen_copy_on_select = bool_setting(
+            value.get(FULLSCREEN_COPY_ON_SELECT),
+            defaults.fullscreen_copy_on_select,
+        );
+        let fullscreen_wheel_scroll_lines = match value.get(FULLSCREEN_WHEEL_SCROLL_LINES) {
+            Some(Value::String(value)) if value == "auto" => None,
+            Some(value) => value
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|value| (value.floor() as i64).clamp(1, 100) as usize)
+                .or(defaults.fullscreen_wheel_scroll_lines),
+            None => defaults.fullscreen_wheel_scroll_lines,
+        };
+        let markdown = value.get(MARKDOWN).and_then(Value::as_object);
+        let markdown_mermaid = markdown
+            .and_then(|section| section.get(MERMAID))
+            .and_then(Value::as_str)
+            .and_then(MarkdownMermaidMode::parse)
+            .unwrap_or(defaults.markdown_mermaid);
+        let markdown_code_block_indent = markdown
+            .and_then(|section| section.get(CODE_BLOCK_INDENT))
+            .and_then(Value::as_str)
+            .filter(|indent| indent.len() <= 8 && indent.chars().all(|c| c == ' ' || c == '\t'))
+            .map(str::to_owned)
+            .unwrap_or_else(|| defaults.markdown_code_block_indent.clone());
         Self {
             editor_padding_x,
             output_pad,
@@ -199,6 +321,11 @@ impl TuiPreferences {
             block_images,
             show_hardware_cursor,
             show_terminal_progress,
+            fullscreen_scrollbar,
+            fullscreen_copy_on_select,
+            fullscreen_wheel_scroll_lines,
+            markdown_mermaid,
+            markdown_code_block_indent,
         }
     }
 
@@ -227,7 +354,7 @@ impl TuiPreferences {
         }
     }
 
-    pub(crate) fn next_editor_padding_x(self) -> usize {
+    pub(crate) fn next_editor_padding_x(&self) -> usize {
         match self.editor_padding_x {
             0 => 1,
             1 => 2,
@@ -236,11 +363,11 @@ impl TuiPreferences {
         }
     }
 
-    pub(crate) fn next_output_pad(self) -> usize {
+    pub(crate) fn next_output_pad(&self) -> usize {
         usize::from(self.output_pad == 0)
     }
 
-    pub(crate) fn next_autocomplete_max_visible(self) -> usize {
+    pub(crate) fn next_autocomplete_max_visible(&self) -> usize {
         const VALUES: [usize; 6] = [3, 5, 7, 10, 15, 20];
         const FIRST: usize = 3;
         VALUES
@@ -249,35 +376,35 @@ impl TuiPreferences {
             .unwrap_or(FIRST)
     }
 
-    pub(crate) fn next_task_completion_notification_mode(self) -> TaskCompletionNotificationMode {
+    pub(crate) fn next_task_completion_notification_mode(&self) -> TaskCompletionNotificationMode {
         self.task_completion_notification_mode.next()
     }
 
-    pub(crate) fn next_hide_thinking_block(self) -> bool {
+    pub(crate) fn next_hide_thinking_block(&self) -> bool {
         !self.hide_thinking_block
     }
 
-    pub(crate) fn next_quiet_startup(self) -> bool {
+    pub(crate) fn next_quiet_startup(&self) -> bool {
         !self.quiet_startup
     }
 
-    pub(crate) fn next_double_escape_action(self) -> DoubleEscapeAction {
+    pub(crate) fn next_double_escape_action(&self) -> DoubleEscapeAction {
         self.double_escape_action.next()
     }
 
-    pub(crate) fn next_tree_filter_mode(self) -> SessionTreeFilter {
+    pub(crate) fn next_tree_filter_mode(&self) -> SessionTreeFilter {
         self.tree_filter_mode.next()
     }
 
-    pub(crate) fn next_enable_skill_commands(self) -> bool {
+    pub(crate) fn next_enable_skill_commands(&self) -> bool {
         !self.enable_skill_commands
     }
 
-    pub(crate) fn next_show_images(self) -> bool {
+    pub(crate) fn next_show_images(&self) -> bool {
         !self.show_images
     }
 
-    pub(crate) fn next_image_width_cells(self) -> usize {
+    pub(crate) fn next_image_width_cells(&self) -> usize {
         const VALUES: [usize; 4] = [20, 40, 60, 80];
         const FIRST: usize = 20;
         VALUES
@@ -286,20 +413,52 @@ impl TuiPreferences {
             .unwrap_or(FIRST)
     }
 
-    pub(crate) fn next_auto_resize_images(self) -> bool {
+    pub(crate) fn next_auto_resize_images(&self) -> bool {
         !self.auto_resize_images
     }
 
-    pub(crate) fn next_block_images(self) -> bool {
+    pub(crate) fn next_block_images(&self) -> bool {
         !self.block_images
     }
 
-    pub(crate) fn next_show_hardware_cursor(self) -> bool {
+    pub(crate) fn next_show_hardware_cursor(&self) -> bool {
         !self.show_hardware_cursor
     }
 
-    pub(crate) fn next_show_terminal_progress(self) -> bool {
+    pub(crate) fn next_show_terminal_progress(&self) -> bool {
         !self.show_terminal_progress
+    }
+
+    pub(crate) fn next_fullscreen_scrollbar(&self) -> ScrollbarMode {
+        self.fullscreen_scrollbar.next()
+    }
+
+    pub(crate) fn next_fullscreen_copy_on_select(&self) -> bool {
+        !self.fullscreen_copy_on_select
+    }
+
+    pub(crate) fn next_fullscreen_wheel_scroll_lines(&self) -> Option<usize> {
+        match self.fullscreen_wheel_scroll_lines {
+            None => Some(1),
+            Some(1) => Some(3),
+            Some(3) => Some(5),
+            Some(5) => Some(10),
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn next_markdown_mermaid(&self) -> MarkdownMermaidMode {
+        self.markdown_mermaid.next()
+    }
+
+    pub(crate) fn next_markdown_code_block_indent(&self) -> String {
+        match self.markdown_code_block_indent.as_str() {
+            "" => "  ",
+            "  " => "    ",
+            "    " => "      ",
+            _ => "",
+        }
+        .to_owned()
     }
 }
 
@@ -328,9 +487,10 @@ pub(crate) fn current() -> TuiPreferences {
     CURRENT
         .get()
         .map(|preferences| {
-            *preferences
+            preferences
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         })
         .unwrap_or_default()
 }
@@ -386,22 +546,7 @@ fn read_settings_value(path: &Path) -> Result<Value> {
 
 /// The `markdown.codeBlockIndent` setting, defaulting to two spaces.
 pub(crate) fn markdown_code_block_indent() -> String {
-    static INDENT: OnceLock<String> = OnceLock::new();
-    INDENT
-        .get_or_init(|| {
-            read_settings_value(&theme::settings_path())
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("markdown")
-                        .and_then(|markdown| markdown.get("codeBlockIndent"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|indent| indent.len() <= 8 && indent.chars().all(|c| c == ' ' || c == '\t'))
-                .unwrap_or_else(|| "  ".to_owned())
-        })
-        .clone()
+    current().markdown_code_block_indent
 }
 
 /// The top-level `defaultModel` setting, if the settings file names one.
@@ -538,6 +683,46 @@ pub(crate) fn set_show_terminal_progress(value: bool) -> Result<()> {
     )
 }
 
+pub(crate) fn set_fullscreen_scrollbar(value: ScrollbarMode) -> Result<()> {
+    persist(FULLSCREEN_SCROLLBAR, json!(value.as_str()), |preferences| {
+        preferences.fullscreen_scrollbar = value;
+    })
+}
+
+pub(crate) fn set_fullscreen_copy_on_select(value: bool) -> Result<()> {
+    persist(FULLSCREEN_COPY_ON_SELECT, json!(value), |preferences| {
+        preferences.fullscreen_copy_on_select = value;
+    })
+}
+
+pub(crate) fn set_fullscreen_wheel_scroll_lines(value: Option<usize>) -> Result<()> {
+    let value = value.map(|lines| lines.clamp(1, 100));
+    let stored = match value {
+        Some(lines) => json!(lines),
+        None => json!("auto"),
+    };
+    persist(FULLSCREEN_WHEEL_SCROLL_LINES, stored, |preferences| {
+        preferences.fullscreen_wheel_scroll_lines = value;
+    })
+}
+
+pub(crate) fn set_markdown_mermaid(value: MarkdownMermaidMode) -> Result<()> {
+    persist_nested(&[MARKDOWN, MERMAID], json!(value.as_str()), |preferences| {
+        preferences.markdown_mermaid = value;
+    })
+}
+
+pub(crate) fn set_markdown_code_block_indent(value: String) -> Result<()> {
+    let stored = value.clone();
+    persist_nested(
+        &[MARKDOWN, CODE_BLOCK_INDENT],
+        json!(value),
+        |preferences| {
+            preferences.markdown_code_block_indent = stored;
+        },
+    )
+}
+
 pub(crate) fn set_task_completion_notification_mode(
     value: TaskCompletionNotificationMode,
 ) -> Result<()> {
@@ -599,6 +784,11 @@ mod tests {
         assert!(!defaults.block_images);
         assert!(!defaults.show_hardware_cursor);
         assert!(!defaults.show_terminal_progress);
+        assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
+        assert!(defaults.fullscreen_copy_on_select);
+        assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
+        assert_eq!(defaults.markdown_mermaid, MarkdownMermaidMode::Streaming);
+        assert_eq!(defaults.markdown_code_block_indent, "  ");
 
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
@@ -616,7 +806,11 @@ mod tests {
                 "showTerminalProgress": true
             },
             "images": {"autoResize": false, "blockImages": true},
-            "showHardwareCursor": true
+            "showHardwareCursor": true,
+            "fullscreenScrollbar": "hidden",
+            "fullscreenCopyOnSelect": false,
+            "fullscreenWheelScrollLines": 500,
+            "markdown": {"mermaid": "off", "codeBlockIndent": "    "}
         }));
         assert_eq!(clamped.editor_padding_x, 3);
         assert_eq!(clamped.output_pad, 1);
@@ -636,6 +830,11 @@ mod tests {
         assert!(clamped.block_images);
         assert!(clamped.show_hardware_cursor);
         assert!(clamped.show_terminal_progress);
+        assert_eq!(clamped.fullscreen_scrollbar, ScrollbarMode::Hidden);
+        assert!(!clamped.fullscreen_copy_on_select);
+        assert_eq!(clamped.fullscreen_wheel_scroll_lines, Some(100));
+        assert_eq!(clamped.markdown_mermaid, MarkdownMermaidMode::Off);
+        assert_eq!(clamped.markdown_code_block_indent, "    ");
 
         let invalid = TuiPreferences::from_json(&json!({
             "hideThinkingBlock": "yes",
@@ -649,7 +848,11 @@ mod tests {
                 "showTerminalProgress": "yes"
             },
             "images": {"autoResize": 1, "blockImages": null},
-            "showHardwareCursor": "always"
+            "showHardwareCursor": "always",
+            "fullscreenScrollbar": "sometimes",
+            "fullscreenCopyOnSelect": "no",
+            "fullscreenWheelScrollLines": "lots",
+            "markdown": {"mermaid": "maybe", "codeBlockIndent": "abcdefghijk"}
         }));
         assert!(!invalid.hide_thinking_block);
         assert!(!invalid.quiet_startup);
@@ -662,17 +865,26 @@ mod tests {
         assert!(!invalid.block_images);
         assert!(!invalid.show_hardware_cursor);
         assert!(!invalid.show_terminal_progress);
+        assert_eq!(invalid.fullscreen_scrollbar, ScrollbarMode::Auto);
+        assert!(invalid.fullscreen_copy_on_select);
+        assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
+        assert_eq!(invalid.markdown_mermaid, MarkdownMermaidMode::Streaming);
+        assert_eq!(invalid.markdown_code_block_indent, "  ");
 
         let low = TuiPreferences::from_json(&json!({
             "editorPaddingX": 0.0 - 4.0,
             "outputPad": 0,
             "autocompleteMaxVisible": 1,
-            "terminal": {"imageWidthCells": 0}
+            "terminal": {"imageWidthCells": 0},
+            "fullscreenWheelScrollLines": 0,
+            "markdown": {"codeBlockIndent": ""}
         }));
         assert_eq!(low.editor_padding_x, 0);
         assert_eq!(low.output_pad, 0);
         assert_eq!(low.autocomplete_max_visible, 3);
         assert_eq!(low.image_width_cells, 1);
+        assert_eq!(low.fullscreen_wheel_scroll_lines, Some(1));
+        assert_eq!(low.markdown_code_block_indent, "");
     }
 
     #[test]
@@ -719,6 +931,11 @@ mod tests {
         persist_nested_value(&path, &["images", "autoResize"], json!(false)).unwrap();
         persist_nested_value(&path, &["images", "blockImages"], json!(true)).unwrap();
         persist_value(&path, SHOW_HARDWARE_CURSOR, json!(true)).unwrap();
+        persist_value(&path, FULLSCREEN_SCROLLBAR, json!("hidden")).unwrap();
+        persist_value(&path, FULLSCREEN_COPY_ON_SELECT, json!(false)).unwrap();
+        persist_value(&path, FULLSCREEN_WHEEL_SCROLL_LINES, json!(10)).unwrap();
+        persist_nested_value(&path, &[MARKDOWN, MERMAID], json!("off")).unwrap();
+        persist_nested_value(&path, &[MARKDOWN, CODE_BLOCK_INDENT], json!("    ")).unwrap();
 
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["compaction"]["enabled"], false);
@@ -731,6 +948,11 @@ mod tests {
         assert_eq!(value["images"]["autoResize"], false);
         assert_eq!(value["images"]["blockImages"], true);
         assert_eq!(value["showHardwareCursor"], true);
+        assert_eq!(value["fullscreenScrollbar"], "hidden");
+        assert_eq!(value["fullscreenCopyOnSelect"], false);
+        assert_eq!(value["fullscreenWheelScrollLines"], 10);
+        assert_eq!(value["markdown"]["mermaid"], "off");
+        assert_eq!(value["markdown"]["codeBlockIndent"], "    ");
 
         let loaded = TuiPreferences::load_from(&path);
         assert!(!loaded.show_images);
@@ -739,6 +961,11 @@ mod tests {
         assert!(loaded.block_images);
         assert!(loaded.show_hardware_cursor);
         assert!(loaded.show_terminal_progress);
+        assert_eq!(loaded.fullscreen_scrollbar, ScrollbarMode::Hidden);
+        assert!(!loaded.fullscreen_copy_on_select);
+        assert_eq!(loaded.fullscreen_wheel_scroll_lines, Some(10));
+        assert_eq!(loaded.markdown_mermaid, MarkdownMermaidMode::Off);
+        assert_eq!(loaded.markdown_code_block_indent, "    ");
 
         fs::write(
             &path,
@@ -846,6 +1073,29 @@ mod tests {
         ] {
             preferences.tree_filter_mode = preferences.next_tree_filter_mode();
             assert_eq!(preferences.tree_filter_mode, expected);
+        }
+
+        for expected in [
+            ScrollbarMode::Always,
+            ScrollbarMode::Hidden,
+            ScrollbarMode::Auto,
+        ] {
+            preferences.fullscreen_scrollbar = preferences.next_fullscreen_scrollbar();
+            assert_eq!(preferences.fullscreen_scrollbar, expected);
+        }
+        assert!(!preferences.next_fullscreen_copy_on_select());
+        for expected in [Some(1), Some(3), Some(5), Some(10), None] {
+            preferences.fullscreen_wheel_scroll_lines =
+                preferences.next_fullscreen_wheel_scroll_lines();
+            assert_eq!(preferences.fullscreen_wheel_scroll_lines, expected);
+        }
+        for expected in [MarkdownMermaidMode::Off, MarkdownMermaidMode::Streaming] {
+            preferences.markdown_mermaid = preferences.next_markdown_mermaid();
+            assert_eq!(preferences.markdown_mermaid, expected);
+        }
+        for expected in ["    ", "      ", "", "  "] {
+            preferences.markdown_code_block_indent = preferences.next_markdown_code_block_indent();
+            assert_eq!(preferences.markdown_code_block_indent, expected);
         }
     }
 }

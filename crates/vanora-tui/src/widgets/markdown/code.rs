@@ -1,6 +1,7 @@
 //! Code fences, highlighting, and mermaid rendering.
 
 use super::*;
+use crate::preferences::MarkdownMermaidMode;
 
 pub(super) fn highlight_code_line(
     line: &str,
@@ -340,7 +341,9 @@ pub(super) fn render_mermaid_fence(
     language_name: &str,
     width: usize,
 ) -> Option<(usize, Vec<Row>)> {
-    if language_name != "mermaid" {
+    if language_name != "mermaid"
+        || crate::preferences::current().markdown_mermaid == MarkdownMermaidMode::Off
+    {
         return None;
     }
     let close_index = fence_closer_index(lines, index + 1, fence_char, fence_len)?;

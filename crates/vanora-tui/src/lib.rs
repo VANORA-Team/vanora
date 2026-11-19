@@ -1373,6 +1373,11 @@ enum SettingsRow {
     BlockImages,
     HardwareCursor,
     TerminalProgress,
+    Scrollbar,
+    CopyOnSelect,
+    WheelScroll,
+    Mermaid,
+    CodeIndent,
 }
 
 impl SettingsRow {
@@ -1400,6 +1405,11 @@ impl SettingsRow {
             Self::BlockImages => "Block images",
             Self::HardwareCursor => "Hardware cursor",
             Self::TerminalProgress => "Terminal progress",
+            Self::Scrollbar => "Fullscreen scrollbar",
+            Self::CopyOnSelect => "Copy on select",
+            Self::WheelScroll => "Wheel scroll lines",
+            Self::Mermaid => "Mermaid diagrams",
+            Self::CodeIndent => "Code block indent",
         }
     }
 
@@ -1443,6 +1453,17 @@ impl SettingsRow {
             Self::TerminalProgress => {
                 "Show the terminal's progress indicator while the agent works"
             }
+            Self::Scrollbar => {
+                "Fullscreen transcript scrollbar: auto shows it only when rows overflow, always, or hidden"
+            }
+            Self::CopyOnSelect => "Copy a mouse selection to the clipboard when the drag ends",
+            Self::WheelScroll => {
+                "Transcript rows per mouse wheel notch: auto, or a value from 1 to 100"
+            }
+            Self::Mermaid => {
+                "Render supported mermaid fences as diagrams, or keep them as code blocks"
+            }
+            Self::CodeIndent => "Indentation in front of fenced code lines",
         }
     }
 }
@@ -3584,6 +3605,10 @@ struct App {
     block_images: bool,
     show_hardware_cursor: bool,
     show_terminal_progress: bool,
+    scrollbar_mode: preferences::ScrollbarMode,
+    copy_on_select: bool,
+    /// Wheel scroll rows per notch; `None` keeps the automatic three-row step.
+    wheel_scroll_lines: Option<usize>,
     /// The resource groups the startup header lists, in Context/Skills/Prompts/Themes order.
     startup_resources: Vec<(String, Vec<String>)>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
@@ -4293,6 +4318,9 @@ impl App {
             block_images: tui_preferences.block_images,
             show_hardware_cursor: tui_preferences.show_hardware_cursor,
             show_terminal_progress: tui_preferences.show_terminal_progress,
+            scrollbar_mode: tui_preferences.fullscreen_scrollbar,
+            copy_on_select: tui_preferences.fullscreen_copy_on_select,
+            wheel_scroll_lines: tui_preferences.fullscreen_wheel_scroll_lines,
             startup_resources: Vec::new(),
             toggled_thinking_runs: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
@@ -9675,6 +9703,89 @@ pub async fn run() -> Result<()> {
                                             ),
                                         };
                                 }
+                                SettingsRow::Scrollbar => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_fullscreen_scrollbar();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.scrollbar_mode = value;
+                                    app.status = match preferences::set_fullscreen_scrollbar(value)
+                                    {
+                                        Ok(()) => {
+                                            format!("Fullscreen scrollbar: {}", value.as_str())
+                                        }
+                                        Err(error) => format!(
+                                            "Fullscreen scrollbar: {} · could not save: {}",
+                                            value.as_str(),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::CopyOnSelect => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_fullscreen_copy_on_select();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.copy_on_select = value;
+                                    app.status =
+                                        match preferences::set_fullscreen_copy_on_select(value) {
+                                            Ok(()) => {
+                                                format!("Copy on select: {}", on_off(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Copy on select: {} · could not save: {}",
+                                                on_off(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::WheelScroll => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_fullscreen_wheel_scroll_lines();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.wheel_scroll_lines = value;
+                                    let label = match value {
+                                        Some(lines) => lines.to_string(),
+                                        None => "auto".to_owned(),
+                                    };
+                                    app.status =
+                                        match preferences::set_fullscreen_wheel_scroll_lines(value)
+                                        {
+                                            Ok(()) => format!("Wheel scroll lines: {label}"),
+                                            Err(error) => format!(
+                                                "Wheel scroll lines: {label} · could not save: {}",
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::Mermaid => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_markdown_mermaid();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_markdown_mermaid(value) {
+                                            Ok(()) => {
+                                                format!("Mermaid diagrams: {}", value.as_str())
+                                            }
+                                            Err(error) => format!(
+                                                "Mermaid diagrams: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::CodeIndent => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_markdown_code_block_indent();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_markdown_code_block_indent(value) {
+                                            Ok(()) => format!(
+                                                "Code block indent: {:?}",
+                                                preferences::markdown_code_block_indent()
+                                            ),
+                                            Err(error) => format!(
+                                                "Code block indent: could not save: {}",
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
                             }
                         }
                         Action::SelectModel(value) => {
@@ -9979,7 +10090,15 @@ pub async fn run() -> Result<()> {
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(selection) = tabs[active_tab].app.transcript_selection.take() {
+                        let keep_selection = !tabs[active_tab].app.copy_on_select
+                            && tabs[active_tab]
+                                .app
+                                .transcript_selection
+                                .is_some_and(|selection| selection.dragged);
+                        if !keep_selection
+                            && let Some(selection) =
+                                tabs[active_tab].app.transcript_selection.take()
+                        {
                             if selection.dragged {
                                 if let Some(text) = transcript_rows.selected_text(&selection)
                                     && !text.trim().is_empty()
@@ -10014,14 +10133,20 @@ pub async fn run() -> Result<()> {
                         request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
                     }
                     MouseEventKind::ScrollUp => {
+                        let lines = tabs[active_tab].app.wheel_scroll_lines.unwrap_or(3);
                         tabs[active_tab].app.transcript_selection = None;
-                        tabs[active_tab].app.scroll_from_bottom =
-                            tabs[active_tab].app.scroll_from_bottom.saturating_add(3);
+                        tabs[active_tab].app.scroll_from_bottom = tabs[active_tab]
+                            .app
+                            .scroll_from_bottom
+                            .saturating_add(lines);
                     }
                     MouseEventKind::ScrollDown => {
+                        let lines = tabs[active_tab].app.wheel_scroll_lines.unwrap_or(3);
                         tabs[active_tab].app.transcript_selection = None;
-                        tabs[active_tab].app.scroll_from_bottom =
-                            tabs[active_tab].app.scroll_from_bottom.saturating_sub(3);
+                        tabs[active_tab].app.scroll_from_bottom = tabs[active_tab]
+                            .app
+                            .scroll_from_bottom
+                            .saturating_sub(lines);
                     }
                     _ => {}
                 },
@@ -16078,6 +16203,7 @@ fn draw_transcript_lines(
             output_rows,
             total,
             start,
+            app.scrollbar_mode,
         );
     }
     hits
@@ -21200,9 +21326,14 @@ mod tests {
                 SettingsRow::BlockImages,
                 SettingsRow::HardwareCursor,
                 SettingsRow::TerminalProgress,
+                SettingsRow::Scrollbar,
+                SettingsRow::CopyOnSelect,
+                SettingsRow::WheelScroll,
+                SettingsRow::Mermaid,
+                SettingsRow::CodeIndent,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 22);
+        assert_eq!(available_settings_rows(&app).len(), 27);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -21240,6 +21371,11 @@ mod tests {
             settings_row_value(&app, SettingsRow::TerminalProgress),
             "off"
         );
+        assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "auto");
+        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
+        assert_eq!(settings_row_value(&app, SettingsRow::Mermaid), "streaming");
+        assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
         app.show_thinking_blocks = false;
         app.quiet_startup = true;
         app.double_escape_action = preferences::DoubleEscapeAction::Fork;
@@ -21251,6 +21387,9 @@ mod tests {
         app.block_images = true;
         app.show_hardware_cursor = true;
         app.show_terminal_progress = true;
+        app.scrollbar_mode = preferences::ScrollbarMode::Always;
+        app.copy_on_select = false;
+        app.wheel_scroll_lines = Some(5);
         assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
@@ -21271,6 +21410,9 @@ mod tests {
             settings_row_value(&app, SettingsRow::TerminalProgress),
             "on"
         );
+        assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "always");
+        assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "5");
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
         assert_eq!(queue_mode_label(QueueMode::All), "all");

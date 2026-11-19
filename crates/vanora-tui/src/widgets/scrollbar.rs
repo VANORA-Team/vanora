@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use ratatui::buffer::Buffer;
 
-use crate::{paint, theme};
+use crate::{paint, preferences::ScrollbarMode, theme};
 
 /// The track glyph pi draws under the thumb.
 const TRACK_GLYPH: &str = "│";
@@ -46,7 +46,7 @@ fn thumb_rows(
     Some(start..start + size)
 }
 
-/// Paints the track and its thumb into `column` from `first_row` down when the rows overflow.
+/// Paints the track and its thumb into `column` from `first_row` down according to `mode`.
 pub(crate) fn paint(
     buffer: &mut Buffer,
     first_row: usize,
@@ -54,8 +54,16 @@ pub(crate) fn paint(
     viewport_rows: usize,
     total_rows: usize,
     first_visible_row: usize,
+    mode: ScrollbarMode,
 ) {
-    let Some(thumb) = thumb_rows(viewport_rows, total_rows, first_visible_row) else {
+    let thumb = match mode {
+        ScrollbarMode::Auto => thumb_rows(viewport_rows, total_rows, first_visible_row),
+        ScrollbarMode::Always => Some(
+            thumb_rows(viewport_rows, total_rows, first_visible_row).unwrap_or(0..viewport_rows),
+        ),
+        ScrollbarMode::Hidden => return,
+    };
+    let Some(thumb) = thumb else {
         return;
     };
     let track_style = theme::fg("scrollbarTrack");
@@ -125,7 +133,7 @@ mod tests {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 4));
         buffer.set_string(0, 0, "xxxxx", ratatui::style::Style::default());
 
-        paint(&mut buffer, 0, 5, 4, 20, 0);
+        paint(&mut buffer, 0, 5, 4, 20, 0, ScrollbarMode::Auto);
 
         assert_eq!(column_symbols(&buffer, 5), "█│││");
         assert_eq!(buffer[(4, 0)].symbol(), "x");
@@ -136,7 +144,7 @@ mod tests {
         init_test_theme();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
 
-        paint(&mut buffer, 0, 0, 5, 20, 0);
+        paint(&mut buffer, 0, 0, 5, 20, 0, ScrollbarMode::Auto);
 
         assert_eq!(buffer[(0, 0)].fg, token_color("scrollbarThumb"));
         for row in 1..5 {
@@ -149,7 +157,27 @@ mod tests {
         init_test_theme();
         let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
 
-        paint(&mut buffer, 0, 0, 5, 5, 0);
+        paint(&mut buffer, 0, 0, 5, 5, 0, ScrollbarMode::Auto);
+
+        assert_eq!(column_symbols(&buffer, 0), "     ");
+    }
+
+    #[test]
+    fn always_mode_keeps_the_track_when_the_rows_fit() {
+        init_test_theme();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
+
+        paint(&mut buffer, 0, 0, 5, 5, 0, ScrollbarMode::Always);
+
+        assert_eq!(column_symbols(&buffer, 0), "█████");
+    }
+
+    #[test]
+    fn hidden_mode_paints_nothing_even_when_the_rows_overflow() {
+        init_test_theme();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
+
+        paint(&mut buffer, 0, 0, 5, 20, 0, ScrollbarMode::Hidden);
 
         assert_eq!(column_symbols(&buffer, 0), "     ");
     }
