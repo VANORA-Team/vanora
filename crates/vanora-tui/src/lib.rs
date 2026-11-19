@@ -6143,28 +6143,6 @@ fn thinking_save_status(app: &App, settings_path: &Path) -> String {
     }
 }
 
-fn default_status_hint(keymap: &keymap::Keymap) -> String {
-    let keys = |action| keymap.display_keys(action);
-    format!(
-        "Enter to send · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · {} copy input (whole input; selection copy unavailable) · {} rename · {} thinking blocks · {} follow-up · {} restore · /settings · /scoped-models · /durable · /name · /login · /model · /thinking · /theme · /plan · /goal · /todos · /tree · /reload · /compact · /auto-compact · /auto-retry · /image · {} tool details · {} goal/TODO · {} new · {} switch · {} close · Ctrl+W delete word",
-        keys(keymap::THINKING_CYCLE),
-        keys(keymap::MODEL_CYCLE_FORWARD),
-        keys(keymap::MODEL_CYCLE_BACKWARD),
-        keys(keymap::MODEL_SELECT),
-        keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        keys(keymap::INPUT_COPY),
-        keys(keymap::SESSION_RENAME),
-        keys(keymap::THINKING_TOGGLE),
-        keys(keymap::MESSAGE_FOLLOW_UP),
-        keys(keymap::MESSAGE_DEQUEUE),
-        keys(keymap::TOOLS_EXPAND),
-        keys(keymap::PROGRESS_TOGGLE),
-        keys(keymap::TAB_NEW),
-        keys(keymap::TAB_NEXT),
-        keys(keymap::TAB_CLOSE),
-    )
-}
-
 fn handle_tui_thinking_command(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
@@ -7581,7 +7559,6 @@ impl App {
             transcript.push_str(&format!("[session id: {}]\n\n", sanitize_terminal_text(id)));
         }
         let keymap = keymap::KeymapCell::default();
-        let initial_status = default_status_hint(&keymap.current());
         let tui_preferences = preferences::current();
         Self {
             provider_label: sanitize_single_line(provider_label.as_ref()),
@@ -7650,7 +7627,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            status: initial_status,
+            status: String::new(),
             last_cache_hit_rate: None,
             context_window: None,
             context_percent: None,
@@ -9578,7 +9555,7 @@ impl App {
                 self.transcript.merge_history_after_header(history);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
-                    self.status = default_status_hint(&self.keymap.current());
+                    self.status = String::new();
                 }
                 self.follow_output();
             }
@@ -25536,48 +25513,6 @@ mod tests {
         ));
         assert!(app.status.contains("clipboard exploded"));
         assert!(app.prompt.is_empty());
-    }
-
-    #[test]
-    fn status_helpers_follow_keymap_overrides() {
-        let path = std::env::temp_dir().join(format!(
-            "vanora-tui-status-keymap-{}.json",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(
-            &path,
-            r#"{
-                "app.tools.expand": "ctrl+n",
-                "app.thinking.toggle": "f6",
-                "app.thinking.cycle": "f7",
-                "vanora.tab.new": "f8",
-                "vanora.tab.next": "f9",
-                "vanora.tab.close": "f10",
-                "vanora.progress.toggle": "f11"
-            }"#,
-        )
-        .unwrap();
-        let keymap = keymap::KeymapCell::new(Some(path.clone()));
-        let status = default_status_hint(&keymap.current());
-        assert!(status.contains("Ctrl+N tool details"), "{status}");
-        assert!(status.contains("F6 thinking blocks"), "{status}");
-        assert!(status.contains("F7 thinking"), "{status}");
-        assert!(status.contains("F8 new"), "{status}");
-        assert!(status.contains("F9 switch"), "{status}");
-        assert!(status.contains("F10 close"), "{status}");
-        assert!(status.contains("F11 goal/TODO"), "{status}");
-        init_test_theme();
-        let (_, notice) = widgets::tool_card::collapsed_bash_preview(
-            "1\n2\n3\n4\n5\n6",
-            80,
-            "F12",
-            theme::fg("muted"),
-        );
-        assert_eq!(
-            notice.as_deref(),
-            Some("... (1 earlier lines, F12 to expand)")
-        );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
