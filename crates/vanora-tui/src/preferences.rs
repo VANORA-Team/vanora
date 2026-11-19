@@ -384,6 +384,26 @@ fn read_settings_value(path: &Path) -> Result<Value> {
     serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
 }
 
+/// The `markdown.codeBlockIndent` setting, defaulting to two spaces.
+pub(crate) fn markdown_code_block_indent() -> String {
+    static INDENT: OnceLock<String> = OnceLock::new();
+    INDENT
+        .get_or_init(|| {
+            read_settings_value(&theme::settings_path())
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("markdown")
+                        .and_then(|markdown| markdown.get("codeBlockIndent"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|indent| indent.len() <= 8 && indent.chars().all(|c| c == ' ' || c == '\t'))
+                .unwrap_or_else(|| "  ".to_owned())
+        })
+        .clone()
+}
+
 /// The top-level `defaultModel` setting, if the settings file names one.
 pub(crate) fn default_model(path: &Path) -> Option<String> {
     read_settings_value(path)

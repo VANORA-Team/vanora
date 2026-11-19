@@ -431,7 +431,7 @@ fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width
                 highlight_code_line(line, &language, &mut fence.in_block_comment)
             };
             let mut row = Styled::default();
-            row.plain("  ");
+            row.plain(&crate::preferences::markdown_code_block_indent());
             row.extend(highlighted);
             rows.push(row.spans, has_newline);
             index += 1;
@@ -451,16 +451,19 @@ fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width
                     fence_closer_index(&lines, index + 1, fence_char, fence_len)
                 && let Some(rendered) = mermaid::render(
                     &lines[index + 1..close_index].join("\n"),
-                    layout.width.saturating_sub(2),
+                    layout
+                        .width
+                        .saturating_sub(display_width(&crate::preferences::markdown_code_block_indent())),
                 )
             {
                 block_spacing(rows, &mut last_was_paragraph);
                 layout.lists.clear();
                 let close_has_newline = close_index + 1 < lines.len();
                 let count = rendered.len();
+                let code_indent = crate::preferences::markdown_code_block_indent();
                 for (row_index, line) in rendered.into_iter().enumerate() {
                     let mut row = Styled::default();
-                    row.plain("  ");
+                    row.plain(&code_indent);
                     row.extend_spans(line.spans);
                     rows.push(row.spans, row_index + 1 < count || close_has_newline);
                 }
