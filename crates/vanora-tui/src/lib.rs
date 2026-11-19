@@ -601,6 +601,11 @@ enum UiEvent {
     },
     QueueDraftRestored(QueueDraftRestore),
     QueueClearUncertain,
+    /// Queued steering and follow-up texts reported by a remote session snapshot.
+    RemoteQueueTexts {
+        steering: Vec<String>,
+        follow_up: Vec<String>,
+    },
     SessionStats(Option<vanora_core::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     InteractionWithdrawn(u64),
@@ -3342,6 +3347,45 @@ fn handle_tui_goal_command(
                 setting_tx,
                 serde_json::json!({ "action": action }),
                 pending,
+            );
+        }
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
+/// `/import <path>`: load an exported session file into this project's store and resume it.
+fn handle_tui_import_command(app: &mut App, store: Option<&SessionStore>, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/import") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let path = argument.trim();
+    let Some(store) = store else {
+        app.status = "Session import is unavailable for this tab".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    if path.is_empty() {
+        app.status = "Use /import <session-export.jsonl>".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let imported = std::fs::File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| store.import_jsonl(file).map_err(anyhow::Error::from));
+    match imported {
+        Ok(snapshot) => {
+            app.pending_resume_session = Some(snapshot.id);
+            app.status = format!("Imported session {}…", snapshot.id);
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not import session: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
             );
         }
     }
@@ -6875,6 +6919,12 @@ struct App {
     context_window: Option<u64>,
     context_percent: Option<f64>,
     session_usage: Option<SessionUsageTotals>,
+    /// Queued steering texts reported by a remote session snapshot.
+    remote_queue_steering: Vec<String>,
+    /// Queued follow-up texts reported by a remote session snapshot.
+    remote_queue_follow_up: Vec<String>,
+    /// Whether the current provider credential is a subscription (OAuth) credential.
+    subscription_credential: bool,
     spinner_frame: usize,
     streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     streaming_thinking: BTreeMap<usize, String>,
@@ -7475,6 +7525,9 @@ impl App {
             context_window: None,
             context_percent: None,
             session_usage: None,
+            remote_queue_steering: Vec::new(),
+            remote_queue_follow_up: Vec::new(),
+            subscription_credential: false,
             spinner_frame: 0,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
@@ -7595,6 +7648,10 @@ impl App {
             .get("api")
             .and_then(serde_json::Value::as_str)
             .map(sanitize_single_line);
+        self.subscription_credential = model_info
+            .get("credentialType")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "oauth");
         self.context_window = model_info
             .get("contextWindow")
             .and_then(serde_json::Value::as_u64);
@@ -9213,6 +9270,13 @@ impl App {
                     ),
                 };
                 self.reset_prompt_undo_after_submit();
+            }
+            UiEvent::RemoteQueueTexts {
+                steering,
+                follow_up,
+            } => {
+                self.remote_queue_steering = steering;
+                self.remote_queue_follow_up = follow_up;
             }
             UiEvent::QueueClearUncertain => {
                 self.status = "Interrupted · queue clear is unconfirmed; check the remote queue before resubmitting".to_owned();
@@ -11734,6 +11798,14 @@ pub async fn run() -> Result<()> {
                                     &prompt,
                                 )
                                 || handle_tui_theme_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_import_command(
+                                    &mut tabs[active_tab].app,
+                                    match &mode {
+                                        SessionMode::Local(local) => Some(&local.settings.store),
+                                        SessionMode::Remote(_) => None,
+                                    },
+                                    &prompt,
+                                )
                                 || handle_tui_resume_command(
                                     &mut tabs[active_tab].app,
                                     match &mode {
@@ -14868,6 +14940,27 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             {
                                 tracked_queue_inputs.clear();
                             }
+                            let queued_texts = |key: &str| {
+                                data.get(key)
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::RemoteQueueTexts {
+                                        steering: queued_texts("pendingSteering"),
+                                        follow_up: queued_texts("pendingFollowUp"),
+                                    },
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             let session_name = data
                                 .get("sessionName")
                                 .and_then(serde_json::Value::as_str)
@@ -21454,9 +21547,24 @@ fn draw(
         .get(active_tab)
         .and_then(|tab| tab.queue_control.as_ref())
         .map(|queue| queue.snapshot())
-        .map_or_else(Vec::new, |queued| {
-            widgets::composer::pending_rows(app, &queued.steering, &queued.follow_up, safe_width)
-        });
+        .map_or_else(
+            || {
+                widgets::composer::pending_rows(
+                    app,
+                    &app.remote_queue_steering,
+                    &app.remote_queue_follow_up,
+                    safe_width,
+                )
+            },
+            |queued| {
+                widgets::composer::pending_rows(
+                    app,
+                    &queued.steering,
+                    &queued.follow_up,
+                    safe_width,
+                )
+            },
+        );
     let pending_rows = pending_lines.len();
     let editor_top_row =
         editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1 + pending_rows);
@@ -25439,6 +25547,86 @@ mod tests {
 
     fn test_app() -> App {
         App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    #[test]
+    fn importing_an_exported_session_starts_a_resume() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let target_directory = tempfile::tempdir().unwrap();
+        let source = SessionStore::project(source_directory.path());
+        let metadata = vanora_core::SessionMetadata::new(json!({
+            "provider": "openai",
+            "api": "openai-responses",
+            "model": "gpt-4o-mini",
+            "cwd": source_directory.path(),
+        }));
+        let created = source.create(metadata).unwrap();
+        source
+            .append(
+                created.id,
+                "message",
+                json!({"role": "user", "content": "hi"}),
+            )
+            .unwrap();
+        let mut export = Vec::new();
+        source.export_jsonl(created.id, &mut export).unwrap();
+        let path = source_directory.path().join("export.jsonl");
+        std::fs::write(&path, &export).unwrap();
+
+        let target = SessionStore::project(target_directory.path());
+        let mut app = test_app();
+        assert!(handle_tui_import_command(
+            &mut app,
+            Some(&target),
+            &format!("/import {}", path.display())
+        ));
+        assert_eq!(app.pending_resume_session, Some(created.id));
+        assert!(app.status.contains("Imported"), "{}", app.status);
+
+        let mut app = test_app();
+        assert!(handle_tui_import_command(
+            &mut app,
+            Some(&target),
+            "/import /nonexistent/session.jsonl"
+        ));
+        assert!(app.status.contains("Could not import"), "{}", app.status);
+    }
+
+    #[test]
+    fn remote_queue_texts_fill_the_pending_area() {
+        widgets::init_test_theme();
+        let mut app = test_app();
+        app.handle_worker_event(UiEvent::RemoteQueueTexts {
+            steering: vec!["first steer".to_owned()],
+            follow_up: vec!["first follow".to_owned(), "second follow".to_owned()],
+        });
+        assert_eq!(app.remote_queue_steering, ["first steer"]);
+        let lines = widgets::composer::pending_rows(
+            &app,
+            &app.remote_queue_steering,
+            &app.remote_queue_follow_up,
+            40,
+        );
+        let text = lines
+            .iter()
+            .map(crate::line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Steering: first steer"), "{text}");
+        assert!(text.contains("Follow-up: second follow"), "{text}");
+        assert!(text.contains("to edit all queued messages"), "{text}");
+
+        app.handle_worker_event(UiEvent::RemoteQueueTexts {
+            steering: Vec::new(),
+            follow_up: Vec::new(),
+        });
+        let lines = widgets::composer::pending_rows(
+            &app,
+            &app.remote_queue_steering,
+            &app.remote_queue_follow_up,
+            40,
+        );
+        assert!(lines.is_empty(), "an empty queue takes no rows");
     }
 
     fn test_app_with_active_goal() -> App {

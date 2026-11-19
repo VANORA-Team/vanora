@@ -56,8 +56,13 @@ pub(crate) fn footer_lines(
     {
         stats_parts.push(format!("CH{rate:.1}%"));
     }
-    if usage.cost > 0.0 {
-        stats_parts.push(format!("${:.3}", usage.cost));
+    if usage.cost > 0.0 || app.subscription_credential {
+        let suffix = if app.subscription_credential {
+            " (sub)"
+        } else {
+            ""
+        };
+        stats_parts.push(format!("${:.3}{suffix}", usage.cost));
     }
     let window = app.context_window.unwrap_or(0);
     let auto = if app.auto_compaction_enabled {
@@ -222,6 +227,29 @@ mod tests {
     use crate::ThinkingSelection;
     use crate::widgets::equivalence::{test_app, test_tab};
     use crate::widgets::init_test_theme;
+
+    #[test]
+    fn subscription_credentials_mark_the_cost() {
+        init_test_theme();
+        let mut app = test_app();
+        let tabs = vec![test_tab(1, "Session 1", crate::RunState::Editing)];
+        app.session_usage = Some(crate::SessionUsageTotals {
+            cost: 0.123,
+            ..Default::default()
+        });
+
+        app.subscription_credential = true;
+        let lines = footer_lines(&app, &tabs, 0, 80);
+        assert!(
+            crate::line_text(&lines[1]).contains("$0.123 (sub)"),
+            "a subscription credential marks the cost: {:?}",
+            crate::line_text(&lines[1])
+        );
+
+        app.subscription_credential = false;
+        let lines = footer_lines(&app, &tabs, 0, 80);
+        assert!(!crate::line_text(&lines[1]).contains("(sub)"));
+    }
 
     #[test]
     fn footer_qualifies_the_model_only_for_multiple_providers_that_fit() {
