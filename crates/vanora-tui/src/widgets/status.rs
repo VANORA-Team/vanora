@@ -135,6 +135,7 @@ pub(crate) fn status_line(
     } else {
         app_status
     };
+    let status_lower = app_status.to_ascii_lowercase();
     let status = if pending_other_tabs.is_empty() {
         if app_status.starts_with(' ') {
             app_status
@@ -152,7 +153,6 @@ pub(crate) fn status_line(
             format!(" Reply needed: {pending} · {switch} to switch · {app_status}")
         }
     };
-    let status_lower = app_status.to_ascii_lowercase();
     let status_token = if status_lower.contains("error")
         || status_lower.contains("failed")
         || status_lower.contains("denied")
