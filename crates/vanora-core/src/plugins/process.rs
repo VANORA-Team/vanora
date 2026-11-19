@@ -787,5 +787,23 @@ while True:
             .unwrap();
         assert_eq!(read.content, "hello action");
         host.shutdown().await;
+
+        let mut manager = super::super::PluginManager::empty();
+        manager
+            .load_plugin(manifest, directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let result = manager
+            .execute_tool_with_actions(
+                "hello",
+                json!({"name": "manager"}),
+                directory.path(),
+                "s1",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.content, "hello manager");
+        manager.shutdown().await;
     }
 }
