@@ -1,0 +1,3040 @@
+//! Keyboard and prompt-input handling shared by the TUI: key dispatch, transcript
+//! search keys, alt-screen scrolling, selection-key remapping, and prompt
+//! autocomplete extraction, ranking, and scheduling.
+
+use crate::*;
+
+pub(crate) fn prompt_editor_active(app: &App) -> bool {
+    if app.is_view_only()
+        || app.search.is_some()
+        || app.access_panel.is_some()
+        || app.tool_detail_focus.is_some()
+        || app.login.is_some()
+        || app.model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.thinking_picker.is_some()
+        || app.session_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.branch_picker.is_some()
+        || app.tree_label_edit.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
+    {
+        return false;
+    }
+    match app.state {
+        RunState::Editing => true,
+        RunState::Running => !app.has_pending_session_operation(),
+        RunState::AwaitingInteraction
+        | RunState::Cancelling
+        | RunState::Connecting
+        | RunState::Uncertain
+        | RunState::Unavailable => false,
+    }
+}
+
+/// Whether the transcript owns the scroll keys: the base prompt editor is active and no overlay
+/// panel has replaced the transcript with a scrollable body of its own.
+pub(crate) fn transcript_scroll_active(app: &App) -> bool {
+    prompt_editor_active(app) && !app.show_todos && !app.show_goal
+}
+
+/// The open transcript search: the query, the document rows its query matches in row order, and
+/// the index of the current match in `matches`.
+pub(crate) struct TranscriptSearch {
+    pub(crate) query: String,
+    pub(crate) matches: Vec<usize>,
+    pub(crate) current: usize,
+}
+
+impl TranscriptSearch {
+    /// The status row while the search is open: the query, the match counter, and the keys that
+    /// walk the matches.
+    pub(crate) fn status_text(&self) -> String {
+        if self.matches.is_empty() {
+            format!("Search: {} · no matches", self.query)
+        } else {
+            format!(
+                "Search: {} · {}/{} · Enter next · Shift+Enter prev · Esc close",
+                self.query,
+                self.current + 1,
+                self.matches.len()
+            )
+        }
+    }
+}
+
+/// The document rows whose text contains `query`, ignoring case, in row order.
+///
+/// An empty query matches nothing, so a freshly opened search reports no matches instead of every
+/// row.
+fn transcript_search_matches(query: &str, lines: &[String]) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains(&query))
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// Recomputes the open search's matches from the last painted transcript rows and moves the
+/// transcript to the first of them.
+fn refresh_transcript_search(app: &mut App) {
+    let Some(search) = app.search.as_mut() else {
+        return;
+    };
+    search.matches = transcript_search_matches(&search.query, &app.last_transcript_text);
+    search.current = 0;
+    scroll_to_transcript_search_match(app);
+}
+
+/// Scrolls the transcript so the current match sits in the middle of the window.
+fn scroll_to_transcript_search_match(app: &mut App) {
+    let offset = {
+        let Some(search) = app.search.as_ref() else {
+            return;
+        };
+        let Some(&row) = search.matches.get(search.current) else {
+            return;
+        };
+        transcript_center_offset(app, row)
+    };
+    app.scroll_from_bottom = offset;
+}
+
+/// The `scroll_from_bottom` that puts document row `row` in the middle of the transcript window.
+fn transcript_center_offset(app: &App, row: usize) -> usize {
+    let total = app.last_transcript_text.len();
+    let rows = app.transcript_rows.max(1);
+    total
+        .saturating_sub(1 + row + rows / 2)
+        .min(total.saturating_sub(1))
+}
+
+/// The `scroll_from_bottom` that walks the transcript to the user prompt before or after the
+/// prompt the window shows in its middle row.
+///
+/// `transcript_center_offset` leaves the centred row on the window's middle row, so the middle row
+/// is what a prompt jump measures from: the same key walks the prompts one at a time, and a jump
+/// with no prompt on that side of the middle keeps the offset it had.
+fn adjacent_prompt_offset(app: &App, forward: bool) -> usize {
+    let total = app.last_transcript_text.len();
+    let rows = app.transcript_rows.max(1);
+    let top = total
+        .saturating_sub(rows)
+        .saturating_sub(app.scroll_from_bottom);
+    let middle = top.saturating_add(rows.saturating_sub(1) / 2);
+    let target = if forward {
+        app.last_user_prompt_rows.iter().find(|row| **row > middle)
+    } else {
+        app.last_user_prompt_rows
+            .iter()
+            .rev()
+            .find(|row| **row < middle)
+    };
+    target.map_or(app.scroll_from_bottom, |&row| {
+        transcript_center_offset(app, row)
+    })
+}
+
+/// Moves the open search to the next match, wrapping at the ends.
+fn step_transcript_search(app: &mut App, forward: bool) {
+    if let Some(search) = app.search.as_mut() {
+        let count = search.matches.len();
+        if count == 0 {
+            return;
+        }
+        search.current = if forward {
+            (search.current + 1) % count
+        } else {
+            (search.current + count - 1) % count
+        };
+    }
+    scroll_to_transcript_search_match(app);
+}
+
+/// Handles one key while the transcript search is open.
+///
+/// The search owns every key: it edits the query and walks the matches, and nothing types into the
+/// prompt editor. The prompt keeps its draft for when the search closes.
+fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &KeyEvent) -> Action {
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_CLOSE) || key.code == KeyCode::Esc {
+        app.search = None;
+        return Action::None;
+    }
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_PREVIOUS) {
+        step_transcript_search(app, false);
+        return Action::None;
+    }
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_NEXT) {
+        step_transcript_search(app, true);
+        return Action::None;
+    }
+    if key.code == KeyCode::Backspace {
+        if let Some(search) = app.search.as_mut() {
+            search.query.pop();
+        }
+        refresh_transcript_search(app);
+        return Action::None;
+    }
+    if let KeyCode::Char(character) = key.code
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        if let Some(search) = app.search.as_mut() {
+            search.query.push(character);
+        }
+        refresh_transcript_search(app);
+        return Action::None;
+    }
+    Action::None
+}
+
+/// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
+///
+/// The page steps use the transcript rows of the last painted frame, and the prompt jumps the user
+/// prompt rows of that frame; the search keys run their own handler, which scrolls to the selected
+/// match.
+fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
+    let rows = app.transcript_rows.max(1);
+    let scroll = app.scroll_from_bottom;
+    if keymap.matches(key, keymap::ALT_SCREEN_PAGE_UP) {
+        Some(scroll.saturating_add(rows))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_PAGE_DOWN) {
+        Some(scroll.saturating_sub(rows))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_UP) {
+        Some(scroll.saturating_add((rows / 2).max(1)))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_DOWN) {
+        Some(scroll.saturating_sub((rows / 2).max(1)))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_LINE_UP) {
+        Some(scroll.saturating_add(1))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_LINE_DOWN) {
+        Some(scroll.saturating_sub(1))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_PREVIOUS_PROMPT) {
+        Some(adjacent_prompt_offset(app, false))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_NEXT_PROMPT) {
+        Some(adjacent_prompt_offset(app, true))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_TOP) {
+        // The transcript window clamps an oversized offset to the first row, and the frame that
+        // paints it trims the offset back to the real document length.
+        Some(usize::MAX)
+    } else if keymap.matches(key, keymap::ALT_SCREEN_BOTTOM) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Translate configured Pi selection actions to the canonical keys handled by
+/// pickers. Canonical selection keys that were remapped away become no-ops so a
+/// user override fully replaces the old key instead of shadowing it.
+fn remap_selection_key(keymap: &keymap::Keymap, key: &KeyEvent) -> KeyEvent {
+    let canonical = if keymap.matches(key, keymap::SELECT_UP) {
+        Some(KeyCode::Up)
+    } else if keymap.matches(key, keymap::SELECT_DOWN) {
+        Some(KeyCode::Down)
+    } else if keymap.matches(key, keymap::SELECT_PAGE_UP) {
+        Some(KeyCode::PageUp)
+    } else if keymap.matches(key, keymap::SELECT_PAGE_DOWN) {
+        Some(KeyCode::PageDown)
+    } else if keymap.matches(key, keymap::SELECT_CONFIRM) {
+        Some(KeyCode::Enter)
+    } else if keymap.matches(key, keymap::SELECT_CANCEL) {
+        Some(KeyCode::Esc)
+    } else {
+        None
+    };
+    if let Some(canonical) = canonical {
+        return KeyEvent::new(canonical, KeyModifiers::NONE);
+    }
+    if matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Enter
+            | KeyCode::Esc
+    ) {
+        return KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+    }
+    *key
+}
+
+fn prompt_jump_direction(key: &KeyEvent, keymap: &keymap::Keymap) -> Option<PromptJumpDirection> {
+    if keymap.matches(key, keymap::EDITOR_JUMP_FORWARD) {
+        Some(PromptJumpDirection::Forward)
+    } else if keymap.matches(key, keymap::EDITOR_JUMP_BACKWARD) {
+        Some(PromptJumpDirection::Backward)
+    } else {
+        None
+    }
+}
+
+fn replace_backslash_enter_with_newline(app: &mut App) -> bool {
+    let cursor = app.cursor.min(app.prompt.graphemes(true).count());
+    if app.prompt.graphemes(true).take(cursor).last() != Some("\\") {
+        return false;
+    }
+
+    app.delete_before_cursor();
+    app.insert_char('\n');
+    true
+}
+
+fn prompt_autocomplete_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | '．'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '［'
+                | '］'
+                | '｛'
+                | '｝'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '…'
+                | '—'
+        )
+}
+
+fn prompt_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '=') || prompt_autocomplete_separator(ch)
+}
+
+fn prompt_is_wrapper(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '<' | '`')
+}
+
+fn prompt_autocomplete_token_start(text: &str, at_byte: usize) -> bool {
+    let before_at = &text[..at_byte];
+    let mut token_start = before_at.len();
+    for (byte, ch) in before_at.char_indices().rev() {
+        if prompt_is_wrapper(ch) {
+            token_start = byte;
+        } else {
+            break;
+        }
+    }
+    token_start == 0
+        || before_at[..token_start]
+            .chars()
+            .next_back()
+            .is_some_and(prompt_autocomplete_separator)
+}
+
+fn extract_prompt_at_prefix(prompt: &str, cursor_byte: usize) -> Option<PromptAutocompleteKey> {
+    let prompt_before_cursor = prompt.get(..cursor_byte)?;
+    let line_start = prompt_before_cursor
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let text = &prompt_before_cursor[line_start..];
+
+    let mut open_quote = None;
+    let mut in_quotes = false;
+    for (byte, ch) in text.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            open_quote = in_quotes.then_some(byte);
+        }
+    }
+    if in_quotes
+        && let Some(quote_byte) = open_quote
+        && quote_byte > 0
+        && text[..quote_byte].ends_with('@')
+    {
+        let at_byte = quote_byte - 1;
+        if prompt_autocomplete_token_start(text, at_byte) {
+            let prefix = &text[at_byte..];
+            return Some(PromptAutocompleteKey {
+                prefix: prefix.to_owned(),
+                replacement_start: line_start + at_byte,
+                cursor_byte,
+                context: PromptAutocompleteContext::Path,
+            });
+        }
+    }
+
+    let mut token_start = 0;
+    for (byte, ch) in text.char_indices() {
+        if prompt_path_delimiter(ch) {
+            token_start = byte + ch.len_utf8();
+        }
+    }
+    while text[token_start..]
+        .chars()
+        .next()
+        .is_some_and(prompt_is_wrapper)
+    {
+        token_start += text[token_start..].chars().next()?.len_utf8();
+    }
+    if !text[token_start..].starts_with('@') {
+        return None;
+    }
+
+    Some(PromptAutocompleteKey {
+        prefix: text[token_start..].to_owned(),
+        replacement_start: line_start + token_start,
+        cursor_byte,
+        context: PromptAutocompleteContext::Path,
+    })
+}
+
+pub(crate) fn prompt_model_autocomplete_item(
+    provider: &str,
+    model: &str,
+    name: Option<&str>,
+) -> PromptAutocompleteItem {
+    let value = format!("{provider}/{model}");
+    let description = name
+        .filter(|name| !name.is_empty() && *name != model)
+        .unwrap_or_default()
+        .to_owned();
+    PromptAutocompleteItem {
+        label: value.clone(),
+        value,
+        description,
+        is_directory: false,
+    }
+}
+
+pub(crate) fn remote_model_autocomplete_items(
+    models: impl IntoIterator<Item = RemoteModel>,
+) -> Vec<PromptAutocompleteItem> {
+    let mut seen = HashSet::new();
+    models
+        .into_iter()
+        .filter_map(|model| {
+            let item =
+                prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+            seen.insert(item.value.clone()).then_some(item)
+        })
+        .collect()
+}
+
+pub(crate) fn prompt_resource_autocomplete_items<'a>(
+    templates: impl Iterator<Item = &'a PromptTemplateCommand>,
+    skills: impl Iterator<Item = &'a Skill>,
+    include_skill_commands: bool,
+) -> Vec<PromptAutocompleteItem> {
+    let templates = templates.map(|command| {
+        let description = match command.argument_hint.as_deref() {
+            Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
+                format!("{hint} · {}", command.description)
+            }
+            Some(hint) if !hint.is_empty() => hint.to_owned(),
+            _ if !command.description.is_empty() => command.description.clone(),
+            _ => "Prompt template".to_owned(),
+        };
+        PromptAutocompleteItem {
+            value: command.name.clone(),
+            label: format!("/{}", command.name),
+            description,
+            is_directory: false,
+        }
+    });
+    let skills = skills
+        .filter(|_| include_skill_commands)
+        .map(|skill| PromptAutocompleteItem {
+            value: format!("skill:{}", skill.name),
+            label: format!("/skill:{}", skill.name),
+            description: if skill.description.is_empty() {
+                "Skill".to_owned()
+            } else {
+                skill.description.clone()
+            },
+            is_directory: false,
+        });
+    templates.chain(skills).collect()
+}
+
+pub(crate) fn plugin_prompt_autocomplete_items<'a>(
+    commands: impl Iterator<Item = &'a PluginCommandSpec>,
+) -> Vec<PromptAutocompleteItem> {
+    commands
+        .map(|command| {
+            let description = match command.argument_hint.as_deref() {
+                Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
+                    format!("{hint} · {}", command.description)
+                }
+                Some(hint) if !hint.is_empty() => hint.to_owned(),
+                _ if !command.description.is_empty() => command.description.clone(),
+                _ => "Plugin command".to_owned(),
+            };
+            PromptAutocompleteItem {
+                value: command.name.clone(),
+                label: format!("/{}", command.name),
+                description,
+                is_directory: false,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn global_plugin_prompt_autocomplete_items() -> Vec<PromptAutocompleteItem> {
+    vanora_core::plugins::global_plugins()
+        .map(|plugins| plugin_prompt_autocomplete_items(plugins.commands()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn prompt_resource_commands_from_rpc_metadata(
+    data: &Value,
+) -> Vec<PromptAutocompleteItem> {
+    data.get("commands")
+        .and_then(Value::as_array)
+        .map(|commands| {
+            commands
+                .iter()
+                .filter_map(|command| {
+                    let name = command.get("name").and_then(Value::as_str)?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let source = command
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("prompt");
+                    let description = command
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let fallback = match source {
+                        "skill" => "Skill",
+                        _ => "Prompt template",
+                    };
+                    Some(PromptAutocompleteItem {
+                        value: name.to_owned(),
+                        label: format!("/{name}"),
+                        description: if description.is_empty() {
+                            fallback.to_owned()
+                        } else {
+                            description.to_owned()
+                        },
+                        is_directory: false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn prompt_model_thinking_items(
+    reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Vec<PromptAutocompleteItem> {
+    const LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    if !reasoning {
+        return vec![PromptAutocompleteItem {
+            value: "off".to_owned(),
+            label: "off".to_owned(),
+            description: String::new(),
+            is_directory: false,
+        }];
+    }
+
+    LEVELS
+        .iter()
+        .filter_map(|level| {
+            let mapped = thinking_level_map.and_then(|levels| levels.get(*level));
+            let explicitly_unavailable = mapped.is_some_and(|value| value.is_none());
+            let requires_explicit_mapping = matches!(*level, "xhigh" | "max");
+            if explicitly_unavailable || (requires_explicit_mapping && mapped.is_none()) {
+                return None;
+            }
+
+            Some(PromptAutocompleteItem {
+                value: (*level).to_owned(),
+                label: (*level).to_owned(),
+                description: String::new(),
+                is_directory: false,
+            })
+        })
+        .collect()
+}
+
+fn prompt_command_argument_values(command: &str) -> Option<&'static [&'static str]> {
+    match command {
+        "login" => Some(&[]),
+        "model" => Some(&[]),
+        "think" | "thinking" => Some(&[]),
+        "auto-compact" | "auto-retry" => Some(&["on", "off"]),
+        _ => None,
+    }
+}
+
+fn extract_prompt_slash_key(
+    prompt: &str,
+    cursor_byte: usize,
+    state: RunState,
+) -> Option<PromptAutocompleteKey> {
+    let prompt_before_cursor = prompt.get(..cursor_byte)?;
+    let line_start = prompt_before_cursor
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line = &prompt_before_cursor[line_start..];
+    let leading_bytes = line.len().saturating_sub(line.trim_start().len());
+    let command_text = &line[leading_bytes..];
+    let command_start = line_start + leading_bytes;
+    let command_body = command_text.strip_prefix('/')?;
+
+    let Some(separator_byte) = command_body.find(char::is_whitespace) else {
+        return Some(PromptAutocompleteKey {
+            prefix: command_body.to_owned(),
+            replacement_start: command_start + 1,
+            cursor_byte,
+            context: PromptAutocompleteContext::SlashCommand,
+        });
+    };
+
+    let command = &command_body[..separator_byte];
+    let available_while_running = matches!(command, "steer" | "follow-up" | "followup");
+    if state == RunState::Running {
+        if !available_while_running {
+            return None;
+        }
+    } else if available_while_running {
+        return None;
+    }
+
+    prompt_command_argument_values(command)?;
+    let after_command = &command_body[separator_byte..];
+    let argument_whitespace_bytes = after_command
+        .len()
+        .saturating_sub(after_command.trim_start().len());
+    let argument_prefix_start = separator_byte + argument_whitespace_bytes;
+    let argument_prefix = &command_body[argument_prefix_start..];
+    if argument_prefix.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    Some(PromptAutocompleteKey {
+        prefix: argument_prefix.to_owned(),
+        replacement_start: command_start + 1 + argument_prefix_start,
+        cursor_byte,
+        context: PromptAutocompleteContext::CommandArgument {
+            command: command.to_owned(),
+        },
+    })
+}
+
+fn extract_prompt_autocomplete_key(
+    prompt: &str,
+    cursor_byte: usize,
+    state: RunState,
+) -> Option<PromptAutocompleteKey> {
+    extract_prompt_slash_key(prompt, cursor_byte, state)
+        .or_else(|| extract_prompt_at_prefix(prompt, cursor_byte))
+}
+
+pub(crate) fn extract_prompt_tab_autocomplete_key(
+    prompt: &str,
+    cursor_byte: usize,
+    state: RunState,
+) -> Option<PromptAutocompleteKey> {
+    if let Some(key) = extract_prompt_autocomplete_key(prompt, cursor_byte, state) {
+        return Some(key);
+    }
+
+    let prompt_before_cursor = prompt.get(..cursor_byte)?;
+    let line_start = prompt_before_cursor
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let text = &prompt_before_cursor[line_start..];
+    if text.trim_start().starts_with('/') {
+        return None;
+    }
+
+    let mut open_quote = None;
+    for (byte, ch) in text.char_indices() {
+        if matches!(ch, '"' | '\'') {
+            match open_quote {
+                Some((_, quote)) if quote == ch => open_quote = None,
+                None => open_quote = Some((byte, ch)),
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some((quote_byte, _)) = open_quote
+        && prompt_autocomplete_token_start(text, quote_byte)
+    {
+        return Some(PromptAutocompleteKey {
+            prefix: text[quote_byte..].to_owned(),
+            replacement_start: line_start + quote_byte,
+            cursor_byte,
+            context: PromptAutocompleteContext::FilePath,
+        });
+    }
+
+    let mut token_start = 0;
+    for (byte, ch) in text.char_indices() {
+        if prompt_path_delimiter(ch) {
+            token_start = byte + ch.len_utf8();
+        }
+    }
+    while text[token_start..]
+        .chars()
+        .next()
+        .is_some_and(prompt_is_wrapper)
+    {
+        token_start += text[token_start..].chars().next()?.len_utf8();
+    }
+
+    Some(PromptAutocompleteKey {
+        prefix: text[token_start..].to_owned(),
+        replacement_start: line_start + token_start,
+        cursor_byte,
+        context: PromptAutocompleteContext::FilePath,
+    })
+}
+
+pub(crate) fn autocomplete_fuzzy_score(candidate: &str, query: &str) -> Option<usize> {
+    let candidate_lower = candidate.to_lowercase();
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+
+    let candidate_chars = candidate_lower.chars().collect::<Vec<_>>();
+    let mut search_from = 0;
+    let mut skipped = 0;
+    for query_char in query_lower.chars() {
+        let relative = candidate_chars[search_from..]
+            .iter()
+            .position(|candidate_char| *candidate_char == query_char)?;
+        skipped += relative;
+        search_from += relative + 1;
+    }
+
+    let prefix_penalty = usize::from(!candidate_lower.starts_with(&query_lower))
+        .saturating_mul(candidate_chars.len().saturating_add(1));
+    Some(prefix_penalty.saturating_add(skipped))
+}
+
+pub(crate) fn rank_prompt_autocomplete_items(
+    prefix: &str,
+    items: impl IntoIterator<Item = PromptAutocompleteItem>,
+) -> Vec<PromptAutocompleteItem> {
+    let mut matches = items
+        .into_iter()
+        .filter_map(|item| {
+            autocomplete_fuzzy_score(&item.value, prefix)
+                .map(|score| (score, item.value.to_lowercase(), item))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    matches.into_iter().map(|(_, _, item)| item).collect()
+}
+
+pub(crate) fn prompt_command_suggestions(
+    prefix: &str,
+    state: RunState,
+    resource_items: &[PromptAutocompleteItem],
+) -> Vec<PromptAutocompleteItem> {
+    const COMMANDS: &[(&str, &str, &str, bool)] = &[
+        (
+            "auto-compact",
+            "Show or change automatic compaction",
+            "on|off",
+            false,
+        ),
+        (
+            "auto-retry",
+            "Show or change automatic retry",
+            "on|off",
+            false,
+        ),
+        (
+            "compact",
+            "Manually compact the session context",
+            "[instructions]",
+            false,
+        ),
+        (
+            "clone",
+            "Duplicate the current session in a new tab",
+            "",
+            false,
+        ),
+        ("copy", "Copy the last assistant message", "", false),
+        (
+            "durable",
+            "Inspect server Durable tasks (owner only, read-only)",
+            "",
+            false,
+        ),
+        (
+            "export",
+            "Export the session as standalone HTML",
+            "[path]",
+            false,
+        ),
+        (
+            "follow-up",
+            "Queue a follow-up message while the agent is running",
+            "<message>",
+            true,
+        ),
+        ("followup", "Alias for /follow-up", "<message>", true),
+        ("fork", "Fork from a previous user message", "", false),
+        (
+            "goal",
+            "Set, inspect, or change the session goal",
+            "<objective>|clear|edit|pause|resume",
+            false,
+        ),
+        ("hotkeys", "Show keyboard shortcuts", "", false),
+        (
+            "image",
+            "Attach an image or clear pending attachments",
+            "<path>|clear",
+            false,
+        ),
+        ("login", "Sign in to a provider", "[provider]", false),
+        (
+            "logout",
+            "Remove a provider's stored credentials",
+            "[provider]",
+            false,
+        ),
+        (
+            "model",
+            "Switch this tab's model",
+            "<provider>/<model-id>",
+            false,
+        ),
+        ("name", "Show or change the session name", "[name]", false),
+        ("new", "Start a new session tab", "", false),
+        ("quit", "Quit Vanora", "", false),
+        ("resume", "Resume a saved session", "[session-id]", false),
+        (
+            "scoped-models",
+            "Enable or disable models for Ctrl+P cycling",
+            "",
+            false,
+        ),
+        ("session", "Show session details and usage", "", false),
+        ("steer", "Steer the current turn", "<message>", true),
+        ("theme", "Choose the TUI theme", "", false),
+        ("todos", "Show the session TODO list", "", false),
+        ("tree", "Open the indented session tree", "", false),
+        (
+            "thinking",
+            "Show or set the thinking level",
+            "<level>",
+            false,
+        ),
+    ];
+
+    let builtin_values = COMMANDS
+        .iter()
+        .map(|(name, _, _, _)| *name)
+        .collect::<HashSet<_>>();
+    let items = COMMANDS
+        .iter()
+        .filter_map(|(name, description, hint, running_only)| {
+            if (*running_only) != (state == RunState::Running) {
+                return None;
+            }
+            let description = if hint.is_empty() {
+                (*description).to_owned()
+            } else {
+                format!("{hint} · {description}")
+            };
+            Some(PromptAutocompleteItem {
+                value: (*name).to_owned(),
+                label: format!("/{name}"),
+                description,
+                is_directory: false,
+            })
+        })
+        .chain(
+            resource_items
+                .iter()
+                .filter(|item| {
+                    state != RunState::Running && !builtin_values.contains(item.value.as_str())
+                })
+                .cloned(),
+        );
+    rank_prompt_autocomplete_items(prefix, items)
+}
+
+fn prompt_command_argument_suggestions(
+    command: &str,
+    prefix: &str,
+    model_items: &[PromptAutocompleteItem],
+    thinking_items: &[PromptAutocompleteItem],
+) -> Vec<PromptAutocompleteItem> {
+    if command == "login" {
+        return login::provider_argument_suggestions(prefix);
+    }
+    if command == "model" {
+        return rank_prompt_autocomplete_items(prefix, model_items.iter().cloned());
+    }
+    if matches!(command, "think" | "thinking") {
+        return rank_prompt_autocomplete_items(prefix, thinking_items.iter().cloned());
+    }
+    let Some(values) = prompt_command_argument_values(command) else {
+        return Vec::new();
+    };
+    rank_prompt_autocomplete_items(
+        prefix,
+        values.iter().map(|value| PromptAutocompleteItem {
+            value: (*value).to_owned(),
+            label: (*value).to_owned(),
+            description: String::new(),
+            is_directory: false,
+        }),
+    )
+}
+
+pub(crate) fn schedule_prompt_autocomplete(
+    app: &mut App,
+    tab_id: usize,
+    root: Option<PathBuf>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    explicit_tab: bool,
+) {
+    let key = if prompt_editor_active(app) && app.theme_picker.is_none() {
+        if explicit_tab {
+            extract_prompt_tab_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+        } else {
+            extract_prompt_autocomplete_key(&app.prompt, app.prompt_cursor_byte(), app.state)
+        }
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        if app.prompt_autocomplete_request.is_some()
+            || app.prompt_autocomplete_task.is_some()
+            || app.prompt_autocomplete_menu.is_some()
+        {
+            app.cancel_prompt_autocomplete();
+        }
+        return;
+    };
+    if matches!(
+        &key.context,
+        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath
+    ) && root.is_none()
+    {
+        app.cancel_prompt_autocomplete();
+        return;
+    }
+    if !explicit_tab && app.prompt_autocomplete_request.as_ref() == Some(&key) {
+        return;
+    }
+
+    app.cancel_prompt_autocomplete();
+    let request_id = app.prompt_autocomplete_request_id;
+    let state = app.state;
+    let model_items = app.model_autocomplete_items.clone();
+    let thinking_items = app.thinking_autocomplete_items.clone();
+    let resource_items = app.prompt_resource_items.clone();
+    app.prompt_autocomplete_request = Some(key.clone());
+    let event_tx = event_tx.clone();
+    let task = tokio::spawn(async move {
+        if !explicit_tab {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let items = match &key.context {
+            PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
+                match root.as_ref() {
+                    Some(root) => prompt_path_suggestions(root, &key).await,
+                    None => Vec::new(),
+                }
+            }
+            PromptAutocompleteContext::SlashCommand => {
+                prompt_command_suggestions(&key.prefix, state, &resource_items)
+            }
+            PromptAutocompleteContext::CommandArgument { command } => {
+                prompt_command_argument_suggestions(
+                    command,
+                    &key.prefix,
+                    &model_items,
+                    &thinking_items,
+                )
+            }
+        };
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::PromptAutocompleteResults {
+                request_id,
+                key,
+                items,
+                explicit_tab,
+            },
+        ));
+    });
+    app.prompt_autocomplete_task = Some(task.abort_handle());
+}
+
+async fn prompt_path_suggestions(
+    root: &Path,
+    key: &PromptAutocompleteKey,
+) -> Vec<PromptAutocompleteItem> {
+    const MAX_WALK_ENTRIES: usize = 20_000;
+    const MAX_SUGGESTIONS: usize = 20;
+
+    let (raw_query, is_quoted, at_prefix, quote) = match &key.context {
+        PromptAutocompleteContext::Path => {
+            if let Some(query) = key.prefix.strip_prefix("@\"") {
+                (query, true, true, '"')
+            } else if let Some(query) = key.prefix.strip_prefix('@') {
+                (query, false, true, '"')
+            } else {
+                return Vec::new();
+            }
+        }
+        PromptAutocompleteContext::FilePath => {
+            if let Some(query) = key.prefix.strip_prefix('"') {
+                (query, true, false, '"')
+            } else if let Some(query) = key.prefix.strip_prefix('\'') {
+                (query, true, false, '\'')
+            } else {
+                (key.prefix.as_str(), false, false, '"')
+            }
+        }
+        PromptAutocompleteContext::SlashCommand
+        | PromptAutocompleteContext::CommandArgument { .. } => return Vec::new(),
+    };
+    if raw_query.starts_with('/') || raw_query.starts_with('~') {
+        return Vec::new();
+    }
+
+    let (display_base, search_base, name_query) =
+        if let Some((directory, name)) = raw_query.rsplit_once('/') {
+            let display_base = format!("{directory}/");
+            let search_base = display_base.trim_start_matches("./").to_owned();
+            (display_base, search_base, name.to_owned())
+        } else {
+            (String::new(), String::new(), raw_query.to_owned())
+        };
+    if PathBuf::from(&search_base).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Vec::new();
+    }
+
+    let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
+    let walk = match LocalToolFileSystem
+        .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
+        .await
+    {
+        Ok(walk) => walk,
+        Err(_) => return Vec::new(),
+    };
+    let query_lower = name_query.to_lowercase();
+    let query_is_case_sensitive = name_query.chars().any(char::is_uppercase);
+    let base_prefix = if search_base.is_empty() {
+        String::new()
+    } else if search_base.ends_with('/') {
+        search_base.clone()
+    } else {
+        format!("{search_base}/")
+    };
+    let mut matches = Vec::new();
+    for entry in walk.entries {
+        let Some(relative_path) = entry.relative_path.strip_prefix(&base_prefix) else {
+            continue;
+        };
+        if relative_path.is_empty() {
+            continue;
+        }
+        let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
+        let matches_query = if query_is_case_sensitive {
+            basename.contains(&name_query)
+        } else {
+            basename.to_lowercase().contains(&query_lower)
+        };
+        if !query_lower.is_empty() && !matches_query {
+            continue;
+        }
+
+        let lower_name = basename.to_lowercase();
+        let score = (if query_lower.is_empty() {
+            1
+        } else if lower_name == query_lower {
+            100
+        } else if lower_name.starts_with(&query_lower) {
+            80
+        } else if lower_name.contains(&query_lower) {
+            50
+        } else if relative_path.to_lowercase().contains(&query_lower) {
+            30
+        } else {
+            0
+        }) + if entry.is_directory { 10 } else { 0 };
+        let display_path = format!("{display_base}{relative_path}");
+        let depth = relative_path.matches('/').count();
+        matches.push((
+            score,
+            depth,
+            display_path.len(),
+            display_path,
+            basename.to_owned(),
+            entry.is_directory,
+        ));
+    }
+    matches.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(&right.3))
+    });
+
+    matches
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|(_, _, _, display_path, basename, is_directory)| {
+            let completion_path = if is_directory {
+                format!("{display_path}/")
+            } else {
+                display_path.clone()
+            };
+            let needs_quotes =
+                is_quoted || completion_path.chars().any(prompt_autocomplete_separator);
+            let path_value = if needs_quotes {
+                format!("{quote}{completion_path}{quote}")
+            } else {
+                completion_path
+            };
+            let value = if at_prefix {
+                format!("@{path_value}")
+            } else {
+                path_value
+            };
+            PromptAutocompleteItem {
+                value,
+                label: if is_directory {
+                    format!("{basename}/")
+                } else {
+                    basename
+                },
+                description: display_path,
+                is_directory,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    if !prompt_editor_active(app) {
+        if app.prompt_autocomplete_menu.is_some()
+            || app.prompt_autocomplete_task.is_some()
+            || app.prompt_autocomplete_request.is_some()
+        {
+            app.cancel_prompt_autocomplete();
+        }
+        return None;
+    }
+    app.prompt_autocomplete_menu.as_ref()?;
+    let keymap = app.keymap.current();
+    let tab = keymap.matches(&key, keymap::INPUT_TAB);
+    let key = remap_selection_key(&keymap, &key);
+    let key = if key.code == KeyCode::Tab {
+        if tab {
+            key
+        } else {
+            KeyEvent::new(KeyCode::Null, KeyModifiers::NONE)
+        }
+    } else if tab {
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+    } else {
+        key
+    };
+    match key.code {
+        KeyCode::Esc if key.modifiers.is_empty() => {
+            app.cancel_prompt_autocomplete();
+            Some(Action::None)
+        }
+        KeyCode::Up if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = if menu.selected == 0 {
+                    menu.items.len().saturating_sub(1)
+                } else {
+                    menu.selected - 1
+                };
+            }
+            Some(Action::None)
+        }
+        KeyCode::Down if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = if menu.selected + 1 >= menu.items.len() {
+                    0
+                } else {
+                    menu.selected + 1
+                };
+            }
+            Some(Action::None)
+        }
+        KeyCode::PageUp if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = menu.selected.saturating_sub(5);
+            }
+            Some(Action::None)
+        }
+        KeyCode::PageDown if key.modifiers.is_empty() => {
+            if let Some(menu) = &mut app.prompt_autocomplete_menu {
+                menu.selected = (menu.selected + 5).min(menu.items.len().saturating_sub(1));
+            }
+            Some(Action::None)
+        }
+        KeyCode::Tab if key.modifiers.is_empty() => {
+            let menu = app.prompt_autocomplete_menu.as_ref()?;
+            let item = menu.items.get(menu.selected)?.clone();
+            let key = app.prompt_autocomplete_request.clone()?;
+            apply_prompt_autocomplete(app, &key, &item);
+            app.cancel_prompt_autocomplete();
+            Some(Action::None)
+        }
+        KeyCode::Enter if key.modifiers.is_empty() => {
+            let menu = app.prompt_autocomplete_menu.as_ref()?;
+            let item = menu.items.get(menu.selected)?.clone();
+            let completion_key = app.prompt_autocomplete_request.clone()?;
+            let submits_command = matches!(
+                &completion_key.context,
+                PromptAutocompleteContext::SlashCommand
+            );
+            apply_prompt_autocomplete(app, &completion_key, &item);
+            app.cancel_prompt_autocomplete();
+            if submits_command {
+                None
+            } else {
+                Some(Action::None)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_prompt_autocomplete(
+    app: &mut App,
+    key: &PromptAutocompleteKey,
+    item: &PromptAutocompleteItem,
+) {
+    let cursor_byte = key.cursor_byte.min(app.prompt.len());
+    let after_cursor = &app.prompt[cursor_byte..];
+    let (replacement, cursor_offset) = match &key.context {
+        PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
+            let quote = match &key.context {
+                PromptAutocompleteContext::Path if item.value.starts_with("@\"") => Some('"'),
+                PromptAutocompleteContext::FilePath if item.value.starts_with('"') => Some('"'),
+                PromptAutocompleteContext::FilePath if item.value.starts_with('\'') => Some('\''),
+                _ => None,
+            };
+            let after_cursor = if quote
+                .is_some_and(|quote| item.value.ends_with(quote) && after_cursor.starts_with(quote))
+            {
+                &after_cursor[1..]
+            } else {
+                after_cursor
+            };
+            let suffix = if item.is_directory { "" } else { " " };
+            let cursor_offset =
+                if item.is_directory && quote.is_some_and(|quote| item.value.ends_with(quote)) {
+                    item.value.len().saturating_sub(1)
+                } else {
+                    item.value.len()
+                } + suffix.len();
+            (
+                format!("{}{suffix}{after_cursor}", item.value),
+                cursor_offset,
+            )
+        }
+        PromptAutocompleteContext::SlashCommand => {
+            let replacement = format!("{} {after_cursor}", item.value);
+            (replacement, item.value.len() + 1)
+        }
+        PromptAutocompleteContext::CommandArgument { .. } => {
+            (format!("{}{after_cursor}", item.value), item.value.len())
+        }
+    };
+    app.record_prompt_atomic_edit();
+    app.exit_prompt_history_browsing();
+    app.prompt
+        .replace_range(key.replacement_start..cursor_byte, &replacement);
+    app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
+}
+
+fn submit_prompt_action(app: &mut App) -> Action {
+    if replace_backslash_enter_with_newline(app) {
+        return Action::None;
+    }
+    let prompt = app.expanded_prompt().trim().to_owned();
+    if !prompt.starts_with("/name") {
+        app.rename_prefill = false;
+    }
+    if app.state == RunState::Editing
+        && let Some(bash) = parse_bash_prompt(&prompt)
+    {
+        if app.remote_access.is_some() {
+            app.status = "Bash mode is available for local tabs".to_owned();
+            return Action::None;
+        }
+        if app.bash_running {
+            app.status = "Wait for the running command to finish".to_owned();
+            return Action::None;
+        }
+        return match bash {
+            Ok((command, exclude_from_context)) => Action::SubmitBash {
+                command,
+                exclude_from_context,
+            },
+            Err(message) => {
+                app.status = message;
+                Action::None
+            }
+        };
+    }
+    if prompt == "/quit" {
+        Action::Quit
+    } else if prompt == "/new" {
+        Action::NewTab
+    } else if app.state == RunState::Running {
+        Action::Submit(prompt)
+    } else if prompt.is_empty() && app.pending_images.is_empty() {
+        app.status = "Enter a prompt before sending".to_owned();
+        Action::None
+    } else {
+        Action::Submit(prompt)
+    }
+}
+
+pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
+    let keymap = app.keymap.current();
+    // An open transcript search owns every key: it edits its query and walks its matches, so
+    // nothing reaches the prompt editor or a panel until it closes.
+    if app.search.is_some() {
+        return handle_transcript_search_key(app, &keymap, &key);
+    }
+    if app.show_todos {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_todos = false;
+            app.todos_scroll_from_bottom = 0;
+            app.status = "Closed TODO list".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.todos_scroll_from_bottom = app.todos_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.todos_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.todos_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+    if app.show_goal {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.show_goal = false;
+            app.goal_scroll_from_bottom = 0;
+            app.status = "Closed goal".to_owned();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(1);
+            }
+            KeyCode::PageUp => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(5);
+            }
+            KeyCode::Home => app.goal_scroll_from_bottom = usize::MAX,
+            KeyCode::End => app.goal_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+
+    if let Some(mut editor) = app.tree_label_edit.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Esc => {
+                app.status = "Tree label edit cancelled".to_owned();
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let label = editor.text.trim().to_owned();
+                app.status = if label.is_empty() {
+                    "Clearing tree label…".to_owned()
+                } else {
+                    "Saving tree label…".to_owned()
+                };
+                return Action::SetTreeLabel {
+                    target: editor.target,
+                    label: (!label.is_empty()).then_some(label),
+                };
+            }
+            KeyCode::Backspace => {
+                if editor.cursor > 0 {
+                    let byte_start = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor - 1)
+                        .map_or(0, |(byte, _)| byte);
+                    let byte_end = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(editor.cursor)
+                        .map_or(editor.text.len(), |(byte, _)| byte);
+                    editor.text.replace_range(byte_start..byte_end, "");
+                    editor.cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                let byte_start = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                let byte_end = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor + 1)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.replace_range(byte_start..byte_end, "");
+            }
+            KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                editor.cursor = (editor.cursor + 1).min(editor.text.graphemes(true).count());
+            }
+            KeyCode::Home => editor.cursor = 0,
+            KeyCode::End => editor.cursor = editor.text.graphemes(true).count(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.text.clear();
+                editor.cursor = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let byte = editor
+                    .text
+                    .grapheme_indices(true)
+                    .nth(editor.cursor)
+                    .map_or(editor.text.len(), |(byte, _)| byte);
+                editor.text.insert(byte, character);
+                editor.cursor += 1;
+            }
+            _ => {}
+        }
+        app.tree_label_edit = Some(editor);
+        return Action::None;
+    }
+
+    if let Some(mut editor) = app.scoped_models_editor.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let all_ids = editor
+            .items
+            .iter()
+            .map(|item| item.key.clone())
+            .collect::<Vec<_>>();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = if editor.dirty {
+                    "Closed model scope editor · session changes are active but not saved with s"
+                        .to_owned()
+                } else {
+                    "Closed model scope editor".to_owned()
+                };
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !all_ids.is_empty() => {
+                editor.selected = if editor.selected == 0 {
+                    all_ids.len() - 1
+                } else {
+                    editor.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if !all_ids.is_empty() => {
+                editor.selected = (editor.selected + 1) % all_ids.len();
+            }
+            KeyCode::PageUp => {
+                editor.selected = editor.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                editor.selected = (editor.selected + 10).min(all_ids.len().saturating_sub(1));
+            }
+            KeyCode::Home => editor.selected = 0,
+            KeyCode::End => editor.selected = all_ids.len().saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') if all_ids.get(editor.selected).is_some() => {
+                let key = all_ids[editor.selected].clone();
+                editor.enabled_ids =
+                    scoped_selection_toggle(editor.enabled_ids.as_deref(), &all_ids, &key);
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models = scope.clone();
+                app.status = format!(
+                    "Model scope · {}",
+                    scoped_selection_label(editor.enabled_ids.as_deref(), all_ids.len())
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+            KeyCode::Char('a') if plain => {
+                editor.enabled_ids = None;
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(None, &app.scoped_model_options);
+                app.scoped_models = scope.clone();
+                app.status = format!("Model scope · all {} enabled", all_ids.len());
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+            KeyCode::Char('c') if plain => {
+                editor.enabled_ids = Some(Vec::new());
+                editor.dirty = true;
+                app.scoped_models.clear();
+                app.status = "Model scope · none selected · all models remain available".to_owned();
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(Vec::new());
+            }
+            KeyCode::Char('s') if plain => {
+                let save = scoped_models_save_action(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::SaveScopedModels(save);
+            }
+            _ => {}
+        }
+        app.scoped_models_editor = Some(editor);
+        return Action::None;
+    }
+
+    if let Some(mut panel) = app.durable_panel.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if panel.detail.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    panel.detail = None;
+                    app.scroll_from_bottom = 0;
+                    app.status = "Durable tasks · read-only".to_owned();
+                }
+                KeyCode::Char('r') if plain => {
+                    let task_id = panel.detail.as_ref().map(|detail| detail.task.id);
+                    if let (Some(detail), Some(task_id)) = (panel.detail.as_mut(), task_id) {
+                        detail.loading = true;
+                        app.status = format!("Reloading Durable task #{task_id}…");
+                        app.durable_panel = Some(panel);
+                        return Action::Durable(DurableAction::OpenDetail(task_id));
+                    }
+                }
+                KeyCode::Char('n') if plain => {
+                    let detail = panel.detail.as_mut().expect("detail checked above");
+                    if detail.loading {
+                        app.status = "Durable transcript page is already loading".to_owned();
+                    } else if let Some(after) = durable_detail_begin_next_page(detail) {
+                        let task_id = detail.task.id;
+                        let conversation_id = detail.task.conversation_id;
+                        app.status = format!("Loading Durable transcript after entry #{after}…");
+                        app.durable_panel = Some(panel);
+                        return Action::Durable(DurableAction::LoadNextPage {
+                            task_id,
+                            conversation_id,
+                            after,
+                        });
+                    } else {
+                        app.status = "No more Durable transcript entries".to_owned();
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(1);
+                }
+                KeyCode::PageUp => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                }
+                KeyCode::PageDown => {
+                    app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                }
+                KeyCode::Home => app.scroll_from_bottom = usize::MAX,
+                KeyCode::End => app.scroll_from_bottom = 0,
+                _ => {}
+            }
+            app.durable_panel = Some(panel);
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Closed Durable task panel".to_owned();
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !panel.tasks.is_empty() => {
+                panel.selected = if panel.selected == 0 {
+                    panel.tasks.len() - 1
+                } else {
+                    panel.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if !panel.tasks.is_empty() => {
+                panel.selected = (panel.selected + 1) % panel.tasks.len();
+            }
+            KeyCode::PageUp => panel.selected = panel.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                panel.selected = (panel.selected + 10).min(panel.tasks.len().saturating_sub(1));
+            }
+            KeyCode::Home => panel.selected = 0,
+            KeyCode::End => panel.selected = panel.tasks.len().saturating_sub(1),
+            KeyCode::Char('r') if plain => {
+                panel.loading = true;
+                app.status = "Refreshing Durable tasks…".to_owned();
+                app.durable_panel = Some(panel);
+                return Action::Durable(DurableAction::Refresh);
+            }
+            KeyCode::Enter if !panel.tasks.is_empty() => {
+                let task = panel.tasks[panel.selected].clone();
+                let task_id = task.id;
+                panel.detail = Some(DurableTaskDetail {
+                    task,
+                    entries: Vec::new(),
+                    next_after: None,
+                    loading: true,
+                });
+                app.scroll_from_bottom = 0;
+                app.status = format!("Loading Durable task #{task_id}…");
+                app.durable_panel = Some(panel);
+                return Action::Durable(DurableAction::OpenDetail(task_id));
+            }
+            _ => {}
+        }
+        app.durable_panel = Some(panel);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.model_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            app.status = "Model selection cancelled".to_owned();
+            return Action::None;
+        }
+        let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let value = filtered.get(picker.selected).map(|item| item.value.clone());
+            drop(filtered);
+            match value {
+                Some(value) => save_default_model_value(app, &theme::settings_path(), &value),
+                None => app.status = "No matching models".to_owned(),
+            }
+            app.model_picker = Some(picker);
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up => {
+                picker.selected = if picker.selected == 0 {
+                    filtered.len().saturating_sub(1)
+                } else {
+                    picker.selected - 1
+                };
+            }
+            KeyCode::Down => {
+                picker.selected = if filtered.is_empty() {
+                    0
+                } else {
+                    (picker.selected + 1) % filtered.len()
+                };
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = filtered.get(picker.selected) {
+                    return Action::SelectModel(item.value.clone());
+                }
+                app.model_picker = Some(picker);
+                app.status = "No matching models".to_owned();
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(character);
+                picker.selected = 0;
+            }
+            _ => {}
+        }
+        drop(filtered);
+        app.model_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.settings_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let len = picker.items.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                picker.selected = if picker.selected == 0 {
+                    len - 1
+                } else {
+                    picker.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                picker.selected = (picker.selected + 1) % len;
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = len.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(row) = picker.items.get(picker.selected).copied() {
+                    match row {
+                        SettingsRow::Model => {
+                            app.settings_picker = Some(picker);
+                            open_model_picker(app);
+                            return Action::None;
+                        }
+                        SettingsRow::Theme => {
+                            app.settings_picker = Some(picker);
+                            handle_tui_theme_command(app, "/theme");
+                            return Action::None;
+                        }
+                        _ => {
+                            app.settings_picker = Some(picker);
+                            return Action::Settings(row);
+                        }
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Settings closed".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.settings_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.theme_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let changed = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+                true
+            }
+            KeyCode::Home => {
+                picker.selected = 0;
+                true
+            }
+            KeyCode::End => {
+                picker.selected = picker.items.len().saturating_sub(1);
+                true
+            }
+            KeyCode::Enter => {
+                if let Some(setting) = picker.items.get(picker.selected) {
+                    match theme::save_setting(setting) {
+                        Ok(name) => {
+                            app.status = format!("Theme set to {name}");
+                            app.scroll_from_bottom = 0;
+                        }
+                        Err(error) => {
+                            app.status = format!(
+                                "Could not save theme: {}",
+                                sanitize_terminal_text(&format!("{error:#}"))
+                            );
+                            app.theme_picker = Some(picker);
+                        }
+                    }
+                }
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                match theme::restore_active_setting() {
+                    Ok(name) => app.status = format!("Theme selection cancelled · restored {name}"),
+                    Err(error) => {
+                        app.status = format!(
+                            "Could not restore theme: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        );
+                    }
+                }
+                app.scroll_from_bottom = 0;
+                return Action::None;
+            }
+            _ => {
+                app.theme_picker = Some(picker);
+                return Action::None;
+            }
+        };
+        if changed && let Some(setting) = picker.items.get(picker.selected) {
+            match theme::preview_setting(setting) {
+                Ok(name) => {
+                    app.status = format!(
+                        "Previewing {name} · Enter save · Esc cancel · /theme reload rescans files"
+                    );
+                }
+                Err(error) => {
+                    app.status = format!(
+                        "Could not preview theme: {}",
+                        sanitize_terminal_text(&format!("{error:#}"))
+                    );
+                }
+            }
+            app.scroll_from_bottom = 0;
+        }
+        app.theme_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.thinking_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = picker.items.len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = picker.items.get(picker.selected)
+                    && let Some(selection) = parse_thinking_level_name(&item.value)
+                {
+                    return Action::SetThinking(selection);
+                }
+                app.thinking_picker = Some(picker);
+                return Action::None;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                close_thinking_picker(app);
+                return Action::None;
+            }
+            _ => {
+                app.thinking_picker = Some(picker);
+                return Action::None;
+            }
+        }
+        app.thinking_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.session_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        if let Some(mut rename) = picker.rename.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    app.status = "Session rename cancelled".to_owned();
+                    app.session_picker = Some(picker);
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    let name = rename.name.trim().to_owned();
+                    if name.is_empty() {
+                        picker.rename = Some(rename);
+                        app.session_picker = Some(picker);
+                        app.status = "Session name cannot be empty · Esc cancels".to_owned();
+                        return Action::None;
+                    }
+                    app.status = "Saving session name…".to_owned();
+                    return Action::RenameSession {
+                        session_id: rename.session_id,
+                        name,
+                    };
+                }
+                KeyCode::Backspace => {
+                    if rename.cursor > 0 {
+                        let byte_start = rename
+                            .name
+                            .grapheme_indices(true)
+                            .nth(rename.cursor - 1)
+                            .map_or(0, |(byte, _)| byte);
+                        let byte_end = rename
+                            .name
+                            .grapheme_indices(true)
+                            .nth(rename.cursor)
+                            .map_or(rename.name.len(), |(byte, _)| byte);
+                        rename.name.replace_range(byte_start..byte_end, "");
+                        rename.cursor -= 1;
+                    }
+                }
+                KeyCode::Delete => {
+                    let byte_start = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    let byte_end = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor + 1)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    rename.name.replace_range(byte_start..byte_end, "");
+                }
+                KeyCode::Left => rename.cursor = rename.cursor.saturating_sub(1),
+                KeyCode::Right => {
+                    rename.cursor = (rename.cursor + 1).min(rename.name.graphemes(true).count());
+                }
+                KeyCode::Home => rename.cursor = 0,
+                KeyCode::End => rename.cursor = rename.name.graphemes(true).count(),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    rename.name.clear();
+                    rename.cursor = 0;
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    let byte = rename
+                        .name
+                        .grapheme_indices(true)
+                        .nth(rename.cursor)
+                        .map_or(rename.name.len(), |(byte, _)| byte);
+                    rename.name.insert(byte, character);
+                    rename.cursor += 1;
+                }
+                _ => {}
+            }
+            picker.rename = Some(rename);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if let Some(session_id) = picker.pending_delete {
+            let plain_n = key.code == KeyCode::Char('n')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Enter => {
+                    picker.pending_delete = None;
+                    app.session_picker = Some(picker);
+                    app.status = format!("Deleting session {session_id}…");
+                    return Action::DeleteSession(session_id);
+                }
+                KeyCode::Esc => {
+                    picker.pending_delete = None;
+                    app.status = "Session deletion cancelled".to_owned();
+                }
+                _ if plain_n => {
+                    picker.pending_delete = None;
+                    app.status = "Session deletion cancelled".to_owned();
+                }
+                _ => {}
+            }
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        let filtered = filtered_session_picker_items(
+            &picker.items,
+            &picker.query,
+            picker.scope,
+            picker.current_dir.as_deref(),
+            picker.sort,
+        );
+        if keymap.matches(&key, keymap::SESSION_RENAME) {
+            if let Some(item) = filtered.get(picker.selected).copied() {
+                let current_name = if item.name == "(unnamed)" {
+                    String::new()
+                } else {
+                    item.name.clone()
+                };
+                picker.rename = Some(SessionRenameEditor {
+                    session_id: item.id,
+                    cursor: current_name.graphemes(true).count(),
+                    name: current_name,
+                });
+                app.status = "Rename session".to_owned();
+            } else {
+                app.status = "No session selected to rename".to_owned();
+            }
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('s') {
+            picker.sort = picker.sort.toggle();
+            picker.selected = 0;
+            app.status = format!("Sorting sessions by {}", picker.sort.label());
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if ctrl && key.code == KeyCode::Char('d') {
+            if let Some(item) = filtered.get(picker.selected).copied() {
+                picker.pending_delete = Some(item.id);
+                app.status = "Delete session? Enter confirm · Esc cancel".to_owned();
+            } else {
+                app.status = "No session selected to delete".to_owned();
+            }
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => {
+                picker.selected = (picker.selected + 1).min(filtered.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
+            KeyCode::Tab => {
+                picker.scope = picker.scope.toggle();
+                picker.selected = 0;
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(character);
+                picker.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(item) = filtered.get(picker.selected).copied() {
+                    app.status = format!("Resuming session {}…", item.id);
+                    return Action::ResumeTab(item.id);
+                }
+            }
+            KeyCode::Esc => {
+                app.status = "Resume cancelled".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        drop(filtered);
+        app.session_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.branch_picker.take() {
+        let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
+        if is_tree {
+            let plain_s = key.code == KeyCode::Char('s')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+            if app.tree_navigation_confirm && plain_s {
+                app.tree_navigation_confirm = false;
+                if let Some(target) = picker
+                    .items
+                    .get(picker.selected)
+                    .and_then(|item| item.entry_id)
+                {
+                    return Action::NavigateTree {
+                        target,
+                        summarize: true,
+                        custom_instructions: None,
+                    };
+                }
+                app.status = "No selectable entry to navigate to".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            app.tree_navigation_confirm = false;
+            if plain_s {
+                app.tree_navigation_confirm = true;
+                app.status = "Press s again to summarize and navigate".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
+                if app.remote_access.is_some() {
+                    app.status = "Label editing is unsupported for remote sessions".to_owned();
+                    app.branch_picker = Some(picker);
+                    return Action::None;
+                }
+                if let Some(id) = picker
+                    .items
+                    .get(picker.selected)
+                    .and_then(|item| item.entry_id)
+                {
+                    let current_label = picker
+                        .tree
+                        .as_ref()
+                        .and_then(|tree| tree.nodes.get(&id))
+                        .and_then(|node| node.label.clone())
+                        .unwrap_or_default();
+                    app.tree_label_edit = Some(TreeLabelEditor {
+                        target: id,
+                        cursor: current_label.graphemes(true).count(),
+                        text: current_label,
+                    });
+                    app.status =
+                        "Edit tree label · Enter save · empty clears · Esc cancel".to_owned();
+                }
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_TOGGLE_LABEL_TIMESTAMP) {
+                let mut enabled = false;
+                if let Some(tree) = picker.tree.as_mut() {
+                    enabled = !tree.show_label_timestamps;
+                    tree.show_label_timestamps = enabled;
+                }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = format!(
+                    "Session tree · label timestamps {}",
+                    if enabled { "on" } else { "off" }
+                );
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            let filter = if keymap.matches(&key, keymap::TREE_FILTER_DEFAULT) {
+                Some(SessionTreeFilter::Default)
+            } else if keymap.matches(&key, keymap::TREE_FILTER_NO_TOOLS) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::NoTools) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::NoTools
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_USER_ONLY) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::UserOnly) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::UserOnly
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_LABELED_ONLY) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::LabeledOnly) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::LabeledOnly
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_ALL) {
+                let current = picker.tree.as_ref().map(|tree| tree.filter);
+                Some(if current == Some(SessionTreeFilter::All) {
+                    SessionTreeFilter::Default
+                } else {
+                    SessionTreeFilter::All
+                })
+            } else if keymap.matches(&key, keymap::TREE_FILTER_CYCLE_FORWARD) {
+                picker.tree.as_ref().map(|tree| tree.filter.next())
+            } else if keymap.matches(&key, keymap::TREE_FILTER_CYCLE_BACKWARD) {
+                picker.tree.as_ref().map(|tree| tree.filter.previous())
+            } else {
+                None
+            };
+            if let Some(filter) = filter {
+                if let Some(tree) = picker.tree.as_mut() {
+                    tree.filter = filter;
+                    tree.folded.clear();
+                }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = format!(
+                    "Session tree · filter: {}{}{}",
+                    filter.label(),
+                    if picker
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| !tree.search_query.is_empty())
+                    {
+                        " · search: "
+                    } else {
+                        ""
+                    },
+                    picker
+                        .tree
+                        .as_ref()
+                        .map(|tree| sanitize_single_line(&tree.search_query))
+                        .unwrap_or_default()
+                );
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_FOLD_OR_UP) {
+                session_tree_fold_or_up(&mut picker);
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::TREE_UNFOLD_OR_DOWN) {
+                session_tree_unfold_or_down(&mut picker);
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+        }
+
+        let cancelled = keymap.matches(&key, keymap::SELECT_CANCEL)
+            || (key.code == KeyCode::Char('q')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT));
+        if cancelled {
+            let has_query = picker
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.search_query.is_empty());
+            if is_tree && has_query {
+                if let Some(tree) = picker.tree.as_mut() {
+                    tree.search_query.clear();
+                    tree.folded.clear();
+                }
+                refresh_branch_picker_tree(&mut picker);
+                app.status = "Session tree search cleared".to_owned();
+                app.branch_picker = Some(picker);
+                return Action::None;
+            }
+            app.status = "Branch selection cancelled".to_owned();
+            return Action::None;
+        }
+
+        if keymap.matches(&key, keymap::SELECT_UP) || (!is_tree && key.code == KeyCode::Char('k')) {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else if keymap.matches(&key, keymap::SELECT_DOWN)
+            || (!is_tree && key.code == KeyCode::Char('j'))
+        {
+            picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_UP) {
+            picker.selected = picker.selected.saturating_sub(10);
+        } else if keymap.matches(&key, keymap::SELECT_PAGE_DOWN) {
+            picker.selected = (picker.selected + 10).min(picker.items.len().saturating_sub(1));
+        } else if key.code == KeyCode::Home {
+            picker.selected = 0;
+        } else if key.code == KeyCode::End {
+            picker.selected = picker.items.len().saturating_sub(1);
+        } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
+            if let Some(item) = picker.items.get(picker.selected) {
+                let is_current_leaf = matches!(picker.kind, BranchPickerKind::Tree)
+                    && picker
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.leaf == item.entry_id);
+                if is_current_leaf {
+                    app.status =
+                        "Already at the current session leaf · choose another entry to branch"
+                            .to_owned();
+                    app.branch_picker = Some(picker);
+                    return Action::None;
+                }
+                if is_tree && app.remote_access.is_some() {
+                    app.status =
+                        "Remote session tree is read-only · branching and label edits are unavailable"
+                            .to_owned();
+                    app.branch_picker = Some(picker);
+                    return Action::None;
+                }
+                app.pending_branch = Some((picker.session_id, item.point, item.prompt.clone()));
+                app.status = "Opening branch…".to_owned();
+                return Action::None;
+            }
+            app.branch_picker = Some(picker);
+            return Action::None;
+        } else if is_tree && key.code == KeyCode::Tab {
+            if let Some(id) = picker
+                .items
+                .get(picker.selected)
+                .and_then(|item| item.entry_id)
+                && let Some(tree) = picker.tree.as_mut()
+            {
+                if !tree.folded.remove(&id) {
+                    tree.folded.insert(id);
+                }
+                refresh_branch_picker_tree(&mut picker);
+            }
+        } else if is_tree && key.code == KeyCode::Backspace {
+            let changed = picker.tree.as_mut().is_some_and(|tree| {
+                let changed = tree.search_query.pop().is_some();
+                if changed {
+                    tree.folded.clear();
+                }
+                changed
+            });
+            if changed {
+                refresh_branch_picker_tree(&mut picker);
+            }
+        } else if is_tree
+            && let KeyCode::Char(character) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            if let Some(tree) = picker.tree.as_mut() {
+                tree.search_query.push(character);
+                tree.folded.clear();
+            }
+            refresh_branch_picker_tree(&mut picker);
+        }
+        app.branch_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(direction) = app.prompt_jump {
+        if !prompt_editor_active(app) {
+            app.prompt_jump = None;
+        } else if prompt_jump_direction(&key, &keymap).is_some() {
+            app.prompt_jump = None;
+            return Action::None;
+        } else if let KeyCode::Char(character) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            app.prompt_jump = None;
+            app.jump_prompt_to_char(&character.to_string(), direction);
+            return Action::None;
+        } else {
+            app.prompt_jump = None;
+        }
+    }
+
+    // Tab and global shortcuts only apply to the base prompt editor. Panels,
+    // pickers, login, and interactions handle their own keys below.
+    if prompt_editor_active(app) {
+        if transcript_scroll_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
+            app.search = Some(TranscriptSearch {
+                query: String::new(),
+                matches: Vec::new(),
+                current: 0,
+            });
+            return Action::None;
+        }
+        if let Some(scrolled) = alt_screen_scroll(app, &keymap, &key) {
+            app.scroll_from_bottom = scrolled;
+            return Action::None;
+        }
+        if keymap.matches(&key, keymap::TAB_NEXT) {
+            return Action::NextTab;
+        }
+        if keymap.matches(&key, keymap::TAB_PREVIOUS) {
+            return Action::PreviousTab;
+        }
+        if keymap.matches(&key, keymap::TAB_NEW) {
+            return Action::NewTab;
+        }
+        if keymap.matches(&key, keymap::TAB_CLOSE) {
+            return Action::CloseTab;
+        }
+        if keymap.matches(&key, keymap::TOOLS_EXPAND) {
+            return Action::ToggleToolDetails;
+        }
+        if keymap.matches(&key, keymap::THINKING_TOGGLE) {
+            return Action::ToggleThinkingBlocks;
+        }
+        if keymap.matches(&key, keymap::MODEL_SELECT) {
+            return Action::OpenModelPicker;
+        }
+        if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+            return Action::PasteClipboard;
+        }
+        if keymap.matches(&key, keymap::MESSAGE_COPY) {
+            return Action::CopyLastMessage;
+        }
+        if keymap.matches(&key, keymap::INPUT_COPY) {
+            return Action::CopyPromptInput;
+        }
+        if keymap.matches(&key, keymap::THINKING_SAVE) {
+            return Action::SaveThinkingLevel;
+        }
+        if keymap.matches(&key, keymap::PROGRESS_TOGGLE) {
+            return Action::ToggleProgressDetails;
+        }
+        if keymap.matches(&key, keymap::SUSPEND) {
+            return Action::Suspend;
+        }
+        if matches!(app.state, RunState::Running) {
+            if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+                return Action::QueueFollowUp;
+            }
+            if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
+                return Action::Dequeue;
+            }
+        }
+        if keymap.matches(&key, keymap::EDITOR_EXTERNAL) {
+            return Action::ExternalEditor;
+        }
+        if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
+            return if app.access_panel.is_some() {
+                Action::Access(AccessAction::Close)
+            } else {
+                Action::ToggleAccess
+            };
+        }
+        if keymap.matches(&key, keymap::SESSION_NEW) {
+            return Action::NewTab;
+        }
+        if keymap.matches(&key, keymap::SESSION_TREE) {
+            return Action::OpenTree;
+        }
+        if keymap.matches(&key, keymap::SESSION_FORK) {
+            return Action::OpenFork;
+        }
+        if keymap.matches(&key, keymap::SESSION_RESUME) {
+            return Action::OpenResume;
+        }
+        if keymap.matches(&key, keymap::SESSION_RENAME) {
+            app.set_prompt("/name ".to_owned());
+            app.rename_prefill = true;
+            app.status =
+                "Rename session · type a name after /name · Enter save · Esc cancel".to_owned();
+            return Action::None;
+        }
+    }
+
+    if let Some(panel) = app.access_panel.as_ref() {
+        if key.code == KeyCode::Esc
+            || key.code == KeyCode::Char('q')
+            || keymap.matches(&key, keymap::ACCESS_TOGGLE)
+        {
+            return Action::Access(AccessAction::Close);
+        }
+        if panel.revoke_confirmation.is_some() {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => Action::Access(AccessAction::ConfirmRevoke),
+                KeyCode::Char('n') => Action::Access(AccessAction::CancelRevoke),
+                _ => Action::None,
+            };
+        }
+        if panel.created_token.is_some() && key.code == KeyCode::Char('c') {
+            return Action::Access(AccessAction::AcknowledgeToken);
+        }
+        if matches!(&panel.identity, RemoteAccess::Owner) {
+            return match key.code {
+                KeyCode::Char('r') => Action::Access(AccessAction::Refresh),
+                KeyCode::Char('v') => {
+                    Action::Access(AccessAction::Create(RemoteGrantPermission::View))
+                }
+                KeyCode::Char('f') => {
+                    Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
+                }
+                KeyCode::Up => Action::Access(AccessAction::MoveUp),
+                KeyCode::Down => Action::Access(AccessAction::MoveDown),
+                KeyCode::Char('d') => Action::Access(AccessAction::BeginRevoke),
+                _ => Action::None,
+            };
+        }
+        return Action::None;
+    }
+
+    if app.tool_detail_focus.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(4) => {
+                return Action::ExitToolDetailFocus;
+            }
+            KeyCode::Up | KeyCode::Char('k') => return Action::MoveToolDetailFocus(-1),
+            KeyCode::Down | KeyCode::Char('j') => return Action::MoveToolDetailFocus(1),
+            KeyCode::Enter => return Action::ToggleFocusedToolDetail,
+            KeyCode::Left => return Action::CollapseFocusedToolDetail,
+            KeyCode::Right => return Action::ExpandFocusedToolDetail,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                app.reveal_focused_tool_detail = false;
+                return Action::None;
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                app.reveal_focused_tool_detail = false;
+                return Action::None;
+            }
+            _ => return Action::None,
+        }
+    }
+
+    if prompt_editor_active(app)
+        && let Some(direction) = prompt_jump_direction(&key, &keymap)
+    {
+        app.prompt_jump = Some(direction);
+        return Action::None;
+    }
+
+    if key.code == KeyCode::F(4) && app.state != RunState::AwaitingInteraction {
+        return Action::FocusToolDetails;
+    }
+
+    if app.is_view_only() {
+        if keymap.matches(&key, keymap::ACCESS_TOGGLE) {
+            return Action::ToggleAccess;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match app.state {
+                RunState::Editing => Action::Quit,
+                RunState::Connecting | RunState::Uncertain | RunState::Unavailable => {
+                    Action::CloseTab
+                }
+                _ => {
+                    app.status = "View-only guest · cancellation is disabled".to_owned();
+                    Action::None
+                }
+            };
+        }
+        return match (app.state, key.code) {
+            (RunState::Editing, KeyCode::Esc) => Action::Quit,
+            (RunState::Editing, KeyCode::PageUp)
+            | (RunState::Running, KeyCode::PageUp)
+            | (RunState::AwaitingInteraction, KeyCode::PageUp)
+            | (RunState::Cancelling, KeyCode::PageUp)
+            | (RunState::Connecting, KeyCode::PageUp)
+            | (RunState::Uncertain, KeyCode::PageUp)
+            | (RunState::Unavailable, KeyCode::PageUp) => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            (RunState::Editing, KeyCode::PageDown)
+            | (RunState::Running, KeyCode::PageDown)
+            | (RunState::AwaitingInteraction, KeyCode::PageDown)
+            | (RunState::Cancelling, KeyCode::PageDown)
+            | (RunState::Connecting, KeyCode::PageDown)
+            | (RunState::Uncertain, KeyCode::PageDown)
+            | (RunState::Unavailable, KeyCode::PageDown) => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            (
+                RunState::Running
+                | RunState::AwaitingInteraction
+                | RunState::Cancelling
+                | RunState::Uncertain,
+                KeyCode::Esc,
+            ) => Action::CloseTab,
+            (
+                RunState::Connecting | RunState::Unavailable,
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter,
+            ) => Action::CloseTab,
+            (RunState::Editing, KeyCode::Enter) => {
+                let prompt = app.expanded_prompt().trim().to_owned();
+                if parse_tui_session_name_command(&prompt).is_some()
+                    || parse_tui_model_command(&prompt).is_some()
+                    || parse_tui_theme_command(&prompt).is_some()
+                    || parse_tui_todos_command(&prompt).is_some()
+                    || parse_tui_goal_command(&prompt).is_some()
+                    || parse_tui_thinking_command(&prompt).is_some()
+                    || parse_tui_agent_setting_command(&prompt).is_some()
+                    || parse_tui_manual_compaction_command(&prompt).is_some()
+                    || parse_tui_scoped_models_command(&prompt).is_some()
+                    || parse_tui_durable_command(&prompt).is_some()
+                {
+                    Action::Submit(prompt)
+                } else {
+                    app.status = "View-only guest · prompts are disabled".to_owned();
+                    Action::None
+                }
+            }
+            _ => Action::None,
+        };
+    }
+
+    if keymap.matches(&key, keymap::APP_CLEAR) {
+        return match app.state {
+            // Pi routes Ctrl+C to the active selection; a pending interaction
+            // is the closest equivalent and keeps Esc's cancel path.
+            RunState::AwaitingInteraction | RunState::Uncertain => Action::Cancel,
+            // Session operations such as manual compaction advertise Ctrl+C
+            // as an interrupt alongside Esc, so keep that path.
+            RunState::Running if app.has_pending_session_operation() => Action::Cancel,
+            _ if app.bash_running => Action::Cancel,
+            RunState::Cancelling => Action::None,
+            _ => {
+                let now = Instant::now();
+                if app
+                    .last_ctrl_c
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+                {
+                    app.last_ctrl_c = None;
+                    Action::Quit
+                } else {
+                    app.last_ctrl_c = Some(now);
+                    let had_draft = app.clear_prompt_draft();
+                    app.status = if had_draft {
+                        "Draft cleared · Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
+                    } else {
+                        "Press Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
+                    };
+                    Action::None
+                }
+            }
+        };
+    }
+
+    if prompt_editor_active(app) {
+        if keymap.matches(&key, keymap::THINKING_CYCLE) {
+            return Action::CycleThinkingLevel;
+        }
+        if keymap.matches(&key, keymap::MODEL_CYCLE_FORWARD) {
+            return Action::CycleModel(ModelCycleDirection::Forward);
+        }
+        if keymap.matches(&key, keymap::MODEL_CYCLE_BACKWARD) {
+            return Action::CycleModel(ModelCycleDirection::Backward);
+        }
+    }
+
+    if app.state == RunState::Running && app.has_pending_session_operation() {
+        if keymap.matches(&key, keymap::APP_INTERRUPT) {
+            return Action::Cancel;
+        }
+        if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+        } else if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+        }
+        return Action::None;
+    }
+
+    match app.state {
+        RunState::Editing | RunState::Running => {
+            if keymap.matches(&key, keymap::APP_INTERRUPT)
+                && (app.state == RunState::Running || app.bash_running)
+            {
+                return Action::Cancel;
+            }
+            if keymap.matches(&key, keymap::INPUT_NEW_LINE)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && keymap::ctrl_enter_inserts_newline())
+            {
+                app.insert_char('\n');
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::INPUT_SUBMIT) {
+                return submit_prompt_action(app);
+            }
+            if keymap.matches(&key, keymap::APP_EXIT)
+                && app.prompt.is_empty()
+                && app.pending_images.is_empty()
+            {
+                return Action::Quit;
+            }
+            if keymap.matches(&key, keymap::EDITOR_UNDO) {
+                app.undo_prompt();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_REDO) {
+                app.redo_prompt();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_TO_LINE_START) {
+                app.delete_prompt_to_line_start();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_TO_LINE_END) {
+                app.delete_prompt_to_line_end();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_YANK) {
+                app.yank_prompt_kill();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_YANK_POP) {
+                app.yank_pop_prompt_kill();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_WORD_BACKWARD) {
+                app.delete_prompt_word_before_cursor();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_WORD_FORWARD) {
+                app.delete_prompt_word_after_cursor();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_BACKWARD) {
+                app.delete_before_cursor();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_FORWARD) {
+                app.delete_at_cursor();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_WORD_LEFT) {
+                app.move_prompt_cursor_word_left();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_WORD_RIGHT) {
+                app.move_prompt_cursor_word_right();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LINE_START) {
+                app.move_prompt_cursor_to_line_start();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LINE_END) {
+                app.move_prompt_cursor_to_line_end();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_LEFT) {
+                app.move_prompt_cursor_left();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_RIGHT) {
+                app.move_prompt_cursor_right();
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_HISTORY_PREVIOUS) {
+                app.navigate_prompt_history(-1);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_HISTORY_NEXT) {
+                app.navigate_prompt_history(1);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_UP) {
+                let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
+                if layout.cursor_row == 0 {
+                    if app.prompt_history_index.is_some()
+                        || app.prompt.is_empty()
+                        || layout.cursor_column == 0
+                    {
+                        app.navigate_prompt_history(-1);
+                    } else {
+                        let cursor = layout
+                            .cursor_positions
+                            .iter()
+                            .position(|(row, _)| *row == 0)
+                            .unwrap_or(0);
+                        app.cursor = app.snap_prompt_cursor_to_paste_marker(cursor, -1);
+                        app.prompt_vertical_column = None;
+                        app.last_prompt_edit_was_word = false;
+                        app.reset_prompt_action();
+                    }
+                } else {
+                    app.move_prompt_cursor_to_visual_row(&layout, -1);
+                }
+                return Action::None;
+            }
+            if keymap.matches(&key, keymap::EDITOR_CURSOR_DOWN) {
+                let layout = layout_prompt_input(&app.prompt, app.cursor, input_width);
+                if layout.cursor_row + 1 >= layout.lines.len() {
+                    if app.prompt_history_index.is_some() {
+                        app.navigate_prompt_history(1);
+                    } else {
+                        if let Some((index, _)) = layout
+                            .cursor_positions
+                            .iter()
+                            .enumerate()
+                            .rfind(|(_, (row, _))| *row == layout.cursor_row)
+                        {
+                            app.cursor = app.snap_prompt_cursor_to_paste_marker(index, 1);
+                        }
+                        app.prompt_vertical_column = None;
+                        app.last_prompt_edit_was_word = false;
+                        app.reset_prompt_action();
+                    }
+                } else {
+                    app.move_prompt_cursor_to_visual_row(&layout, 1);
+                }
+                return Action::None;
+            }
+            match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.insert_char(ch);
+                    Action::None
+                }
+                KeyCode::Esc => {
+                    if app.state == RunState::Running || app.bash_running {
+                        return Action::None;
+                    }
+                    if app.rename_prefill && app.prompt.trim_start().starts_with("/name") {
+                        app.rename_prefill = false;
+                        app.clear_prompt_draft();
+                        app.status = "Session rename cancelled".to_owned();
+                        return Action::None;
+                    }
+                    if app.prompt.is_empty() && app.pending_images.is_empty() {
+                        let now = Instant::now();
+                        if app.last_escape.is_some_and(|last| {
+                            now.duration_since(last) < Duration::from_millis(500)
+                        }) {
+                            app.last_escape = None;
+                            return match app.double_escape_action {
+                                preferences::DoubleEscapeAction::Disabled => Action::None,
+                                preferences::DoubleEscapeAction::Tree => Action::OpenTree,
+                                preferences::DoubleEscapeAction::Fork => Action::OpenFork,
+                            };
+                        }
+                        app.last_escape = Some(now);
+                    }
+                    Action::None
+                }
+                _ => Action::None,
+            }
+        }
+        RunState::Uncertain => match key.code {
+            KeyCode::Esc => Action::CloseTab,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        },
+        RunState::AwaitingInteraction => {
+            if keymap.matches(&key, keymap::SELECT_CANCEL)
+                || keymap.matches(&key, keymap::APP_INTERRUPT)
+            {
+                return Action::Cancel;
+            }
+            let kind = app.current_interaction().map(UiInteractionRequest::kind);
+            match kind {
+                Some(InteractionKind::Question { choices, .. }) => match key.code {
+                    KeyCode::Enter
+                        if keymap.matches(&key, keymap::INPUT_NEW_LINE)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && keymap::ctrl_enter_inserts_newline()) =>
+                    {
+                        app.insert_interaction_char('\n');
+                        Action::None
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.insert_interaction_char('\n');
+                        Action::None
+                    }
+                    KeyCode::Enter => {
+                        let answer = if app.interaction_input.trim().is_empty() {
+                            choices
+                                .get(app.interaction_choice)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            app.interaction_input.trim().to_owned()
+                        };
+                        if answer.is_empty() {
+                            app.status = "Type an answer or select a choice".to_owned();
+                            Action::None
+                        } else {
+                            Action::Respond(InteractionResponse::Answer(answer))
+                        }
+                    }
+                    KeyCode::Up if app.interaction_input.is_empty() && !choices.is_empty() => {
+                        app.interaction_choice = app.interaction_choice.saturating_sub(1);
+                        Action::None
+                    }
+                    KeyCode::Down if app.interaction_input.is_empty() && !choices.is_empty() => {
+                        app.interaction_choice =
+                            (app.interaction_choice + 1).min(choices.len() - 1);
+                        Action::None
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let layout = layout_prompt_input(
+                            &app.interaction_input,
+                            app.interaction_cursor,
+                            input_width,
+                        );
+                        app.move_interaction_cursor_to_visual_row(
+                            &layout,
+                            if key.code == KeyCode::Up { -1 } else { 1 },
+                        );
+                        Action::None
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.interaction_input.clear();
+                        app.interaction_cursor = 0;
+                        app.interaction_vertical_column = None;
+                        Action::None
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.insert_interaction_char(ch);
+                        Action::None
+                    }
+                    KeyCode::Backspace => {
+                        app.delete_interaction_before_cursor();
+                        Action::None
+                    }
+                    KeyCode::Delete => {
+                        app.delete_interaction_at_cursor();
+                        Action::None
+                    }
+                    KeyCode::Left => {
+                        app.interaction_cursor = app.interaction_cursor.saturating_sub(1);
+                        app.interaction_vertical_column = None;
+                        Action::None
+                    }
+                    KeyCode::Right => {
+                        app.interaction_cursor = (app.interaction_cursor + 1)
+                            .min(app.interaction_input.graphemes(true).count());
+                        app.interaction_vertical_column = None;
+                        Action::None
+                    }
+                    KeyCode::Home => {
+                        app.move_interaction_cursor_to_line_boundary(true);
+                        Action::None
+                    }
+                    KeyCode::End => {
+                        app.move_interaction_cursor_to_line_boundary(false);
+                        Action::None
+                    }
+                    KeyCode::PageUp => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                        Action::None
+                    }
+                    KeyCode::PageDown => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                        Action::None
+                    }
+                    _ => Action::None,
+                },
+                Some(InteractionKind::Permission { .. }) => {
+                    let selected = match key.code {
+                        KeyCode::Char('a') | KeyCode::Char('1') => Some(0),
+                        KeyCode::Char('s') | KeyCode::Char('2') => Some(1),
+                        KeyCode::Char('d') | KeyCode::Char('3') => Some(2),
+                        KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
+                        KeyCode::Down => Some((app.interaction_choice + 1).min(2)),
+                        _ => None,
+                    };
+                    if let Some(choice) = selected {
+                        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                            app.interaction_choice = choice;
+                            return Action::None;
+                        }
+                        return Action::Respond(InteractionResponse::Permission(match choice {
+                            0 => PermissionDecision::AllowOnce,
+                            1 => PermissionDecision::AllowSession,
+                            _ => PermissionDecision::Deny,
+                        }));
+                    }
+                    match key.code {
+                        KeyCode::Enter => Action::Respond(InteractionResponse::Permission(
+                            match app.interaction_choice {
+                                0 => PermissionDecision::AllowOnce,
+                                1 => PermissionDecision::AllowSession,
+                                _ => PermissionDecision::Deny,
+                            },
+                        )),
+                        KeyCode::PageUp => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                            Action::None
+                        }
+                        KeyCode::PageDown => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                            Action::None
+                        }
+                        _ => Action::None,
+                    }
+                }
+                Some(InteractionKind::PlanApproval { .. }) => {
+                    let last_choice = PLAN_APPROVAL_CHOICES.len() - 1;
+                    let selected = match key.code {
+                        KeyCode::Char(ch @ '1'..='4') => Some(ch as usize - '1' as usize),
+                        KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
+                        KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
+                        _ => None,
+                    };
+                    if let Some(choice) = selected {
+                        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                            app.interaction_choice = choice;
+                            return Action::None;
+                        }
+                        return Action::Respond(InteractionResponse::Plan(plan_approval_decision(
+                            choice,
+                        )));
+                    }
+                    match key.code {
+                        KeyCode::Enter => Action::Respond(InteractionResponse::Plan(
+                            plan_approval_decision(app.interaction_choice),
+                        )),
+                        KeyCode::PageUp => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                            Action::None
+                        }
+                        KeyCode::PageDown => {
+                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                            Action::None
+                        }
+                        _ => Action::None,
+                    }
+                }
+                None => Action::None,
+            }
+        }
+        RunState::Cancelling => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::Quit,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        },
+        RunState::Connecting | RunState::Unavailable => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Action::CloseTab,
+            KeyCode::PageUp => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                Action::None
+            }
+            _ => Action::None,
+        },
+    }
+}
