@@ -1,0 +1,565 @@
+//! Fixed built-in JavaScript tool orchestration.
+//!
+//! The QuickJS context is created without a module loader or host libraries.
+//! Scripts can reach Rust only through tool calls sent back to `tools::execute`,
+//! so every nested call uses the normal permission and cancellation path.
+
+mod declarations;
+mod js;
+mod output;
+mod runtime;
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tools::ToolResult;
+
+pub(crate) use self::{
+    declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
+    runtime::{
+        execute, execute_terminate, execute_wait, normalize_codemode_workers,
+        set_codemode_worker_limit,
+    },
+};
+
+const MAX_STORE_VALUE_CHARS: usize = 256 * 1024;
+const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
+
+pub(crate) type CodeModeStore = BTreeMap<String, Value>;
+
+/// Branch-local changes written by one successful CodeMode script.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoreWrites {
+    #[serde(default)]
+    pub set: CodeModeStore,
+    #[serde(default, rename = "delete")]
+    pub deleted: Vec<String>,
+}
+
+impl StoreWrites {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.deleted.is_empty()
+    }
+}
+
+pub(crate) fn apply_store_writes(store: &mut CodeModeStore, writes: &StoreWrites) {
+    for key in &writes.deleted {
+        store.remove(key);
+    }
+    store.extend(writes.set.clone());
+}
+
+fn validate_store(store: &CodeModeStore) -> Result<()> {
+    let mut total = 0usize;
+    for (key, value) in store {
+        let serialized = serde_json::to_string(value)?;
+        let value_chars = serialized.encode_utf16().count();
+        if value_chars > MAX_STORE_VALUE_CHARS {
+            bail!(
+                "store({key:?}) value has {value_chars} characters of JSON, more than the limit of {MAX_STORE_VALUE_CHARS}"
+            );
+        }
+        total = total
+            .saturating_add(key.encode_utf16().count())
+            .saturating_add(value_chars);
+    }
+    if total > MAX_STORE_TOTAL_CHARS {
+        bail!(
+            "store is full: stored values would exceed {MAX_STORE_TOTAL_CHARS} characters of JSON"
+        );
+    }
+    Ok(())
+}
+
+fn error_result(content: impl Into<String>) -> ToolResult {
+    ToolResult::text(content.into(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+    use tokio::time::{sleep, timeout};
+
+    use crate::{
+        AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions,
+        SubagentConfig, TodoState,
+        interaction::{InteractionClient, InteractionEvent, InteractionResponse},
+        mcp::McpClientManager,
+        tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
+        tool_fs::ToolWorkspace,
+        tools::ToolResult,
+    };
+
+    use super::*;
+    use super::{declarations::tool_output_schema, runtime::parse_codemode_workers};
+
+    struct TestHost {
+        _directory: tempfile::TempDir,
+        root: std::path::PathBuf,
+        workspace: ToolWorkspace,
+        command_executor: Arc<dyn ToolCommandExecutor>,
+        mcp: McpClientManager,
+        subagent_config: SubagentConfig,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            let directory = tempdir().expect("temporary workspace");
+            let root = directory.path().to_path_buf();
+            let workspace = ToolWorkspace::local(&root).expect("tool workspace");
+            let command_executor: Arc<dyn ToolCommandExecutor> =
+                Arc::new(LocalToolCommandExecutor::default());
+            let mcp = McpClientManager::empty(root.clone());
+            let subagent_config = SubagentConfig {
+                provider: "anthropic".parse().expect("provider"),
+                api: None,
+                model: "test-model".to_owned(),
+                api_key: String::new(),
+                api_key_override: None,
+                base_url_override: None,
+                base_url: None,
+                google_cloud_project: None,
+                google_cloud_location: None,
+                agent_user_dir: root.join("agent"),
+                agent_project_dir: root.join("project"),
+                request_options: ProviderRequestOptions::default(),
+                provider_overrides: HashMap::new(),
+                codemode_mode: crate::CodeModeMode::On,
+                codemode_inline_budget: None,
+                tool_execution_mode: crate::ToolExecutionMode::Sequential,
+                system_prompt: String::new(),
+            };
+            Self {
+                _directory: directory,
+                root,
+                workspace,
+                command_executor,
+                mcp,
+                subagent_config,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestSession {
+        goal: GoalState,
+        todos: TodoState,
+        allowed: HashSet<String>,
+        store: CodeModeStore,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_codemode(
+        host: &mut TestHost,
+        session: &mut TestSession,
+        input: Value,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::legacy_permission_policy(permission_mode),
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute(
+            "test-codemode",
+            &input,
+            &host.root,
+            &host.workspace,
+            &host.command_executor,
+            &mut permissions,
+            interaction,
+            &mut session.allowed,
+            &mut host.mcp,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut persist_plan,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+            &host.subagent_config,
+            None,
+            cancellation,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn run_codemode_wait(
+        session: &mut TestSession,
+        cell_id: &str,
+        yield_ms: u64,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+    ) -> ToolResult {
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute_wait(
+            &json!({"cell_id": cell_id, "yield_time_ms": yield_ms}),
+            permission_mode,
+            interaction,
+            &mut session.allowed,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+        )
+        .await
+    }
+
+    async fn run_codemode_terminate(
+        session: &mut TestSession,
+        cell_id: &str,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+    ) -> ToolResult {
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute_terminate(
+            &json!({"cell_id": cell_id}),
+            permission_mode,
+            interaction,
+            &mut session.allowed,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+        )
+        .await
+    }
+
+    fn result_cell_id(result: &ToolResult) -> String {
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("cell_id"))
+            .and_then(Value::as_str)
+            .expect("running result includes a cell id")
+            .to_owned()
+    }
+
+    #[test]
+    fn description_matches_the_json_input_schema() {
+        let description = create_description(&[], None, None);
+        assert!(description.contains("JSON object"), "{description}");
+        assert!(description.contains("`code` field"), "{description}");
+        assert!(!description.contains("raw JavaScript"), "{description}");
+        assert!(
+            !description.contains("not JSON"),
+            "the description must not contradict the registered schema: {description}"
+        );
+
+        let codemode = crate::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "codemode")
+            .expect("codemode is registered");
+        assert_eq!(
+            codemode.input_schema["required"],
+            serde_json::json!(["code"])
+        );
+        assert_eq!(
+            codemode.input_schema["properties"]["code"]["type"],
+            serde_json::json!("string")
+        );
+    }
+
+    #[test]
+    fn bash_declaration_describes_exited_and_running_results() {
+        let schema = tool_output_schema("bash");
+        let variants = schema["oneOf"].as_array().expect("bash output is a union");
+        assert_eq!(variants.len(), 2);
+        assert!(
+            variants.iter().any(|variant| {
+                variant["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&json!("exit_code")))
+            }),
+            "the exited shape needs an exit code: {schema}"
+        );
+        assert!(
+            variants.iter().any(|variant| {
+                variant["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&json!("session_id")))
+            }),
+            "the running shape needs a session id: {schema}"
+        );
+        let declaration = crate::codemode_declarations::render_tool_signature(
+            "bash",
+            &json!({"type": "object", "properties": {}}),
+            &schema,
+        );
+        assert!(declaration.contains("session_id"), "{declaration}");
+        assert!(declaration.contains("exit_code"), "{declaration}");
+        assert!(declaration.contains(" | "), "{declaration}");
+    }
+
+    #[test]
+    fn worker_count_parsing_is_bounded() {
+        assert_eq!(parse_codemode_workers("1"), Some(1));
+        assert_eq!(parse_codemode_workers(" 7 "), Some(7));
+        assert_eq!(parse_codemode_workers("16"), Some(16));
+        assert_eq!(parse_codemode_workers("0"), Some(1));
+        assert_eq!(parse_codemode_workers("99"), Some(16));
+        assert_eq!(parse_codemode_workers("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn bare_codemode_waits_for_completion() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": r#"return "hello";"#}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.starts_with("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("hello"), "{}", result.content);
+        assert!(!result.content.contains("Script running"));
+    }
+
+    #[tokio::test]
+    async fn start_finishes_within_the_yield_window() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": "return 7;", "yield_time_ms": 5000}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.starts_with("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(!result.content.contains("Script running"));
+    }
+
+    #[tokio::test]
+    async fn start_yields_then_wait_completes() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"text("before"); await tools.ask({question: "go?"}); return "done";"#,
+                "yield_time_ms": 0
+            }),
+            Some(&interaction),
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            started.content.contains("Script running"),
+            "{}",
+            started.content
+        );
+        let cell_id = result_cell_id(&started);
+
+        let event = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("ask request")
+            .expect("interaction event");
+        let InteractionEvent::Request(request) = event else {
+            panic!("expected an interaction request");
+        };
+
+        let partial = run_codemode_wait(
+            &mut session,
+            &cell_id,
+            0,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            partial.content.contains("Script running"),
+            "{}",
+            partial.content
+        );
+        assert!(partial.content.contains("before"), "{}", partial.content);
+
+        request
+            .respond(InteractionResponse::Answer("yes".to_owned()))
+            .expect("answer ask");
+        let finished = run_codemode_wait(
+            &mut session,
+            &cell_id,
+            5000,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            finished.content.contains("Script completed"),
+            "{}",
+            finished.content
+        );
+        assert!(finished.content.contains("done"), "{}", finished.content);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminate_cancels_a_running_loop() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": "while (true) {}", "yield_time_ms": 0}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        let cell_id = result_cell_id(&started);
+        sleep(Duration::from_millis(50)).await;
+
+        let terminated =
+            run_codemode_terminate(&mut session, &cell_id, None, PermissionMode::Allow).await;
+        assert!(
+            terminated.content.starts_with("Script terminated"),
+            "{}",
+            terminated.content
+        );
+        let waited =
+            run_codemode_wait(&mut session, &cell_id, 0, None, PermissionMode::Allow).await;
+        assert!(waited.is_error, "{}", waited.content);
+        assert!(
+            waited.content.contains("unknown or expired"),
+            "{}",
+            waited.content
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_tool_permission_still_applies() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"try {
+                    await tools.write({ path: "blocked.txt", content: "x" });
+                    return "wrote";
+                } catch (error) {
+                    return "permission: " + error;
+                }"#
+            }),
+            None,
+            PermissionMode::Ask,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            result.content.contains("Script completed"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("permission:"), "{}", result.content);
+        assert!(
+            result.content.contains("requires permission"),
+            "{}",
+            result.content
+        );
+        assert!(!host.root.join("blocked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn nested_tool_cancellation_stops_the_script() {
+        set_codemode_worker_limit(16);
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "code": r#"await tools.ask({question: "hold"}); return "unreachable";"#,
+                "yield_time_ms": 0
+            }),
+            Some(&interaction),
+            PermissionMode::Allow,
+            &cancellation,
+        )
+        .await;
+        let cell_id = result_cell_id(&started);
+        let event = timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("ask request")
+            .expect("interaction event");
+        let InteractionEvent::Request(request) = event else {
+            panic!("expected an interaction request");
+        };
+
+        let terminated = run_codemode_terminate(
+            &mut session,
+            &cell_id,
+            Some(&interaction),
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(
+            terminated.content.starts_with("Script terminated"),
+            "{}",
+            terminated.content
+        );
+        drop(request);
+    }
+}
