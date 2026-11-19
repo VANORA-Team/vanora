@@ -845,6 +845,7 @@ where
         &mut persist_codemode_store,
         queue,
         request_options,
+        None,
         true,
         CompactionSettings {
             reserve_tokens: crate::DEFAULT_COMPACTION_RESERVE_TOKENS,
@@ -907,6 +908,7 @@ pub(crate) async fn run_prompt_with_queue<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: &AgentQueueHandle,
     request_options: &ProviderRequestOptions,
+    auto_resize_images: &AtomicBool,
     auto_compaction_enabled: bool,
     compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
@@ -955,6 +957,7 @@ where
         persist_codemode_store,
         Some(queue),
         request_options,
+        Some(auto_resize_images),
         auto_compaction_enabled,
         compaction_settings,
         compaction_active,
@@ -1004,6 +1007,7 @@ async fn run_prompt_inner<F>(
     persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
     queue: Option<&AgentQueueHandle>,
     request_options: &ProviderRequestOptions,
+    auto_resize_images: Option<&AtomicBool>,
     auto_compaction_enabled: bool,
     compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
@@ -1070,7 +1074,7 @@ where
                 queued_for_turn = queue
                     .take_inputs_for_turn(
                         allow_follow_up,
-                        provider.model_image_resize(),
+                        image_resize_options(provider, auto_resize_images),
                         cancellation,
                     )
                     .await?;
@@ -1667,7 +1671,11 @@ where
             if let Some(queue) = queue {
                 // Select once for this turn, including in OneAtATime mode.
                 queued_for_turn = queue
-                    .take_inputs_for_turn(true, provider.model_image_resize(), cancellation)
+                    .take_inputs_for_turn(
+                        true,
+                        image_resize_options(provider, auto_resize_images),
+                        cancellation,
+                    )
                     .await?;
                 if !queued_for_turn.is_empty() {
                     turn = turn.saturating_add(1);
@@ -1768,7 +1776,7 @@ where
                 interaction,
                 session_allowed_tools,
                 cancellation,
-                provider.model_image_resize(),
+                image_resize_options(provider, auto_resize_images),
                 messages,
                 &mut tool_result_values,
                 persist,
@@ -1919,7 +1927,7 @@ where
                         background_subagents,
                         cancellation,
                         allowed_tools,
-                        model_image_resize: provider.model_image_resize(),
+                        model_image_resize: image_resize_options(provider, auto_resize_images),
                         execution_started_at: &mut tool_execution_started_at,
                         plugins,
                         session_id,
@@ -2567,6 +2575,18 @@ fn settles_before_cancel(call: &ToolCall) -> bool {
         "bash" | "write" | "edit" => true,
         "process" => call.input.get("action").and_then(Value::as_str) == Some("terminate"),
         _ => false,
+    }
+}
+
+/// Model-specific resize limits, omitted when the session has disabled
+/// automatic image resizing. `None` keeps the pre-existing subagent behavior.
+fn image_resize_options<'a>(
+    provider: &'a ProviderClient,
+    auto_resize_images: Option<&AtomicBool>,
+) -> Option<&'a crate::ModelImageResizeOptions> {
+    match auto_resize_images {
+        Some(enabled) if !enabled.load(Ordering::Relaxed) => None,
+        _ => provider.model_image_resize(),
     }
 }
 

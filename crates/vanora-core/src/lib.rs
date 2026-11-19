@@ -840,6 +840,9 @@ pub struct RunConfig {
     /// Models available to model cycling. Empty keeps every authenticated
     /// model in the cycle.
     pub scoped_models: Vec<ScopedModel>,
+    /// Resize images to the active model's configured limits before sending
+    /// them. `false` leaves model-specific resize options unset.
+    pub auto_resize_images: bool,
 }
 
 /// Run configuration and runtime defaults for starting a new conversation.
@@ -1617,6 +1620,9 @@ pub struct AgentSession {
     scoped_models: Vec<ScopedModel>,
     auto_compaction_enabled: bool,
     auto_retry_enabled: bool,
+    /// Runtime-toggleable model image resizing; shared so a setting update can
+    /// take effect without rebuilding the session.
+    auto_resize_images: Arc<AtomicBool>,
     retry_policy: agent::RetryPolicy,
     compaction_settings: agent::CompactionSettings,
     retry_control: RetryControlHandle,
@@ -2331,6 +2337,7 @@ impl AgentSession {
             scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
+            auto_resize_images: Arc::new(AtomicBool::new(config.auto_resize_images)),
             retry_policy: agent::RetryPolicy {
                 max_retries: defaults.retry_max_retries,
                 base_delay_ms: defaults.retry_base_delay_ms,
@@ -2402,6 +2409,7 @@ impl AgentSession {
             ThinkingSelection::Off => Some("off".to_owned()),
             ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
         };
+        let image_resize = self.image_resize_options().cloned();
         let messages = self
             .messages
             .iter()
@@ -2427,7 +2435,7 @@ impl AgentSession {
             allowed_tools: Mutex::new(self.session_allowed_tools.clone()),
             mcp: self.mcp.clone(),
             cancellation: cancellation.clone(),
-            image_resize: self.provider.model_image_resize().cloned(),
+            image_resize,
         })
     }
 
@@ -2497,6 +2505,25 @@ impl AgentSession {
     /// Whether automatic retries are enabled for this session.
     pub fn auto_retry_enabled(&self) -> bool {
         self.auto_retry_enabled
+    }
+
+    /// Whether images are resized to the active model's configured limits.
+    pub fn auto_resize_images(&self) -> bool {
+        self.auto_resize_images.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable model-specific image resizing for this session. The
+    /// switch is runtime-only; frontends persist their own preference.
+    pub fn set_auto_resize_images(&self, enabled: bool) {
+        self.auto_resize_images.store(enabled, Ordering::Relaxed);
+    }
+
+    fn image_resize_options(&self) -> Option<&crate::ModelImageResizeOptions> {
+        if self.auto_resize_images() {
+            self.provider.model_image_resize()
+        } else {
+            None
+        }
     }
 
     /// Enable or disable automatic context compaction for this session.
@@ -4091,6 +4118,7 @@ impl AgentSession {
         let retry_control = self.retry_control.clone();
         let retry_policy = self.retry_policy;
         let compaction_settings = self.compaction_settings;
+        let auto_resize_images = Arc::clone(&self.auto_resize_images);
         let sink_failed = AtomicBool::new(false);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
@@ -4348,6 +4376,7 @@ impl AgentSession {
                     &mut persist_codemode_store,
                     &queue,
                     request_options,
+                    auto_resize_images.as_ref(),
                     *auto_compaction_enabled,
                     compaction_settings,
                     compaction_active.as_ref(),
@@ -4532,7 +4561,7 @@ impl AgentSession {
             .queue
             .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
         let prompt = self.queue.expand_prompt(prompt)?;
-        let image_resize = self.provider.model_image_resize().cloned();
+        let image_resize = self.image_resize_options().cloned();
         let images = normalize_raw_images_for_model(images, image_resize).await?;
         self.queue.start_prepared_prompt();
         self.run_prepared_prompt(prompt, images, cancellation, sink)
@@ -4930,6 +4959,7 @@ mod session_initialization_tests {
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
             scoped_models: Vec::new(),
+            auto_resize_images: true,
         }
     }
 
@@ -5037,6 +5067,29 @@ module.exports = function (vanora) {
             .await
             .unwrap();
         assert_eq!(value, json!("model-x"));
+    }
+
+    #[test]
+    fn image_auto_resize_defaults_on_and_can_be_toggled() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = AgentSession::new(run_config(directory.path())).unwrap();
+        assert!(session.auto_resize_images());
+
+        session.set_auto_resize_images(false);
+        assert!(!session.auto_resize_images());
+
+        session.set_auto_resize_images(true);
+        assert!(session.auto_resize_images());
+    }
+
+    #[test]
+    fn run_config_disables_image_auto_resize_at_construction() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.auto_resize_images = false;
+
+        let session = AgentSession::new(config).unwrap();
+        assert!(!session.auto_resize_images());
     }
 
     #[test]
@@ -6499,6 +6552,7 @@ mod branch_navigation_tests {
             tool_execution_mode: Default::default(),
             mcp: Default::default(),
             scoped_models: Vec::new(),
+            auto_resize_images: true,
         }
     }
 

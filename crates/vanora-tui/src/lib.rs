@@ -336,6 +336,7 @@ impl SessionSettings {
             tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
             scoped_models: self.scoped_models.clone(),
+            auto_resize_images: preferences::current().auto_resize_images,
         }
     }
 
@@ -613,6 +614,10 @@ enum UiEvent {
         enabled: Option<bool>,
         error: Option<String>,
         uncertain: bool,
+    },
+    ImageAutoResizeFinished {
+        enabled: Option<bool>,
+        error: Option<String>,
     },
     ManualCompactionFinished {
         command: String,
@@ -1059,6 +1064,8 @@ enum SessionSettingRequest {
     },
     PromptCommandsRefresh,
     ScopedModels(Vec<ScopedModel>),
+    /// Toggle model-specific image resizing in the owning session.
+    ImageAutoResize(bool),
     /// Apply a user-requested goal action through the owning session.
     Goal(serde_json::Value),
     /// Apply a user-requested plan-mode action through the owning session.
@@ -4116,6 +4123,15 @@ impl Tab {
     }
 }
 
+fn send_image_auto_resize_request(
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    enabled: bool,
+) -> bool {
+    setting_tx
+        .send(SessionSettingRequest::ImageAutoResize(enabled))
+        .is_ok()
+}
+
 fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     let remote_session_id = tabs
         .iter()
@@ -6134,6 +6150,19 @@ impl App {
                             )
                         );
                     }
+                }
+            }
+            UiEvent::ImageAutoResizeFinished { enabled, error } => {
+                if let Some(enabled) = enabled {
+                    self.auto_resize_images = enabled;
+                    self.status = format!("Auto-resize images: {}", on_off(enabled));
+                } else {
+                    self.status = format!(
+                        "Auto-resize images: {}",
+                        sanitize_terminal_text(
+                            error.as_deref().unwrap_or("unknown session setting error")
+                        )
+                    );
                 }
             }
             UiEvent::ManualCompactionFinished {
@@ -9945,11 +9974,17 @@ pub async fn run() -> Result<()> {
                                         .next_auto_resize_images();
                                     let app = &mut tabs[active_tab].app;
                                     app.auto_resize_images = value;
-                                    app.status = match preferences::set_auto_resize_images(value) {
-                                        Ok(()) => {
+                                    let saved = preferences::set_auto_resize_images(value);
+                                    let sent = send_image_auto_resize_request(&setting_tx, value);
+                                    app.status = match (saved, sent) {
+                                        (Ok(()), true) => {
                                             format!("Auto-resize images: {}", on_off(value))
                                         }
-                                        Err(error) => format!(
+                                        (Ok(()), false) => format!(
+                                            "Auto-resize images: {} · session unavailable",
+                                            on_off(value)
+                                        ),
+                                        (Err(error), _) => format!(
                                             "Auto-resize images: {} · could not save: {}",
                                             on_off(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
@@ -11681,6 +11716,18 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                 ),
                             }));
                         }
+                        SessionSettingRequest::ImageAutoResize(_) => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::ImageAutoResizeFinished {
+                                    enabled: None,
+                                    error: Some(
+                                        "connection was lost while changing auto-resize images"
+                                            .to_owned(),
+                                    ),
+                                },
+                            ));
+                        }
                         SessionSettingRequest::ReloadResources { .. }
                         | SessionSettingRequest::PromptCommandsRefresh
                         | SessionSettingRequest::ScopedModels(_) => {}
@@ -12270,6 +12317,15 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             }));
                         }
                         SessionSettingRequest::ScopedModels(_) => {}
+                        SessionSettingRequest::ImageAutoResize(_) => {
+                            let _ = event_tx.send((tab_id, UiEvent::ImageAutoResizeFinished {
+                                enabled: None,
+                                error: Some(
+                                    "Auto-resize images is only available for local tabs"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
                         SessionSettingRequest::CycleThinkingLevel => {
                             pending_settings
                                 .insert(id.clone(), SessionSettingRequest::CycleThinkingLevel);
@@ -14585,6 +14641,15 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                             session.set_skill_catalog(skills);
                         }
                         SessionSettingRequest::PromptCommandsRefresh => {}
+                        SessionSettingRequest::ImageAutoResize(enabled) => {
+                            session.set_auto_resize_images(enabled);
+                            event_tx
+                                .send((tab_id, UiEvent::ImageAutoResizeFinished {
+                                    enabled: Some(enabled),
+                                    error: None,
+                                }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::ScopedModels(models) => {
                             session.set_scoped_models(models);
                         }
@@ -22179,6 +22244,34 @@ mod tests {
             show_label_timestamps: false,
         };
         (tree, root, assistant, sibling)
+    }
+
+    #[test]
+    fn image_auto_resize_request_and_completion_update_status() {
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        assert!(send_image_auto_resize_request(&setting_tx, false));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::ImageAutoResize(false))
+        ));
+
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        drop(closed_rx);
+        assert!(!send_image_auto_resize_request(&closed_tx, true));
+
+        let mut app = test_app();
+        app.handle_worker_event(UiEvent::ImageAutoResizeFinished {
+            enabled: Some(false),
+            error: None,
+        });
+        assert!(!app.auto_resize_images);
+        assert_eq!(app.status, "Auto-resize images: off");
+
+        app.handle_worker_event(UiEvent::ImageAutoResizeFinished {
+            enabled: None,
+            error: Some("session unavailable".to_owned()),
+        });
+        assert!(app.status.contains("session unavailable"), "{}", app.status);
     }
 
     #[test]

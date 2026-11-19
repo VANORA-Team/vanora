@@ -1288,6 +1288,7 @@ async fn build_run_config(
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
         scoped_models,
+        auto_resize_images: true,
     })
 }
 
