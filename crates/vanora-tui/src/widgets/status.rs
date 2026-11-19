@@ -1,11 +1,39 @@
-//! The status row above the editor: session status and the active key hints.
+//! The chrome rows above the editor: the session status with its active key hints, and the
+//! transcript search bar that opens in the status slot while a search owns the keys.
 
-use ratatui::text::Line;
+use ratatui::{style::Modifier, text::Line};
 
 use crate::{
-    App, BranchPickerKind, InteractionKind, Tab, UiInteractionRequest, keymap, login, theme,
+    App, BranchPickerKind, InteractionKind, Tab, TranscriptSearch, UiInteractionRequest, keymap,
+    login, theme,
     widgets::text,
 };
+
+/// The search bar that opens above the editor while a transcript search owns the keys.
+///
+/// The query carries a reverse-video block cursor at its end, and the match counter and the keys
+/// that walk the matches follow it. The row is clipped to `width` and padded, so a long query
+/// never spills into the neighbouring rows.
+pub(crate) fn search_line(search: &TranscriptSearch, width: usize) -> Line<'static> {
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    let suffix = if search.matches.is_empty() {
+        " no matches · Esc close".to_owned()
+    } else {
+        format!(
+            " {}/{} · Enter next · Shift+Enter prev · Esc close",
+            search.current + 1,
+            search.matches.len()
+        )
+    };
+    let style = theme::fg("text");
+    let line = text::line(vec![
+        text::span(style, " Search: "),
+        text::span(style, crate::sanitize_single_line(&search.query)),
+        text::span(style.add_modifier(Modifier::REVERSED), "▏"),
+        text::span(style, suffix),
+    ]);
+    text::pad(text::clip(line, width), width)
+}
 
 /// The status row padded to `width` columns.
 ///
@@ -17,17 +45,6 @@ pub(crate) fn status_line(
     active_tab: usize,
     width: usize,
 ) -> Line<'static> {
-    // An open transcript search takes over the row while it owns the keys: the query and the
-    // match counter are what the row reports, and the keys that walk the matches follow them.
-    if let Some(search) = &app.search {
-        return text::pad(
-            text::line(vec![text::span(
-                theme::fg("text"),
-                format!(" {}", search.status_text()),
-            )]),
-            u16::try_from(width).unwrap_or(u16::MAX),
-        );
-    }
     let keymap = app.keymap.current();
     let pending_other_tabs = tabs
         .iter()

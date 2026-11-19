@@ -1616,20 +1616,6 @@ mod tests {
 
     fn legacy_status_line(app: &App, tabs: &[Tab], active_tab: usize, width: usize) -> String {
         let safe_width = width;
-        if let Some(search) = &app.search {
-            let row = if search.matches.is_empty() {
-                format!(" Search: {} · no matches", search.query)
-            } else {
-                format!(
-                    " Search: {} · {}/{} · Enter next · Shift+Enter prev · Esc close",
-                    search.query,
-                    search.current + 1,
-                    search.matches.len()
-                )
-            };
-            let padding = safe_width.saturating_sub(display_width(&row));
-            return theme::foreground("text", &format!("{row}{}", " ".repeat(padding)));
-        }
         let keymap = app.keymap.current();
         let pending_other_tabs = tabs
             .iter()

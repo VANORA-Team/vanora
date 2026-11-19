@@ -47,23 +47,6 @@ pub(crate) struct TranscriptSearch {
     pub(crate) current: usize,
 }
 
-impl TranscriptSearch {
-    /// The status row while the search is open: the query, the match counter, and the keys that
-    /// walk the matches.
-    pub(crate) fn status_text(&self) -> String {
-        if self.matches.is_empty() {
-            format!("Search: {} · no matches", self.query)
-        } else {
-            format!(
-                "Search: {} · {}/{} · Enter next · Shift+Enter prev · Esc close",
-                self.query,
-                self.current + 1,
-                self.matches.len()
-            )
-        }
-    }
-}
-
 /// The document rows whose text contains `query`, ignoring case, in row order.
 ///
 /// An empty query matches nothing, so a freshly opened search reports no matches instead of every

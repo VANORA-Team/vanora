@@ -16656,7 +16656,12 @@ fn draw(
         editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1 + pending_rows);
     let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
-    let status_row = pending_start_row.saturating_sub(1);
+    // An open search draws its own bar in the status slot directly above the editor. The status
+    // row moves up one row and the transcript gives up the row the bar takes, so neither the
+    // editor nor the dock shifts.
+    let status_slot_row = pending_start_row.saturating_sub(1);
+    let search_row = app.search.as_ref().map(|_| status_slot_row);
+    let status_row = search_row.map_or(status_slot_row, |row| row.saturating_sub(1));
     let chat_bottom_row = status_row.saturating_sub(1);
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
@@ -16793,6 +16798,12 @@ fn draw(
             status_row,
             widgets::status::status_line(app, tabs, active_tab, safe_width),
         );
+    }
+
+    if let (Some(search), Some(row)) = (app.search.as_ref(), search_row)
+        && row > transcript_start
+    {
+        paint_line(frame, row, widgets::status::search_line(search, safe_width));
     }
 
     for (offset, line) in pending_lines.into_iter().enumerate() {
@@ -25320,7 +25331,99 @@ mod tests {
     }
 
     #[test]
-    fn the_status_row_reports_the_open_search() {
+    fn the_search_bar_reports_the_query_counter_and_keys() {
+        init_test_theme();
+        let searching = TranscriptSearch {
+            query: "a".to_owned(),
+            matches: vec![0, 1],
+            current: 0,
+        };
+        let row = widgets::status::search_line(&searching, 200);
+        assert!(
+            row.to_string()
+                .contains(" Search: a▏ 1/2 · Enter next · Shift+Enter prev · Esc close"),
+            "the bar reports the query and the current match: {row:?}"
+        );
+        assert!(
+            row.spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "the query ends in a reverse-video block cursor"
+        );
+
+        let later = TranscriptSearch {
+            query: "a".to_owned(),
+            matches: vec![0, 1, 2],
+            current: 1,
+        };
+        let row = widgets::status::search_line(&later, 200);
+        assert!(
+            row.to_string().contains(" Search: a▏ 2/3 · Enter next"),
+            "the counter follows the current match: {row:?}"
+        );
+
+        let none = TranscriptSearch {
+            query: "zzz".to_owned(),
+            matches: Vec::new(),
+            current: 0,
+        };
+        let row = widgets::status::search_line(&none, 200).to_string();
+        assert!(
+            row.contains(" Search: zzz▏ no matches · Esc close"),
+            "a query without a match says so: {row:?}"
+        );
+        assert!(!row.contains("Enter next"), "{row:?}");
+    }
+
+    #[test]
+    fn the_search_bar_clips_to_the_row_width() {
+        init_test_theme();
+        let searching = TranscriptSearch {
+            query: "alpha beta gamma".to_owned(),
+            matches: vec![0, 2],
+            current: 1,
+        };
+        for width in [10usize, 40, 80] {
+            let row = widgets::status::search_line(&searching, width);
+            assert_eq!(
+                text::line_width(&row),
+                width,
+                "the bar fills exactly {width} columns"
+            );
+        }
+        let clipped = widgets::status::search_line(&searching, 40).to_string();
+        assert!(
+            clipped.starts_with(" Search: alpha beta gamma▏ 2/2"),
+            "the query and cursor survive a clipped suffix: {clipped:?}"
+        );
+        assert!(!clipped.contains("Esc close"), "{clipped:?}");
+    }
+
+    #[test]
+    fn the_status_row_drops_the_search_text_while_the_bar_owns_it() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let app = test_app();
+        let without = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
+
+        let mut searching = test_app();
+        searching.search = Some(TranscriptSearch {
+            query: "a".to_owned(),
+            matches: vec![0, 1],
+            current: 0,
+        });
+        let with = widgets::status::status_line(&searching, &tabs, 0, 200).to_string();
+        assert_eq!(with, without, "the open search leaves the status row alone");
+        assert!(!with.contains("Search:"), "{with:?}");
+        assert!(!with.contains("Enter next"), "{with:?}");
+    }
+
+    #[test]
+    fn the_open_search_takes_one_transcript_row_for_its_bar() {
         init_test_theme();
         let tabs = vec![crate::widgets::equivalence::test_tab(
             1,
@@ -25328,28 +25431,39 @@ mod tests {
             RunState::Editing,
         )];
         let mut app = test_app();
-        app.search = Some(TranscriptSearch {
-            query: "a".to_owned(),
-            matches: vec![0, 1],
-            current: 0,
-        });
-        let row = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
-        assert!(
-            row.contains("Search: a · 1/2 · Enter next · Shift+Enter prev · Esc close"),
-            "the row reports the query and the current match: {row:?}"
-        );
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let closed = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
 
         app.search = Some(TranscriptSearch {
-            query: "zzz".to_owned(),
-            matches: Vec::new(),
+            query: "alpha".to_owned(),
+            matches: vec![0],
             current: 0,
         });
-        let row = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
-        assert!(
-            row.contains("Search: zzz · no matches"),
-            "a query without a match says so: {row:?}"
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let open = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
+        assert_eq!(
+            open.painted_rows + 1,
+            closed.painted_rows,
+            "the bar takes its row out of the transcript"
         );
-        assert!(!row.contains("Enter next"), "{row:?}");
+
+        let buffer = frame.buffer_mut().clone();
+        let rows = (0..24)
+            .map(|row| {
+                (0..80)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Search: alpha▏ 1/1 · Enter next")),
+            "the bar paints above the editor: {rows:?}"
+        );
     }
 
     #[test]
