@@ -52,7 +52,7 @@ pub(crate) fn status_line(
             .unwrap_or(" · Esc cancel")
             .to_owned()
     } else if app.scoped_models_editor.is_some() {
-        " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close".to_owned()
+        " · Ctrl+S save · Ctrl+A all · Ctrl+X clear · Ctrl+P provider · Alt+↑/↓ reorder · Space toggle · Esc close".to_owned()
     } else if app
         .durable_panel
         .as_ref()

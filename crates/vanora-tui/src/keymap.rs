@@ -95,6 +95,14 @@ pub(crate) const SELECT_CANCEL: &str = "tui.select.cancel";
 pub(crate) const MODEL_CYCLE_FORWARD: &str = "app.model.cycleForward";
 pub(crate) const MODEL_CYCLE_BACKWARD: &str = "app.model.cycleBackward";
 pub(crate) const MODEL_SELECT: &str = "app.model.select";
+// The `/scoped-models` editor owns these while it is open, so they reuse keys other
+// contexts bind (Ctrl+A line start, Ctrl+X copy, Ctrl+P next model, Alt+Up dequeue).
+pub(crate) const MODELS_SAVE: &str = "app.models.save";
+pub(crate) const MODELS_ENABLE_ALL: &str = "app.models.enableAll";
+pub(crate) const MODELS_CLEAR_ALL: &str = "app.models.clearAll";
+pub(crate) const MODELS_TOGGLE_PROVIDER: &str = "app.models.toggleProvider";
+pub(crate) const MODELS_REORDER_UP: &str = "app.models.reorderUp";
+pub(crate) const MODELS_REORDER_DOWN: &str = "app.models.reorderDown";
 pub(crate) const TOOLS_EXPAND: &str = "app.tools.expand";
 pub(crate) const THINKING_TOGGLE: &str = "app.thinking.toggle";
 pub(crate) const THINKING_CYCLE: &str = "app.thinking.cycle";
@@ -487,6 +495,36 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             action: MODEL_SELECT,
             description: "Open the model selector",
             default_keys: vec!["ctrl+l"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_SAVE,
+            description: "Save the model scope",
+            default_keys: vec!["ctrl+s"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_ENABLE_ALL,
+            description: "Enable every model in the scope editor",
+            default_keys: vec!["ctrl+a"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_CLEAR_ALL,
+            description: "Clear the model scope",
+            default_keys: vec!["ctrl+x"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_TOGGLE_PROVIDER,
+            description: "Toggle the selected provider's models",
+            default_keys: vec!["ctrl+p"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_REORDER_UP,
+            description: "Move the selected model up",
+            default_keys: vec!["alt+up"],
+        },
+        KeyBindingDefinition {
+            action: MODELS_REORDER_DOWN,
+            description: "Move the selected model down",
+            default_keys: vec!["alt+down"],
         },
         KeyBindingDefinition {
             action: TOOLS_EXPAND,
@@ -1580,6 +1618,38 @@ mod tests {
                 .iter()
                 .flat_map(|group| &group.entries)
                 .all(|entry| !entry.keys.is_empty() && entry.keys != "unbound")
+        );
+    }
+
+    #[test]
+    fn scoped_models_editor_actions_bind_pi_keys_and_are_listed_in_hotkeys() {
+        // The defaults are the same on both platforms: the scope editor owns these keys.
+        let keymap = Keymap::defaults();
+        assert_eq!(keymap.action_keys(MODELS_SAVE), ["Ctrl+S"]);
+        assert_eq!(keymap.action_keys(MODELS_ENABLE_ALL), ["Ctrl+A"]);
+        assert_eq!(keymap.action_keys(MODELS_CLEAR_ALL), ["Ctrl+X"]);
+        assert_eq!(keymap.action_keys(MODELS_TOGGLE_PROVIDER), ["Ctrl+P"]);
+        assert_eq!(keymap.action_keys(MODELS_REORDER_UP), ["Alt+Up"]);
+        assert_eq!(keymap.action_keys(MODELS_REORDER_DOWN), ["Alt+Down"]);
+
+        let groups = hotkey_groups(&keymap);
+        for description in [
+            "Save the model scope",
+            "Enable every model in the scope editor",
+            "Clear the model scope",
+            "Toggle the selected provider's models",
+            "Move the selected model up",
+            "Move the selected model down",
+        ] {
+            assert!(
+                hotkey_entry(&groups, "app", description).is_some(),
+                "{description} is missing from /hotkeys"
+            );
+        }
+        assert_eq!(
+            hotkey_entry(&groups, "app", "Move the selected model up")
+                .map(|entry| entry.keys.as_str()),
+            Some("Alt+Up")
         );
     }
 

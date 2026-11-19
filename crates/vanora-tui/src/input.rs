@@ -1475,47 +1475,150 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     }
 
     if let Some(mut editor) = app.scoped_models_editor.take() {
+        // The scope actions match the key before the selection remap: Alt+Up/Down are modified
+        // arrows, and the remap drops arrows that no selection action claims.
+        let action_key = key;
         let key = remap_selection_key(&keymap, &key);
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let all_ids = editor
+        let row_ids = editor
             .items
             .iter()
             .map(|item| item.key.clone())
             .collect::<Vec<_>>();
+
+        if keymap.matches(&action_key, keymap::MODELS_SAVE) {
+            let save =
+                scoped_models_save_action(editor.enabled_ids.as_deref(), &app.scoped_model_options);
+            app.scoped_models_editor = Some(editor);
+            return Action::SaveScopedModels(save);
+        }
+        if keymap.matches(&action_key, keymap::MODELS_ENABLE_ALL) {
+            editor.enabled_ids = None;
+            editor.dirty = true;
+            app.scoped_models.clear();
+            app.status = format!("Model scope · all {} enabled", row_ids.len());
+            app.scoped_models_editor = Some(editor);
+            return Action::ApplyScopedModels(Vec::new());
+        }
+        if keymap.matches(&action_key, keymap::MODELS_CLEAR_ALL) {
+            editor.enabled_ids = Some(Vec::new());
+            editor.dirty = true;
+            app.scoped_models.clear();
+            app.status = "Model scope · none selected · all models remain available".to_owned();
+            app.scoped_models_editor = Some(editor);
+            return Action::ApplyScopedModels(Vec::new());
+        }
+        if keymap.matches(&action_key, keymap::MODELS_TOGGLE_PROVIDER) {
+            let provider = editor
+                .items
+                .get(editor.selected)
+                .map(|item| item.provider.clone());
+            if let Some(provider) = provider {
+                let provider_ids = editor
+                    .items
+                    .iter()
+                    .filter(|item| item.provider == provider)
+                    .map(|item| item.key.clone())
+                    .collect::<Vec<_>>();
+                let toggle =
+                    scoped_provider_toggle(editor.enabled_ids.as_deref(), &row_ids, &provider_ids);
+                editor.enabled_ids = toggle.enabled_ids;
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models = scope.clone();
+                app.status = format!(
+                    "Model scope · {provider} {} · {}",
+                    if toggle.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    scoped_selection_label(editor.enabled_ids.as_deref(), row_ids.len())
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+        }
+        let reorder = if keymap.matches(&action_key, keymap::MODELS_REORDER_UP) {
+            Some(true)
+        } else if keymap.matches(&action_key, keymap::MODELS_REORDER_DOWN) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(up) = reorder {
+            let selected = editor.selected;
+            let target = if up {
+                selected.checked_sub(1)
+            } else {
+                (selected + 1 < editor.items.len()).then_some(selected + 1)
+            };
+            if let Some(target) = target {
+                editor.items.swap(selected, target);
+                editor.selected = target;
+                // The rows are the order the save and the session cycle use, so the picks follow
+                // the rows; an implicit "all enabled" selection becomes the explicit row list.
+                let row_ids = editor
+                    .items
+                    .iter()
+                    .map(|item| item.key.clone())
+                    .collect::<Vec<_>>();
+                editor.enabled_ids = Some(scoped_selection_in_row_order(
+                    editor.enabled_ids.as_deref(),
+                    &row_ids,
+                ));
+                editor.dirty = true;
+                let scope = scoped_scope_from_selection(
+                    editor.enabled_ids.as_deref(),
+                    &app.scoped_model_options,
+                );
+                app.scoped_models = scope.clone();
+                app.status = format!(
+                    "Model scope · {} moved {} · {}",
+                    editor.items[target].model_id,
+                    if up { "up" } else { "down" },
+                    scoped_selection_label(editor.enabled_ids.as_deref(), row_ids.len())
+                );
+                app.scoped_models_editor = Some(editor);
+                return Action::ApplyScopedModels(scope);
+            }
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 app.status = if editor.dirty {
-                    "Closed model scope editor · session changes are active but not saved with s"
-                        .to_owned()
+                    format!(
+                        "Closed model scope editor · session changes are active but not saved with {}",
+                        keymap.display_keys(keymap::MODELS_SAVE)
+                    )
                 } else {
                     "Closed model scope editor".to_owned()
                 };
                 return Action::None;
             }
-            KeyCode::Up | KeyCode::Char('k') if !all_ids.is_empty() => {
+            KeyCode::Up | KeyCode::Char('k') if !row_ids.is_empty() => {
                 editor.selected = if editor.selected == 0 {
-                    all_ids.len() - 1
+                    row_ids.len() - 1
                 } else {
                     editor.selected - 1
                 };
             }
-            KeyCode::Down | KeyCode::Char('j') if !all_ids.is_empty() => {
-                editor.selected = (editor.selected + 1) % all_ids.len();
+            KeyCode::Down | KeyCode::Char('j') if !row_ids.is_empty() => {
+                editor.selected = (editor.selected + 1) % row_ids.len();
             }
             KeyCode::PageUp => {
                 editor.selected = editor.selected.saturating_sub(10);
             }
             KeyCode::PageDown => {
-                editor.selected = (editor.selected + 10).min(all_ids.len().saturating_sub(1));
+                editor.selected = (editor.selected + 10).min(row_ids.len().saturating_sub(1));
             }
             KeyCode::Home => editor.selected = 0,
-            KeyCode::End => editor.selected = all_ids.len().saturating_sub(1),
-            KeyCode::Enter | KeyCode::Char(' ') if all_ids.get(editor.selected).is_some() => {
-                let key = all_ids[editor.selected].clone();
+            KeyCode::End => editor.selected = row_ids.len().saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') if row_ids.get(editor.selected).is_some() => {
+                let key = row_ids[editor.selected].clone();
                 editor.enabled_ids =
-                    scoped_selection_toggle(editor.enabled_ids.as_deref(), &all_ids, &key);
+                    scoped_editor_toggle(editor.enabled_ids.as_deref(), &row_ids, &key);
                 editor.dirty = true;
                 let scope = scoped_scope_from_selection(
                     editor.enabled_ids.as_deref(),
@@ -1524,35 +1627,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.scoped_models = scope.clone();
                 app.status = format!(
                     "Model scope · {}",
-                    scoped_selection_label(editor.enabled_ids.as_deref(), all_ids.len())
+                    scoped_selection_label(editor.enabled_ids.as_deref(), row_ids.len())
                 );
                 app.scoped_models_editor = Some(editor);
                 return Action::ApplyScopedModels(scope);
-            }
-            KeyCode::Char('a') if plain => {
-                editor.enabled_ids = None;
-                editor.dirty = true;
-                let scope = scoped_scope_from_selection(None, &app.scoped_model_options);
-                app.scoped_models = scope.clone();
-                app.status = format!("Model scope · all {} enabled", all_ids.len());
-                app.scoped_models_editor = Some(editor);
-                return Action::ApplyScopedModels(scope);
-            }
-            KeyCode::Char('c') if plain => {
-                editor.enabled_ids = Some(Vec::new());
-                editor.dirty = true;
-                app.scoped_models.clear();
-                app.status = "Model scope · none selected · all models remain available".to_owned();
-                app.scoped_models_editor = Some(editor);
-                return Action::ApplyScopedModels(Vec::new());
-            }
-            KeyCode::Char('s') if plain => {
-                let save = scoped_models_save_action(
-                    editor.enabled_ids.as_deref(),
-                    &app.scoped_model_options,
-                );
-                app.scoped_models_editor = Some(editor);
-                return Action::SaveScopedModels(save);
             }
             _ => {}
         }

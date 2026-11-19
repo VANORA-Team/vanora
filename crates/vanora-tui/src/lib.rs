@@ -20298,6 +20298,300 @@ mod tests {
         );
     }
 
+    fn scoped_editor_app(models: &[(&str, &str)], enabled_ids: Option<Vec<String>>) -> App {
+        let mut app = test_app();
+        app.scoped_model_options = models
+            .iter()
+            .map(|(provider, model_id)| scoped_option(provider, model_id, model_id))
+            .collect();
+        let items = app
+            .scoped_model_options
+            .iter()
+            .map(|option| ScopedModelsEditorItem {
+                provider: option.provider.clone(),
+                model_id: option.model_id.clone(),
+                key: option.key(),
+                name: option.name.clone(),
+                current: false,
+            })
+            .collect();
+        app.scoped_models_editor = Some(ScopedModelsEditor {
+            items,
+            selected: 0,
+            enabled_ids,
+            dirty: false,
+        });
+        app
+    }
+
+    fn scoped_editor_rows(app: &App) -> Vec<String> {
+        app.scoped_models_editor
+            .as_ref()
+            .expect("the scope editor is open")
+            .items
+            .iter()
+            .map(|item| item.key.clone())
+            .collect()
+    }
+
+    fn scoped_model(provider: &str, model_id: &str) -> ScopedModel {
+        ScopedModel {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            thinking_level: None,
+        }
+    }
+
+    #[test]
+    fn scoped_models_editor_reorders_rows_and_saves_that_order() {
+        let mut app = scoped_editor_app(
+            &[
+                ("anthropic", "claude"),
+                ("anthropic", "haiku"),
+                ("openai", "gpt"),
+            ],
+            Some(vec![
+                "anthropic/claude".to_owned(),
+                "anthropic/haiku".to_owned(),
+            ]),
+        );
+
+        // Alt+Down moves the selected row one place down and keeps it selected.
+        let action = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            80,
+        );
+        assert!(matches!(action, Action::ApplyScopedModels(_)));
+        assert_eq!(
+            scoped_editor_rows(&app),
+            ["anthropic/haiku", "anthropic/claude", "openai/gpt"]
+        );
+        assert_eq!(app.scoped_models_editor.as_ref().unwrap().selected, 1);
+        // The session scope follows the rows, so `/model`'s Ctrl+P cycles in the new order.
+        assert_eq!(
+            app.scoped_models,
+            vec![
+                scoped_model("anthropic", "haiku"),
+                scoped_model("anthropic", "claude")
+            ]
+        );
+        assert!(app.status.contains("claude moved down"), "{}", app.status);
+
+        // Ctrl+S writes the row order, not the order the picks were made in.
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            80,
+        ) {
+            Action::SaveScopedModels(save) => assert_eq!(
+                save,
+                ScopedModelsSave::Persist(vec![
+                    "anthropic/haiku".to_owned(),
+                    "anthropic/claude".to_owned(),
+                ])
+            ),
+            _ => panic!("Ctrl+S did not save the model scope"),
+        }
+
+        // Alt+Up moves the row back; on the top row it has nothing to swap with.
+        let action = handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80);
+        assert!(matches!(action, Action::ApplyScopedModels(_)));
+        assert_eq!(
+            scoped_editor_rows(&app),
+            ["anthropic/claude", "anthropic/haiku", "openai/gpt"]
+        );
+        let action = handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80);
+        assert!(matches!(action, Action::None));
+        assert_eq!(
+            scoped_editor_rows(&app),
+            ["anthropic/claude", "anthropic/haiku", "openai/gpt"]
+        );
+
+        // Reordering while every model is enabled keeps the new order in the scope, and the save
+        // still clears `enabledModels` because no model is excluded.
+        let mut all_enabled =
+            scoped_editor_app(&[("anthropic", "claude"), ("openai", "gpt")], None);
+        handle_key(
+            &mut all_enabled,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(
+            all_enabled.scoped_models,
+            vec![
+                scoped_model("openai", "gpt"),
+                scoped_model("anthropic", "claude")
+            ]
+        );
+        match handle_key(
+            &mut all_enabled,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            80,
+        ) {
+            Action::SaveScopedModels(save) => {
+                assert_eq!(save, ScopedModelsSave::Clear)
+            }
+            _ => panic!("Ctrl+S did not save the model scope"),
+        }
+    }
+
+    #[test]
+    fn scoped_models_editor_toggles_a_provider_and_reports_it() {
+        let mut app = scoped_editor_app(
+            &[
+                ("anthropic", "claude"),
+                ("openai", "gpt"),
+                ("anthropic", "haiku"),
+            ],
+            None,
+        );
+
+        // Ctrl+P turns every model of the selected row's provider off when they are all on.
+        let action = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert!(matches!(action, Action::ApplyScopedModels(_)));
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(vec!["openai/gpt".to_owned()])
+        );
+        assert_eq!(app.scoped_models, vec![scoped_model("openai", "gpt")]);
+        assert!(
+            app.status.contains("anthropic") && app.status.contains(" disabled"),
+            "the status names the provider and what happened: {}",
+            app.status
+        );
+
+        // Ctrl+P again turns the provider back on, which enables every model again.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(app.scoped_models_editor.as_ref().unwrap().enabled_ids, None);
+        assert!(app.scoped_models.is_empty());
+        assert!(
+            app.status.contains("anthropic") && app.status.contains(" enabled"),
+            "the status names the provider and what happened: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn scoped_models_editor_scope_actions_toggle_one_row_and_close() {
+        let mut app = scoped_editor_app(
+            &[("anthropic", "claude"), ("openai", "gpt")],
+            Some(vec!["anthropic/claude".to_owned()]),
+        );
+
+        // Ctrl+X clears the scope, and Space turns the selected row back on.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(Vec::new())
+        );
+        assert!(app.scoped_models.is_empty());
+        assert!(app.status.contains("none selected"), "{}", app.status);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(vec!["anthropic/claude".to_owned()])
+        );
+
+        // Ctrl+A enables every model; Enter then toggles the selected row like Space.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(app.scoped_models_editor.as_ref().unwrap().enabled_ids, None);
+        assert!(app.scoped_models.is_empty());
+        assert_eq!(app.status, "Model scope · all 2 enabled");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(vec!["openai/gpt".to_owned()])
+        );
+
+        // The plain keys the editor used before are no longer scope actions.
+        for character in ['a', 'c', 's', 'x'] {
+            let action = handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+            assert!(matches!(action, Action::None));
+        }
+        assert_eq!(
+            app.scoped_models_editor.as_ref().unwrap().enabled_ids,
+            Some(vec!["openai/gpt".to_owned()])
+        );
+
+        // Esc closes and the dirty flag reports that the saved scope is behind.
+        let action = handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            80,
+        );
+        assert!(matches!(action, Action::None));
+        assert!(app.scoped_models_editor.is_none());
+        assert!(
+            app.status.contains("not saved with Ctrl+S"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn scoped_provider_toggle_flips_one_provider_and_keeps_the_row_order() {
+        let rows = vec![
+            "anthropic/claude".to_owned(),
+            "openai/gpt".to_owned(),
+            "anthropic/haiku".to_owned(),
+        ];
+        let anthropic = vec!["anthropic/claude".to_owned(), "anthropic/haiku".to_owned()];
+
+        let off = scoped_provider_toggle(None, &rows, &anthropic);
+        assert!(!off.enabled);
+        assert_eq!(off.enabled_ids, Some(vec!["openai/gpt".to_owned()]));
+
+        let on = scoped_provider_toggle(Some(&["anthropic/claude".to_owned()]), &rows, &anthropic);
+        assert!(on.enabled);
+        assert_eq!(
+            on.enabled_ids,
+            Some(vec![
+                "anthropic/claude".to_owned(),
+                "anthropic/haiku".to_owned(),
+            ])
+        );
+        assert_eq!(
+            scoped_selection_in_row_order(
+                Some(&["anthropic/haiku".to_owned(), "openai/gpt".to_owned(),]),
+                &rows
+            ),
+            ["openai/gpt", "anthropic/haiku"]
+        );
+        assert_eq!(
+            scoped_selection_in_row_order(None, &rows).as_slice(),
+            rows.as_slice()
+        );
+    }
+
     fn durable_task(id: i64) -> RemoteDurableTask {
         RemoteDurableTask {
             id,

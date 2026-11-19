@@ -2160,6 +2160,75 @@ pub(crate) fn scoped_selection_from_scope(
     }
 }
 
+/// The picks in the editor's row order.
+///
+/// The rows are the order the save and the session cycle use, so every editor edit rebuilds its
+/// selection through here instead of appending to the order the picks were made in. An implicit
+/// "every model" selection becomes the explicit row list, so a reorder of all models still has an
+/// order to apply.
+pub(crate) fn scoped_selection_in_row_order(
+    enabled: Option<&[String]>,
+    row_ids: &[String],
+) -> Vec<String> {
+    let Some(ids) = enabled else {
+        return row_ids.to_vec();
+    };
+    row_ids
+        .iter()
+        .filter(|id| ids.iter().any(|picked| picked == *id))
+        .cloned()
+        .collect()
+}
+
+/// [`scoped_selection_toggle`] followed by the row-order rebuild the editor keeps.
+pub(crate) fn scoped_editor_toggle(
+    enabled: Option<&[String]>,
+    row_ids: &[String],
+    key: &str,
+) -> Option<Vec<String>> {
+    scoped_selection_toggle(enabled, row_ids, key)
+        .map(|ids| scoped_selection_in_row_order(Some(&ids), row_ids))
+}
+
+/// The selection after toggling one provider, and whether that provider ended up enabled.
+pub(crate) struct ScopedProviderToggle {
+    pub(crate) enabled_ids: Option<Vec<String>>,
+    pub(crate) enabled: bool,
+}
+
+/// Toggle every model of one provider: all of them on when any is off, all off when all are on.
+pub(crate) fn scoped_provider_toggle(
+    enabled: Option<&[String]>,
+    row_ids: &[String],
+    provider_ids: &[String],
+) -> ScopedProviderToggle {
+    let provider_enabled = provider_ids
+        .iter()
+        .all(|id| scoped_selection_is_enabled(enabled, id));
+    let mut ids = match enabled {
+        None => row_ids.to_vec(),
+        Some(ids) => ids.to_vec(),
+    };
+    if provider_enabled {
+        ids.retain(|id| !provider_ids.contains(id));
+    } else {
+        for id in provider_ids {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    let ordered = scoped_selection_in_row_order(Some(&ids), row_ids);
+    ScopedProviderToggle {
+        enabled_ids: (ordered.len() != row_ids.len()).then_some(ordered),
+        enabled: !provider_enabled,
+    }
+}
+
+/// The scope for a selection in the order [`scoped_selection_in_row_order`] produced.
+///
+/// Unlike the plain selection rules this keeps a complete list: a reordered "all models" scope
+/// still reaches the session so `/model` cycles in the new order instead of provider order.
 pub(crate) fn scoped_scope_from_selection(
     enabled: Option<&[String]>,
     options: &[ScopedModelOption],
@@ -2167,8 +2236,7 @@ pub(crate) fn scoped_scope_from_selection(
     let Some(ids) = enabled else {
         return Vec::new();
     };
-    let scope = ids
-        .iter()
+    ids.iter()
         .filter_map(|id| {
             options.iter().find_map(|option| {
                 (option.key() == *id).then(|| ScopedModel {
@@ -2178,12 +2246,7 @@ pub(crate) fn scoped_scope_from_selection(
                 })
             })
         })
-        .collect::<Vec<_>>();
-    if scope.is_empty() || scope.len() == options.len() {
-        Vec::new()
-    } else {
-        scope
-    }
+        .collect()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2242,7 +2305,7 @@ fn open_scoped_models_editor(app: &mut App) {
         .collect::<Vec<_>>();
     let enabled_ids = scoped_selection_from_scope(&app.scoped_models, &app.scoped_model_options);
     let current_model = app.current_model_value.clone();
-    let items = app
+    let mut items = app
         .scoped_model_options
         .iter()
         .map(|option| ScopedModelsEditorItem {
@@ -2253,6 +2316,14 @@ fn open_scoped_models_editor(app: &mut App) {
             current: current_model.as_deref() == Some(option.key().as_str()),
         })
         .collect::<Vec<_>>();
+    // The session's scope order leads the rows, so a saved reorder is still on screen when the
+    // editor reopens and the save writes back the order the user sees. The rest keep provider order.
+    items.sort_by_key(|item| {
+        app.scoped_models
+            .iter()
+            .position(|model| scoped_model_key(&model.provider, &model.model_id) == item.key)
+            .unwrap_or(usize::MAX)
+    });
     let selected = items
         .iter()
         .position(|item| item.current)

@@ -174,8 +174,8 @@ mod tests {
     use super::*;
     use crate::{
         App, BranchPicker, BranchPickerKind, InteractionKind, ModelPicker, PromptAutocompleteMenu,
-        RunState, ScopedModel, SessionId, SessionPicker, SessionScope, SessionSort,
-        SessionUsageTotals, Tab, TabHit, ThinkingLevel, ThinkingSelection, TodoStatus,
+        RunState, ScopedModel, ScopedModelsEditor, SessionId, SessionPicker, SessionScope,
+        SessionSort, SessionUsageTotals, Tab, TabHit, ThinkingLevel, ThinkingSelection, TodoStatus,
         TranscriptSearch, UiInteractionRequest, display_width, format_token_count,
         goal_panel_lines,
         image_protocol::ImageProtocol,
@@ -330,7 +330,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 57);
+        assert_eq!(cases, 60);
     }
 
     #[test]
@@ -567,6 +567,31 @@ mod tests {
             scoped_model_row.contains("Tab scope (all/scoped)"),
             "a scoped model picker advertises the Tab scope toggle: {scoped_model_row:?}"
         );
+
+        let mut scoped_editor = test_app();
+        scoped_editor.status = "Model scope · 2/3 enabled".to_owned();
+        scoped_editor.scoped_models_editor = Some(scoped_editor_state());
+        let scoped_editor_row = row(&scoped_editor);
+        for hint in [
+            "Ctrl+S save",
+            "Ctrl+A all",
+            "Ctrl+X clear",
+            "Ctrl+P provider",
+            "Alt+↑/↓ reorder",
+            "Space toggle",
+            "Esc close",
+        ] {
+            assert!(
+                scoped_editor_row.contains(hint),
+                "the scope editor row carries {hint:?}: {scoped_editor_row:?}"
+            );
+        }
+        for stale in ["a all", "c clear", "s save", "Space/Enter toggle"] {
+            assert!(
+                !scoped_editor_row.contains(stale),
+                "the scope editor row still carries the plain-key hint {stale:?}: {scoped_editor_row:?}"
+            );
+        }
 
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
@@ -1063,6 +1088,9 @@ mod tests {
             query: String::new(),
             selected: 0,
         });
+        let mut scoped_editor = test_app();
+        scoped_editor.status = "Model scope · 2/3 enabled".to_owned();
+        scoped_editor.scoped_models_editor = Some(scoped_editor_state());
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
             items: Vec::new(),
@@ -1140,6 +1168,12 @@ mod tests {
                 0,
             ),
             (
+                "scoped models editor".to_owned(),
+                scoped_editor,
+                vec![idle_tab(1)],
+                0,
+            ),
+            (
                 "autocomplete".to_owned(),
                 autocomplete,
                 vec![idle_tab(1)],
@@ -1160,6 +1194,16 @@ mod tests {
                 0,
             ),
         ]
+    }
+
+    /// An open `/scoped-models` editor with no rows: the status row only reads its key hints.
+    fn scoped_editor_state() -> ScopedModelsEditor {
+        ScopedModelsEditor {
+            items: Vec::new(),
+            selected: 0,
+            enabled_ids: None,
+            dirty: false,
+        }
     }
 
     fn branch_picker(kind: BranchPickerKind) -> BranchPicker {
@@ -1610,7 +1654,7 @@ mod tests {
                 .unwrap_or(" · Esc cancel")
                 .to_owned()
         } else if app.scoped_models_editor.is_some() {
-            " · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close".to_owned()
+            " · Ctrl+S save · Ctrl+A all · Ctrl+X clear · Ctrl+P provider · Alt+↑/↓ reorder · Space toggle · Esc close".to_owned()
         } else if app
             .durable_panel
             .as_ref()
