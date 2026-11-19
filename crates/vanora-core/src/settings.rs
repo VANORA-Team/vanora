@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, SessionStore, ThinkingLevel,
-    ThinkingSelection,
+    CodeModeMode, ProviderRequestOptions, QueueMode, SessionDefaults, SessionStore,
+    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
 };
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -80,6 +80,8 @@ pub struct VanoraSettings {
     pub prompts: Option<Vec<String>>,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
+    /// When to report a settled task through the desktop notification adapter.
+    pub task_completion_notification_mode: TaskCompletionNotificationMode,
     /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
     /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
     pub codemode_workers: Option<usize>,
@@ -361,6 +363,9 @@ impl VanoraSettings {
         if let Some(provider_retry) = read_provider_retry(path, &fields) {
             self.provider_retry.merge(provider_retry);
         }
+        if let Some(mode) = read_task_completion_notification_mode(path, &fields) {
+            self.task_completion_notification_mode = mode;
+        }
         if let Some(codemode) = fields.get("codemode").and_then(Value::as_object) {
             if let Some(mode) = read_setting(
                 path,
@@ -390,6 +395,36 @@ impl VanoraSettings {
             }
         }
     }
+}
+
+fn read_task_completion_notification_mode(
+    path: &Path,
+    fields: &Map<String, Value>,
+) -> Option<TaskCompletionNotificationMode> {
+    let notifications = match fields.get("notifications") {
+        None => return None,
+        Some(value) => match value.as_object() {
+            Some(value) => value,
+            None => {
+                eprintln!(
+                    "vanora: invalid setting notifications in {}. Expected an object.",
+                    path.display()
+                );
+                return None;
+            }
+        },
+    };
+    read_setting(
+        path,
+        "notifications.taskCompletion",
+        notifications.get("taskCompletion"),
+        "always, background, or off",
+        |value| {
+            value
+                .as_str()
+                .and_then(TaskCompletionNotificationMode::parse)
+        },
+    )
 }
 
 fn read_codemode_workers(path: &Path, codemode: &Map<String, Value>) -> Option<usize> {
@@ -1176,6 +1211,31 @@ mod tests {
             20_000
         );
         assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
+        assert_eq!(
+            settings.task_completion_notification_mode,
+            TaskCompletionNotificationMode::Background
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_completion_notification_mode_loads_and_invalid_values_inherit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"notifications":{"taskCompletion":"always"}}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"notifications":{"taskCompletion":"invalid"}}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(
+            settings.task_completion_notification_mode,
+            TaskCompletionNotificationMode::Always
+        );
         Ok(())
     }
 

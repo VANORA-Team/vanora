@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use vanora_core::TaskCompletionNotificationMode;
 
 use crate::theme;
 
@@ -19,6 +20,8 @@ const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const EDITOR_PADDING_X: &str = "editorPaddingX";
 const OUTPUT_PAD: &str = "outputPad";
 const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
+const NOTIFICATIONS: &str = "notifications";
+const TASK_COMPLETION: &str = "taskCompletion";
 
 /// Rendering preferences that apply to every TUI tab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,6 +29,7 @@ pub(crate) struct TuiPreferences {
     pub(crate) editor_padding_x: usize,
     pub(crate) output_pad: usize,
     pub(crate) autocomplete_max_visible: usize,
+    pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
 }
 
 impl Default for TuiPreferences {
@@ -34,6 +38,7 @@ impl Default for TuiPreferences {
             editor_padding_x: 0,
             output_pad: 1,
             autocomplete_max_visible: 5,
+            task_completion_notification_mode: TaskCompletionNotificationMode::Background,
         }
     }
 }
@@ -53,10 +58,18 @@ impl TuiPreferences {
             defaults.autocomplete_max_visible,
         )
         .clamp(3, 20);
+        let task_completion_notification_mode = value
+            .get(NOTIFICATIONS)
+            .and_then(Value::as_object)
+            .and_then(|notifications| notifications.get(TASK_COMPLETION))
+            .and_then(Value::as_str)
+            .and_then(TaskCompletionNotificationMode::parse)
+            .unwrap_or(defaults.task_completion_notification_mode);
         Self {
             editor_padding_x,
             output_pad,
             autocomplete_max_visible,
+            task_completion_notification_mode,
         }
     }
 
@@ -105,6 +118,10 @@ impl TuiPreferences {
             .into_iter()
             .find(|value| *value > self.autocomplete_max_visible)
             .unwrap_or(FIRST)
+    }
+
+    pub(crate) fn next_task_completion_notification_mode(self) -> TaskCompletionNotificationMode {
+        self.task_completion_notification_mode.next()
     }
 }
 
@@ -176,6 +193,42 @@ pub(crate) fn set_autocomplete_max_visible(value: usize) -> Result<()> {
     })
 }
 
+pub(crate) fn set_task_completion_notification_mode(
+    value: TaskCompletionNotificationMode,
+) -> Result<()> {
+    if let Some(preferences) = CURRENT.get() {
+        let mut guard = preferences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.task_completion_notification_mode = value;
+    }
+    if let Some(path) = SETTINGS_PATH.get() {
+        let settings = if path.exists() {
+            let metadata =
+                fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+            if metadata.len() > MAX_SETTINGS_BYTES {
+                anyhow::bail!("{} exceeds the 1 MiB settings limit", path.display());
+            }
+            let content =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            serde_json::from_str::<Value>(&content)
+                .with_context(|| format!("parse {}", path.display()))?
+        } else {
+            json!({})
+        };
+        let mut notifications = settings
+            .get(NOTIFICATIONS)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let notifications_object = notifications
+            .as_object_mut()
+            .context("Vanora notifications settings must contain an object")?;
+        notifications_object.insert(TASK_COMPLETION.to_owned(), json!(value.as_str()));
+        persist_value(path, NOTIFICATIONS, notifications)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,15 +251,24 @@ mod tests {
         assert_eq!(defaults.editor_padding_x, 0);
         assert_eq!(defaults.output_pad, 1);
         assert_eq!(defaults.autocomplete_max_visible, 5);
+        assert_eq!(
+            defaults.task_completion_notification_mode,
+            TaskCompletionNotificationMode::Background
+        );
 
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
             "outputPad": 2,
-            "autocompleteMaxVisible": 100
+            "autocompleteMaxVisible": 100,
+            "notifications": {"taskCompletion": "always"}
         }));
         assert_eq!(clamped.editor_padding_x, 3);
         assert_eq!(clamped.output_pad, 1);
         assert_eq!(clamped.autocomplete_max_visible, 20);
+        assert_eq!(
+            clamped.task_completion_notification_mode,
+            TaskCompletionNotificationMode::Always
+        );
 
         let low = TuiPreferences::from_json(&json!({
             "editorPaddingX": 0.0 - 4.0,
@@ -241,6 +303,7 @@ mod tests {
                 editor_padding_x: 2,
                 output_pad: 0,
                 autocomplete_max_visible: 20,
+                task_completion_notification_mode: TaskCompletionNotificationMode::Background,
             }
         );
 

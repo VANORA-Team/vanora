@@ -199,6 +199,9 @@ fields. If a file contains malformed JSON, Vanora uses the other layer.
   "sessionDir": "~/team-sessions",
   "steeringMode": "all",
   "followUpMode": "one-at-a-time",
+  "notifications": {
+    "taskCompletion": "background"
+  },
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
@@ -254,6 +257,14 @@ forking a session restores its captured queue modes and the compaction and retry
 settings at the selected branch. RPC can change queue modes for the current
 session process. Changes to automatic compaction and retry are saved on the
 active branch.
+
+`notifications.taskCompletion` controls task completion notifications. `background`
+is the default and reports only when the TUI terminal is unfocused. `always`
+reports every settled task and `off` disables notifications. The CLI and RPC
+frontends are treated as background processes. Linux uses `notify-send`,
+`kdialog`, or `zenity`, macOS uses Notification Center through `osascript`, and
+Windows uses the built-in toast API through PowerShell. Unsupported desktop
+notification environments are ignored without changing the task result.
 
 `retry.provider.maxRetries` and `retry.provider.maxRetryDelayMs` accept
 non-negative integers; zero `maxRetryDelayMs` disables the cap.

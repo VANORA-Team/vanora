@@ -72,8 +72,8 @@ use vanora_core::{
     NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates, ProviderApi,
     ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
     SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
-    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
-    ToolFileSystem, ToolPath, VanoraSettings,
+    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
+    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -285,6 +285,7 @@ struct SessionSettings {
     skills: Arc<SkillCatalog>,
     scoped_models: Vec<vanora_core::ScopedModel>,
     session_defaults: SessionDefaults,
+    task_completion_notification_mode: TaskCompletionNotificationMode,
 }
 
 impl SessionSettings {
@@ -1239,6 +1240,7 @@ enum SettingsRow {
     Theme,
     AutoCompaction,
     AutoRetry,
+    TaskCompletionNotifications,
     SteeringMode,
     FollowUpMode,
     EditorPadding,
@@ -1254,6 +1256,7 @@ impl SettingsRow {
             Self::Theme => "Theme",
             Self::AutoCompaction => "Auto-compaction",
             Self::AutoRetry => "Auto-retry",
+            Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering mode",
             Self::FollowUpMode => "Follow-up mode",
             Self::EditorPadding => "Editor padding",
@@ -1269,6 +1272,9 @@ impl SettingsRow {
             Self::Theme => "Color theme for the interface",
             Self::AutoCompaction => "Automatically compact context when it gets too large",
             Self::AutoRetry => "Automatically retry transient provider errors",
+            Self::TaskCompletionNotifications => {
+                "Notify when a task settles: always, in the background, or never"
+            }
             Self::SteeringMode => {
                 "Queued steering: one-at-a-time delivers one message, all delivers the whole queue"
             }
@@ -4836,6 +4842,7 @@ fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::Theme,
         SettingsRow::AutoCompaction,
         SettingsRow::AutoRetry,
+        SettingsRow::TaskCompletionNotifications,
         SettingsRow::SteeringMode,
         SettingsRow::FollowUpMode,
         SettingsRow::EditorPadding,
@@ -4865,6 +4872,9 @@ fn settings_row_value(app: &App, row: SettingsRow) -> String {
             } else {
                 "off".to_owned()
             }
+        }
+        SettingsRow::TaskCompletionNotifications => {
+            app.task_completion_notification_mode.as_str().to_owned()
         }
         SettingsRow::SteeringMode => queue_mode_label(app.steering_mode).to_owned(),
         SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
@@ -6870,6 +6880,11 @@ struct App {
     /// Result of the last run or manual compaction, reported to the terminal until
     /// the next run starts.
     program_outcome: ProgramOutcome,
+    task_completion_notification_mode: TaskCompletionNotificationMode,
+    notification_prompt: Option<String>,
+    notification_assistant_text: Option<String>,
+    notification_stop_reason: Option<String>,
+    notification_error: Option<String>,
     pending_queue_input: Option<QueuedInputRequest>,
     uncertain_queue_drafts: Vec<QueuedInputRequest>,
     queue_input_uncertain: bool,
@@ -7088,6 +7103,7 @@ impl Tab {
             );
         }
         app.model_autocomplete_items = model_autocomplete_items;
+        app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.scoped_model_options = scoped_model_options;
         app.scoped_models = session.scoped_models().to_vec();
@@ -7437,6 +7453,66 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     }
 }
 
+fn dispatch_worker_event_with_notification(
+    tabs: &mut [Tab],
+    tab_id: usize,
+    event: UiEvent,
+    background: bool,
+) {
+    let notification_outcome = match &event {
+        UiEvent::PromptFinished { error, .. } => Some(if error.is_some() {
+            TaskCompletionOutcome::Failed
+        } else {
+            TaskCompletionOutcome::Completed
+        }),
+        UiEvent::Interrupted => Some(TaskCompletionOutcome::Aborted),
+        UiEvent::RemotePromptSucceeded => Some(TaskCompletionOutcome::Completed),
+        UiEvent::RemotePromptFailed(_) => Some(TaskCompletionOutcome::Failed),
+        UiEvent::RemoteTurnInterrupted => Some(TaskCompletionOutcome::Aborted),
+        _ => None,
+    };
+    dispatch_worker_event(tabs, tab_id, event);
+    let Some(outcome) = notification_outcome else {
+        return;
+    };
+    let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+        return;
+    };
+    let Some(prompt) = tab.app.notification_prompt.as_deref() else {
+        return;
+    };
+    let outcome = if matches!(outcome, TaskCompletionOutcome::Completed)
+        && tab.app.notification_stop_reason.as_deref() == Some("aborted")
+    {
+        TaskCompletionOutcome::Aborted
+    } else if matches!(outcome, TaskCompletionOutcome::Completed)
+        && tab.app.notification_stop_reason.as_deref() == Some("length")
+    {
+        TaskCompletionOutcome::Incomplete
+    } else if matches!(outcome, TaskCompletionOutcome::Completed)
+        && (tab.app.notification_stop_reason.as_deref() == Some("error")
+            || tab.app.notification_error.is_some())
+    {
+        TaskCompletionOutcome::Failed
+    } else {
+        outcome
+    };
+    let error = tab
+        .app
+        .notification_error
+        .as_deref()
+        .or_else(|| tab.app.program_outcome.error_message());
+    vanora_core::notify_task_completion(
+        tab.app.task_completion_notification_mode,
+        background,
+        Some(prompt),
+        tab.app.notification_assistant_text.as_deref(),
+        error,
+        outcome,
+        true,
+    );
+}
+
 fn reset_double_key_timers(app: &mut App) {
     app.last_ctrl_c = None;
     app.last_escape = None;
@@ -7480,6 +7556,11 @@ impl App {
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
             program_outcome: ProgramOutcome::Idle,
+            task_completion_notification_mode: tui_preferences.task_completion_notification_mode,
+            notification_prompt: None,
+            notification_assistant_text: None,
+            notification_stop_reason: None,
+            notification_error: None,
             pending_queue_input: None,
             uncertain_queue_drafts: Vec::new(),
             queue_input_uncertain: false,
@@ -8028,6 +8109,9 @@ impl App {
             AgentEvent::AgentStart => {
                 self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;
+                self.notification_assistant_text = None;
+                self.notification_stop_reason = None;
+                self.notification_error = None;
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
                 self.state = if self.remote_turn_uncertain {
@@ -8064,6 +8148,7 @@ impl App {
                         .unwrap_or_default();
                     if !text.trim().is_empty() {
                         self.last_assistant_text = Some(text);
+                        self.notification_assistant_text = self.last_assistant_text.clone();
                     }
                     let selected_model = message.get("model").and_then(Value::as_str);
                     self.last_routed_model = message
@@ -8210,6 +8295,8 @@ impl App {
                 error_message,
                 ..
             } => {
+                self.notification_stop_reason = stop_reason.clone();
+                self.notification_error = error_message.clone();
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -8240,7 +8327,8 @@ impl App {
                     self.status = status;
                 }
             }
-            AgentEvent::AgentError { .. } => {
+            AgentEvent::AgentError { message } => {
+                self.notification_error = Some(message);
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -9404,6 +9492,7 @@ impl App {
             UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
             UiEvent::LastAssistantText(text) => {
                 self.last_assistant_text = Some(text);
+                self.notification_assistant_text = self.last_assistant_text.clone();
             }
             UiEvent::ClipboardPasteFinished { target, payload } => {
                 apply_clipboard_paste(self, target, payload);
@@ -10697,6 +10786,7 @@ struct TerminalIo(Arc<Mutex<TerminalState>>);
 #[derive(Default)]
 struct TerminalState {
     restored: bool,
+    terminal_focused: bool,
     keyboard_enhancement_pushed: bool,
     modify_other_keys_active: bool,
     // Bumped whenever the alternate screen is entered or left, so the frame
@@ -10716,6 +10806,14 @@ impl TerminalIo {
 
     fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    fn is_terminal_focused(&self) -> bool {
+        self.lock().terminal_focused
+    }
+
+    fn set_terminal_focused(&self, focused: bool) {
+        self.lock().terminal_focused = focused;
     }
 
     fn restore(&self) {
@@ -10773,7 +10871,8 @@ impl TerminalSession {
             EnterAlternateScreen,
             Hide,
             EnableBracketedPaste,
-            EnableMouseCapture
+            EnableMouseCapture,
+            Print("\x1b[?1004h")
         ) {
             restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
             return Err(error).context("enter alternate screen");
@@ -10820,6 +10919,7 @@ impl TerminalSession {
         }
         let mut state = self.terminal_io.lock();
         state.restored = false;
+        state.terminal_focused = true;
         state.keyboard_enhancement_pushed = keyboard_enhancement_pushed;
         state.modify_other_keys_active = modify_other_keys_active;
         state.generation = state.generation.wrapping_add(1);
@@ -10857,6 +10957,7 @@ fn restore_terminal(
     for sequence in program_status {
         let _ = write!(stdout, "{sequence}");
     }
+    let _ = write!(stdout, "\x1b[?1004l");
     let _ = execute!(stdout, DisableBracketedPaste);
     let _ = execute!(stdout, DisableMouseCapture);
     #[cfg(unix)]
@@ -11480,6 +11581,7 @@ pub async fn run() -> Result<()> {
             skills,
             scoped_models,
             session_defaults,
+            task_completion_notification_mode: vanora_settings.task_completion_notification_mode,
         };
         let display_api = args
             .api
@@ -11566,11 +11668,21 @@ pub async fn run() -> Result<()> {
     loop {
         let mut changed = false;
         while let Some((tab_id, event)) = deferred_events.pop_front() {
-            dispatch_worker_event(&mut tabs, tab_id, event);
+            dispatch_worker_event_with_notification(
+                &mut tabs,
+                tab_id,
+                event,
+                !terminal_io.is_terminal_focused(),
+            );
             changed = true;
         }
         while let Ok((tab_id, event)) = event_rx.try_recv() {
-            dispatch_worker_event(&mut tabs, tab_id, event);
+            dispatch_worker_event_with_notification(
+                &mut tabs,
+                tab_id,
+                event,
+                !terminal_io.is_terminal_focused(),
+            );
             changed = true;
         }
         for tab in &mut tabs {
@@ -11669,7 +11781,12 @@ pub async fn run() -> Result<()> {
             }
         }
         for (tab_id, event) in unresolved_agent_settings {
-            dispatch_worker_event(&mut tabs, tab_id, event);
+            dispatch_worker_event_with_notification(
+                &mut tabs,
+                tab_id,
+                event,
+                !terminal_io.is_terminal_focused(),
+            );
             // These settings events are generated here rather than received from a
             // worker channel, so nothing else marks the frame dirty.
             changed = true;
@@ -11693,6 +11810,12 @@ pub async fn run() -> Result<()> {
             let tab_hits = &last_rows.tabs;
             let transcript_rows = &last_rows.transcript;
             match terminal_event {
+                Event::FocusGained => {
+                    terminal_io.set_terminal_focused(true);
+                }
+                Event::FocusLost => {
+                    terminal_io.set_terminal_focused(false);
+                }
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
@@ -11963,6 +12086,8 @@ pub async fn run() -> Result<()> {
                                     images: pending_images.clone(),
                                 };
                                 if tabs[active_tab].prompt_tx.send(prompt_request).is_ok() {
+                                    tabs[active_tab].app.notification_prompt = Some(prompt.clone());
+                                    tabs[active_tab].app.notification_assistant_text = None;
                                     tabs[active_tab].app.uncertain_queue_drafts.clear();
                                     if !prompt.is_empty() {
                                         tabs[active_tab].app.add_prompt_history(&prompt);
@@ -12411,6 +12536,34 @@ pub async fn run() -> Result<()> {
                                         }
                                     }
                                 }
+                                SettingsRow::TaskCompletionNotifications => {
+                                    let value = preferences::TuiPreferences {
+                                        editor_padding_x: tabs[active_tab].app.editor_padding_x,
+                                        output_pad: tabs[active_tab].app.output_pad,
+                                        autocomplete_max_visible: tabs[active_tab]
+                                            .app
+                                            .autocomplete_max_visible,
+                                        task_completion_notification_mode: tabs[active_tab]
+                                            .app
+                                            .task_completion_notification_mode,
+                                    }
+                                    .next_task_completion_notification_mode();
+                                    tabs[active_tab].app.task_completion_notification_mode = value;
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_task_completion_notification_mode(
+                                            value,
+                                        ) {
+                                            Ok(()) => format!(
+                                                "Task completion notifications: {}",
+                                                value.as_str()
+                                            ),
+                                            Err(error) => format!(
+                                                "Task completion notifications: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
                                 SettingsRow::SteeringMode => {
                                     let value = next_queue_mode(tabs[active_tab].app.steering_mode);
                                     handle_tui_queue_mode_command(
@@ -12439,6 +12592,9 @@ pub async fn run() -> Result<()> {
                                         autocomplete_max_visible: tabs[active_tab]
                                             .app
                                             .autocomplete_max_visible,
+                                        task_completion_notification_mode: tabs[active_tab]
+                                            .app
+                                            .task_completion_notification_mode,
                                     };
                                     let value = current.next_editor_padding_x();
                                     tabs[active_tab].app.editor_padding_x = value;
@@ -12458,6 +12614,9 @@ pub async fn run() -> Result<()> {
                                         autocomplete_max_visible: tabs[active_tab]
                                             .app
                                             .autocomplete_max_visible,
+                                        task_completion_notification_mode: tabs[active_tab]
+                                            .app
+                                            .task_completion_notification_mode,
                                     };
                                     let value = current.next_output_pad();
                                     tabs[active_tab].app.output_pad = value;
@@ -12477,6 +12636,9 @@ pub async fn run() -> Result<()> {
                                         autocomplete_max_visible: tabs[active_tab]
                                             .app
                                             .autocomplete_max_visible,
+                                        task_completion_notification_mode: tabs[active_tab]
+                                            .app
+                                            .task_completion_notification_mode,
                                     };
                                     let value = current.next_autocomplete_max_visible();
                                     tabs[active_tab].app.autocomplete_max_visible = value;
@@ -12964,7 +13126,12 @@ pub async fn run() -> Result<()> {
             }
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
-                    dispatch_worker_event(&mut tabs, tab_id, event);
+                    dispatch_worker_event_with_notification(
+                        &mut tabs,
+                        tab_id,
+                        event,
+                        !terminal_io.is_terminal_focused(),
+                    );
                     dirty = true;
                 }
             }
@@ -25970,6 +26137,7 @@ mod tests {
                 SettingsRow::Theme,
                 SettingsRow::AutoCompaction,
                 SettingsRow::AutoRetry,
+                SettingsRow::TaskCompletionNotifications,
                 SettingsRow::SteeringMode,
                 SettingsRow::FollowUpMode,
                 SettingsRow::EditorPadding,
@@ -25980,6 +26148,10 @@ mod tests {
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::TaskCompletionNotifications),
+            "background"
+        );
         app.steering_mode = QueueMode::All;
         assert_eq!(settings_row_value(&app, SettingsRow::SteeringMode), "all");
         app.follow_up_mode = QueueMode::OneAtATime;

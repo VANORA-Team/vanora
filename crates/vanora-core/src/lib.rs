@@ -21,6 +21,7 @@ mod model;
 pub mod model_catalog;
 mod model_config;
 mod model_scope;
+pub mod notification;
 pub mod permissions;
 pub mod pi_events;
 mod prompt_templates;
@@ -91,6 +92,10 @@ pub use model_config::{
 pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
     resolve_model_scope,
+};
+pub use notification::{
+    TaskCompletionNotification, TaskCompletionNotificationMode, TaskCompletionOutcome,
+    notify_task_completion, task_completion_notification,
 };
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub use provider::login::{

@@ -18,8 +18,9 @@ use vanora_core::{
     AgentEvent, AgentSession, InteractionClient, InteractionEvent, InteractionKind,
     InteractionReceiver, InteractionResponse, ModelConfig, ModelRecord, PermissionDecision,
     PermissionMode, PlanDecision, PromptTemplates, ProviderApi, RawImageContent, RunConfig,
-    ScopedModel, SessionId, SessionStore, SkillCatalog, ThinkingLevel, ThinkingSelection,
-    ToolExecutionMode, VanoraSettings, resolve_model_scope,
+    ScopedModel, SessionId, SessionStore, SkillCatalog, TaskCompletionNotificationMode,
+    TaskCompletionOutcome, ThinkingLevel, ThinkingSelection, ToolExecutionMode, VanoraSettings,
+    notify_task_completion, resolve_model_scope,
 };
 
 mod json_events;
@@ -412,6 +413,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         config: config.clone(),
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
+        task_completion_notification_mode: settings.task_completion_notification_mode,
     };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
@@ -459,15 +461,6 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             &json_session_header(agent.session_id(), &session_store, &args.runtime.tool_dir())?,
         )?;
     }
-    let mut sink = |event: AgentEvent| -> Result<()> {
-        if json_mode {
-            for record in json_event_mapper.map(event)? {
-                write_json_line(&mut stdout, &record)?;
-            }
-            return Ok(());
-        }
-        text_output.on_event(event, &mut stdout, &mut stderr)
-    };
     let mut prompts = prompt_input
         .initial
         .into_iter()
@@ -478,6 +471,27 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let mut next_images = Some(images);
     for prompt in prompts.by_ref() {
         let images = next_images.take().unwrap_or_default();
+        let notification_prompt = prompt.clone();
+        let mut notification = TaskNotificationTracker::default();
+        let notification_mode = settings.task_completion_notification_mode;
+        let mut sink = |event: AgentEvent| -> Result<()> {
+            notification.observe(&event);
+            if let AgentEvent::AgentSettled { aborted } = &event {
+                notification.notify(
+                    Some(&notification_prompt),
+                    notification_mode,
+                    *aborted,
+                    true,
+                );
+            }
+            if json_mode {
+                for record in json_event_mapper.map(event)? {
+                    write_json_line(&mut stdout, &record)?;
+                }
+                return Ok(());
+            }
+            text_output.on_event(event, &mut stdout, &mut stderr)
+        };
         result = agent
             .prompt_with_raw_images(prompt, images, &mut sink)
             .await;
@@ -498,6 +512,100 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     } else {
         text_output.finish(&mut stdout, &mut stderr)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct TaskNotificationTracker {
+    assistant_text: Option<String>,
+    error: Option<String>,
+    stop_reason: Option<String>,
+}
+
+impl TaskNotificationTracker {
+    fn observe(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::AgentStart => {
+                self.assistant_text = None;
+                self.error = None;
+                self.stop_reason = None;
+            }
+            AgentEvent::TextDelta { text } => {
+                self.assistant_text
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
+            }
+            AgentEvent::MessageEnd { message }
+                if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") =>
+            {
+                if let Some(text) = assistant_message_text(message) {
+                    self.assistant_text = Some(text);
+                }
+            }
+            AgentEvent::TurnEnd {
+                stop_reason,
+                error_message,
+                message,
+                ..
+            } => {
+                self.stop_reason = stop_reason.clone();
+                self.error = error_message.clone();
+                if self.assistant_text.is_none()
+                    && let Some(message) = message
+                    && let Some(text) = assistant_message_text(message)
+                {
+                    self.assistant_text = Some(text);
+                }
+            }
+            AgentEvent::AgentError { message } => {
+                self.error = Some(message.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn notify(
+        &self,
+        prompt: Option<&str>,
+        mode: TaskCompletionNotificationMode,
+        aborted: bool,
+        background: bool,
+    ) {
+        let outcome = if aborted || self.stop_reason.as_deref() == Some("aborted") {
+            TaskCompletionOutcome::Aborted
+        } else if self.stop_reason.as_deref() == Some("error") || self.error.is_some() {
+            TaskCompletionOutcome::Failed
+        } else if self.stop_reason.as_deref() == Some("length") {
+            TaskCompletionOutcome::Incomplete
+        } else {
+            TaskCompletionOutcome::Completed
+        };
+        notify_task_completion(
+            mode,
+            background,
+            prompt,
+            self.assistant_text.as_deref(),
+            self.error.as_deref(),
+            outcome,
+            false,
+        );
+    }
+}
+
+fn assistant_message_text(message: &serde_json::Value) -> Option<String> {
+    let text = message
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .map(|content| {
+            content
+                .iter()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                })
+                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+    (!text.trim().is_empty()).then_some(text)
 }
 
 #[derive(Default)]

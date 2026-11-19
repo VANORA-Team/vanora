@@ -19,7 +19,7 @@ use vanora_core::{
     PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
     RpcBashExecutionHandle, RunConfig, SessionForkPosition, SessionId, SessionNameHandle,
     SessionReadHandle, SessionReadSnapshot, SessionStore, SessionTreeOrder, SkillCatalog,
-    ThinkingLevel, ThinkingSelection, parse_image_contents,
+    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, ForkMessage, GetForkMessagesResult, GetLastAssistantTextResult,
@@ -31,6 +31,7 @@ use vanora_protocol::{
     parse_input_record, serialize_jsonl_record,
 };
 
+use crate::TaskNotificationTracker;
 use crate::json_events::{PiJsonEventMapper, pi_usage};
 
 // A 16 MiB source-image budget can expand to about 21.34 MiB of base64; leave
@@ -107,6 +108,7 @@ pub(crate) struct SessionSwitchContext {
     pub config: RunConfig,
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
+    pub task_completion_notification_mode: TaskCompletionNotificationMode,
 }
 
 struct SwitchTarget {
@@ -924,6 +926,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
                         model_snapshot: &model_snapshot,
+                        notification_mode: switch_context.task_completion_notification_mode,
                     })
                     .await;
                     close_pending_interactions(&pending, &output)?;
@@ -1569,6 +1572,7 @@ struct CliRunPromptParams<'a> {
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     model_snapshot: &'a RpcModelSnapshot,
+    notification_mode: TaskCompletionNotificationMode,
 }
 
 async fn run_prompt(
@@ -1596,6 +1600,7 @@ async fn run_prompt(
         input_sender,
         input,
         model_snapshot,
+        notification_mode,
     } = params;
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
@@ -1607,8 +1612,19 @@ async fn run_prompt(
         let mut manual_compaction = None;
         let mut pending_session_switch = None;
         let prompt_id = id.clone();
+        let notification_prompt = prompt.clone();
+        let mut notification = TaskNotificationTracker::default();
         let mut event_mapper = PiJsonEventMapper::default();
         let mut sink = |event: AgentEvent| -> Result<()> {
+            notification.observe(&event);
+            if let AgentEvent::AgentSettled { aborted } = &event {
+                notification.notify(
+                    Some(&notification_prompt),
+                    notification_mode,
+                    *aborted,
+                    true,
+                );
+            }
             if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
             {
                 queue_updates.emit_if_changed(&output, false)?;
