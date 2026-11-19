@@ -32,6 +32,8 @@ use super::{
 use crate::tools::ToolResult;
 
 const PRELUDE: &str = include_str!("prelude.js");
+type ActionBridge = Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>;
+
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const STACK_LIMIT_BYTES: usize = 512 * 1024;
@@ -54,7 +56,7 @@ pub(crate) struct QuickJsHost {
     events: Vec<PluginEventName>,
     interrupt: Arc<AtomicBool>,
     action_sender: mpsc::Sender<ActionRequest>,
-    current_actions: Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
+    current_actions: ActionBridge,
     command_lock: tokio::sync::Mutex<()>,
 }
 
@@ -273,7 +275,7 @@ impl QuickJsHost {
     ) -> PluginResult<CommandOutcome> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(Command::ExecuteCommand {
+            .send(Command::Run {
                 name: name.to_owned(),
                 args: args.to_owned(),
                 cwd: cwd.to_path_buf(),
@@ -525,7 +527,7 @@ enum Command {
         root: PathBuf,
         source: String,
         action_sender: mpsc::Sender<ActionRequest>,
-        current_actions: Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
+        current_actions: ActionBridge,
         reply: oneshot::Sender<PluginResult<Registrations>>,
     },
     ExecuteTool {
@@ -535,7 +537,7 @@ enum Command {
         session_id: String,
         reply: oneshot::Sender<PluginResult<ToolResult>>,
     },
-    ExecuteCommand {
+    Run {
         name: String,
         args: String,
         cwd: PathBuf,
@@ -641,7 +643,7 @@ async fn handle_command(
             };
             let _ = reply.send(result);
         }
-        Command::ExecuteCommand {
+        Command::Run {
             name,
             args,
             cwd,
@@ -690,7 +692,7 @@ async fn load_state(
     source: &str,
     interrupt: &Arc<AtomicBool>,
     action_sender: &mpsc::Sender<ActionRequest>,
-    current_actions: &Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>,
+    current_actions: &ActionBridge,
 ) -> PluginResult<Loaded> {
     let plugin = PluginId::from(manifest.name.clone());
     let runtime = AsyncRuntime::new().map_err(|error| {
@@ -1622,10 +1624,19 @@ module.exports = function (vanora) {
       const listed = await ctx.tools.list();
       const setting = await ctx.settings.get("defaultModel");
       const exec = await ctx.exec("sh", ["-c", "printf exec-ok"]);
+      const messages = await ctx.session.messages();
       return {
         content: read.content,
-        details: { session: info, model, tools: listed, setting, exec }
+        details: { session: info, model, tools: listed, setting, exec, messages, aborted: ctx.signal.aborted }
       };
+    }
+  });
+  vanora.registerTool({
+    name: "signal",
+    description: "Signal",
+    parameters: { type: "object" },
+    async execute(_args, ctx) {
+      return { content: String(ctx.signal.aborted) };
     }
   });
 };
@@ -1653,7 +1664,10 @@ module.exports = function (vanora) {
                 "thinkingLevel": null,
                 "mode": "headless"
             }),
-            session_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+            session_messages: Arc::new(std::sync::Mutex::new(vec![json!({
+                "role": "user",
+                "content": "hello"
+            })])),
             session_entries: Arc::new(std::sync::Mutex::new(vanora_session::SessionSnapshot {
                 id: vanora_session::SessionId::new(),
                 created_at_ms: 0,
@@ -1686,7 +1700,7 @@ module.exports = function (vanora) {
                 json!({}),
                 root,
                 "s1",
-                Some(actions),
+                Some(Arc::clone(&actions)),
                 manifest.permissions.clone(),
             )
             .await
@@ -1697,11 +1711,30 @@ module.exports = function (vanora) {
         assert_eq!(details["model"]["id"], json!("model"));
         assert_eq!(details["setting"], json!("model-x"));
         assert_eq!(details["exec"]["stdout"], json!("exec-ok"));
+        assert_eq!(details["messages"]["total"], json!(1));
+        assert_eq!(
+            details["messages"]["messages"][0]["content"],
+            json!("hello")
+        );
+        assert_eq!(details["aborted"], json!(false));
         assert!(
             details["tools"]
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read"))
         );
+        actions.cancellation.cancel();
+        let aborted = host
+            .execute_tool_with_actions(
+                "signal",
+                json!({}),
+                root,
+                "s1",
+                Some(actions),
+                manifest.permissions.clone(),
+            )
+            .await
+            .expect("signal");
+        assert_eq!(aborted.content, "true");
         host.shutdown().await;
     }
 }

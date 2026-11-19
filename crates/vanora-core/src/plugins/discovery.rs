@@ -234,7 +234,7 @@ mod tests {
             workspace: workspace.path(),
             user_config_dir: user.path(),
             settings: &settings_value,
-            cli_plugins: &[cli_plugin.clone()],
+            cli_plugins: std::slice::from_ref(&cli_plugin),
             trust_project: false,
         };
         let discovered = discover(&config);

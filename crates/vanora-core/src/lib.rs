@@ -7192,6 +7192,68 @@ module.exports = function (vanora) {
 }
 
 #[cfg(test)]
+mod plugin_notification_tests {
+    use super::*;
+
+    #[test]
+    fn maps_message_and_tool_execution_events() {
+        let (name, payload) = plugin_notification(&AgentEvent::MessageStart {
+            message: serde_json::json!({"role": "assistant"}),
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::MessageStart);
+        assert_eq!(payload["message"]["role"], "assistant");
+
+        let (name, payload) = plugin_notification(&AgentEvent::TextDelta {
+            text: "hi".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::MessageUpdate);
+        assert_eq!(payload["delta"], "hi");
+
+        let (name, payload) = plugin_notification(&AgentEvent::MessageEnd {
+            message: serde_json::json!({"role": "assistant", "content": "done"}),
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::MessageEnd);
+        assert_eq!(payload["message"]["content"], "done");
+
+        let (name, payload) = plugin_notification(&AgentEvent::ToolCallStart {
+            id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            input: serde_json::json!({"path": "a"}),
+            arguments_error: None,
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::ToolExecutionStart);
+        assert_eq!(payload["toolCallId"], "call-1");
+        assert_eq!(payload["toolName"], "read");
+
+        let (name, payload) = plugin_notification(&AgentEvent::ToolCallOutput {
+            id: "call-1".to_owned(),
+            delta: "out".to_owned(),
+            truncated: false,
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::ToolExecutionUpdate);
+        assert_eq!(payload["delta"], "out");
+
+        let (name, payload) = plugin_notification(&AgentEvent::ToolCallEnd {
+            id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            content: "done".to_owned(),
+            is_error: false,
+            details: None,
+            duration_ms: Some(3),
+        })
+        .unwrap();
+        assert_eq!(name, plugins::PluginEventName::ToolExecutionEnd);
+        assert_eq!(payload["content"], "done");
+        assert_eq!(payload["durationMs"], 3);
+    }
+}
+
+#[cfg(test)]
 mod session_initialization_tests {
     use super::*;
     use serde_json::json;

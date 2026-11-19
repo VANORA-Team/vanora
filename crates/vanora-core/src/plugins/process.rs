@@ -763,8 +763,10 @@ while True:
             cancellation: crate::CancellationToken::new(),
             image_resize: None,
         });
-        let mut permissions = PluginPermissions::default();
-        permissions.tools = vec!["read".to_owned()];
+        let permissions = PluginPermissions {
+            tools: vec!["read".to_owned()],
+            ..Default::default()
+        };
         let read = host
             .execute_tool_with_actions(
                 "read",
