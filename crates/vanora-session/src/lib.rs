@@ -2337,6 +2337,13 @@ mod tests {
         let remove = store.create(SessionMetadata::empty()).unwrap();
 
         store.delete_session(remove.id).unwrap();
+        assert!(
+            !store
+                .sessions_dir()
+                .join(format!("{}.lock", remove.id))
+                .exists(),
+            "the lock file is cleaned up"
+        );
 
         assert!(matches!(
             store.load(remove.id),
@@ -2355,13 +2362,6 @@ mod tests {
         assert!(
             !store.session_path(remove.id).exists(),
             "the deleted session file is gone"
-        );
-        assert!(
-            !store
-                .sessions_dir()
-                .join(format!("{}.lock", remove.id))
-                .exists(),
-            "the lock file is cleaned up"
         );
 
         let error = store.delete_session(remove.id).unwrap_err();
