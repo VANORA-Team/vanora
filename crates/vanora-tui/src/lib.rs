@@ -13,6 +13,7 @@ mod login;
 mod paint;
 mod preferences;
 mod program_status;
+mod terminal_colors;
 mod theme;
 mod widgets;
 
@@ -8112,7 +8113,13 @@ impl TerminationSignal {
     }
 }
 
-fn next_terminal_event(deferred: &mut VecDeque<Event>) -> Result<Option<Event>> {
+fn next_terminal_event(
+    deferred: &mut VecDeque<Event>,
+    pending_input: &mut VecDeque<u8>,
+) -> Result<Option<Event>> {
+    if let Some(event) = pending_input_event(pending_input) {
+        return Ok(Some(event));
+    }
     if let Some(event) = deferred.pop_front() {
         return Ok(Some(event));
     }
@@ -8142,6 +8149,87 @@ fn next_terminal_event(deferred: &mut VecDeque<Event>) -> Result<Option<Event>> 
     Ok(Some(event))
 }
 
+/// Turn bytes cached by the startup palette query back into the keys they
+/// encode, so a key pressed while the terminal answered is not swallowed.
+fn pending_input_event(pending: &mut VecDeque<u8>) -> Option<Event> {
+    let first = *pending.front()?;
+    let key = match first {
+        b'\r' | b'\n' => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        }
+        b'\t' => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+        }
+        0x7f => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        }
+        0x1b => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        }
+        0x00 => {
+            pending.pop_front();
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+        }
+        0x01..=0x1a => {
+            pending.pop_front();
+            KeyEvent::new(
+                KeyCode::Char(char::from(b'a' + first - 1)),
+                KeyModifiers::CONTROL,
+            )
+        }
+        0x1c..=0x1f => {
+            pending.pop_front();
+            KeyEvent::new(
+                KeyCode::Char(char::from(b'4' + first - 0x1c)),
+                KeyModifiers::CONTROL,
+            )
+        }
+        _ => {
+            let width = utf8_char_width(first);
+            if pending.len() < width {
+                pending.clear();
+                return Some(Event::Key(KeyEvent::new(
+                    KeyCode::Char('\u{FFFD}'),
+                    KeyModifiers::NONE,
+                )));
+            }
+            let bytes = pending.iter().copied().take(width).collect::<Vec<_>>();
+            let decoded = std::str::from_utf8(&bytes).ok();
+            for _ in 0..width {
+                pending.pop_front();
+            }
+            let character = decoded
+                .and_then(|text| text.chars().next())
+                .unwrap_or('\u{FFFD}');
+            let modifiers = if character.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            KeyEvent::new(KeyCode::Char(character), modifiers)
+        }
+    };
+    Some(Event::Key(key))
+}
+
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (0xc0..=0xdf).contains(&first) {
+        2
+    } else if (0xe0..=0xef).contains(&first) {
+        3
+    } else if (0xf0..=0xf7).contains(&first) {
+        4
+    } else {
+        1
+    }
+}
+
 /// Run the interactive terminal frontend with the process arguments.
 fn split_model_patterns(value: &str) -> Vec<String> {
     value
@@ -8154,7 +8242,14 @@ fn split_model_patterns(value: &str) -> Vec<String> {
 
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
-    theme::initialize(args.use_theme.as_deref())?;
+    // The palette query owns stdin briefly. Run it before the alternate screen
+    // and before crossterm's keyboard-enhancement query, then restore raw mode.
+    match terminal_colors::query() {
+        Some(palette) => {
+            theme::initialize_with_palette(args.use_theme.as_deref(), Some(palette))?;
+        }
+        None => theme::initialize(args.use_theme.as_deref())?,
+    }
     preferences::initialize(theme::settings_path());
     let prompt = args.prompt.join(" ");
     let keybindings_path = args.keybindings.clone().or_else(|| {
@@ -8644,6 +8739,7 @@ pub async fn run() -> Result<()> {
     let mut next_agent_setting_sync_id = 1_u64;
     let mut deferred_events = VecDeque::new();
     let mut deferred_terminal_events = VecDeque::new();
+    let mut pending_input = VecDeque::from(terminal_colors::take_pending_input());
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("create terminal")?;
     let mut clock = FrameClock::new();
@@ -8801,7 +8897,9 @@ pub async fn run() -> Result<()> {
 
         let (width, _) = terminal::size().context("read terminal size")?;
 
-        if let Some(terminal_event) = next_terminal_event(&mut deferred_terminal_events)? {
+        if let Some(terminal_event) =
+            next_terminal_event(&mut deferred_terminal_events, &mut pending_input)?
+        {
             changed = true;
             // Hit rows are the ones the terminal is currently showing.
             let tool_detail_rows = &last_rows.tool_details;

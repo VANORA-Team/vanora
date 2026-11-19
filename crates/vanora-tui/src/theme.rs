@@ -139,9 +139,9 @@ enum Appearance {
 
 impl Appearance {
     // Crossterm 0.29 does not expose OSC replies as events, and its input parser
-    // does not route OSC 11 responses. Reading stdin separately here would race
-    // the event reader and could steal keystrokes, so COLORFGBG remains the
-    // safe appearance signal until the terminal input layer can route replies.
+    // does not route OSC 11 responses. The terminal palette query runs before
+    // the event reader and supplies the background; COLORFGBG remains the
+    // fallback for terminals that do not answer.
     fn from_color_fgbg() -> Self {
         let background = env::var("COLORFGBG")
             .ok()
@@ -150,6 +150,19 @@ impl Appearance {
             Some(index) if index <= 6 || index == 8 => Self::Dark,
             Some(7 | 9..=15) => Self::Light,
             _ => Self::Dark,
+        }
+    }
+
+    /// Pi's `terminalAppearance` fallback when the terminal reports no
+    /// foreground: use whichever of white or black text has more WCAG contrast
+    /// against the reported background.
+    fn from_background(background: (u8, u8, u8)) -> Self {
+        let white_contrast = wcag_contrast((255, 255, 255), background);
+        let black_contrast = wcag_contrast((0, 0, 0), background);
+        if white_contrast >= black_contrast {
+            Self::Dark
+        } else {
+            Self::Light
         }
     }
 
@@ -175,6 +188,7 @@ struct ThemeManager {
     active: Theme,
     settings_path: PathBuf,
     custom_dir: PathBuf,
+    appearance: Appearance,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +217,21 @@ struct ThemeExport {
 }
 
 pub fn initialize(theme_override: Option<&str>) -> Result<()> {
+    initialize_with_palette(theme_override, None)
+}
+
+/// Initialize themes with the colors the terminal reported at startup.
+///
+/// The palette decides the `system` theme's generated colors and the derived
+/// appearance selects `auto` and `light/dark` pairs. Without a palette this is
+/// the same as [`initialize`].
+pub(crate) fn initialize_with_palette(
+    theme_override: Option<&str>,
+    palette: Option<TerminalPalette>,
+) -> Result<()> {
+    let appearance = palette.map_or_else(Appearance::from_color_fgbg, |palette| {
+        Appearance::from_background(palette.background)
+    });
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .filter(|value| !value.is_empty())
@@ -226,14 +255,14 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
     }
     themes.insert(
         SYSTEM_THEME_NAME.to_owned(),
-        system_theme(Appearance::from_color_fgbg()),
+        system_theme_with_palette(appearance, palette.as_ref()),
     );
     for warning in load_custom_themes(&custom_dir, &mut themes, true) {
         eprintln!("{warning}");
     }
 
     let requested_setting = theme_override.unwrap_or(&persisted_setting);
-    let (active, active_setting) = match resolve_setting(requested_setting, &themes) {
+    let (active, active_setting) = match resolve_setting(requested_setting, &themes, appearance) {
         Ok(theme) => (theme, requested_setting.to_owned()),
         Err(error) if theme_override.is_some() => {
             return Err(error).context("could not apply --use-theme");
@@ -243,7 +272,7 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
                 "Saved Vanora theme {requested_setting:?} could not be loaded: {error:#}; using system theme"
             );
             (
-                resolve_setting(SYSTEM_THEME_NAME, &themes)?,
+                resolve_setting(SYSTEM_THEME_NAME, &themes, appearance)?,
                 SYSTEM_THEME_NAME.to_owned(),
             )
         }
@@ -254,6 +283,7 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
         active,
         settings_path,
         custom_dir,
+        appearance,
     };
     THEME_MANAGER
         .set(RwLock::new(manager))
@@ -352,13 +382,13 @@ pub fn describe_setting(setting: &str) -> String {
     if setting == SYSTEM_THEME_NAME {
         return "Use your terminal's ANSI palette and default text colors".to_owned();
     }
+    let manager = manager_read();
     if setting == AUTOMATIC_THEME_SETTING {
         return format!(
             "Use light on light terminals and dark on dark terminals ({})",
-            Appearance::from_color_fgbg().as_str()
+            manager.appearance.as_str()
         );
     }
-    let manager = manager_read();
     match manager.themes.get(setting) {
         Some(theme) => format!("{} appearance", theme.appearance.as_str()),
         None => "Theme file not currently available".to_owned(),
@@ -367,7 +397,8 @@ pub fn describe_setting(setting: &str) -> String {
 
 pub fn preview_setting(setting: &str) -> Result<String> {
     let mut manager = manager_write();
-    let theme = resolve_setting(setting, &manager.themes)?;
+    let appearance = manager.appearance;
+    let theme = resolve_setting(setting, &manager.themes, appearance)?;
     let resolved_name = theme.name.clone();
     manager.active = theme;
     Ok(resolved_name)
@@ -376,7 +407,8 @@ pub fn preview_setting(setting: &str) -> Result<String> {
 pub fn restore_active_setting() -> Result<String> {
     let mut manager = manager_write();
     let setting = manager.active_setting.clone();
-    let theme = resolve_setting(&setting, &manager.themes)?;
+    let appearance = manager.appearance;
+    let theme = resolve_setting(&setting, &manager.themes, appearance)?;
     let name = theme.name.clone();
     manager.active = theme;
     Ok(name)
@@ -384,7 +416,8 @@ pub fn restore_active_setting() -> Result<String> {
 
 pub fn save_setting(setting: &str) -> Result<String> {
     let mut manager = manager_write();
-    let theme = resolve_setting(setting, &manager.themes)?;
+    let appearance = manager.appearance;
+    let theme = resolve_setting(setting, &manager.themes, appearance)?;
     persist_theme_setting(&manager.settings_path, setting)?;
     let name = theme.name.clone();
     manager.active = theme;
@@ -407,7 +440,8 @@ pub fn reload_custom_themes() -> Result<ThemeReload> {
     let custom_dir = manager.custom_dir.clone();
     let warnings = load_custom_themes(&custom_dir, &mut manager.themes, true);
     let loaded = manager.themes.len().saturating_sub(before);
-    match resolve_setting(&manager.active_setting, &manager.themes) {
+    let appearance = manager.appearance;
+    match resolve_setting(&manager.active_setting, &manager.themes, appearance) {
         Ok(active) => {
             manager.active = active;
             Ok(ThemeReload {
@@ -417,7 +451,7 @@ pub fn reload_custom_themes() -> Result<ThemeReload> {
             })
         }
         Err(_) => {
-            let system = resolve_setting(SYSTEM_THEME_NAME, &manager.themes)?;
+            let system = resolve_setting(SYSTEM_THEME_NAME, &manager.themes, appearance)?;
             manager.active_setting = SYSTEM_THEME_NAME.to_owned();
             manager.active = system;
             persist_theme_setting(&manager.settings_path, SYSTEM_THEME_NAME).context(
@@ -2342,10 +2376,6 @@ pub(crate) fn system_theme_with_palette(
     }
 }
 
-fn system_theme(appearance: Appearance) -> Theme {
-    system_theme_with_palette(appearance, None)
-}
-
 /// Fixed ANSI palette indices for terminals that reported no colors: the terminal
 /// renders them with its own theme, so they fit any background.
 fn indexed_system_theme(appearance: Appearance) -> Theme {
@@ -2416,9 +2446,12 @@ fn indexed_system_theme(appearance: Appearance) -> Theme {
     }
 }
 
-fn resolve_setting(setting: &str, themes: &BTreeMap<String, Theme>) -> Result<Theme> {
+fn resolve_setting(
+    setting: &str,
+    themes: &BTreeMap<String, Theme>,
+    appearance: Appearance,
+) -> Result<Theme> {
     if setting == AUTOMATIC_THEME_SETTING {
-        let appearance = Appearance::from_color_fgbg();
         let name = appearance.as_str();
         return themes
             .get(name)
@@ -2426,7 +2459,6 @@ fn resolve_setting(setting: &str, themes: &BTreeMap<String, Theme>) -> Result<Th
             .with_context(|| format!("automatic theme pair is missing its {name} theme"));
     }
     if let Some((light, dark)) = parse_theme_pair(setting) {
-        let appearance = Appearance::from_color_fgbg();
         let name = match appearance {
             Appearance::Light => light,
             Appearance::Dark => dark,
@@ -2475,6 +2507,58 @@ mod tests {
         assert!(
             format!("{error:#}").contains("ASCII hexadecimal"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn appearance_follows_the_background_contrast_direction_from_pi() {
+        assert_eq!(
+            Appearance::from_background((0x1e, 0x1e, 0x2e)),
+            Appearance::Dark
+        );
+        assert_eq!(
+            Appearance::from_background((0xef, 0xf1, 0xf5)),
+            Appearance::Light
+        );
+        // The crossover is where white and black text have equal WCAG contrast.
+        assert_eq!(
+            Appearance::from_background((0x75, 0x75, 0x75)),
+            Appearance::Dark
+        );
+        assert_eq!(
+            Appearance::from_background((0x76, 0x76, 0x76)),
+            Appearance::Light
+        );
+    }
+
+    #[test]
+    fn automatic_and_paired_settings_use_the_detected_appearance() {
+        let mut themes = BTreeMap::new();
+        for (document, label) in [
+            (include_str!("../themes/dark.json"), "dark test theme"),
+            (include_str!("../themes/light.json"), "light test theme"),
+        ] {
+            let theme = parse_theme(document, label, None).unwrap();
+            themes.insert(theme.name.clone(), theme);
+        }
+
+        assert_eq!(
+            resolve_setting(AUTOMATIC_THEME_SETTING, &themes, Appearance::Light)
+                .unwrap()
+                .name,
+            "light"
+        );
+        assert_eq!(
+            resolve_setting("light/dark", &themes, Appearance::Dark)
+                .unwrap()
+                .name,
+            "dark"
+        );
+        assert_eq!(
+            resolve_setting("light/dark", &themes, Appearance::Light)
+                .unwrap()
+                .name,
+            "light"
         );
     }
 
@@ -2867,7 +2951,10 @@ mod tests {
             theme.colors.get("scrollbarThumb"),
             Some(&TerminalColor::Default)
         );
-        assert_eq!(system_theme(Appearance::Dark).colors, theme.colors);
+        assert_eq!(
+            system_theme_with_palette(Appearance::Dark, None).colors,
+            theme.colors
+        );
     }
 
     #[test]
