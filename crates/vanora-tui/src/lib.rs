@@ -13193,7 +13193,7 @@ pub async fn run() -> Result<()> {
         tokio::select! {
             _ = time::sleep_until(wake_at.into()) => {
                 // The frame deadline can wake the loop every 16 ms during an input
-                // burst, so the spinner and marquee keep their own 50 ms cadence.
+                // burst, so the spinner keeps its own 50 ms cadence.
                 let now = Instant::now();
                 if now.saturating_duration_since(last_animation) >= TICK
                     && widgets::tab_strip::frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
