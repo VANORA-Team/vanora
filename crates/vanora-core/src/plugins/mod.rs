@@ -19,6 +19,7 @@ use serde_json::Value;
 mod actions;
 mod discovery;
 mod hooks;
+mod process;
 mod quickjs;
 mod trust;
 
@@ -71,7 +72,9 @@ pub enum PluginRuntime {
     /// In-process QuickJS backend (v1).
     #[serde(rename = "inprocess-quickjs")]
     InProcessQuickJs { entry: PathBuf },
-    // T1 variants are intentionally not accepted by the v1 loader.
+    /// External process speaking the plugin JSON framing protocol.
+    #[serde(rename = "process")]
+    Process { command: Vec<String> },
 }
 
 /// Resource paths declared by a plugin manifest.
@@ -87,7 +90,7 @@ pub struct PluginResources {
 }
 
 /// Capability gates a plugin requests.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginPermissions {
     #[serde(default)]
@@ -101,7 +104,7 @@ pub struct PluginPermissions {
 }
 
 /// Session data access allowed to a plugin.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionAccess {
     #[default]
@@ -268,7 +271,105 @@ pub struct PluginManager {
 pub(crate) struct LoadedPlugin {
     manifest: PluginManifest,
     root: PathBuf,
-    host: Option<quickjs::QuickJsHost>,
+    host: Option<RuntimeHost>,
+}
+
+pub(crate) enum RuntimeHost {
+    QuickJs(quickjs::QuickJsHost),
+    Process(process::ProcessHost),
+}
+
+impl RuntimeHost {
+    fn tools(&self) -> &[PluginToolSpec] {
+        match self {
+            Self::QuickJs(host) => host.tools(),
+            Self::Process(host) => host.tools(),
+        }
+    }
+
+    fn commands(&self) -> &[PluginCommandSpec] {
+        match self {
+            Self::QuickJs(host) => host.commands(),
+            Self::Process(host) => host.commands(),
+        }
+    }
+
+    fn events(&self) -> &[PluginEventName] {
+        match self {
+            Self::QuickJs(host) => host.events(),
+            Self::Process(host) => host.events(),
+        }
+    }
+
+    async fn execute_tool_with_actions(
+        &self,
+        name: &str,
+        args: Value,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<crate::tools::ToolResult> {
+        match self {
+            Self::QuickJs(host) => {
+                host.execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
+                    .await
+            }
+            Self::Process(host) => {
+                host.execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
+                    .await
+            }
+        }
+    }
+
+    async fn execute_command_with_actions(
+        &self,
+        name: &str,
+        args: &str,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<CommandOutcome> {
+        match self {
+            Self::QuickJs(host) => {
+                host.execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
+                    .await
+            }
+            Self::Process(host) => {
+                host.execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
+                    .await
+            }
+        }
+    }
+
+    async fn dispatch_with_actions(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &Path,
+        session_id: &str,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<Value> {
+        match self {
+            Self::QuickJs(host) => {
+                host.dispatch_with_actions(event, payload, cwd, session_id, actions, permissions)
+                    .await
+            }
+            Self::Process(host) => {
+                host.dispatch_with_actions(event, payload, cwd, session_id, actions, permissions)
+                    .await
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::QuickJs(host) => host.shutdown().await,
+            Self::Process(host) => host.shutdown().await,
+        }
+    }
 }
 
 impl PluginManager {
@@ -330,8 +431,13 @@ impl PluginManager {
         }
 
         validate_resources(&manifest, &root)?;
-        let host = match manifest.runtime {
-            Some(_) => Some(quickjs::QuickJsHost::load(&manifest, &root).await?),
+        let host = match &manifest.runtime {
+            Some(PluginRuntime::InProcessQuickJs { .. }) => Some(RuntimeHost::QuickJs(
+                quickjs::QuickJsHost::load(&manifest, &root).await?,
+            )),
+            Some(PluginRuntime::Process { .. }) => Some(RuntimeHost::Process(
+                process::ProcessHost::spawn(&manifest, &root).await?,
+            )),
             None => None,
         };
         if let Some(host) = &host {

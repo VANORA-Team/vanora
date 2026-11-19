@@ -154,6 +154,8 @@ impl PluginActions {
             arguments_error: None,
         };
         let mut permissions = self.permissions.clone();
+        // `authorize` may await an interactive decision. Clone the approval
+        // set instead of holding a non-Send std::sync guard across that await.
         let mut allowed = self
             .allowed_tools
             .lock()

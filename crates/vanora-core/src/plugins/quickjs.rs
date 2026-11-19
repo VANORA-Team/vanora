@@ -70,6 +70,13 @@ impl QuickJsHost {
         }
         let entry = match &manifest.runtime {
             Some(PluginRuntime::InProcessQuickJs { entry }) => entry,
+            Some(PluginRuntime::Process { .. }) => {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::UnsupportedRuntime,
+                    manifest.name.clone(),
+                    "process runtime cannot be loaded by the QuickJS host",
+                ));
+            }
             None => {
                 return Err(PluginError::for_plugin(
                     PluginErrorCode::UnsupportedRuntime,
