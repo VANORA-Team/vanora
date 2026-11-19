@@ -78,7 +78,7 @@ use vanora_core::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
     },
-    plugins::{PluginLoadConfig, PluginManager, load_plugins},
+    plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
 };
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
@@ -5582,8 +5582,9 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
             );
             let template_count = templates.commands().count();
             let skill_count = skills.iter().count();
-            let autocomplete_items =
+            let mut autocomplete_items =
                 prompt_resource_autocomplete_items(templates.commands(), skills.iter());
+            autocomplete_items.extend(global_plugin_prompt_autocomplete_items());
             let autocomplete_count = autocomplete_items.len();
             app.prompt_resource_items = autocomplete_items;
             local.settings.prompt_templates = Arc::clone(&templates);
@@ -7090,10 +7091,11 @@ impl Tab {
         let session_store = Some(settings.store.clone());
         session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
         session.set_skill_catalog(Arc::clone(&settings.skills));
-        let prompt_resource_items = prompt_resource_autocomplete_items(
+        let mut prompt_resource_items = prompt_resource_autocomplete_items(
             settings.prompt_templates.commands(),
             settings.skills.iter(),
         );
+        prompt_resource_items.extend(global_plugin_prompt_autocomplete_items());
         let session_reader = session.session_read_handle();
         let bash_control = session.bash_control_handle();
         let queue_control = Some(session.queue_handle());
@@ -18016,6 +18018,35 @@ fn prompt_resource_autocomplete_items<'a>(
     templates.chain(skills).collect()
 }
 
+fn plugin_prompt_autocomplete_items<'a>(
+    commands: impl Iterator<Item = &'a PluginCommandSpec>,
+) -> Vec<PromptAutocompleteItem> {
+    commands
+        .map(|command| {
+            let description = match command.argument_hint.as_deref() {
+                Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
+                    format!("{hint} · {}", command.description)
+                }
+                Some(hint) if !hint.is_empty() => hint.to_owned(),
+                _ if !command.description.is_empty() => command.description.clone(),
+                _ => "Plugin command".to_owned(),
+            };
+            PromptAutocompleteItem {
+                value: command.name.clone(),
+                label: format!("/{}", command.name),
+                description,
+                is_directory: false,
+            }
+        })
+        .collect()
+}
+
+fn global_plugin_prompt_autocomplete_items() -> Vec<PromptAutocompleteItem> {
+    vanora_core::plugins::global_plugins()
+        .map(|plugins| plugin_prompt_autocomplete_items(plugins.commands()))
+        .unwrap_or_default()
+}
+
 fn prompt_resource_commands_from_rpc_metadata(data: &Value) -> Vec<PromptAutocompleteItem> {
     data.get("commands")
         .and_then(Value::as_array)
@@ -24826,6 +24857,26 @@ mod tests {
 
         let matches = prompt_command_suggestions("model", RunState::Editing, &resources);
         assert!(matches.iter().any(|item| item.value == "model"));
+    }
+
+    #[test]
+    fn plugin_commands_join_slash_autocomplete() {
+        let command = PluginCommandSpec {
+            plugin: "grill".into(),
+            name: "grill-me".to_owned(),
+            description: "Interview the user".to_owned(),
+            argument_hint: Some("<topic>".to_owned()),
+        };
+        let items = plugin_prompt_autocomplete_items(std::iter::once(&command));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "grill-me");
+        assert_eq!(items[0].label, "/grill-me");
+        assert!(items[0].description.contains("<topic>"));
+        assert!(
+            prompt_command_suggestions("grill", RunState::Editing, &items)
+                .iter()
+                .any(|item| item.value == "grill-me")
+        );
     }
 
     #[test]
