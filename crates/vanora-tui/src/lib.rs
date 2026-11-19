@@ -6,6 +6,7 @@
 
 mod commands;
 mod frame;
+mod hyperlinks;
 pub(crate) mod image_protocol;
 mod input;
 mod keymap;
@@ -49,6 +50,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use frame::FrameClock;
+use hyperlinks::{HyperlinkHit, hit_at, line_hyperlink_hits, open_url};
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use image_protocol::{ImagePainter, ImagePlacement, ImageProtocol, PreviewCell};
 use input::*;
@@ -3818,6 +3820,8 @@ struct App {
     /// The document row that starts each user prompt of the last painted frame, in document order,
     /// which is what a prompt jump scrolls to.
     last_user_prompt_rows: Vec<usize>,
+    /// The clickable link labels the last painted transcript frame drew, in screen cells.
+    last_hyperlink_hits: Vec<HyperlinkHit>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -4517,6 +4521,7 @@ impl App {
             search: None,
             last_transcript_text: Vec::new(),
             last_user_prompt_rows: Vec::new(),
+            last_hyperlink_hits: Vec::new(),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -8906,6 +8911,7 @@ pub async fn run() -> Result<()> {
             let thinking_run_rows = &last_rows.thinking_runs;
             let tab_hits = &last_rows.tabs;
             let transcript_rows = &last_rows.transcript;
+            let hyperlink_hits = &last_rows.hyperlinks;
             match terminal_event {
                 Event::FocusGained => {
                     terminal_io.set_terminal_focused(true);
@@ -10336,6 +10342,12 @@ pub async fn run() -> Result<()> {
                                 active_tab = index;
                                 reset_double_key_timers(&mut tabs[active_tab].app);
                             }
+                        } else if let Some(hit) = hit_at(hyperlink_hits, mouse.row, mouse.column) {
+                            // A link opens instead of starting a drag; a non-openable scheme is
+                            // ignored, and a failed opener reports why in the status row.
+                            if let Err(error) = open_url(&hit.url) {
+                                tabs[active_tab].app.status = error;
+                            }
                         } else if let Some(cell) = transcript_rows.cell(mouse.row, mouse.column) {
                             tabs[active_tab].app.transcript_selection = Some(TranscriptSelection {
                                 anchor: cell,
@@ -10520,6 +10532,7 @@ pub async fn run() -> Result<()> {
                     // search never matches a row the last frame no longer drew.
                     app.last_transcript_text = std::mem::take(&mut last_rows.transcript_text);
                     app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
+                    app.last_hyperlink_hits = std::mem::take(&mut last_rows.hyperlinks);
                 }
                 clock.mark(Instant::now());
                 dirty = false;
@@ -15708,6 +15721,8 @@ struct DrawnRows {
     tabs: Vec<TabHit>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
     transcript: TranscriptRows,
+    /// The clickable link labels the frame painted, in screen cells.
+    hyperlinks: Vec<HyperlinkHit>,
     /// The transcript rows the frame had room for.
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
@@ -15730,6 +15745,8 @@ struct TranscriptHitRows {
     images: Vec<ImagePlacement>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
     transcript: TranscriptRows,
+    /// The clickable link labels the paint covered, in screen cells.
+    hyperlinks: Vec<HyperlinkHit>,
     /// The document rows the painted window was cut from.
     document_rows: usize,
     /// The plain text of every document row the paint covered, indexed by document row.
@@ -16427,6 +16444,12 @@ fn draw_transcript_lines(
             line = highlight_search_match_row(line, current == Some(document_line));
         }
         if selectable {
+            line_hyperlink_hits(
+                &line,
+                screen_row.min(usize::from(u16::MAX)) as u16,
+                frame.area().width,
+                &mut hits.hyperlinks,
+            );
             hits.transcript.rows.push(line_text(&line));
             hits.transcript
                 .pads
@@ -16726,6 +16749,7 @@ fn draw(
     let thinking_run_rows = hits.thinking_runs;
     let images = hits.images;
     let transcript_rows = hits.transcript;
+    let hyperlinks = hits.hyperlinks;
     let transcript_text = hits.document_text;
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
@@ -16823,6 +16847,7 @@ fn draw(
         images,
         tabs: tab_hits,
         transcript: transcript_rows,
+        hyperlinks,
         painted_rows: output_rows,
         document_rows: hits.document_rows,
         transcript_text,
@@ -24994,6 +25019,43 @@ mod tests {
         )]);
 
         assert_eq!(line_text(&linked), "link!");
+    }
+
+    #[test]
+    fn a_drawn_link_reports_the_screen_columns_of_its_label() {
+        init_test_theme();
+        let app = test_app();
+        let body = [text::line(vec![
+            text::plain("go "),
+            text::plain("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+        ])];
+
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        assert_eq!(
+            hits.hyperlinks,
+            [HyperlinkHit {
+                row: 0,
+                start_col: 4,
+                end_col: 7,
+                url: "https://example.com".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_window_that_blocks_selection_reports_no_clickable_links() {
+        init_test_theme();
+        let app = test_app();
+        let body = [text::line(vec![text::plain(
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        )])];
+
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, false, ImageProtocol::Off);
+
+        assert!(hits.hyperlinks.is_empty());
     }
 
     #[test]
