@@ -28256,7 +28256,7 @@ mod tests {
             created_at_ms: 0,
             metadata: vanora_core::SessionMetadata::empty(),
             active_leaf: Some(compaction.id),
-            entries: vec![user, assistant, branch_summary, compaction],
+            entries: vec![user, assistant, branch_summary.clone(), compaction],
         };
 
         let transcript = transcript_from_snapshot(&snapshot).unwrap();
