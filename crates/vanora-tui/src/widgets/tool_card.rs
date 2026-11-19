@@ -195,10 +195,13 @@ fn collapsed(
         ));
     }
     let mut card_lines = Vec::with_capacity(lines.len() + 2);
-    card_lines.push(card_blank_row(card, width));
-    card_lines.extend(lines.into_iter().map(|line| card_row(line, width)));
-    card_lines.push(card_blank_row(card, width));
+    card_lines.push(text::line(Vec::new()));
+    card_lines.extend(lines);
+    card_lines.push(text::line(Vec::new()));
     card_lines
+        .into_iter()
+        .map(|line| card_row(line, card.background, width))
+        .collect()
 }
 
 fn expanded(
@@ -278,7 +281,7 @@ fn expanded(
     }
     rows.finish()
         .into_iter()
-        .map(|line| card_row(line, width))
+        .map(|line| card_row(line, card.background, width))
         .collect()
 }
 
@@ -343,38 +346,28 @@ fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> 
 /// The one column of padding the card box puts on either side of its content.
 const CARD_INSET: usize = 1;
 
-/// The full-width blank row the box paints above and below a collapsed card.
-fn card_blank_row(card: &CardStyle, width: usize) -> Line<'static> {
-    styled_row(theme::bg(card.background), " ".repeat(width))
-}
-
-/// One card row laid out the way pi's `Box(1, 1, bg)` paints it: an inset column on each side and
-/// the gap to `width` filled with the background the row already carries. A row without a
-/// background keeps the inset only, so the card's plain notices stay transparent.
-fn card_row(mut line: Line<'static>, width: usize) -> Line<'static> {
+/// One card row laid out the way pi's `Box(1, 1, bg)` paints it: the card background behind every
+/// cell of the row, an inset column in front of the text and the gap to `width` behind it. A span
+/// keeps the foreground it sets and only takes the card background when it has none of its own, so
+/// the card's plain notices sit on the same band as the rest of it. A row without text is a
+/// full-width band.
+fn card_row(mut line: Line<'static>, background: &str, width: usize) -> Line<'static> {
+    let band = theme::bg(background);
     let used = text::line_width(&line);
     if used == 0 {
-        return line;
+        return styled_row(band, " ".repeat(width));
     }
-    let Some(background) = row_background(&line) else {
-        line.spans.insert(0, text::plain(" "));
-        return line;
-    };
-    let padding = Style::new().bg(background);
+    for span in &mut line.spans {
+        if span.style.bg.is_none_or(|color| color == Color::Reset) {
+            span.style = span.style.patch(band);
+        }
+    }
     let fill = width.saturating_sub(used + CARD_INSET);
     if fill > 0 {
-        line.spans.push(text::span(padding, " ".repeat(fill)));
+        line.spans.push(text::span(band, " ".repeat(fill)));
     }
-    line.spans.insert(0, text::span(padding, " "));
+    line.spans.insert(0, text::span(band, " "));
     line
-}
-
-/// The background a row pads with: the one its last painted span carries, if any.
-fn row_background(line: &Line<'static>) -> Option<Color> {
-    line.spans
-        .iter()
-        .rev()
-        .find_map(|span| span.style.bg.filter(|color| *color != Color::Reset))
 }
 
 fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
@@ -940,6 +933,13 @@ mod tests {
             ]
         );
 
+        assert_eq!(
+            display_width(&texts(&hidden)[2]),
+            80,
+            "the notice row is filled with the card background"
+        );
+        assert_eq!(hidden[2].spans[1].style.bg, theme::bg("toolSuccessBg").bg);
+
         let complete = render(&bash("1\n2\n3"), false, false, 80, None, "Ctrl+O");
         assert_eq!(
             card_texts(&complete),
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_card_insets_and_fills_every_backgrounded_row() {
+    fn expanded_card_fills_every_row_with_the_state_background() {
         init_test_theme();
         let mut expandable =
             with_output(tool_detail("bash", json!({"command": "cargo test"})), "ok");
@@ -1019,8 +1019,24 @@ mod tests {
         assert_eq!(rows[7], " [Earlier live output omitted from this preview.]");
         assert_eq!(
             display_width(&texts(&lines)[7]),
-            display_width(" [Earlier live output omitted from this preview.]"),
-            "a row without a background is inset, not filled"
+            60,
+            "a row without a background of its own is still filled with the card's"
+        );
+        assert_eq!(lines[7].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(
+            lines[7].spans[1].style.fg,
+            theme::fg("muted").fg,
+            "the notice keeps its muted foreground"
+        );
+        assert_eq!(
+            lines[7].spans[1].style.bg,
+            theme::bg("toolSuccessBg").bg,
+            "the notice text sits on the card background"
+        );
+        assert_eq!(
+            display_width(&texts(&lines)[8]),
+            60,
+            "the blank row that closes the card is a band too"
         );
     }
 
@@ -1525,10 +1541,11 @@ mod tests {
                 width,
             ));
             if let Some(preview_start_notice) = preview_start_notice {
-                rows.push(legacy_inset_row(&theme::foreground(
-                    "muted",
-                    &preview_start_notice,
-                )));
+                rows.push(legacy_band_row(
+                    &theme::styled(Some("muted"), Some(background), &preview_start_notice),
+                    background,
+                    width,
+                ));
             }
             if !preview_lines.is_empty() {
                 let output_color = if detail.is_error {
@@ -1548,7 +1565,11 @@ mod tests {
                     )
                 }));
                 if let Some(more_notice) = more_notice {
-                    rows.push(legacy_inset_row(&theme::foreground("muted", &more_notice)));
+                    rows.push(legacy_band_row(
+                        &theme::styled(Some("muted"), Some(background), &more_notice),
+                        background,
+                        width,
+                    ));
                 }
             }
             if detail.name == "write"
@@ -1557,27 +1578,39 @@ mod tests {
             {
                 let (preview, notice) =
                     legacy_collapsed_search_preview(output, 10, tool_details_key);
-                rows.extend(
-                    preview
-                        .iter()
-                        .map(|line| legacy_inset_row(&theme::foreground("error", line))),
-                );
+                rows.extend(preview.iter().map(|line| {
+                    legacy_band_row(
+                        &theme::styled(Some("error"), Some(background), line),
+                        background,
+                        width,
+                    )
+                }));
                 if let Some(notice) = notice {
-                    rows.push(legacy_inset_row(&theme::foreground("muted", &notice)));
+                    rows.push(legacy_band_row(
+                        &theme::styled(Some("muted"), Some(background), &notice),
+                        background,
+                        width,
+                    ));
                 }
             }
             if detail.output_truncated {
-                rows.push(legacy_inset_row(&theme::foreground(
-                    "muted",
-                    "… earlier live output omitted",
-                )));
+                rows.push(legacy_band_row(
+                    &theme::styled(
+                        Some("muted"),
+                        Some(background),
+                        "… earlier live output omitted",
+                    ),
+                    background,
+                    width,
+                ));
             }
             if let Some(preview_details) = detail.preview_details.as_ref() {
-                for line in
-                    legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
-                {
-                    rows.push(legacy_inset_rows(&line));
-                }
+                rows.extend(legacy_render_tool_result_details(
+                    preview_details,
+                    legacy_shown_lines(detail),
+                    background,
+                    width,
+                ));
             }
             rows.push(legacy_blank_row(background, width));
             return rows.join("\n");
@@ -1650,26 +1683,37 @@ mod tests {
             ));
         }
         if let Some(result_details) = detail.result_details.as_ref() {
-            for line in
-                legacy_render_tool_result_details(result_details, legacy_shown_lines(detail))
-            {
-                expanded.push_str(&legacy_inset_rows(&line));
+            for line in legacy_render_tool_result_details(
+                result_details,
+                legacy_shown_lines(detail),
+                background,
+                width,
+            ) {
+                expanded.push_str(&line);
                 expanded.push('\n');
             }
         }
         if let Some(preview_details) = detail.preview_details.as_ref() {
-            for line in
-                legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
-            {
-                expanded.push_str(&legacy_inset_rows(&line));
+            for line in legacy_render_tool_result_details(
+                preview_details,
+                legacy_shown_lines(detail),
+                background,
+                width,
+            ) {
+                expanded.push_str(&line);
                 expanded.push('\n');
             }
         }
         if detail.output_truncated {
-            expanded.push_str(&legacy_inset_row(&theme::foreground(
-                "muted",
-                "[Earlier live output omitted from this preview.]",
-            )));
+            expanded.push_str(&legacy_band_row(
+                &theme::styled(
+                    Some("muted"),
+                    Some(background),
+                    "[Earlier live output omitted from this preview.]",
+                ),
+                background,
+                width,
+            ));
             expanded.push('\n');
         }
         for image_preview in &detail.image_previews {
@@ -1677,7 +1721,7 @@ mod tests {
                 if index > 0 {
                     expanded.push('\n');
                 }
-                expanded.push_str(&text::to_ansi(&[card_row(row.clone(), width)]));
+                expanded.push_str(&text::to_ansi(&[card_row(row.clone(), background, width)]));
             }
             if !image_preview.last().is_some_and(text::is_blank_row) {
                 expanded.push('\n');
@@ -1692,11 +1736,11 @@ mod tests {
     }
 
     /// One backgrounded card row: the inset column, the styled `row`, and the fill to `width` in
-    /// the card background.
+    /// the card background. A row without text is a full-width band.
     fn legacy_band_row(row: &str, background: &str, width: usize) -> String {
         let used = display_width(row);
         if used == 0 {
-            return String::new();
+            return legacy_blank_row(background, width);
         }
         let fill = width.saturating_sub(used + 1);
         format!(
@@ -1720,22 +1764,6 @@ mod tests {
                     width,
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// One card row that paints no background: the plain inset column in front of `row`.
-    fn legacy_inset_row(row: &str) -> String {
-        if display_width(row) == 0 {
-            return row.to_owned();
-        }
-        format!(" {row}")
-    }
-
-    /// The rows of `text`, each with the card's plain inset column in front of it.
-    fn legacy_inset_rows(text: &str) -> String {
-        text.split('\n')
-            .map(legacy_inset_row)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1767,15 +1795,22 @@ mod tests {
             )
     }
 
-    fn legacy_render_tool_result_details(details: &Value, shown_lines: usize) -> Vec<String> {
-        let mut lines = Vec::new();
+    fn legacy_render_tool_result_details(
+        details: &Value,
+        shown_lines: usize,
+        background: &str,
+        width: usize,
+    ) -> Vec<String> {
+        // Every run of a details row sits on the card background, and every row is boxed as a card
+        // row, the way pi's `Box(1, 1, bg)` paints them.
+        let run = |foreground: Option<&str>, text: &str| {
+            theme::styled(foreground, Some(background), text)
+        };
+        let mut rows = Vec::new();
         if let Some(calls) = details.get("calls").and_then(Value::as_array) {
             let start = calls.len().saturating_sub(8);
             if start > 0 {
-                lines.push(theme::foreground(
-                    "muted",
-                    &format!("… {start} earlier call(s)"),
-                ));
+                rows.push(run(Some("muted"), &format!("… {start} earlier call(s)")));
             }
             let mut total_cost = 0.0;
             let mut priced_calls = 0usize;
@@ -1803,42 +1838,45 @@ mod tests {
                     priced_calls += 1;
                 }
                 let mut line = format!(
-                    "{} {}{}{}",
-                    theme::foreground(color, icon),
-                    theme::foreground("toolTitle", name),
+                    "{}{}{}{}{}",
+                    run(Some(color), icon),
+                    run(None, " "),
+                    run(Some("toolTitle"), name),
                     if args.is_empty() {
                         String::new()
                     } else {
                         format!(
-                            " {}",
-                            theme::foreground("muted", &sanitize_single_line(args))
+                            "{}{}",
+                            run(None, " "),
+                            run(Some("muted"), &sanitize_single_line(args))
                         )
                     },
-                    duration,
+                    run(None, &duration),
                 );
                 if let Some(cost) = cost {
-                    line.push_str(&theme::foreground("dim", &format!(" · ${cost:.4}")));
+                    line.push_str(&run(Some("dim"), &format!(" · ${cost:.4}")));
                 }
-                lines.push(line);
+                rows.push(line);
                 if let Some(error) = call.get("error").and_then(Value::as_str) {
                     for line in error.lines() {
-                        lines.push(format!(
-                            "    {}",
-                            theme::foreground("error", &sanitize_terminal_text(line))
+                        rows.push(format!(
+                            "{}{}",
+                            run(None, "    "),
+                            run(Some("error"), &sanitize_terminal_text(line))
                         ));
                     }
                 }
             }
             if priced_calls > 1 {
-                lines.push(theme::foreground(
-                    "muted",
+                rows.push(run(
+                    Some("muted"),
                     &format!("Model calls: ${total_cost:.4}"),
                 ));
             }
         }
         if let Some(path) = details.get("fullOutputPath").and_then(Value::as_str) {
-            lines.push(theme::foreground(
-                "warning",
+            rows.push(run(
+                Some("warning"),
                 &format!("[Full output: {}]", sanitize_single_line(path)),
             ));
         }
@@ -1848,8 +1886,8 @@ mod tests {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         {
-            lines.push(theme::foreground(
-                "warning",
+            rows.push(run(
+                Some("warning"),
                 &legacy_truncation_notice(truncation, shown_lines),
             ));
             if let Some(full_output) = truncation.get("fullOutput") {
@@ -1859,14 +1897,14 @@ mod tests {
                     .unwrap_or(false)
                 {
                     if let Some(path) = full_output.get("path").and_then(Value::as_str) {
-                        lines.push(theme::foreground(
-                            "warning",
+                        rows.push(run(
+                            Some("warning"),
                             &format!("[Full output: {}]", sanitize_single_line(path)),
                         ));
                     }
                 } else if let Some(reason) = full_output.get("reason").and_then(Value::as_str) {
-                    lines.push(theme::foreground(
-                        "warning",
+                    rows.push(run(
+                        Some("warning"),
                         &format!(
                             "[Full output unavailable: {}]",
                             sanitize_single_line(reason)
@@ -1890,19 +1928,19 @@ mod tests {
                 .get("removedLines")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            lines.push(format!(
+            rows.push(format!(
                 "{}{}{}{}{}",
-                theme::foreground(
-                    "muted",
+                run(
+                    Some("muted"),
                     &format!(
                         "[Edit: {} · {replacements} replacement(s) · ",
                         sanitize_single_line(path)
                     )
                 ),
-                theme::foreground("toolDiffAdded", &format!("+{added}")),
-                theme::foreground("muted", "/"),
-                theme::foreground("toolDiffRemoved", &format!("−{removed}")),
-                theme::foreground("muted", " lines]")
+                run(Some("toolDiffAdded"), &format!("+{added}")),
+                run(Some("muted"), "/"),
+                run(Some("toolDiffRemoved"), &format!("−{removed}")),
+                run(Some("muted"), " lines]")
             ));
             if let Some(diff) = edit_diff
                 .get("diff")
@@ -1917,18 +1955,20 @@ mod tests {
                         Some(b' ') => "toolDiffContext",
                         _ => "muted",
                     };
-                    lines.push(theme::foreground(color, &sanitized));
+                    rows.push(run(Some(color), &sanitized));
                 }
             }
         }
 
-        if lines.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
+        if rows.is_empty() && !details.as_object().is_some_and(serde_json::Map::is_empty) {
             let details = serde_json::to_string_pretty(details).unwrap_or_else(|_| "{}".to_owned());
-            lines.push(format!(
-                "[Tool details: {}]",
-                sanitize_terminal_text(&details)
-            ));
+            // The pretty JSON spans rows; the brackets stay around the whole blob.
+            for row in format!("[Tool details: {}]", sanitize_terminal_text(&details)).split('\n') {
+                rows.push(run(None, row));
+            }
         }
-        lines
+        rows.into_iter()
+            .map(|row| legacy_band_row(&row, background, width))
+            .collect()
     }
 }
