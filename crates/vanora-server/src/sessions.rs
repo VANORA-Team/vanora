@@ -8,7 +8,7 @@ use std::{
     path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock, sync::atomic::AtomicBool,
     sync::atomic::Ordering,
 };
-use tokio::{sync::Mutex as AsyncMutex, sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
+use tokio::{sync::Mutex as AsyncMutex, sync::Semaphore, sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
@@ -228,7 +228,7 @@ pub(crate) async fn receive_worker_reply(reply: oneshot::Receiver<WorkerReply>) 
 #[derive(Clone, Default)]
 pub struct SessionSupervisor {
     pub(crate) sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
-    operation_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
+    operation_gates: Arc<Mutex<HashMap<SessionId, Arc<Semaphore>>>>,
     attach_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
     finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutting_down: Arc<AtomicBool>,
@@ -250,12 +250,12 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    fn operation_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
+    fn operation_gate(&self, session_id: SessionId) -> Arc<Semaphore> {
         let mut operation_gates = mutex_lock(&self.operation_gates);
         Arc::clone(
             operation_gates
                 .entry(session_id)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                .or_insert_with(|| Arc::new(Semaphore::new(1))),
         )
     }
 
@@ -921,7 +921,7 @@ impl SessionManager {
         }
         let source_operation_gate = self.supervisor.operation_gate(source_id);
         let _source_operation = Arc::clone(&source_operation_gate)
-            .try_lock_owned()
+            .try_acquire_owned()
             .map_err(|_| ForkSessionError::Busy)?;
         let source_worker = self.supervisor.get(source_id);
         if source_worker

@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::hash_map::Entry, num::NonZeroUsize, sync::Arc, sync::Mutex};
-use tokio::{sync::Mutex as AsyncMutex, sync::mpsc, sync::oneshot, sync::watch};
+use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
@@ -465,7 +465,7 @@ pub(crate) async fn run_worker(
     events: SessionEventHub,
     pending: PendingInteractionRouter,
     mut shutdown: watch::Receiver<bool>,
-    operation_gate: Arc<AsyncMutex<()>>,
+    operation_gate: Arc<Semaphore>,
 ) {
     let mut model_snapshot = RpcModelSnapshot::default();
     model_snapshot.refresh(&agent).await;
@@ -613,7 +613,10 @@ pub(crate) async fn run_worker(
                     })
                     .await;
                 } else {
-                    let _operation_guard = operation_gate.lock().await;
+                    let _operation_guard = operation_gate
+        .acquire()
+        .await
+        .expect("operation gate is never closed");
                     let response = handle_idle_command(
                         command,
                         &mut agent,
@@ -648,7 +651,7 @@ struct RunBashParams<'a> {
     bash_control: &'a BashControlHandle,
     session_name: &'a SessionNameHandle,
     shutdown: &'a mut watch::Receiver<bool>,
-    operation_gate: &'a Arc<AsyncMutex<()>>,
+    operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -669,7 +672,10 @@ async fn run_bash(params: RunBashParams<'_>) {
         operation_gate,
         model_snapshot,
     } = params;
-    let _operation_guard = operation_gate.lock().await;
+    let _operation_guard = operation_gate
+        .acquire()
+        .await
+        .expect("operation gate is never closed");
     let execution_id = Uuid::new_v4().to_string();
     let activity_id = id
         .as_ref()
@@ -846,7 +852,7 @@ struct RunCompactParams<'a> {
     session_reader: Option<&'a SessionReadHandle>,
     session_name: &'a SessionNameHandle,
     shutdown: &'a mut watch::Receiver<bool>,
-    operation_gate: &'a Arc<AsyncMutex<()>>,
+    operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -865,7 +871,10 @@ async fn run_compact(params: RunCompactParams<'_>) {
         operation_gate,
         model_snapshot,
     } = params;
-    let _operation_guard = operation_gate.lock().await;
+    let _operation_guard = operation_gate
+        .acquire()
+        .await
+        .expect("operation gate is never closed");
     let command_id = id
         .as_ref()
         .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
@@ -1479,7 +1488,7 @@ struct RunPromptParams<'a> {
     retry_control: &'a RetryControlHandle,
     session_name: &'a SessionNameHandle,
     shutdown: &'a mut watch::Receiver<bool>,
-    operation_gate: &'a Arc<AsyncMutex<()>>,
+    operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
 }
 
@@ -1508,7 +1517,10 @@ async fn run_prompt(params: RunPromptParams<'_>) -> Option<PendingManualCompacti
         operation_gate,
         model_snapshot,
     } = params;
-    let _operation_guard = operation_gate.lock().await;
+    let _operation_guard = operation_gate
+        .acquire()
+        .await
+        .expect("operation gate is never closed");
     let run_id = Uuid::new_v4().to_string();
     if let Err(error) = events.begin_run(&run_id, id.as_deref()) {
         send_failure(
