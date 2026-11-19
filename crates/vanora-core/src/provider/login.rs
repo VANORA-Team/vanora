@@ -25,6 +25,9 @@ use crate::{CancellationToken, ModelConfig, ModelRecord, ProviderKind, all_provi
 
 use super::credentials;
 
+// `/logout` reads and removes the same auth.json entries this module writes.
+pub use super::credentials::{authenticated_provider_ids, remove_provider_credential};
+
 type PromptFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 type PromptHandler = Arc<dyn Fn(LoginPrompt) -> PromptFuture + Send + Sync>;
 type NoticeHandler = Arc<dyn Fn(LoginNotice) + Send + Sync>;

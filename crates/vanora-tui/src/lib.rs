@@ -4767,6 +4767,95 @@ fn handle_prompt_input_copy(
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TuiLogoutCommand {
+    List,
+    Provider(String),
+}
+
+/// Parse `/logout` and `/logout <provider>`.
+fn parse_logout_command(prompt: &str) -> Option<Result<TuiLogoutCommand, String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/logout")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Some(Ok(TuiLogoutCommand::List));
+    }
+    if argument.split_whitespace().count() > 1 {
+        return Some(Err("Use /logout or /logout <provider>".to_owned()));
+    }
+    Some(Ok(TuiLogoutCommand::Provider(argument.to_owned())))
+}
+
+/// `/logout` removes a provider's stored credential from `auth.json`. The
+/// running session keeps the auth it already resolved; new sessions need
+/// `/login` again.
+fn handle_tui_logout_command(app: &mut App, prompt: &str) -> bool {
+    let Some(parsed) = parse_logout_command(prompt) else {
+        return false;
+    };
+    if app.login.is_some() {
+        app.status = "Finish or cancel the current login first".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    clear_submitted_command(app, prompt);
+    match parsed {
+        Err(message) => app.status = message,
+        Ok(TuiLogoutCommand::List) => match vanora_core::authenticated_provider_ids() {
+            Ok(providers) if providers.is_empty() => {
+                app.status = "No stored credentials · use /login to sign in".to_owned();
+            }
+            Ok(providers) => {
+                app.status = format!(
+                    "Signed in: {} · /logout <provider> removes one",
+                    providers.join(", ")
+                );
+            }
+            Err(error) => {
+                app.status = format!(
+                    "Could not read stored credentials: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                );
+            }
+        },
+        Ok(TuiLogoutCommand::Provider(reference)) => {
+            let matches = vanora_core::match_login_provider(&reference);
+            if matches.is_empty() {
+                app.status = format!("Unknown provider {:?}", sanitize_single_line(&reference));
+            } else if matches.len() > 1 {
+                app.status = format!(
+                    "Provider {:?} is ambiguous: {}",
+                    sanitize_single_line(&reference),
+                    matches.join(", ")
+                );
+            } else {
+                let provider_id = matches[0];
+                let name = vanora_core::login_provider_name(provider_id).unwrap_or(provider_id);
+                match vanora_core::remove_provider_credential(provider_id) {
+                    Ok(true) => {
+                        app.status = format!(
+                            "Removed stored credentials for {name} · the current session keeps its auth; new sessions need /login"
+                        );
+                    }
+                    Ok(false) => app.status = format!("No stored credential for {name}"),
+                    Err(error) => {
+                        app.status = format!(
+                            "Could not remove credentials for {name}: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        );
+                    }
+                }
+            }
+        }
+    }
+    app.follow_output();
+    true
+}
+
 fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     if prompt.trim() != "/hotkeys" {
         return false;
@@ -4775,82 +4864,23 @@ fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript.push('\n');
     app.transcript.begin_markdown();
     let keymap = app.keymap.current();
-    let keys = |action| keymap.display_keys(action);
     app.transcript.push_str("### Keyboard shortcuts\n");
+    for group in keymap::hotkey_groups(&keymap) {
+        app.transcript.push_str(&format!("**{}**\n", group.title));
+        for entry in group.entries {
+            app.transcript
+                .push_str(&format!("- `{}` — {}\n", entry.keys, entry.description));
+        }
+    }
     app.transcript
-        .push_str("- `Enter` send · `Shift+Enter` newline\n");
+        .push_str("- Actions without keys are omitted; keys follow the current keybindings\n");
+    app.transcript.push_str(
+        "- `/durable` (remote owner) is read-only; remote session trees are read-only too (no label edit RPC)\n",
+    );
     app.transcript
-        .push_str("- `Ctrl+C` clear · `Ctrl+C` twice exit · `Ctrl+D` exit\n");
+        .push_str("- `/scoped-models` toggles models with the `tui.select.*` bindings above\n");
     app.transcript.push_str(&format!(
-        "- `Esc` interrupt · {} thinking · {} model forward · {} model backward\n",
-        keys(keymap::THINKING_CYCLE),
-        keys(keymap::MODEL_CYCLE_FORWARD),
-        keys(keymap::MODEL_CYCLE_BACKWARD)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} model selector · {} paste clipboard · {} copy last message\n",
-        keys(keymap::MODEL_SELECT),
-        keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        keys(keymap::MESSAGE_COPY)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} copy whole prompt input (the editor has no text selection)\n",
-        keys(keymap::INPUT_COPY)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} rename session · while the session picker is open, renames the selected saved session\n",
-        keys(keymap::SESSION_RENAME)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} new tab · {} switch · {} close\n",
-        keys(keymap::TAB_NEW),
-        keys(keymap::TAB_NEXT),
-        keys(keymap::TAB_CLOSE)
-    ));
-    app.transcript.push_str(
-        "- `Esc` twice opens the session tree · `↑/↓` move · `PgUp/PgDn` page · `Ctrl/Alt+←/→` fold/unfold\n",
-    );
-    app.transcript.push_str(&format!(
-        "- Tree: {} edit label · {} toggle label timestamps · remote trees are read-only (no label edit RPC)\n",
-        keys(keymap::TREE_EDIT_LABEL),
-        keys(keymap::TREE_TOGGLE_LABEL_TIMESTAMP)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} tool details · `F4` browse tools · {} goal/TODO · {} thinking blocks\n",
-        keys(keymap::TOOLS_EXPAND),
-        keys(keymap::PROGRESS_TOGGLE),
-        keys(keymap::THINKING_TOGGLE)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} queue follow-up · {} restore queued messages · {} external editor\n",
-        keys(keymap::MESSAGE_FOLLOW_UP),
-        keys(keymap::MESSAGE_DEQUEUE),
-        keys(keymap::EDITOR_EXTERNAL)
-    ));
-    app.transcript.push_str(&format!(
-        "- {} save thinking level (session only; not persisted) · {} suspend\n",
-        keys(keymap::THINKING_SAVE),
-        keys(keymap::SUSPEND)
-    ));
-    app.transcript
-        .push_str("- `Ctrl+-` undo · `Ctrl+Shift+Z` redo · `Ctrl+W` delete word\n");
-    app.transcript.push_str(
-        "- `/settings` · `/model` · `/copy` · `/thinking` · `/name` · `/session` · `/plan` · `/goal` · `/todos` · `/theme`\n",
-    );
-    app.transcript.push_str(
-        "- `/compact` · `/auto-compact` · `/auto-retry` · `/image` · `/steer` · `/follow-up`\n",
-    );
-    app.transcript.push_str(
-        "- `/tree` · `/fork` · `/resume` · `/clone` · `/reload` (themes, keybindings, prompt templates, skills, local context/instruction files)\n",
-    );
-    app.transcript.push_str(
-        "- `/scoped-models` · ↑/↓ select · Space/Enter toggle · a all · c clear · s save · Esc close\n",
-    );
-    app.transcript.push_str(
-        "- `/durable` (remote owner) · ↑/↓ select · Enter details · n next page · r refresh · Esc back/close · read-only\n",
-    );
-    app.transcript.push_str(&format!(
-        "- Keybindings: `{}` · object of action id -> key string or array · `/reload` re-reads it\n",
+        "- Keybindings file: `{}` · object of action id -> key string or array · `/reload` re-reads it\n",
         app.keymap
             .path()
             .map_or_else(|| "~/.vanora/keybindings.json".to_owned(), |path| path.display().to_string())
@@ -12185,6 +12215,7 @@ pub async fn run() -> Result<()> {
                                 )
                                 || handle_tui_hotkeys_command(&mut tabs[active_tab].app, &prompt)
                                 || login::handle_login_command(&mut tabs[active_tab].app, &prompt)
+                                || handle_tui_logout_command(&mut tabs[active_tab].app, &prompt)
                                 || handle_tui_export_command(
                                     &mut tabs[active_tab].app,
                                     session_reader.as_ref(),
@@ -18876,6 +18907,12 @@ fn prompt_command_suggestions(
             false,
         ),
         ("login", "Sign in to a provider", "[provider]", false),
+        (
+            "logout",
+            "Remove a provider's stored credentials",
+            "[provider]",
+            false,
+        ),
         (
             "model",
             "Switch this tab's model",
@@ -26710,6 +26747,47 @@ mod tests {
 
     fn test_app() -> App {
         App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    #[test]
+    fn logout_command_parses_the_supported_argument_forms() {
+        assert_eq!(
+            parse_logout_command("/logout"),
+            Some(Ok(TuiLogoutCommand::List))
+        );
+        assert_eq!(
+            parse_logout_command("  /logout   openai  "),
+            Some(Ok(TuiLogoutCommand::Provider("openai".to_owned())))
+        );
+        assert_eq!(parse_logout_command("/logoutx"), None);
+        assert_eq!(parse_logout_command("logout"), None);
+        assert_eq!(
+            parse_logout_command("/logout openai extra"),
+            Some(Err("Use /logout or /logout <provider>".to_owned()))
+        );
+    }
+
+    #[test]
+    fn hotkeys_command_renders_the_current_keymap() {
+        let path =
+            std::env::temp_dir().join(format!("vanora-tui-hotkeys-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, r#"{"tui.altScreen.search": "f2"}"#).unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+
+        assert!(handle_tui_hotkeys_command(&mut app, "/hotkeys"));
+
+        let rendered = app.transcript.text.as_str();
+        assert!(rendered.contains("**tui.editor**"), "{rendered}");
+        assert!(rendered.contains("**tui.altScreen**"), "{rendered}");
+        assert!(
+            rendered.contains("- `F2` — Search the transcript"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Ctrl+Shift+F"), "{rendered}");
+        assert!(rendered.contains("- `Ctrl+P` — Next model"), "{rendered}");
+        assert!(rendered.contains("Keybindings file:"), "{rendered}");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

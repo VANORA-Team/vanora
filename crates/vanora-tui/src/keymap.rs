@@ -115,6 +115,8 @@ pub(crate) const ACCESS_TOGGLE: &str = "vanora.access.toggle";
 #[derive(Clone, Debug)]
 pub(crate) struct KeyBindingDefinition {
     pub action: &'static str,
+    /// One-line `/hotkeys` description for the action.
+    pub description: &'static str,
     pub default_keys: Vec<&'static str>,
 }
 
@@ -206,348 +208,434 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
     vec![
         KeyBindingDefinition {
             action: APP_INTERRUPT,
+            description: "Interrupt the run",
             default_keys: vec!["escape"],
         },
         KeyBindingDefinition {
             action: APP_CLEAR,
+            description: "Clear the prompt (twice in a row exits)",
             default_keys: vec!["ctrl+c"],
         },
         KeyBindingDefinition {
             action: APP_EXIT,
+            description: "Exit Vanora",
             default_keys: vec!["ctrl+d"],
         },
         KeyBindingDefinition {
             action: SESSION_NEW,
+            description: "Start a new session",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: SESSION_TREE,
+            description: "Open the session tree",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: SESSION_FORK,
+            description: "Fork from an earlier message",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: SESSION_RESUME,
+            description: "Resume a saved session",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: SESSION_RENAME,
+            description: "Rename the session",
             default_keys: vec!["ctrl+r"],
         },
         KeyBindingDefinition {
             action: TREE_FOLD_OR_UP,
+            description: "Tree: fold the node or move up",
             default_keys: tree_fold,
         },
         KeyBindingDefinition {
             action: TREE_UNFOLD_OR_DOWN,
+            description: "Tree: unfold the node or move down",
             default_keys: tree_unfold,
         },
         KeyBindingDefinition {
             action: TREE_FILTER_DEFAULT,
+            description: "Tree: default filter",
             default_keys: vec!["ctrl+d"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_NO_TOOLS,
+            description: "Tree: hide tool calls",
             default_keys: vec!["ctrl+t"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_USER_ONLY,
+            description: "Tree: show user messages only",
             default_keys: vec!["ctrl+u"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_LABELED_ONLY,
+            description: "Tree: show labeled entries only",
             default_keys: vec!["ctrl+l"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_ALL,
+            description: "Tree: show everything",
             default_keys: vec!["ctrl+a"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_CYCLE_FORWARD,
+            description: "Tree: next filter",
             default_keys: vec!["ctrl+o"],
         },
         KeyBindingDefinition {
             action: TREE_FILTER_CYCLE_BACKWARD,
+            description: "Tree: previous filter",
             default_keys: vec!["shift+ctrl+o"],
         },
         KeyBindingDefinition {
             action: TREE_EDIT_LABEL,
+            description: "Tree: edit the node label",
             default_keys: vec!["shift+l"],
         },
         KeyBindingDefinition {
             action: TREE_TOGGLE_LABEL_TIMESTAMP,
+            description: "Tree: toggle label timestamps",
             default_keys: vec!["shift+t"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_UP,
+            description: "Move the cursor up",
             default_keys: vec!["up"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_DOWN,
+            description: "Move the cursor down",
             default_keys: vec!["down"],
         },
         KeyBindingDefinition {
             action: EDITOR_HISTORY_PREVIOUS,
+            description: "Previous prompt from history",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: EDITOR_HISTORY_NEXT,
+            description: "Next prompt from history",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_LEFT,
+            description: "Move the cursor left",
             default_keys: vec!["left", "ctrl+b"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_RIGHT,
+            description: "Move the cursor right",
             default_keys: vec!["right", "ctrl+f"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_WORD_LEFT,
+            description: "Move the cursor one word left",
             default_keys: vec!["alt+left", "ctrl+left", "alt+b"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_WORD_RIGHT,
+            description: "Move the cursor one word right",
             default_keys: vec!["alt+right", "ctrl+right", "alt+f"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_LINE_START,
+            description: "Move the cursor to the line start",
             default_keys: vec!["home", "ctrl+a"],
         },
         KeyBindingDefinition {
             action: EDITOR_CURSOR_LINE_END,
+            description: "Move the cursor to the line end",
             default_keys: vec!["end", "ctrl+e"],
         },
         KeyBindingDefinition {
             action: EDITOR_JUMP_FORWARD,
+            description: "Jump the cursor forward",
             default_keys: vec!["ctrl+]"],
         },
         KeyBindingDefinition {
             action: EDITOR_JUMP_BACKWARD,
+            description: "Jump the cursor backward",
             default_keys: vec!["ctrl+alt+]"],
         },
         KeyBindingDefinition {
             action: EDITOR_PAGE_UP,
+            description: "Scroll the prompt up a page",
             default_keys: vec!["pageUp", "ctrl+pageUp"],
         },
         KeyBindingDefinition {
             action: EDITOR_PAGE_DOWN,
+            description: "Scroll the prompt down a page",
             default_keys: vec!["pageDown", "ctrl+pageDown"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_CHAR_BACKWARD,
+            description: "Delete the character before the cursor",
             default_keys: vec!["backspace"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_CHAR_FORWARD,
+            description: "Delete the character after the cursor",
             default_keys: vec!["delete", "ctrl+d"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_WORD_BACKWARD,
+            description: "Delete the word before the cursor",
             default_keys: vec!["ctrl+w", "alt+backspace"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_WORD_FORWARD,
+            description: "Delete the word after the cursor",
             default_keys: vec!["alt+d", "alt+delete"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_TO_LINE_START,
+            description: "Delete to the line start",
             default_keys: vec!["ctrl+u"],
         },
         KeyBindingDefinition {
             action: EDITOR_DELETE_TO_LINE_END,
+            description: "Delete to the line end",
             default_keys: vec!["ctrl+k"],
         },
         KeyBindingDefinition {
             action: EDITOR_YANK,
+            description: "Paste the last killed text",
             default_keys: vec!["ctrl+y"],
         },
         KeyBindingDefinition {
             action: EDITOR_YANK_POP,
+            description: "Cycle through killed text",
             default_keys: vec!["alt+y"],
         },
         KeyBindingDefinition {
             action: EDITOR_UNDO,
+            description: "Undo the last prompt edit",
             default_keys: undo,
         },
         KeyBindingDefinition {
             action: EDITOR_REDO,
+            description: "Redo the last undone edit",
             default_keys: vec!["ctrl+shift+z"],
         },
         KeyBindingDefinition {
             action: INPUT_NEW_LINE,
+            description: "Insert a newline in the prompt",
             default_keys: vec!["shift+enter", "ctrl+j"],
         },
         KeyBindingDefinition {
             action: INPUT_SUBMIT,
+            description: "Send the prompt",
             default_keys: vec!["enter"],
         },
         KeyBindingDefinition {
             action: INPUT_TAB,
+            description: "Tab completion",
             default_keys: vec!["tab"],
         },
         KeyBindingDefinition {
             action: INPUT_COPY,
+            description: "Copy the whole prompt input",
             // Pi uses Ctrl+C in selection context; Vanora has no editor
             // selection and keeps Ctrl+C for clear/quit.
             default_keys: vec!["ctrl+shift+c"],
         },
         KeyBindingDefinition {
             action: SELECT_UP,
+            description: "Select the previous item",
             default_keys: vec!["up"],
         },
         KeyBindingDefinition {
             action: SELECT_DOWN,
+            description: "Select the next item",
             default_keys: vec!["down"],
         },
         KeyBindingDefinition {
             action: SELECT_PAGE_UP,
+            description: "Select the previous page",
             default_keys: vec!["pageUp"],
         },
         KeyBindingDefinition {
             action: SELECT_PAGE_DOWN,
+            description: "Select the next page",
             default_keys: vec!["pageDown"],
         },
         KeyBindingDefinition {
             action: SELECT_CONFIRM,
+            description: "Confirm the selection",
             default_keys: vec!["enter"],
         },
         KeyBindingDefinition {
             action: SELECT_CANCEL,
+            description: "Cancel the selection",
             default_keys: vec!["escape", "ctrl+c"],
         },
         KeyBindingDefinition {
             action: MODEL_CYCLE_FORWARD,
+            description: "Next model",
             default_keys: vec!["ctrl+p"],
         },
         KeyBindingDefinition {
             action: MODEL_CYCLE_BACKWARD,
+            description: "Previous model",
             default_keys: backward_model,
         },
         KeyBindingDefinition {
             action: MODEL_SELECT,
+            description: "Open the model selector",
             default_keys: vec!["ctrl+l"],
         },
         KeyBindingDefinition {
             action: TOOLS_EXPAND,
+            description: "Toggle tool call details",
             default_keys: vec!["ctrl+o"],
         },
         KeyBindingDefinition {
             action: THINKING_TOGGLE,
+            description: "Toggle thinking blocks",
             default_keys: vec!["ctrl+t"],
         },
         KeyBindingDefinition {
             action: THINKING_CYCLE,
+            description: "Cycle the thinking level",
             default_keys: vec!["shift+tab"],
         },
         KeyBindingDefinition {
             action: THINKING_SAVE,
+            description: "Save the thinking level (session only)",
             default_keys: vec!["ctrl+s"],
         },
         KeyBindingDefinition {
             action: MESSAGE_COPY,
+            description: "Copy the last assistant message",
             default_keys: vec!["ctrl+x"],
         },
         KeyBindingDefinition {
             action: MESSAGE_FOLLOW_UP,
+            description: "Queue a follow-up message",
             default_keys: follow_up,
         },
         KeyBindingDefinition {
             action: MESSAGE_DEQUEUE,
+            description: "Restore queued messages",
             default_keys: dequeue,
         },
         KeyBindingDefinition {
             action: CLIPBOARD_PASTE_IMAGE,
+            description: "Paste an image from the clipboard",
             default_keys: paste,
         },
         KeyBindingDefinition {
             action: EDITOR_EXTERNAL,
+            description: "Open the external editor",
             default_keys: vec!["ctrl+g"],
         },
         KeyBindingDefinition {
             action: SUSPEND,
+            description: "Suspend to the shell",
             default_keys: suspend,
         },
         KeyBindingDefinition {
             action: TAB_NEW,
+            description: "Open a new tab",
             default_keys: vec!["ctrl+shift+n"],
         },
         KeyBindingDefinition {
             action: TAB_CLOSE,
+            description: "Close the current tab",
             default_keys: vec!["ctrl+shift+w"],
         },
         KeyBindingDefinition {
             action: TAB_NEXT,
+            description: "Next tab",
             default_keys: vec!["ctrl+tab", "ctrl+pageDown"],
         },
         KeyBindingDefinition {
             action: TAB_PREVIOUS,
+            description: "Previous tab",
             default_keys: vec!["ctrl+shift+tab", "ctrl+pageUp"],
         },
         KeyBindingDefinition {
             action: PROGRESS_TOGGLE,
+            description: "Toggle the goal/TODO progress",
             default_keys: vec!["alt+o"],
         },
         KeyBindingDefinition {
             action: ACCESS_TOGGLE,
+            description: "Toggle the access mode",
             default_keys: vec!["ctrl+shift+a"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_PAGE_UP,
+            description: "Scroll the transcript up a page",
             default_keys: vec!["pageUp"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_PAGE_DOWN,
+            description: "Scroll the transcript down a page",
             default_keys: vec!["pageDown"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_HALF_PAGE_UP,
+            description: "Scroll the transcript up half a page",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_HALF_PAGE_DOWN,
+            description: "Scroll the transcript down half a page",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_LINE_UP,
+            description: "Scroll the transcript up one line",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_LINE_DOWN,
+            description: "Scroll the transcript down one line",
             default_keys: Vec::new(),
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_TOP,
+            description: "Jump to the start of the transcript",
             default_keys: vec!["ctrl+home"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_BOTTOM,
+            description: "Jump to the end of the transcript",
             default_keys: vec!["ctrl+end"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_PREVIOUS_PROMPT,
+            description: "Jump to the previous prompt",
             default_keys: vec!["ctrl+shift+up", "ctrl+up"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_NEXT_PROMPT,
+            description: "Jump to the next prompt",
             default_keys: vec!["ctrl+shift+down", "ctrl+down"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH,
+            description: "Search the transcript",
             default_keys: vec!["ctrl+shift+f"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH_NEXT,
+            description: "Next search match",
             default_keys: vec!["enter", "ctrl+g"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH_PREVIOUS,
+            description: "Previous search match",
             default_keys: vec!["shift+enter", "ctrl+shift+g"],
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH_CLOSE,
+            description: "Close transcript search",
             default_keys: vec!["escape"],
         },
     ]
@@ -1036,6 +1124,61 @@ impl Keymap {
     }
 }
 
+/// `/hotkeys` sections in display order, keyed by action id prefix.
+const HOTKEY_GROUPS: [&str; 6] = [
+    "tui.editor",
+    "tui.input",
+    "tui.select",
+    "tui.altScreen",
+    "app",
+    "vanora",
+];
+
+pub(crate) struct HotkeyEntry {
+    pub keys: String,
+    pub description: &'static str,
+}
+
+pub(crate) struct HotkeyGroup {
+    pub title: &'static str,
+    pub entries: Vec<HotkeyEntry>,
+}
+
+/// Build the `/hotkeys` table from the current keymap, so user overrides and
+/// platform defaults appear without hand-maintained text. Actions without keys
+/// are omitted.
+pub(crate) fn hotkey_groups(keymap: &Keymap) -> Vec<HotkeyGroup> {
+    let mut groups = HOTKEY_GROUPS
+        .iter()
+        .copied()
+        .map(|title| HotkeyGroup {
+            title,
+            entries: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let mut definitions = definitions();
+    definitions.sort_by_key(|definition| definition.action);
+    for definition in definitions {
+        let Some(group) = HOTKEY_GROUPS.iter().position(|prefix| {
+            definition
+                .action
+                .strip_prefix(*prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+        }) else {
+            continue;
+        };
+        if keymap.action_keys(definition.action).is_empty() {
+            continue;
+        }
+        groups[group].entries.push(HotkeyEntry {
+            keys: keymap.display_keys(definition.action),
+            description: definition.description,
+        });
+    }
+    groups.retain(|group| !group.entries.is_empty());
+    groups
+}
+
 fn parse_override(value: &Value) -> Result<Vec<KeyChord>, String> {
     let specs = match value {
         Value::String(spec) => vec![spec.as_str()],
@@ -1380,6 +1523,89 @@ mod tests {
             "{:?}",
             keymap.diagnostics()
         );
+    }
+
+    fn hotkey_entry<'a>(
+        groups: &'a [HotkeyGroup],
+        title: &str,
+        description: &str,
+    ) -> Option<&'a HotkeyEntry> {
+        groups
+            .iter()
+            .find(|group| group.title == title)?
+            .entries
+            .iter()
+            .find(|entry| entry.description == description)
+    }
+
+    #[test]
+    fn every_binding_definition_has_a_description() {
+        for definition in definitions_for(KeybindingPlatform::Standard) {
+            assert!(
+                !definition.description.trim().is_empty(),
+                "{} has no /hotkeys description",
+                definition.action
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_groups_render_the_default_keymap_by_prefix() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        let groups = hotkey_groups(&keymap);
+
+        assert_eq!(
+            groups.iter().map(|group| group.title).collect::<Vec<_>>(),
+            HOTKEY_GROUPS.to_vec()
+        );
+        assert!(groups.iter().all(|group| !group.entries.is_empty()));
+        assert_eq!(
+            hotkey_entry(&groups, "tui.editor", "Move the cursor up")
+                .map(|entry| entry.keys.as_str()),
+            Some("Up")
+        );
+        assert_eq!(
+            hotkey_entry(&groups, "tui.altScreen", "Search the transcript")
+                .map(|entry| entry.keys.as_str()),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            hotkey_entry(&groups, "app", "Next model").map(|entry| entry.keys.as_str()),
+            Some("Ctrl+P")
+        );
+        // Actions without keys stay out of the table.
+        assert!(hotkey_entry(&groups, "app", "Start a new session").is_none());
+        assert!(
+            groups
+                .iter()
+                .flat_map(|group| &group.entries)
+                .all(|entry| !entry.keys.is_empty() && entry.keys != "unbound")
+        );
+    }
+
+    #[test]
+    fn hotkey_groups_follow_user_overrides() {
+        let path = temp_keybindings_path("hotkeys");
+        let text = r#"{
+            "tui.altScreen.search": "f2",
+            "app.tools.expand": "f3",
+            "vanora.tab.new": []
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        let groups = hotkey_groups(&keymap);
+
+        assert_eq!(
+            hotkey_entry(&groups, "tui.altScreen", "Search the transcript")
+                .map(|entry| entry.keys.as_str()),
+            Some("F2")
+        );
+        assert_eq!(
+            hotkey_entry(&groups, "app", "Toggle tool call details")
+                .map(|entry| entry.keys.as_str()),
+            Some("F3")
+        );
+        // An override that unbinds the last key of an action removes its row.
+        assert!(hotkey_entry(&groups, "vanora", "Open a new tab").is_none());
     }
 
     #[test]

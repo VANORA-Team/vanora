@@ -994,6 +994,39 @@ pub(crate) fn stored_credentials() -> Result<BTreeMap<String, Value>> {
     stored_credentials_in(&vanora_auth_path()?, &legacy_vanora_auth_path()?)
 }
 
+/// Provider ids with a stored credential, sorted.
+///
+/// The list merges the current auth file with the legacy fallback the same way
+/// auth resolution does, so it reports every provider that would resolve from
+/// the store.
+pub fn authenticated_provider_ids() -> Result<Vec<String>> {
+    Ok(stored_credentials()?.into_keys().collect())
+}
+
+/// Remove one provider's credential from `path`, preserving the other entries.
+///
+/// Returns `Ok(false)` when the auth file or the provider entry is absent. The
+/// updated file is published through the same atomic rename as credential
+/// writes.
+pub(crate) fn remove_provider_credential_at(path: &Path, provider_id: &str) -> Result<bool> {
+    let Some(mut data) = read_auth_data(path)? else {
+        return Ok(false);
+    };
+    let credentials = data
+        .as_object_mut()
+        .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
+    if credentials.remove(provider_id).is_none() {
+        return Ok(false);
+    }
+    write_auth_data_atomically(path, &data)?;
+    Ok(true)
+}
+
+/// Remove one provider's credential from Vanora's current auth file.
+pub fn remove_provider_credential(provider_id: &str) -> Result<bool> {
+    remove_provider_credential_at(&auth_file_path()?, provider_id)
+}
+
 fn stored_credentials_in(
     current_path: &Path,
     legacy_path: &Path,
@@ -1851,6 +1884,41 @@ mod tests {
         let merged = stored_credentials_in(&current, &legacy).unwrap();
         assert_eq!(merged["alpha"]["key"], json!("current"));
         assert_eq!(merged["beta"]["key"], json!("legacy"));
+    }
+
+    #[test]
+    fn remove_provider_credential_at_removes_only_the_named_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.json");
+        write(
+            &path,
+            json!({
+                "alpha": {"type": "api_key", "key": "alpha-key"},
+                "beta": {"type": "oauth", "access": "beta-token", "expires": 1}
+            }),
+        );
+
+        assert!(remove_provider_credential_at(&path, "alpha").unwrap());
+
+        let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(remaining["beta"]["access"], json!("beta-token"));
+        assert!(remaining.get("alpha").is_none());
+    }
+
+    #[test]
+    fn remove_provider_credential_at_reports_missing_entries_and_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.json");
+
+        assert!(!remove_provider_credential_at(&path, "alpha").unwrap());
+
+        write(
+            &path,
+            json!({"alpha": {"type": "api_key", "key": "alpha-key"}}),
+        );
+        assert!(!remove_provider_credential_at(&path, "beta").unwrap());
+        assert!(remove_provider_credential_at(&path, "alpha").unwrap());
+        assert!(!remove_provider_credential_at(&path, "alpha").unwrap());
     }
 
     #[test]
