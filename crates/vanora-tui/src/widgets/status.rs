@@ -2,7 +2,10 @@
 
 use ratatui::text::Line;
 
-use crate::{App, InteractionKind, Tab, UiInteractionRequest, keymap, login, theme, widgets::text};
+use crate::{
+    App, BranchPickerKind, InteractionKind, Tab, UiInteractionRequest, keymap, login, theme,
+    widgets::text,
+};
 
 /// The status row padded to `width` columns.
 ///
@@ -55,10 +58,16 @@ pub(crate) fn status_line(
         " · ↑/↓ select · Enter apply · Esc cancel".to_owned()
     } else if app.settings_picker.is_some() {
         " · ↑/↓ select · Enter/Space change · Esc close".to_owned()
-    } else if app.branch_picker.is_some() {
-        " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel".to_owned()
+    } else if let Some(picker) = &app.branch_picker {
+        match picker.kind {
+            BranchPickerKind::Tree => {
+                " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · s summarize · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
+                    .to_owned()
+            }
+            BranchPickerKind::Fork => " · ↑/↓ select · Enter open · Esc cancel".to_owned(),
+        }
     } else if app.session_picker.is_some() {
-        " · ↑/↓ select · Enter open · Esc cancel".to_owned()
+        " · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel".to_owned()
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
     } else if app.tool_detail_focus.is_some() {
@@ -70,6 +79,13 @@ pub(crate) fn status_line(
         // Idle and running keep the row free of resident key hints; the composer
         // and the panels carry them while they matter.
         String::new()
+    };
+    // The hint opens with a separator because it normally trails the status text. When nothing
+    // else leads the row it leads instead, so keep a single leading space and drop the separator.
+    let editor_hint = if app.status.is_empty() && pending_other_tabs.is_empty() {
+        editor_hint.replacen(" · ", " ", 1)
+    } else {
+        editor_hint
     };
     let tool_detail_hint = if app.login.is_some()
         || app.model_picker.is_some()

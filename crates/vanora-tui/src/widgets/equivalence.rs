@@ -173,7 +173,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        App, InteractionKind, RunState, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
+        App, BranchPicker, BranchPickerKind, InteractionKind, PromptAutocompleteMenu, RunState,
+        SessionId, SessionPicker, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
         ThinkingSelection, TodoStatus, UiInteractionRequest, display_width, format_token_count,
         goal_panel_lines,
         image_protocol::ImageProtocol,
@@ -307,7 +308,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 27);
+        assert_eq!(cases, 42);
     }
 
     #[test]
@@ -376,6 +377,86 @@ mod tests {
         assert!(
             tool_focus_row.contains("Enter show/hide"),
             "the tool detail focus keeps its hint: {tool_focus_row:?}"
+        );
+    }
+
+    #[test]
+    fn picker_hints_match_the_open_picker() {
+        init_test_theme();
+        let tabs = vec![idle_tab(1)];
+        let row = |app: &App| status::status_line(app, &tabs, 0, 400).to_string();
+
+        let tree_row = row(&branch_picker_app(BranchPickerKind::Tree));
+        for hint in [
+            "↑/↓ move",
+            "PgUp/PgDn page",
+            "Ctrl/Alt+←/→ branch",
+            "Shift+L label",
+            "Shift+T label time",
+            "s summarize",
+            "type to search",
+            "Ctrl+T/U/A filter",
+        ] {
+            assert!(
+                tree_row.contains(hint),
+                "the tree row carries {hint:?}: {tree_row:?}"
+            );
+        }
+
+        let fork_row = row(&branch_picker_app(BranchPickerKind::Fork));
+        for hint in ["↑/↓ select", "Enter open", "Esc cancel"] {
+            assert!(
+                fork_row.contains(hint),
+                "the fork row carries {hint:?}: {fork_row:?}"
+            );
+        }
+        for hint in [
+            "PgUp/PgDn page",
+            "Ctrl/Alt+←/→ branch",
+            "Shift+L label",
+            "type to search",
+            "Ctrl+T/U/A filter",
+        ] {
+            assert!(
+                !fork_row.contains(hint),
+                "the fork row carries the tree-only hint {hint:?}: {fork_row:?}"
+            );
+        }
+
+        let mut resume = test_app();
+        resume.session_picker = Some(SessionPicker {
+            items: Vec::new(),
+            selected: 0,
+            rename: None,
+        });
+        let resume_row = row(&resume);
+        assert!(
+            resume_row.contains("Ctrl+R rename"),
+            "the resume row offers rename: {resume_row:?}"
+        );
+
+        let mut autocomplete = test_app();
+        autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+            items: Vec::new(),
+            selected: 0,
+        });
+        let autocomplete_row = row(&autocomplete);
+        assert!(
+            autocomplete_row.contains("Tab/Enter complete"),
+            "the autocomplete row keeps its hint: {autocomplete_row:?}"
+        );
+        assert!(
+            autocomplete_row.starts_with("  ↑/↓ select"),
+            "a hint without status text drops the separator and keeps its leading space: {autocomplete_row:?}"
+        );
+
+        let mut statused = test_app();
+        statused.status = "Session tree".to_owned();
+        statused.branch_picker = Some(branch_picker(BranchPickerKind::Tree));
+        let statused_row = row(&statused);
+        assert!(
+            statused_row.starts_with(" Session tree · ↑/↓ move"),
+            "status text still leads the row and keeps the separator: {statused_row:?}"
         );
     }
 
@@ -777,6 +858,24 @@ mod tests {
         let mut compacting = test_app();
         compacting.manual_compaction_pending = true;
         compacting.status = "Compacting context…".to_owned();
+        let mut fork_picker = test_app();
+        fork_picker.branch_picker = Some(branch_picker(BranchPickerKind::Fork));
+        fork_picker.status = "Fork session · ↑/↓ select · Enter open · Esc cancel".to_owned();
+        let mut tree_picker = test_app();
+        tree_picker.branch_picker = Some(branch_picker(BranchPickerKind::Tree));
+        let mut resume_picker = test_app();
+        resume_picker.session_picker = Some(SessionPicker {
+            items: Vec::new(),
+            selected: 0,
+            rename: None,
+        });
+        resume_picker.status =
+            "Resume session · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel".to_owned();
+        let mut autocomplete = test_app();
+        autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+            items: Vec::new(),
+            selected: 0,
+        });
 
         vec![
             ("success".to_owned(), success, vec![idle_tab(1)], 0),
@@ -811,7 +910,43 @@ mod tests {
                 ],
                 0,
             ),
+            ("fork picker".to_owned(), fork_picker, vec![idle_tab(1)], 0),
+            ("tree picker".to_owned(), tree_picker, vec![idle_tab(1)], 0),
+            (
+                "resume picker".to_owned(),
+                resume_picker,
+                vec![idle_tab(1)],
+                0,
+            ),
+            (
+                "autocomplete".to_owned(),
+                autocomplete,
+                vec![idle_tab(1)],
+                0,
+            ),
+            (
+                "tree picker with a reply needed".to_owned(),
+                branch_picker_app(BranchPickerKind::Tree),
+                vec![idle_tab(1), waiting_tab(2, question())],
+                0,
+            ),
         ]
+    }
+
+    fn branch_picker(kind: BranchPickerKind) -> BranchPicker {
+        BranchPicker {
+            session_id: SessionId::new(),
+            kind,
+            items: Vec::new(),
+            selected: 0,
+            tree: None,
+        }
+    }
+
+    fn branch_picker_app(kind: BranchPickerKind) -> App {
+        let mut app = test_app();
+        app.branch_picker = Some(branch_picker(kind));
+        app
     }
 
     fn legacy_header(app: &App) -> String {
@@ -1223,11 +1358,16 @@ mod tests {
             " · ↑/↓ select · Enter apply · Esc cancel".to_owned()
         } else if app.settings_picker.is_some() {
             " · ↑/↓ select · Enter/Space change · Esc close".to_owned()
-        } else if app.branch_picker.is_some() {
-            " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Enter open · Esc cancel"
-                .to_owned()
+        } else if let Some(picker) = &app.branch_picker {
+            match picker.kind {
+                BranchPickerKind::Tree => {
+                    " · ↑/↓ move · PgUp/PgDn page · Ctrl/Alt+←/→ branch · Shift+L label · Shift+T label time · s summarize · type to search · Ctrl+T/U/A filter · Enter open · Esc cancel"
+                        .to_owned()
+                }
+                BranchPickerKind::Fork => " · ↑/↓ select · Enter open · Esc cancel".to_owned(),
+            }
         } else if app.session_picker.is_some() {
-            " · ↑/↓ select · Enter open · Esc cancel".to_owned()
+            " · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel".to_owned()
         } else if app.prompt_autocomplete_menu.is_some() {
             " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
         } else if app.tool_detail_focus.is_some() {
@@ -1237,6 +1377,11 @@ mod tests {
             " · Esc/Ctrl+C interrupt compaction".to_owned()
         } else {
             String::new()
+        };
+        let editor_hint = if app.status.is_empty() && pending_other_tabs.is_empty() {
+            editor_hint.replacen(" · ", " ", 1)
+        } else {
+            editor_hint
         };
         let tool_detail_hint = if app.login.is_some()
             || app.model_picker.is_some()
