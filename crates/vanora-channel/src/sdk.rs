@@ -1,0 +1,157 @@
+//! Small adapter-side session wrapper for the channel protocol.
+//!
+//! An adapter writes [`Hello`], reads [`HelloOk`], and then exchanges records.
+//! This wrapper keeps framing and handshake validation in one place; adapters
+//! only implement platform behavior.
+
+use anyhow::{Result, bail};
+use tokio::io::{AsyncBufRead, AsyncWrite};
+
+use crate::{
+    codec::{read_record, write_record},
+    protocol::{AdapterRecord, BridgeRecord, Hello, HelloOk, PROTOCOL_VERSION},
+};
+
+/// An adapter's side of one bridge connection.
+pub struct AdapterSession<R, W> {
+    reader: R,
+    writer: W,
+    hello_ok: HelloOk,
+}
+
+impl<R, W> AdapterSession<R, W>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    /// Write `hello` and wait for the bridge handshake.
+    pub async fn start(mut reader: R, mut writer: W, hello: Hello) -> Result<Self> {
+        crate::protocol::validate_hello(&hello)?;
+        write_record(&mut writer, &AdapterRecord::Hello(hello)).await?;
+        let line = read_record(&mut reader, crate::MAX_RECORD_BYTES)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("bridge closed the channel before the handshake"))?;
+        let record: BridgeRecord = serde_json::from_slice(&line)
+            .map_err(|error| anyhow::anyhow!("decode hello_ok: {error}"))?;
+        let BridgeRecord::HelloOk(hello_ok) = record else {
+            bail!("bridge sent {record:?} instead of a hello_ok handshake");
+        };
+        if hello_ok.protocol != PROTOCOL_VERSION {
+            bail!(
+                "bridge protocol version {} is not supported by this adapter (expected {PROTOCOL_VERSION})",
+                hello_ok.protocol
+            );
+        }
+        Ok(Self {
+            reader,
+            writer,
+            hello_ok,
+        })
+    }
+
+    /// The bridge handshake response.
+    pub fn hello_ok(&self) -> &HelloOk {
+        &self.hello_ok
+    }
+
+    /// Read the next action from the bridge. `Ok(None)` means the bridge
+    /// closed the channel.
+    pub async fn next_action(&mut self) -> Result<Option<BridgeRecord>> {
+        let Some(line) = read_record(&mut self.reader, crate::MAX_RECORD_BYTES).await? else {
+            return Ok(None);
+        };
+        let record: BridgeRecord = serde_json::from_slice(&line)
+            .map_err(|error| anyhow::anyhow!("decode bridge record: {error}"))?;
+        match record {
+            BridgeRecord::HelloOk(_) => bail!("bridge sent a second hello_ok handshake"),
+            action => Ok(Some(action)),
+        }
+    }
+
+    /// Write an adapter record to the bridge.
+    pub async fn send(&mut self, record: AdapterRecord) -> Result<()> {
+        write_record(&mut self.writer, &record).await
+    }
+
+    /// Acknowledge one outbound action.
+    pub async fn reply(&mut self, reply: crate::protocol::ActionReply) -> Result<()> {
+        self.send(AdapterRecord::Reply(reply)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{BufReader, duplex};
+
+    use super::*;
+    use crate::protocol::{Capabilities, ChatKind, ChatRef, Document, Hello, PostAction};
+
+    fn hello() -> Hello {
+        Hello {
+            protocol: PROTOCOL_VERSION,
+            channel: "test".into(),
+            instance: "test".into(),
+            account: None,
+            capabilities: Capabilities::minimal(1024),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_performs_the_handshake_and_exchanges_actions() {
+        let (adapter_side, bridge_side) = duplex(4096);
+        let (adapter_read, adapter_write) = tokio::io::split(adapter_side);
+        let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+
+        let adapter = tokio::spawn(async move {
+            AdapterSession::start(BufReader::new(adapter_read), adapter_write, hello())
+                .await
+                .expect("handshake")
+        });
+        let mut bridge_read = BufReader::new(bridge_read);
+        let hello_record: AdapterRecord = serde_json::from_slice(
+            &read_record(&mut bridge_read, crate::MAX_RECORD_BYTES)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .expect("decode hello");
+        assert!(matches!(hello_record, AdapterRecord::Hello(_)));
+        let mut bridge_write = bridge_write;
+        write_record(
+            &mut bridge_write,
+            &BridgeRecord::HelloOk(HelloOk {
+                protocol: PROTOCOL_VERSION,
+                bridge: "test".into(),
+                spool_dir: "/tmp".into(),
+                locale: "en".into(),
+            }),
+        )
+        .await
+        .expect("hello_ok");
+
+        let mut session = adapter.await.expect("adapter task");
+        write_record(
+            &mut bridge_write,
+            &BridgeRecord::Post(Box::new(PostAction {
+                id: "a1".into(),
+                chat: ChatRef {
+                    id: "c1".into(),
+                    thread_id: None,
+                    kind: ChatKind::Dm,
+                    title: None,
+                },
+                document: Document {
+                    markdown: "hello".into(),
+                    buttons: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                reply_to: None,
+                options: Default::default(),
+            })),
+        )
+        .await
+        .expect("post");
+        let action = session.next_action().await.expect("action").expect("some");
+        assert_eq!(action.action_id(), Some("a1"));
+    }
+}

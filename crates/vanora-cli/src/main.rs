@@ -250,6 +250,18 @@ struct ServeArgs {
     tls_key: Option<PathBuf>,
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora im",
+    version,
+    about = "Run the chat IM bridge for channel adapters"
+)]
+struct ImArgs {
+    /// Path to the IM bridge configuration.
+    #[arg(long, value_name = "FILE", default_value = "~/.vanora/im.json")]
+    config: PathBuf,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run_cli().await {
@@ -311,6 +323,13 @@ async fn run_cli() -> Result<ExitCode> {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         run_server(args).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "im") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = ImArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        vanora_im::run(&args.config).await?;
         return Ok(ExitCode::SUCCESS);
     }
 

@@ -1,0 +1,262 @@
+//! Configuration for the chat IM bridge.
+
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use url::Url;
+
+const DEFAULT_CONFIG_PATH: &str = "~/.vanora/im.json";
+const DEFAULT_STATE_PATH: &str = "~/.vanora/im/state.sqlite";
+
+/// Top-level bridge configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImConfig {
+    pub server: ServerConfig,
+    /// `instance:sender_id` entries allowed to control agent sessions.
+    pub owners: Vec<String>,
+    #[serde(default = "default_state_path")]
+    pub state: PathBuf,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    pub channels: Vec<ChannelConfig>,
+}
+
+/// The Vanora server the bridge drives.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerConfig {
+    pub url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
+/// One adapter process.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChannelConfig {
+    pub name: String,
+    /// Program and arguments. The adapter speaks the channel protocol on
+    /// standard input and output.
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+impl ImConfig {
+    /// Read and validate a configuration file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let path = expand_home(path);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("read IM bridge configuration {}", path.display()))?;
+        let config: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode IM bridge configuration {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The default configuration path.
+    pub fn default_path() -> PathBuf {
+        expand_home(Path::new(DEFAULT_CONFIG_PATH))
+    }
+
+    /// Validate the configuration before any adapter starts.
+    pub fn validate(&self) -> Result<()> {
+        if self.owners.is_empty() {
+            bail!("owners must contain at least one `instance:sender_id` entry");
+        }
+        if self.owners.iter().any(|owner| owner.trim().is_empty()) {
+            bail!("owners must not contain blank entries");
+        }
+        if self.channels.iter().all(|channel| !channel.enabled) {
+            bail!("at least one channel must be enabled");
+        }
+        let url = Url::parse(&self.server.url)
+            .with_context(|| format!("parse server URL {:?}", self.server.url))?;
+        match url.scheme() {
+            "http" | "https" => {}
+            scheme => bail!("server URL must use http or https, not {scheme:?}"),
+        }
+        if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
+            bail!("a non-loopback server requires https");
+        }
+        if self.server.token.as_deref().unwrap_or_default().is_empty()
+            && self
+                .server
+                .token_env
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        {
+            bail!("server.token or server.tokenEnv is required");
+        }
+        let mut names = std::collections::HashSet::new();
+        for channel in self.channels.iter().filter(|channel| channel.enabled) {
+            if channel.name.trim().is_empty() {
+                bail!("channel name must not be empty");
+            }
+            if !names.insert(channel.name.as_str()) {
+                bail!("duplicate channel name {:?}", channel.name);
+            }
+            if channel.command.is_empty() || channel.command[0].trim().is_empty() {
+                bail!("channel {:?} needs a program to run", channel.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored state path with `~` expanded.
+    pub fn state_path(&self) -> PathBuf {
+        expand_home(&self.state)
+    }
+
+    /// The token used for the server connection.
+    pub fn server_token(&self) -> Result<String> {
+        if let Some(token) = self
+            .server
+            .token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+        {
+            return Ok(token.to_owned());
+        }
+        let name = self
+            .server
+            .token_env
+            .as_deref()
+            .context("server.tokenEnv is required when server.token is absent")?;
+        let token = env::var(name).with_context(|| format!("read server token from {name}"))?;
+        if token.is_empty() {
+            bail!("server token environment variable {name} is empty");
+        }
+        Ok(token)
+    }
+}
+
+/// Expand a leading `~/` using the current process home directory.
+pub fn expand_home(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let Some(rest) = text.strip_prefix("~/") else {
+        return path.to_path_buf();
+    };
+    match env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join(rest),
+        None => path.to_path_buf(),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
+fn default_state_path() -> PathBuf {
+    PathBuf::from(DEFAULT_STATE_PATH)
+}
+
+fn default_locale() -> String {
+    "en".into()
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(value: serde_json::Value) -> Result<ImConfig> {
+        let config: ImConfig = serde_json::from_value(value)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn minimal() -> serde_json::Value {
+        serde_json::json!({
+            "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "VANORA_SERVER_TOKEN" },
+            "owners": ["echo:owner"],
+            "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+        })
+    }
+
+    #[test]
+    fn minimal_configuration_is_accepted() {
+        let config = config(minimal()).expect("valid");
+        assert_eq!(config.locale, "en");
+        assert!(
+            config
+                .state
+                .to_string_lossy()
+                .contains(".vanora/im/state.sqlite")
+        );
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let mut value = minimal();
+        value["future"] = serde_json::json!(true);
+        let error = config(value).expect_err("unknown field");
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn owners_must_not_be_empty() {
+        let mut value = minimal();
+        value["owners"] = serde_json::json!([]);
+        let error = config(value).expect_err("empty owners");
+        assert!(error.to_string().contains("owners"));
+    }
+
+    #[test]
+    fn plain_http_is_loopback_only() {
+        let mut value = minimal();
+        value["server"]["url"] = serde_json::json!("http://agent.example.com:7717");
+        let error = config(value).expect_err("non-loopback http");
+        assert!(error.to_string().contains("https"));
+    }
+
+    #[test]
+    fn https_is_accepted_for_remote_servers() {
+        let mut value = minimal();
+        value["server"]["url"] = serde_json::json!("https://agent.example.com:7717");
+        config(value).expect("https");
+    }
+
+    #[test]
+    fn duplicate_channel_names_are_rejected() {
+        let mut value = minimal();
+        value["channels"] = serde_json::json!([
+            { "name": "echo", "command": ["a"] },
+            { "name": "echo", "command": ["b"] }
+        ]);
+        let error = config(value).expect_err("duplicate");
+        assert!(error.to_string().contains("duplicate channel"));
+    }
+
+    #[test]
+    fn home_paths_expand() {
+        let home = env::var_os("HOME").expect("HOME");
+        assert_eq!(expand_home(Path::new("~/x")), PathBuf::from(home).join("x"));
+        assert_eq!(
+            expand_home(Path::new("/absolute")),
+            PathBuf::from("/absolute")
+        );
+    }
+}

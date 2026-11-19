@@ -4229,6 +4229,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-channel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "vanora-cli"
 version = "0.1.0"
 dependencies = [
@@ -4240,6 +4250,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vanora-core",
+ "vanora-im",
  "vanora-protocol",
  "vanora-server",
  "vanora-tui",
@@ -4312,6 +4323,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "vanora-im"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "vanora-channel",
 ]
 
 [[package]]

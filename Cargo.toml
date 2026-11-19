@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
+members = ["crates/vanora-channel", "crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-im", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
 default-members = ["crates/vanora-cli"]
 exclude = ["vendor/vanora-sandbox"]
 resolver = "3"
@@ -18,7 +18,7 @@ rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 indexmap = { version = "=2.14.2", features = ["serde"] }
-tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "net", "signal"] }
+tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "io-std", "net", "signal"] }
 axum = { version = "=0.8.9", features = ["ws"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
 aws-config = "=1.13.2"
@@ -37,5 +37,6 @@ rusqlite = { version = "=0.37.0", features = ["bundled"] }
 sha2 = "=0.11.1"
 uuid = { version = "=1.26.1", features = ["serde", "v4"] }
 unicode-segmentation = "=1.13.3"
+url = "=2.5.8"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 

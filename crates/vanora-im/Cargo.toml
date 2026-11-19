@@ -1,0 +1,20 @@
+[package]
+name = "vanora-im"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vanora-channel-echo"
+path = "src/bin/vanora-channel-echo.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+vanora-channel = { path = "../vanora-channel" }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
