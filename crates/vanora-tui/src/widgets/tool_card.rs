@@ -589,13 +589,13 @@ fn read_preview_language(path: &str) -> Option<String> {
 pub(crate) fn collapsed_read_preview(
     output: &str,
     path: Option<&str>,
-    is_error: bool,
+    _is_error: bool,
     tool_details_key: &str,
     style: Style,
 ) -> (Vec<Line<'static>>, Option<String>) {
     const MAX_ERROR_LINES: usize = 10;
 
-    if !is_error || output.is_empty() {
+    if output.is_empty() {
         return (Vec::new(), None);
     }
     let language = path.and_then(read_preview_language);
@@ -966,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_read_preview_hides_success_output() {
+    fn collapsed_read_preview_shows_success_output() {
         init_test_theme();
         let (preview, notice) = collapsed_read_preview(
             "line 1\nline 2",
@@ -976,7 +976,7 @@ mod tests {
             theme::fg("toolOutput"),
         );
 
-        assert!(preview.is_empty());
+        assert_eq!(texts(&preview), ["line 1", "line 2"]);
         assert!(notice.is_none());
     }
 
@@ -1717,13 +1717,13 @@ mod tests {
     fn legacy_collapsed_read_preview(
         output: &str,
         path: Option<&str>,
-        is_error: bool,
+        _is_error: bool,
         tool_details_key: &str,
         background: &str,
     ) -> (Vec<String>, Option<String>) {
         const MAX_ERROR_LINES: usize = 10;
 
-        if !is_error || output.is_empty() {
+        if output.is_empty() {
             return (Vec::new(), None);
         }
         let language = path.and_then(read_preview_language);
