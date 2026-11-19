@@ -1159,6 +1159,12 @@ struct SessionPicker {
     /// The current tab's working directory; the `Current` scope filters on it and `None` behaves
     /// like `All`.
     current_dir: Option<PathBuf>,
+    /// The session the tab has open; the picker marks that row as the current session.
+    current_session: Option<SessionId>,
+    /// Whether the rows show the session file instead of the last-message age; Ctrl+P toggles it.
+    show_path: bool,
+    /// Whether only sessions with a display name are listed; Ctrl+N toggles it.
+    named_only: bool,
 }
 
 struct SessionRenameEditor {
@@ -1169,9 +1175,25 @@ struct SessionRenameEditor {
 
 struct SessionPickerItem {
     id: SessionId,
+    /// The row label: the display name, else the first-message preview, else `(unnamed)`.
     name: String,
+    /// The name the user set; the `Named` filter keeps only sessions that have one.
+    display_name: Option<String>,
     entries: usize,
     cwd: Option<PathBuf>,
+    /// Newest user or assistant message on the selected branch; the row shows its age.
+    last_message_at_ms: Option<u64>,
+    /// The session file; Ctrl+P shows it in place of the age.
+    path: Option<PathBuf>,
+}
+
+impl SessionPickerItem {
+    /// Whether the user named the session; the named filter and its status count keep these.
+    fn is_named(&self) -> bool {
+        self.display_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1219,7 +1241,8 @@ impl SessionSort {
 }
 
 /// The sessions the picker shows: `Current` keeps the sessions created in the tab's working
-/// directory, and a non-empty query keeps the names or ids that contain it, case-insensitively.
+/// directory, `named_only` keeps the sessions the user named, and a non-empty query keeps the
+/// names or ids that contain it, case-insensitively.
 /// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name.
 fn filtered_session_picker_items<'a>(
     items: &'a [SessionPickerItem],
@@ -1227,6 +1250,7 @@ fn filtered_session_picker_items<'a>(
     scope: SessionScope,
     current_dir: Option<&Path>,
     sort: SessionSort,
+    named_only: bool,
 ) -> Vec<&'a SessionPickerItem> {
     let query = query.to_lowercase();
     let mut filtered = items
@@ -1237,6 +1261,7 @@ fn filtered_session_picker_items<'a>(
                 current_dir.is_some_and(|dir| item.cwd.as_deref() == Some(dir))
             }
         })
+        .filter(|item| !named_only || item.is_named())
         .filter(|item| {
             query.is_empty()
                 || item.name.to_lowercase().contains(&query)
@@ -1247,6 +1272,60 @@ fn filtered_session_picker_items<'a>(
         filtered.sort_by_cached_key(|item| item.name.to_lowercase());
     }
     filtered
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The picker's relative age for the last message: `now` under a minute, minutes under an hour,
+/// hours under a day, and the UTC date before that. A session without a message shows `-`.
+fn session_picker_age_label(last_message_at_ms: Option<u64>, now_ms: u64) -> String {
+    const MINUTE_MS: u64 = 60_000;
+    const HOUR_MS: u64 = 3_600_000;
+    const DAY_MS: u64 = 86_400_000;
+    let Some(last_message_at_ms) = last_message_at_ms else {
+        return "-".to_owned();
+    };
+    let age_ms = now_ms.saturating_sub(last_message_at_ms);
+    if age_ms < MINUTE_MS {
+        "now".to_owned()
+    } else if age_ms < HOUR_MS {
+        format!("{}m", age_ms / MINUTE_MS)
+    } else if age_ms < DAY_MS {
+        format!("{}h", age_ms / HOUR_MS)
+    } else {
+        vanora_core::pi_iso_timestamp(last_message_at_ms)
+            .and_then(|timestamp| timestamp.get(..10).map(str::to_owned))
+            .unwrap_or_else(|| "-".to_owned())
+    }
+}
+
+/// The picker row's label column, marking the session the tab has open.
+fn session_picker_item_label(
+    item: &SessionPickerItem,
+    current_session: Option<SessionId>,
+) -> String {
+    let name = sanitize_single_line(&item.name);
+    if current_session == Some(item.id) {
+        format!("› {name}")
+    } else {
+        name
+    }
+}
+
+/// The picker row's detail column: the entry count and the detail Ctrl+P selects, the session
+/// file's path or the age of the last message.
+fn session_picker_item_detail(item: &SessionPickerItem, show_path: bool, now_ms: u64) -> String {
+    let detail = match (&item.path, show_path) {
+        (Some(path), true) => sanitize_single_line(&path.display().to_string()),
+        _ => session_picker_age_label(item.last_message_at_ms, now_ms),
+    };
+    format!("{} · {detail}", item.entries)
 }
 
 #[derive(Clone, Copy)]
@@ -8858,6 +8937,7 @@ pub async fn run() -> Result<()> {
                                         SessionMode::Remote(_) => None,
                                     },
                                     current_dir,
+                                    session_id,
                                     &prompt,
                                 )
                                 || handle_tui_clone_command(
@@ -9247,6 +9327,7 @@ pub async fn run() -> Result<()> {
                                                         .find(|item| item.id == session_id)
                                                 {
                                                     item.name = name.clone();
+                                                    item.display_name = Some(name.clone());
                                                 }
                                                 tabs[active_tab].app.status = format!(
                                                     "Renamed session {} to {}",
@@ -9290,6 +9371,7 @@ pub async fn run() -> Result<()> {
                                                 picker.scope,
                                                 picker.current_dir.as_deref(),
                                                 picker.sort,
+                                                picker.named_only,
                                             )
                                             .len();
                                             picker.selected =
@@ -9390,6 +9472,7 @@ pub async fn run() -> Result<()> {
                         }
                         Action::OpenResume => {
                             let current_dir = tabs[active_tab].autocomplete_root.clone();
+                            let session_id = tabs[active_tab].session_id;
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
                                 match &mode {
@@ -9397,6 +9480,7 @@ pub async fn run() -> Result<()> {
                                     SessionMode::Remote(_) => None,
                                 },
                                 current_dir,
+                                session_id,
                                 "/resume",
                             );
                         }
@@ -20456,6 +20540,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
@@ -22785,12 +22872,7 @@ mod tests {
         let mut app = test_app();
         let id = SessionId::new();
         app.session_picker = Some(SessionPicker {
-            items: vec![SessionPickerItem {
-                id,
-                name: "old".to_owned(),
-                entries: 1,
-                cwd: None,
-            }],
+            items: vec![session_item(id, "old", None)],
             selected: 0,
             rename: None,
             query: String::new(),
@@ -22798,6 +22880,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         assert!(matches!(
             handle_key(
@@ -22842,6 +22927,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         }
     }
 
@@ -22849,8 +22937,11 @@ mod tests {
         SessionPickerItem {
             id,
             name: name.to_owned(),
+            display_name: None,
             entries: 1,
             cwd: cwd.map(PathBuf::from),
+            last_message_at_ms: None,
+            path: None,
         }
     }
 
@@ -22886,6 +22977,7 @@ mod tests {
             picker.scope,
             picker.current_dir.as_deref(),
             picker.sort,
+            picker.named_only,
         );
         assert_eq!(
             filtered.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -22913,6 +23005,7 @@ mod tests {
                 picker.scope,
                 picker.current_dir.as_deref(),
                 picker.sort,
+                picker.named_only,
             )
             .len(),
             2,
@@ -22951,7 +23044,8 @@ mod tests {
                 "",
                 SessionScope::Current,
                 None,
-                SessionSort::Recent
+                SessionSort::Recent,
+                false,
             )
             .len(),
             2,
@@ -23043,6 +23137,7 @@ mod tests {
                 picker.scope,
                 picker.current_dir.as_deref(),
                 picker.sort,
+                picker.named_only,
             )
             .iter()
             .map(|item| item.id)
@@ -23069,6 +23164,7 @@ mod tests {
                 picker.scope,
                 picker.current_dir.as_deref(),
                 picker.sort,
+                picker.named_only,
             )
             .iter()
             .map(|item| item.id)
@@ -23168,6 +23264,233 @@ mod tests {
             .as_ref()
             .expect("the picker stays open for the delete result");
         assert_eq!(picker.pending_delete, None);
+    }
+
+    #[test]
+    fn session_picker_age_labels_use_the_elapsed_time() {
+        let now = 1_700_000_000_000;
+        assert_eq!(session_picker_age_label(Some(now), now), "now");
+        assert_eq!(
+            session_picker_age_label(Some(now - 59_000), now),
+            "now",
+            "under a minute reads now"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 60_000), now),
+            "1m",
+            "a minute is the first minute age"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 3_599_000), now),
+            "59m",
+            "under an hour counts minutes"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 3_600_000), now),
+            "1h",
+            "an hour is the first hour age"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 23 * 3_600_000), now),
+            "23h",
+            "under a day counts hours"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 24 * 3_600_000), now),
+            "2023-11-13",
+            "a day or more shows the UTC date of the last message"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now + 60_000), now),
+            "now",
+            "a future timestamp never reports a negative age"
+        );
+        assert_eq!(
+            session_picker_age_label(None, now),
+            "-",
+            "a session without a message has no age"
+        );
+    }
+
+    #[test]
+    fn session_picker_details_show_the_entries_with_the_age_or_the_path() {
+        let now = 1_700_000_000_000;
+        let mut item = session_item(SessionId::new(), "alpha", None);
+        item.entries = 4;
+        item.last_message_at_ms = Some(now - 120_000);
+        item.path = Some(PathBuf::from("/work/.vanora/sessions/alpha.jsonl"));
+        assert_eq!(
+            session_picker_item_detail(&item, false, now),
+            "4 · 2m",
+            "the detail column shows the entry count and the age"
+        );
+        assert_eq!(
+            session_picker_item_detail(&item, true, now),
+            "4 · /work/.vanora/sessions/alpha.jsonl",
+            "Ctrl+P swaps the age for the session file"
+        );
+        item.path = None;
+        assert_eq!(
+            session_picker_item_detail(&item, true, now),
+            "4 · 2m",
+            "a session without a file keeps the age"
+        );
+    }
+
+    #[test]
+    fn session_picker_labels_mark_the_current_session() {
+        let id = SessionId::new();
+        let item = session_item(id, "alpha", None);
+        assert_eq!(
+            session_picker_item_label(&item, Some(id)),
+            "› alpha",
+            "the open session is marked in the label column"
+        );
+        assert_eq!(
+            session_picker_item_label(&item, Some(SessionId::new())),
+            "alpha",
+            "another open session leaves the label alone"
+        );
+        assert_eq!(session_picker_item_label(&item, None), "alpha");
+    }
+
+    #[test]
+    fn session_picker_ctrl_n_keeps_only_the_named_sessions() {
+        let named = SessionId::new();
+        let unnamed = SessionId::new();
+        let mut named_item = session_item(named, "named session", None);
+        named_item.display_name = Some("named session".to_owned());
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![named_item, session_item(unnamed, "first message", None)],
+            None,
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.named_only);
+        assert_eq!(app.status, "Showing 1 named session");
+        assert_eq!(
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+                picker.sort,
+                picker.named_only,
+            )
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+            [named],
+            "the session without a display name is filtered out"
+        );
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::ResumeTab(id) => assert_eq!(id, named),
+            _ => panic!("Enter resumes the only named session"),
+        }
+    }
+
+    #[test]
+    fn session_picker_ctrl_n_reports_when_no_session_is_named() {
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![session_item(SessionId::new(), "first message", None)],
+            None,
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.named_only);
+        assert_eq!(app.status, "No named sessions");
+        assert!(
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+                picker.sort,
+                picker.named_only,
+            )
+            .is_empty(),
+            "the named filter hides the unnamed session"
+        );
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        assert!(!app.session_picker.as_ref().unwrap().named_only);
+        assert_eq!(app.status, "Showing every session");
+    }
+
+    #[test]
+    fn session_picker_ctrl_p_toggles_the_path_column() {
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![session_item(SessionId::new(), "alpha", None)],
+            None,
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.show_path);
+        assert_eq!(app.status, "Showing session paths");
+        assert_eq!(picker.query, "", "Ctrl+P is not typed into the query");
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        assert!(!app.session_picker.as_ref().unwrap().show_path);
+        assert_eq!(app.status, "Showing session ages");
+    }
+
+    #[test]
+    fn session_picker_toggles_only_apply_while_the_picker_is_open() {
+        let mut app = test_app();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::CycleModel(ModelCycleDirection::Forward)
+        ));
+        assert!(
+            app.session_picker.is_none(),
+            "Ctrl+P keeps cycling models when no session picker is open"
+        );
     }
 
     #[test]

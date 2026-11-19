@@ -18,8 +18,9 @@ use crate::{
     App, BranchPickerKind, InteractionKind, ModelScope, SessionPicker, ThinkingSelection,
     display_width, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
-    scoped_selection_label, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, widgets::text,
+    scoped_selection_label, session_picker_item_detail, session_picker_item_label,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -316,16 +317,17 @@ fn session_picker_title(picker: &SessionPicker) -> String {
     if picker.pending_delete.is_some() {
         return "Delete session? Enter confirm · Esc cancel".to_owned();
     }
+    let named = if picker.named_only { " · named" } else { "" };
     let query = sanitize_single_line(&picker.query);
     if query.is_empty() {
         format!(
-            "── Resume session · {} · search: · sort: {} ──",
+            "── Resume session · {}{named} · search: · sort: {} ──",
             picker.scope.label(),
             picker.sort.label()
         )
     } else {
         format!(
-            "── Resume session · {} · search: {query} · sort: {} ──",
+            "── Resume session · {}{named} · search: {query} · sort: {} ──",
             picker.scope.label(),
             picker.sort.label()
         )
@@ -363,7 +365,12 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         picker.scope,
         picker.current_dir.as_deref(),
         picker.sort,
+        picker.named_only,
     );
+    if filtered.is_empty() && picker.named_only {
+        rows.push(muted_row("  No named sessions"));
+    }
+    let now_ms = unix_now_ms();
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
@@ -375,14 +382,9 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let label = sanitize_single_line(&item.name);
-        let description = format!("{} entries · {}", item.entries, item.id);
-        rows.push(select_row(
-            &label,
-            &description,
-            index == picker.selected,
-            width,
-        ));
+        let label = session_picker_item_label(item, picker.current_session);
+        let detail = session_picker_item_detail(item, picker.show_path, now_ms);
+        rows.push(select_row(&label, &detail, index == picker.selected, width));
     }
     if filtered.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
@@ -799,8 +801,11 @@ mod tests {
             .map(|index| SessionPickerItem {
                 id: SessionId::new(),
                 name: format!("session {index}"),
+                display_name: None,
                 entries: index + 3,
                 cwd: None,
+                last_message_at_ms: None,
+                path: None,
             })
             .collect()
     }
@@ -819,6 +824,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         }
     }
 
@@ -1690,6 +1698,106 @@ mod tests {
         );
     }
 
+    /// Two picker items: the open session with a file and an age of a minute, and an older
+    /// session without a display name or a file.
+    fn aged_session_items(current: SessionId) -> Vec<SessionPickerItem> {
+        let now_ms = unix_now_ms();
+        vec![
+            SessionPickerItem {
+                id: current,
+                name: "current session".to_owned(),
+                display_name: Some("current session".to_owned()),
+                entries: 5,
+                cwd: None,
+                last_message_at_ms: Some(now_ms - 90_000),
+                path: Some(PathBuf::from("/work/.vanora/sessions/current.jsonl")),
+            },
+            SessionPickerItem {
+                id: SessionId::new(),
+                name: "older session".to_owned(),
+                display_name: None,
+                entries: 2,
+                cwd: None,
+                last_message_at_ms: Some(now_ms - 30 * 60_000),
+                path: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn session_picker_rows_show_the_entries_age_and_current_marker() {
+        init_test_theme();
+        let current = SessionId::new();
+        let mut picker = session_picker_state(aged_session_items(current), 0, None);
+        picker.current_session = Some(current);
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 80);
+        let current_row = row_text(&rows[2]);
+        assert!(
+            current_row.starts_with("→ › current session"),
+            "the open session is marked in the label column: {current_row:?}"
+        );
+        assert!(
+            current_row.contains("5 · 1m"),
+            "the detail column carries the entry count and the age: {current_row:?}"
+        );
+        let other_row = row_text(&rows[3]);
+        assert!(
+            other_row.starts_with("  older session") && !other_row.contains('›'),
+            "a session that is not open keeps a plain label: {other_row:?}"
+        );
+        assert!(
+            other_row.contains("2 · 30m"),
+            "the older session keeps its own age: {other_row:?}"
+        );
+    }
+
+    #[test]
+    fn session_picker_path_toggle_replaces_the_age() {
+        init_test_theme();
+        let mut picker = session_picker_state(aged_session_items(SessionId::new()), 0, None);
+        picker.show_path = true;
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 120);
+        let current_row = row_text(&rows[2]);
+        assert!(
+            current_row.contains("5 · /work/.vanora/sessions/current.jsonl"),
+            "the detail column shows the session file: {current_row:?}"
+        );
+        assert!(
+            !current_row.contains("1m"),
+            "the path replaces the age instead of extending the row: {current_row:?}"
+        );
+        assert!(
+            row_text(&rows[3]).contains("2 · 30m"),
+            "a session without a file keeps the age: {:?}",
+            row_text(&rows[3])
+        );
+    }
+
+    #[test]
+    fn session_picker_named_filter_reports_when_no_session_is_named() {
+        init_test_theme();
+        let mut picker = session_picker_state(session_items(2), 0, None);
+        picker.named_only = true;
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 80);
+        let header = row_text(&rows[1]);
+        assert!(
+            header.contains(" · named · "),
+            "the header carries the named filter: {header:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row_text(row) == "  No named sessions"),
+            "the empty named list says so: {:?}",
+            rows.iter().map(row_text).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn session_picker_header_shows_the_sort_and_delete_confirmation() {
         init_test_theme();
@@ -2040,7 +2148,12 @@ mod tests {
                 picker.scope,
                 picker.current_dir.as_deref(),
                 picker.sort,
+                picker.named_only,
             );
+            if filtered.is_empty() && picker.named_only {
+                overlay.push_str(&theme::foreground("muted", "  No named sessions\n"));
+            }
+            let now_ms = unix_now_ms();
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker
                 .selected
@@ -2052,11 +2165,11 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let label = sanitize_single_line(&item.name);
-                let description = format!("{} entries · {}", item.entries, item.id);
+                let label = session_picker_item_label(item, picker.current_session);
+                let detail = session_picker_item_detail(item, picker.show_path, now_ms);
                 overlay.push_str(&legacy_select_row(
                     &label,
-                    &description,
+                    &detail,
                     index == picker.selected,
                     width,
                 ));

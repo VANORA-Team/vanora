@@ -499,11 +499,16 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         let resume_row = row(&resume);
         for hint in [
             "type to search",
             "Tab scope",
+            "Ctrl+N named",
+            "Ctrl+P path",
             "Ctrl+R rename",
             "Ctrl+S sort",
             "Ctrl+D delete",
@@ -524,6 +529,9 @@ mod tests {
             pending_delete: Some(SessionId::new()),
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         let pending_row = row(&pending_delete);
         assert!(
@@ -1031,6 +1039,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         resume_picker.status = "Resume session".to_owned();
         let mut model_picker = test_app();
@@ -1633,7 +1644,7 @@ mod tests {
             if picker.pending_delete.is_some() {
                 " · Delete session? Enter confirm · Esc/n cancel".to_owned()
             } else {
-                " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
+                " · type to search · Tab scope · Ctrl+N named · Ctrl+P path · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
                     .to_owned()
             }
         } else if app.prompt_autocomplete_menu.is_some() {

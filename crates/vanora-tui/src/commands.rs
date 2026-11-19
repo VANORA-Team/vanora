@@ -433,6 +433,7 @@ pub(crate) fn handle_tui_resume_command(
     app: &mut App,
     store: Option<&SessionStore>,
     current_dir: Option<PathBuf>,
+    current_session: Option<SessionId>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -469,10 +470,14 @@ pub(crate) fn handle_tui_resume_command(
                     id: summary.id,
                     name: summary
                         .display_name
+                        .clone()
                         .or(summary.first_message_preview)
                         .unwrap_or_else(|| "(unnamed)".to_owned()),
+                    display_name: summary.display_name,
                     entries: summary.entry_count,
                     cwd: summary.cwd.map(PathBuf::from),
+                    last_message_at_ms: summary.last_message_at_ms,
+                    path: Some(store.session_path(summary.id)),
                 })
                 .collect::<Vec<_>>();
             if items.is_empty() {
@@ -487,6 +492,9 @@ pub(crate) fn handle_tui_resume_command(
                     pending_delete: None,
                     sort: SessionSort::Recent,
                     current_dir,
+                    current_session,
+                    show_path: false,
+                    named_only: false,
                 });
                 app.status = "Resume session".to_owned();
             }

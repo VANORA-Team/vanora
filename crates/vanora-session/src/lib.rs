@@ -1461,7 +1461,8 @@ impl SessionStore {
         Ok(SessionLock { file })
     }
 
-    fn session_path(&self, id: SessionId) -> PathBuf {
+    /// The file the session is stored in; the resume picker shows it on request.
+    pub fn session_path(&self, id: SessionId) -> PathBuf {
         self.sessions_dir.join(format!("{id}.jsonl"))
     }
 

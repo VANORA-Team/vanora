@@ -85,7 +85,7 @@ pub(crate) fn status_line(
         if picker.pending_delete.is_some() {
             " · Delete session? Enter confirm · Esc/n cancel".to_owned()
         } else {
-            " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
+            " · type to search · Tab scope · Ctrl+N named · Ctrl+P path · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
                 .to_owned()
         }
     } else if app.prompt_autocomplete_menu.is_some() {

@@ -797,6 +797,9 @@ mod tests {
             pending_delete: None,
             sort: SessionSort::Recent,
             current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
         });
         let branch_picker = |kind: BranchPickerKind| {
             let mut app = test_app();

@@ -2027,6 +2027,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             picker.scope,
             picker.current_dir.as_deref(),
             picker.sort,
+            picker.named_only,
         );
         if keymap.matches(&key, keymap::SESSION_RENAME) {
             if let Some(item) = filtered.get(picker.selected).copied() {
@@ -2053,6 +2054,35 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             picker.sort = picker.sort.toggle();
             picker.selected = 0;
             app.status = format!("Sorting sessions by {}", picker.sort.label());
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            picker.show_path = !picker.show_path;
+            app.status = if picker.show_path {
+                "Showing session paths".to_owned()
+            } else {
+                "Showing session ages".to_owned()
+            };
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if ctrl && key.code == KeyCode::Char('n') {
+            picker.named_only = !picker.named_only;
+            picker.selected = 0;
+            let named = picker.items.iter().filter(|item| item.is_named()).count();
+            app.status = if !picker.named_only {
+                "Showing every session".to_owned()
+            } else if named == 0 {
+                "No named sessions".to_owned()
+            } else {
+                format!(
+                    "Showing {named} named session{}",
+                    if named == 1 { "" } else { "s" }
+                )
+            };
             drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
