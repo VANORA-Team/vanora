@@ -17,11 +17,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let config = ImConfig::load(config_path)?;
     let state = config.state_path();
     let state_dir = state.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(state_dir)
-        .with_context(|| format!("create IM state directory {}", state_dir.display()))?;
+    crate::supervisor::create_private_dir(state_dir)?;
     let spool_root = state_dir.join("spool");
-    std::fs::create_dir_all(&spool_root)
-        .with_context(|| format!("create IM spool directory {}", spool_root.display()))?;
+    crate::supervisor::create_private_dir(&spool_root)?;
 
     let (inbound, mut inbound_rx) = mpsc::channel(256);
     let (shutdown, _) = watch::channel(false);
@@ -51,11 +49,12 @@ pub async fn run(config_path: &Path) -> Result<()> {
 fn log_inbound(record: &InboundRecord) {
     match &record.record {
         AdapterRecord::Message(message) => eprintln!(
-            "vanora im: [{}] message from {} in {}: {}",
+            "vanora im: [{}] message from {} in {} ({} chars, {} attachments)",
             record.channel,
             message.sender.id,
             chat_label(&message.chat),
-            first_line(&message.text)
+            message.text.chars().count(),
+            message.attachments.len()
         ),
         AdapterRecord::Action(action) => eprintln!(
             "vanora im: [{}] action {} from {} in {}",
@@ -77,8 +76,4 @@ fn chat_label(chat: &ChatRef) -> String {
         ChatKind::Unknown => chat.id.clone(),
         kind => format!("{kind:?}:{}", chat.id),
     }
-}
-
-fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or_default()
 }

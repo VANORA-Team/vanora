@@ -26,6 +26,7 @@ fn config(program: &str) -> ImConfig {
             command: vec![program.into()],
             env: BTreeMap::new(),
             enabled: true,
+            inherit_env: true,
         }],
     }
 }

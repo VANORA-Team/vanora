@@ -51,6 +51,10 @@ pub struct ChannelConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    /// Inherit the bridge process environment. Disable it for third-party
+    /// adapters that should only see `env` plus a small safe base.
+    #[serde(default = "enabled_by_default")]
+    pub inherit_env: bool,
 }
 
 impl ImConfig {
@@ -77,6 +81,13 @@ impl ImConfig {
         }
         if self.owners.iter().any(|owner| owner.trim().is_empty()) {
             bail!("owners must not contain blank entries");
+        }
+        if self.owners.iter().any(|owner| {
+            owner
+                .split_once(':')
+                .is_none_or(|(instance, sender)| instance.trim().is_empty() || sender.is_empty())
+        }) {
+            bail!("owners must use `instance:sender_id` with both parts non-empty");
         }
         if self.channels.iter().all(|channel| !channel.enabled) {
             bail!("at least one channel must be enabled");
@@ -113,6 +124,15 @@ impl ImConfig {
             }
         }
         Ok(())
+    }
+
+    /// Whether `sender_id` on `instance` may drive an agent session.
+    ///
+    /// The comparison is exact; owner entries are not prefixes or patterns.
+    pub fn is_owner(&self, instance: &str, sender_id: &str) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner == &format!("{instance}:{sender_id}"))
     }
 
     /// The stored state path with `~` expanded.
@@ -248,6 +268,28 @@ mod tests {
         ]);
         let error = config(value).expect_err("duplicate");
         assert!(error.to_string().contains("duplicate channel"));
+    }
+
+    #[test]
+    fn owner_matching_is_exact() {
+        let config = config(minimal()).expect("valid");
+        assert!(config.is_owner("echo", "owner"));
+        assert!(!config.is_owner("echo", "owner2"));
+        assert!(!config.is_owner("echo2", "owner"));
+    }
+
+    #[test]
+    fn owners_require_an_instance_prefix() {
+        let mut value = minimal();
+        value["owners"] = serde_json::json!(["owner"]);
+        let error = config(value).expect_err("missing instance");
+        assert!(error.to_string().contains("instance:sender_id"));
+    }
+
+    #[test]
+    fn adapters_inherit_the_environment_by_default() {
+        let config = config(minimal()).expect("valid");
+        assert!(config.channels[0].inherit_env);
     }
 
     #[test]

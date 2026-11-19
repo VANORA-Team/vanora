@@ -102,8 +102,7 @@ pub async fn spawn_channels(
     let mut channels = Vec::new();
     for channel in config.channels.iter().filter(|channel| channel.enabled) {
         let spool_dir = spool_root.join(sanitize_name(&channel.name));
-        std::fs::create_dir_all(&spool_dir)
-            .with_context(|| format!("create spool directory {}", spool_dir.display()))?;
+        create_private_dir(&spool_dir)?;
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (ready, ready_rx) = oneshot::channel();
         let runtime = ChannelRuntime {
@@ -211,10 +210,8 @@ async fn connect_once(
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
 ) -> Result<()> {
-    let mut command = Command::new(&runtime.config.command[0]);
+    let mut command = build_command(runtime);
     command
-        .args(&runtime.config.command[1..])
-        .envs(&runtime.config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -338,6 +335,45 @@ async fn connect_once(
     outcome
 }
 
+/// Build the child command, removing bridge-owned secrets from its environment.
+fn build_command(runtime: &ChannelRuntime) -> Command {
+    let mut command = Command::new(&runtime.config.command[0]);
+    command.args(&runtime.config.command[1..]);
+    if !runtime.config.inherit_env {
+        command.env_clear();
+        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    for (key, value) in &runtime.config.env {
+        if key.starts_with("VANORA_") {
+            continue;
+        }
+        command.env(key, value);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("VANORA_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+/// Create a directory readable only by the bridge user on Unix.
+pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("create directory {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restrict permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|character| {
@@ -352,11 +388,54 @@ fn sanitize_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
     fn channel_names_are_sanitized_for_spool_directories() {
         assert_eq!(sanitize_name("tg-main_1"), "tg-main_1");
         assert_eq!(sanitize_name("../escape"), ".._escape");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bridge_secrets_never_reach_an_adapter() {
+        let runtime = ChannelRuntime {
+            config: ChannelConfig {
+                name: "test".into(),
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf '%s|%s' \"${VANORA_SERVER_TOKEN-unset}\" \"$PLATFORM_TOKEN\"".into(),
+                ],
+                env: BTreeMap::from([
+                    ("VANORA_SERVER_TOKEN".into(), "leak".into()),
+                    ("PLATFORM_TOKEN".into(), "visible".into()),
+                ]),
+                enabled: true,
+                inherit_env: true,
+            },
+            spool_dir: PathBuf::from("."),
+            locale: "en".into(),
+        };
+        let output = build_command(&runtime).output().await.expect("run adapter");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|visible");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("spool");
+        create_private_dir(&path).expect("create private directory");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
