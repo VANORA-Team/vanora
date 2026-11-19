@@ -40,6 +40,8 @@ const SHOW_HARDWARE_CURSOR: &str = "showHardwareCursor";
 const FULLSCREEN_SCROLLBAR: &str = "fullscreenScrollbar";
 const FULLSCREEN_COPY_ON_SELECT: &str = "fullscreenCopyOnSelect";
 const FULLSCREEN_WHEEL_SCROLL_LINES: &str = "fullscreenWheelScrollLines";
+const FULLSCREEN_EXIT_OUTPUT: &str = "fullscreenExitOutput";
+const DEFAULT_PROJECT_TRUST: &str = "defaultProjectTrust";
 const TUI_MODE: &str = "tuiMode";
 const MARKDOWN: &str = "markdown";
 const MERMAID: &str = "mermaid";
@@ -114,6 +116,81 @@ impl TuiMode {
         match self {
             Self::Regular => Self::Fullscreen,
             Self::Fullscreen => Self::Regular,
+        }
+    }
+}
+
+/// What a fullscreen exit prints after leaving the alternate screen. Pi stores
+/// this as `fullscreenExitOutput` with the values `transcript` and `resume-hint`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FullscreenExitOutput {
+    /// Print the current tab's rendered transcript to the main screen.
+    #[default]
+    Transcript,
+    /// Print the command that resumes the current session.
+    ResumeHint,
+}
+
+impl FullscreenExitOutput {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "transcript" => Some(Self::Transcript),
+            "resume-hint" => Some(Self::ResumeHint),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcript => "transcript",
+            Self::ResumeHint => "resume-hint",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Transcript => Self::ResumeHint,
+            Self::ResumeHint => Self::Transcript,
+        }
+    }
+}
+
+/// What startup does about project plugin trust. Pi stores this as
+/// `defaultProjectTrust` with the values `ask`, `always`, and `never`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ProjectTrustMode {
+    /// Ask before loading untrusted project plugins.
+    #[default]
+    Ask,
+    /// Treat project plugins as trusted for this run without writing hashes.
+    Always,
+    /// Leave project plugins unloaded without asking.
+    Never,
+}
+
+impl ProjectTrustMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ask" => Some(Self::Ask),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Ask => Self::Always,
+            Self::Always => Self::Never,
+            Self::Never => Self::Ask,
         }
     }
 }
@@ -214,6 +291,10 @@ pub(crate) struct TuiPreferences {
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
     /// `tuiMode`: paint the TUI into the main screen or the alternate screen. Read once at startup.
     pub(crate) tui_mode: TuiMode,
+    /// `fullscreenExitOutput`: what a fullscreen exit prints after the alternate screen is gone.
+    pub(crate) fullscreen_exit_output: FullscreenExitOutput,
+    /// `defaultProjectTrust`: ask, trust, or decline project plugins before startup.
+    pub(crate) default_project_trust: ProjectTrustMode,
     /// `markdown.mermaid`: render supported mermaid fences as diagrams, or keep them as code.
     pub(crate) markdown_mermaid: MarkdownMermaidMode,
     /// `markdown.codeBlockIndent`: the spaces in front of fenced code lines.
@@ -242,6 +323,8 @@ impl Default for TuiPreferences {
             fullscreen_copy_on_select: true,
             fullscreen_wheel_scroll_lines: None,
             tui_mode: TuiMode::Fullscreen,
+            fullscreen_exit_output: FullscreenExitOutput::Transcript,
+            default_project_trust: ProjectTrustMode::Ask,
             markdown_mermaid: MarkdownMermaidMode::Streaming,
             markdown_code_block_indent: "  ".to_owned(),
         }
@@ -337,6 +420,16 @@ impl TuiPreferences {
             .and_then(Value::as_str)
             .and_then(TuiMode::parse)
             .unwrap_or(defaults.tui_mode);
+        let fullscreen_exit_output = value
+            .get(FULLSCREEN_EXIT_OUTPUT)
+            .and_then(Value::as_str)
+            .and_then(FullscreenExitOutput::parse)
+            .unwrap_or(defaults.fullscreen_exit_output);
+        let default_project_trust = value
+            .get(DEFAULT_PROJECT_TRUST)
+            .and_then(Value::as_str)
+            .and_then(ProjectTrustMode::parse)
+            .unwrap_or(defaults.default_project_trust);
         let markdown = value.get(MARKDOWN).and_then(Value::as_object);
         let markdown_mermaid = markdown
             .and_then(|section| section.get(MERMAID))
@@ -369,6 +462,8 @@ impl TuiPreferences {
             fullscreen_copy_on_select,
             fullscreen_wheel_scroll_lines,
             tui_mode,
+            fullscreen_exit_output,
+            default_project_trust,
             markdown_mermaid,
             markdown_code_block_indent,
         }
@@ -494,6 +589,14 @@ impl TuiPreferences {
 
     pub(crate) fn next_tui_mode(&self) -> TuiMode {
         self.tui_mode.next()
+    }
+
+    pub(crate) fn next_fullscreen_exit_output(&self) -> FullscreenExitOutput {
+        self.fullscreen_exit_output.next()
+    }
+
+    pub(crate) fn next_default_project_trust(&self) -> ProjectTrustMode {
+        self.default_project_trust.next()
     }
 
     pub(crate) fn next_markdown_mermaid(&self) -> MarkdownMermaidMode {
@@ -783,6 +886,26 @@ pub(crate) fn set_tui_mode(value: TuiMode) -> Result<()> {
     })
 }
 
+pub(crate) fn set_fullscreen_exit_output(value: FullscreenExitOutput) -> Result<()> {
+    persist(
+        FULLSCREEN_EXIT_OUTPUT,
+        json!(value.as_str()),
+        |preferences| {
+            preferences.fullscreen_exit_output = value;
+        },
+    )
+}
+
+pub(crate) fn set_default_project_trust(value: ProjectTrustMode) -> Result<()> {
+    persist(
+        DEFAULT_PROJECT_TRUST,
+        json!(value.as_str()),
+        |preferences| {
+            preferences.default_project_trust = value;
+        },
+    )
+}
+
 pub(crate) fn set_markdown_mermaid(value: MarkdownMermaidMode) -> Result<()> {
     persist_nested(&[MARKDOWN, MERMAID], json!(value.as_str()), |preferences| {
         preferences.markdown_mermaid = value;
@@ -865,6 +988,11 @@ mod tests {
         assert!(defaults.fullscreen_copy_on_select);
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
         assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
+        assert_eq!(
+            defaults.fullscreen_exit_output,
+            FullscreenExitOutput::Transcript
+        );
+        assert_eq!(defaults.default_project_trust, ProjectTrustMode::Ask);
         assert_eq!(defaults.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(defaults.markdown_code_block_indent, "  ");
 
@@ -889,6 +1017,8 @@ mod tests {
             "fullscreenCopyOnSelect": false,
             "fullscreenWheelScrollLines": 500,
             "tuiMode": "regular",
+            "fullscreenExitOutput": "resume-hint",
+            "defaultProjectTrust": "always",
             "markdown": {"mermaid": "off", "codeBlockIndent": "    "}
         }));
         assert_eq!(clamped.editor_padding_x, 3);
@@ -913,6 +1043,11 @@ mod tests {
         assert!(!clamped.fullscreen_copy_on_select);
         assert_eq!(clamped.fullscreen_wheel_scroll_lines, Some(100));
         assert_eq!(clamped.tui_mode, TuiMode::Regular);
+        assert_eq!(
+            clamped.fullscreen_exit_output,
+            FullscreenExitOutput::ResumeHint
+        );
+        assert_eq!(clamped.default_project_trust, ProjectTrustMode::Always);
         assert_eq!(clamped.markdown_mermaid, MarkdownMermaidMode::Off);
         assert_eq!(clamped.markdown_code_block_indent, "    ");
 
@@ -933,6 +1068,8 @@ mod tests {
             "fullscreenCopyOnSelect": "no",
             "fullscreenWheelScrollLines": "lots",
             "tuiMode": "windowed",
+            "fullscreenExitOutput": "sidebar",
+            "defaultProjectTrust": "sometimes",
             "markdown": {"mermaid": "maybe", "codeBlockIndent": "abcdefghijk"}
         }));
         assert!(!invalid.hide_thinking_block);
@@ -950,6 +1087,11 @@ mod tests {
         assert!(invalid.fullscreen_copy_on_select);
         assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
         assert_eq!(invalid.tui_mode, TuiMode::Fullscreen);
+        assert_eq!(
+            invalid.fullscreen_exit_output,
+            FullscreenExitOutput::Transcript
+        );
+        assert_eq!(invalid.default_project_trust, ProjectTrustMode::Ask);
         assert_eq!(invalid.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(invalid.markdown_code_block_indent, "  ");
 
@@ -1017,6 +1159,8 @@ mod tests {
         persist_value(&path, FULLSCREEN_COPY_ON_SELECT, json!(false)).unwrap();
         persist_value(&path, FULLSCREEN_WHEEL_SCROLL_LINES, json!(10)).unwrap();
         persist_value(&path, TUI_MODE, json!("regular")).unwrap();
+        persist_value(&path, FULLSCREEN_EXIT_OUTPUT, json!("resume-hint")).unwrap();
+        persist_value(&path, DEFAULT_PROJECT_TRUST, json!("never")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, MERMAID], json!("off")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, CODE_BLOCK_INDENT], json!("    ")).unwrap();
 
@@ -1035,6 +1179,8 @@ mod tests {
         assert_eq!(value["fullscreenCopyOnSelect"], false);
         assert_eq!(value["fullscreenWheelScrollLines"], 10);
         assert_eq!(value["tuiMode"], "regular");
+        assert_eq!(value["fullscreenExitOutput"], "resume-hint");
+        assert_eq!(value["defaultProjectTrust"], "never");
         assert_eq!(value["markdown"]["mermaid"], "off");
         assert_eq!(value["markdown"]["codeBlockIndent"], "    ");
 
@@ -1049,6 +1195,11 @@ mod tests {
         assert!(!loaded.fullscreen_copy_on_select);
         assert_eq!(loaded.fullscreen_wheel_scroll_lines, Some(10));
         assert_eq!(loaded.tui_mode, TuiMode::Regular);
+        assert_eq!(
+            loaded.fullscreen_exit_output,
+            FullscreenExitOutput::ResumeHint
+        );
+        assert_eq!(loaded.default_project_trust, ProjectTrustMode::Never);
         assert_eq!(loaded.markdown_mermaid, MarkdownMermaidMode::Off);
         assert_eq!(loaded.markdown_code_block_indent, "    ");
 
@@ -1200,6 +1351,21 @@ mod tests {
         for expected in [TuiMode::Regular, TuiMode::Fullscreen] {
             preferences.tui_mode = preferences.next_tui_mode();
             assert_eq!(preferences.tui_mode, expected);
+        }
+        for expected in [
+            FullscreenExitOutput::ResumeHint,
+            FullscreenExitOutput::Transcript,
+        ] {
+            preferences.fullscreen_exit_output = preferences.next_fullscreen_exit_output();
+            assert_eq!(preferences.fullscreen_exit_output, expected);
+        }
+        for expected in [
+            ProjectTrustMode::Always,
+            ProjectTrustMode::Never,
+            ProjectTrustMode::Ask,
+        ] {
+            preferences.default_project_trust = preferences.next_default_project_trust();
+            assert_eq!(preferences.default_project_trust, expected);
         }
         for expected in [MarkdownMermaidMode::Off, MarkdownMermaidMode::Streaming] {
             preferences.markdown_mermaid = preferences.next_markdown_mermaid();

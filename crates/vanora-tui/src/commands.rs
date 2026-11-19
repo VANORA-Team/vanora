@@ -2011,6 +2011,8 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::ThinkingLevel,
         SettingsRow::Theme,
         SettingsRow::TuiMode,
+        SettingsRow::FullscreenExitOutput,
+        SettingsRow::DefaultProjectTrust,
         SettingsRow::AutoCompaction,
         SettingsRow::AutoRetry,
         SettingsRow::TaskCompletionNotifications,
@@ -2064,6 +2066,8 @@ pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         fullscreen_copy_on_select: app.copy_on_select,
         fullscreen_wheel_scroll_lines: app.wheel_scroll_lines,
         tui_mode: current.tui_mode,
+        fullscreen_exit_output: current.fullscreen_exit_output,
+        default_project_trust: current.default_project_trust,
         markdown_mermaid: current.markdown_mermaid,
         markdown_code_block_indent: current.markdown_code_block_indent,
     }
@@ -2117,6 +2121,14 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             None => "auto".to_owned(),
         },
         SettingsRow::TuiMode => preferences::current().tui_mode.as_str().to_owned(),
+        SettingsRow::FullscreenExitOutput => preferences::current()
+            .fullscreen_exit_output
+            .as_str()
+            .to_owned(),
+        SettingsRow::DefaultProjectTrust => preferences::current()
+            .default_project_trust
+            .as_str()
+            .to_owned(),
         SettingsRow::Mermaid => preferences::current().markdown_mermaid.as_str().to_owned(),
         SettingsRow::CodeIndent => {
             format!("{:?}", preferences::markdown_code_block_indent())

@@ -1470,6 +1470,8 @@ enum SettingsRow {
     ThinkingLevel,
     Theme,
     TuiMode,
+    FullscreenExitOutput,
+    DefaultProjectTrust,
     AutoCompaction,
     AutoRetry,
     TaskCompletionNotifications,
@@ -1503,6 +1505,8 @@ impl SettingsRow {
             Self::ThinkingLevel => "Thinking level",
             Self::Theme => "Theme",
             Self::TuiMode => "TUI mode",
+            Self::FullscreenExitOutput => "Fullscreen exit output",
+            Self::DefaultProjectTrust => "Default project trust",
             Self::AutoCompaction => "Auto-compaction",
             Self::AutoRetry => "Auto-retry",
             Self::TaskCompletionNotifications => "Task completion notifications",
@@ -1537,6 +1541,12 @@ impl SettingsRow {
             Self::Theme => "Color theme for the interface",
             Self::TuiMode => {
                 "Paint in the main screen so finished frames stay in scrollback, or fullscreen; restart to apply"
+            }
+            Self::FullscreenExitOutput => {
+                "Fullscreen exit prints the transcript, or a hint for resuming this session"
+            }
+            Self::DefaultProjectTrust => {
+                "Project plugin trust at startup: ask, always trust, or never load project plugins"
             }
             Self::AutoCompaction => "Automatically compact context when it gets too large",
             Self::AutoRetry => "Automatically retry transient provider errors",
@@ -8006,6 +8016,95 @@ fn restore_terminal(
     let _ = terminal::disable_raw_mode();
 }
 
+/// The text a fullscreen exit prints after leaving the alternate screen.
+fn fullscreen_exit_output_text(
+    output: preferences::FullscreenExitOutput,
+    transcript: Option<&str>,
+    session_id: Option<&str>,
+) -> String {
+    match output {
+        preferences::FullscreenExitOutput::Transcript => transcript.unwrap_or_default().to_owned(),
+        preferences::FullscreenExitOutput::ResumeHint => match session_id {
+            Some(session_id) => format!("To resume this session: vanora --resume {session_id}"),
+            None => "To resume a session: vanora --resume <session-id>".to_owned(),
+        },
+    }
+}
+
+/// Render the active tab's transcript as ANSI rows for the fullscreen exit dump.
+fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
+    const CHUNK_ROWS: usize = 512;
+    let width = width.max(1);
+    let output_padding = app.output_pad.min(1);
+    let output_width = usize::from(width).saturating_sub(output_padding * 2).max(1);
+    let tool_details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+    let request = TranscriptRenderRequest {
+        expanded: &app.expanded_tool_details,
+        all_tool_details_expanded: app.all_tool_details_expanded,
+        focused: app.focused_tool_detail_id(),
+        width: output_width,
+        workspace_root: app.workspace_root.as_deref(),
+        hide_thinking: !app.show_thinking_blocks,
+        toggled_thinking: &app.toggled_thinking_runs,
+        tool_details_key: &tool_details_key,
+    };
+    let mut document_prefix = widgets::header::header(app);
+    document_prefix.push(widgets::progress::progress_summary(app));
+    app.transcript.with_rendered(&request, |rendered| {
+        let lines = TranscriptLines::with_cached(document_prefix, rendered, Vec::new());
+        let total = lines.line_count();
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        while offset < total {
+            let chunk_rows = (total - offset).min(CHUNK_ROWS);
+            let height = u16::try_from(chunk_rows).unwrap_or(u16::MAX).max(1);
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let Some(mut terminal) = Terminal::new(backend).ok() else {
+                return Vec::new();
+            };
+            if terminal
+                .draw(|frame| {
+                    for row in 0..chunk_rows {
+                        let document_line = offset + row;
+                        let pad = lines.row_pad(document_line, output_padding);
+                        let mut line = lines.line(document_line).clone();
+                        if pad > 0 {
+                            line.spans
+                                .insert(0, text::span(Style::default(), " ".repeat(pad)));
+                        }
+                        paint_line(frame, row, line);
+                    }
+                })
+                .is_err()
+            {
+                return Vec::new();
+            }
+            rows.extend(main_screen::buffer_to_lines(terminal.backend().buffer()));
+            offset += chunk_rows;
+        }
+        while rows.last().is_some_and(|row| row.is_empty()) {
+            rows.pop();
+        }
+        rows
+    })
+}
+
+/// Print the configured fullscreen exit output. The caller must already have
+/// left the alternate screen.
+fn print_fullscreen_exit_output(app: &App, session_id: Option<&str>, width: u16) {
+    let output = preferences::current().fullscreen_exit_output;
+    let transcript = (output == preferences::FullscreenExitOutput::Transcript)
+        .then(|| fullscreen_transcript_ansi(app, width).join("\n"));
+    let text = fullscreen_exit_output_text(output, transcript.as_deref(), session_id);
+    if text.is_empty() {
+        return;
+    }
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+}
+
 fn external_editor_command() -> String {
     env::var("VISUAL")
         .ok()
@@ -8332,6 +8431,38 @@ fn split_model_patterns(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// What startup does about project plugin trust before any tab loads plugins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectTrustDecision {
+    Prompt,
+    Trust,
+    Skip,
+}
+
+/// Decide the startup trust action. The CLI flags and a non-interactive
+/// terminal take precedence over `defaultProjectTrust`.
+fn project_trust_decision(
+    mode: preferences::ProjectTrustMode,
+    interactive: bool,
+    trust_project: bool,
+    no_plugins: bool,
+) -> ProjectTrustDecision {
+    if no_plugins {
+        return ProjectTrustDecision::Skip;
+    }
+    if trust_project {
+        return ProjectTrustDecision::Trust;
+    }
+    if !interactive {
+        return ProjectTrustDecision::Skip;
+    }
+    match mode {
+        preferences::ProjectTrustMode::Ask => ProjectTrustDecision::Prompt,
+        preferences::ProjectTrustMode::Always => ProjectTrustDecision::Trust,
+        preferences::ProjectTrustMode::Never => ProjectTrustDecision::Skip,
+    }
+}
+
 pub async fn run() -> Result<()> {
     let mut args = Args::parse();
     // The palette query owns stdin briefly. Run it before the alternate screen
@@ -8437,32 +8568,44 @@ pub async fn run() -> Result<()> {
             }
             restore_session_model_selection(&mut args, &store, id)?;
         }
-        // Ask about project plugins before any tab loads them. This runs while
-        // the terminal is still on the normal screen, so the question can use
-        // plain stdout and temporary raw mode.
-        if !args.trust_project && !args.no_plugins {
-            match trust_prompt::untrusted_project_plugins(
-                &tool_dir,
-                &vanora_settings.trusted_plugins,
-            ) {
-                Ok(entries) if entries.is_empty() => {}
-                Ok(entries) => match trust_prompt::prompt(&entries) {
-                    Ok(trust_prompt::TrustPromptChoice::Trust) => {
-                        if let Err(error) = preferences::merge_trusted_plugins(
-                            theme::settings_path().as_path(),
-                            &entries,
-                        ) {
-                            eprintln!("vanora-tui: could not save project plugin trust: {error:#}");
+        // Resolve project plugin trust before any tab loads plugins. This runs
+        // while the terminal is still on the normal screen, so an Ask prompt
+        // can use plain stdout and temporary raw mode.
+        let interactive = io::stdout().is_terminal() && io::stdin().is_terminal();
+        match project_trust_decision(
+            preferences::current().default_project_trust,
+            interactive,
+            args.trust_project,
+            args.no_plugins,
+        ) {
+            ProjectTrustDecision::Trust => args.trust_project = true,
+            ProjectTrustDecision::Skip => {}
+            ProjectTrustDecision::Prompt => {
+                match trust_prompt::untrusted_project_plugins(
+                    &tool_dir,
+                    &vanora_settings.trusted_plugins,
+                ) {
+                    Ok(entries) if entries.is_empty() => {}
+                    Ok(entries) => match trust_prompt::prompt(&entries) {
+                        Ok(trust_prompt::TrustPromptChoice::Trust) => {
+                            if let Err(error) = preferences::merge_trusted_plugins(
+                                theme::settings_path().as_path(),
+                                &entries,
+                            ) {
+                                eprintln!(
+                                    "vanora-tui: could not save project plugin trust: {error:#}"
+                                );
+                            }
+                            args.trust_project = true;
                         }
-                        args.trust_project = true;
-                    }
-                    Ok(trust_prompt::TrustPromptChoice::Skip) => {}
+                        Ok(trust_prompt::TrustPromptChoice::Skip) => {}
+                        Err(error) => {
+                            eprintln!("vanora-tui: project plugin trust prompt: {error}");
+                        }
+                    },
                     Err(error) => {
-                        eprintln!("vanora-tui: project plugin trust prompt: {error}");
+                        eprintln!("vanora-tui: could not hash project plugins: {error:#}");
                     }
-                },
-                Err(error) => {
-                    eprintln!("vanora-tui: could not hash project plugins: {error:#}");
                 }
             }
         }
@@ -9783,6 +9926,37 @@ pub async fn run() -> Result<()> {
                                             ),
                                         };
                                 }
+                                SettingsRow::FullscreenExitOutput => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_fullscreen_exit_output();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_fullscreen_exit_output(value) {
+                                            Ok(()) => format!(
+                                                "Fullscreen exit output: {}",
+                                                value.as_str()
+                                            ),
+                                            Err(error) => format!(
+                                                "Fullscreen exit output: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
+                                SettingsRow::DefaultProjectTrust => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_default_project_trust();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_default_project_trust(value) {
+                                            Ok(()) => {
+                                                format!("Default project trust: {}", value.as_str())
+                                            }
+                                            Err(error) => format!(
+                                                "Default project trust: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
                                 SettingsRow::ThinkingLevel => {
                                     cycle_tui_thinking_level(
                                         &mut tabs[active_tab].app,
@@ -10792,8 +10966,17 @@ pub async fn run() -> Result<()> {
     // Hand the screen back before the session leaves the alternate screen so a
     // ratatui frame can never land on the restored terminal.
     terminal.show_cursor().context("show terminal cursor")?;
+    let exit_width = terminal::size().map_or(80, |(width, _)| width);
     drop(terminal);
     drop(session);
+    // The alternate screen is gone now, so the transcript or resume hint lands in
+    // the terminal's main screen and scrollback.
+    if tui_mode == preferences::TuiMode::Fullscreen
+        && let Some(tab) = tabs.get(active_tab)
+    {
+        let session_id = tab.session_id.map(|id| id.to_string());
+        print_fullscreen_exit_output(&tab.app, session_id.as_deref(), exit_width);
+    }
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
@@ -22424,6 +22607,8 @@ mod tests {
                 SettingsRow::ThinkingLevel,
                 SettingsRow::Theme,
                 SettingsRow::TuiMode,
+                SettingsRow::FullscreenExitOutput,
+                SettingsRow::DefaultProjectTrust,
                 SettingsRow::AutoCompaction,
                 SettingsRow::AutoRetry,
                 SettingsRow::TaskCompletionNotifications,
@@ -22450,7 +22635,7 @@ mod tests {
                 SettingsRow::CodeIndent,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 28);
+        assert_eq!(available_settings_rows(&app).len(), 30);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -22492,6 +22677,14 @@ mod tests {
         assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
         assert_eq!(settings_row_value(&app, SettingsRow::TuiMode), "fullscreen");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::FullscreenExitOutput),
+            "transcript"
+        );
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::DefaultProjectTrust),
+            "ask"
+        );
         assert_eq!(settings_row_value(&app, SettingsRow::Mermaid), "streaming");
         assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
         app.show_thinking_blocks = false;
@@ -22542,6 +22735,58 @@ mod tests {
             expires_at_ms: None,
         });
         assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+    }
+
+    #[test]
+    fn fullscreen_exit_output_chooses_the_transcript_or_resume_hint() {
+        use preferences::FullscreenExitOutput::{ResumeHint, Transcript};
+
+        assert_eq!(
+            fullscreen_exit_output_text(Transcript, Some("alpha\nbeta"), Some("session-1")),
+            "alpha\nbeta"
+        );
+        assert_eq!(
+            fullscreen_exit_output_text(ResumeHint, Some("ignored"), Some("session-1")),
+            "To resume this session: vanora --resume session-1"
+        );
+        assert_eq!(
+            fullscreen_exit_output_text(ResumeHint, None, None),
+            "To resume a session: vanora --resume <session-id>"
+        );
+    }
+
+    #[test]
+    fn project_trust_decision_lets_flags_and_non_tty_win() {
+        use preferences::ProjectTrustMode::{Always, Ask, Never};
+
+        assert_eq!(
+            project_trust_decision(Ask, true, false, false),
+            ProjectTrustDecision::Prompt
+        );
+        assert_eq!(
+            project_trust_decision(Always, true, false, false),
+            ProjectTrustDecision::Trust
+        );
+        assert_eq!(
+            project_trust_decision(Never, true, false, false),
+            ProjectTrustDecision::Skip
+        );
+        assert_eq!(
+            project_trust_decision(Ask, false, false, false),
+            ProjectTrustDecision::Skip
+        );
+        assert_eq!(
+            project_trust_decision(Always, false, false, false),
+            ProjectTrustDecision::Skip
+        );
+        assert_eq!(
+            project_trust_decision(Never, true, true, false),
+            ProjectTrustDecision::Trust
+        );
+        assert_eq!(
+            project_trust_decision(Always, true, false, true),
+            ProjectTrustDecision::Skip
+        );
     }
 
     #[test]
