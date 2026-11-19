@@ -15,7 +15,7 @@ use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPickerKind, InteractionKind, ThinkingSelection, display_width,
+    App, BranchPickerKind, InteractionKind, SessionPicker, ThinkingSelection, display_width,
     filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
     scoped_selection_label, settings_row_value, streaming_arguments_preview, theme,
@@ -312,19 +312,31 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
+fn session_picker_title(picker: &SessionPicker) -> String {
+    if picker.pending_delete.is_some() {
+        return "Delete session? Enter confirm · Esc cancel".to_owned();
+    }
+    let query = sanitize_single_line(&picker.query);
+    if query.is_empty() {
+        format!(
+            "── Resume session · {} · search: · sort: {} ──",
+            picker.scope.label(),
+            picker.sort.label()
+        )
+    } else {
+        format!(
+            "── Resume session · {} · search: {query} · sort: {} ──",
+            picker.scope.label(),
+            picker.sort.label()
+        )
+    }
+}
+
 fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.session_picker else {
         return Vec::new();
     };
-    let query = sanitize_single_line(&picker.query);
-    let title = if query.is_empty() {
-        format!("── Resume session · {} · search: ──", picker.scope.label())
-    } else {
-        format!(
-            "── Resume session · {} · search: {query} ──",
-            picker.scope.label()
-        )
-    };
+    let title = session_picker_title(picker);
     let mut rows = vec![header_row(title)];
     if let Some(rename) = &picker.rename {
         let cursor = rename.cursor.min(rename.name.graphemes(true).count());
@@ -350,6 +362,7 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         &picker.query,
         picker.scope,
         picker.current_dir.as_deref(),
+        picker.sort,
     );
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
@@ -648,9 +661,9 @@ mod tests {
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
         ModelPicker, PromptAutocompleteItem, RunState, ScopedModelsEditor, ScopedModelsEditorItem,
         SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope,
-        SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall,
-        ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor, UiInteractionRequest,
-        overlay_lines, scoped_model_key, wrap_text,
+        SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow,
+        StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor,
+        UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -718,6 +731,8 @@ mod tests {
             rename,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         }
     }
@@ -1414,8 +1429,8 @@ mod tests {
         let rows = session_picker(&app, 80);
         assert_eq!(
             row_text(&rows[1]),
-            "── Resume session · Current · search: SESSION 2 ──",
-            "the header carries the scope and the query"
+            "── Resume session · Current · search: SESSION 2 · sort: Recent ──",
+            "the header carries the scope, the query, and the sort"
         );
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
@@ -1428,6 +1443,37 @@ mod tests {
                 .iter()
                 .any(|row| row.contains("session 0") || row.contains("session 1")),
             "the scope and query hide the other sessions: {body:?}"
+        );
+    }
+
+    #[test]
+    fn session_picker_header_shows_the_sort_and_delete_confirmation() {
+        init_test_theme();
+        let mut picker = session_picker_state(session_items(2), 0, None);
+        picker.sort = SessionSort::Name;
+        let app = app_with(|app| app.session_picker = Some(picker));
+        let rows = session_picker(&app, 80);
+        assert!(
+            row_text(&rows[1]).contains(" · sort: Name ──"),
+            "the header carries the active sort: {:?}",
+            row_text(&rows[1])
+        );
+
+        let id = SessionId::new();
+        let mut picker = session_picker_state(session_items(2), 0, None);
+        picker.pending_delete = Some(id);
+        let app = app_with(|app| app.session_picker = Some(picker));
+        let rows = session_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[1]),
+            "Delete session? Enter confirm · Esc cancel",
+            "the header asks for confirmation"
+        );
+        assert!(
+            rows.iter()
+                .map(row_text)
+                .any(|row| row.contains("session 1")),
+            "the delete confirmation keeps the session list"
         );
     }
 
@@ -1664,15 +1710,7 @@ mod tests {
             }
         }
         if let Some(picker) = &app.session_picker {
-            let query = sanitize_single_line(&picker.query);
-            let title = if query.is_empty() {
-                format!("── Resume session · {} · search: ──", picker.scope.label())
-            } else {
-                format!(
-                    "── Resume session · {} · search: {query} ──",
-                    picker.scope.label()
-                )
-            };
+            let title = session_picker_title(picker);
             overlay.push_str(&theme::foreground("accent", &format!("\n{title}\n")));
             if let Some(rename) = &picker.rename {
                 let cursor = rename.cursor.min(rename.name.graphemes(true).count());
@@ -1699,6 +1737,7 @@ mod tests {
                 &picker.query,
                 picker.scope,
                 picker.current_dir.as_deref(),
+                picker.sort,
             );
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker

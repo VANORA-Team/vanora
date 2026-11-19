@@ -1125,6 +1125,9 @@ struct SessionPicker {
     rename: Option<SessionRenameEditor>,
     query: String,
     scope: SessionScope,
+    /// The session awaiting a delete confirmation; `None` keeps normal picker input.
+    pending_delete: Option<SessionId>,
+    sort: SessionSort,
     /// The current tab's working directory; the `Current` scope filters on it and `None` behaves
     /// like `All`.
     current_dir: Option<PathBuf>,
@@ -1165,16 +1168,40 @@ impl SessionScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionSort {
+    Recent,
+    Name,
+}
+
+impl SessionSort {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Recent => Self::Name,
+            Self::Name => Self::Recent,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Name => "Name",
+        }
+    }
+}
+
 /// The sessions the picker shows: `Current` keeps the sessions created in the tab's working
 /// directory, and a non-empty query keeps the names or ids that contain it, case-insensitively.
+/// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name.
 fn filtered_session_picker_items<'a>(
     items: &'a [SessionPickerItem],
     query: &str,
     scope: SessionScope,
     current_dir: Option<&Path>,
+    sort: SessionSort,
 ) -> Vec<&'a SessionPickerItem> {
     let query = query.to_lowercase();
-    items
+    let mut filtered = items
         .iter()
         .filter(|item| match scope {
             SessionScope::All => true,
@@ -1187,7 +1214,11 @@ fn filtered_session_picker_items<'a>(
                 || item.name.to_lowercase().contains(&query)
                 || item.id.to_string().to_lowercase().contains(&query)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if sort == SessionSort::Name {
+        filtered.sort_by_cached_key(|item| item.name.to_lowercase());
+    }
+    filtered
 }
 
 #[derive(Clone, Copy)]
@@ -3556,6 +3587,8 @@ fn handle_tui_resume_command(
                     rename: None,
                     query: String::new(),
                     scope: SessionScope::All,
+                    pending_delete: None,
+                    sort: SessionSort::Recent,
                     current_dir,
                 });
                 app.status = "Resume session".to_owned();
@@ -12585,6 +12618,47 @@ pub async fn run() -> Result<()> {
                                 }
                             }
                         }
+                        Action::DeleteSession(session_id) => match &mode {
+                            SessionMode::Local(local) => {
+                                match local.settings.store.delete_session(session_id) {
+                                    Ok(()) => {
+                                        if let Some(picker) =
+                                            tabs[active_tab].app.session_picker.as_mut()
+                                        {
+                                            if let Some(index) = picker
+                                                .items
+                                                .iter()
+                                                .position(|item| item.id == session_id)
+                                            {
+                                                picker.items.remove(index);
+                                            }
+                                            let remaining = filtered_session_picker_items(
+                                                &picker.items,
+                                                &picker.query,
+                                                picker.scope,
+                                                picker.current_dir.as_deref(),
+                                                picker.sort,
+                                            )
+                                            .len();
+                                            picker.selected =
+                                                picker.selected.min(remaining.saturating_sub(1));
+                                        }
+                                        tabs[active_tab].app.status =
+                                            format!("Deleted session {session_id}");
+                                    }
+                                    Err(error) => {
+                                        tabs[active_tab].app.status = format!(
+                                            "Could not delete session: {}",
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        );
+                                    }
+                                }
+                            }
+                            SessionMode::Remote(_) => {
+                                tabs[active_tab].app.status =
+                                    "Session deletion is unavailable for remote tabs".to_owned();
+                            }
+                        },
                         Action::SetTreeLabel { target, label } => {
                             if matches!(mode, SessionMode::Remote(_)) {
                                 tabs[active_tab].app.status =
@@ -17856,6 +17930,7 @@ enum Action {
         session_id: SessionId,
         name: String,
     },
+    DeleteSession(SessionId),
     CopyLastMessage,
     CopyPromptInput,
     SetTreeLabel {
@@ -19808,11 +19883,37 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             app.session_picker = Some(picker);
             return Action::None;
         }
+        if let Some(session_id) = picker.pending_delete {
+            let plain_n = key.code == KeyCode::Char('n')
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Enter => {
+                    picker.pending_delete = None;
+                    app.session_picker = Some(picker);
+                    app.status = format!("Deleting session {session_id}…");
+                    return Action::DeleteSession(session_id);
+                }
+                KeyCode::Esc => {
+                    picker.pending_delete = None;
+                    app.status = "Session deletion cancelled".to_owned();
+                }
+                _ if plain_n => {
+                    picker.pending_delete = None;
+                    app.status = "Session deletion cancelled".to_owned();
+                }
+                _ => {}
+            }
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
         let filtered = filtered_session_picker_items(
             &picker.items,
             &picker.query,
             picker.scope,
             picker.current_dir.as_deref(),
+            picker.sort,
         );
         if keymap.matches(&key, keymap::SESSION_RENAME) {
             if let Some(item) = filtered.get(picker.selected).copied() {
@@ -19829,6 +19930,26 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 app.status = "Rename session".to_owned();
             } else {
                 app.status = "No session selected to rename".to_owned();
+            }
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('s') {
+            picker.sort = picker.sort.toggle();
+            picker.selected = 0;
+            app.status = format!("Sorting sessions by {}", picker.sort.label());
+            drop(filtered);
+            app.session_picker = Some(picker);
+            return Action::None;
+        }
+        if ctrl && key.code == KeyCode::Char('d') {
+            if let Some(item) = filtered.get(picker.selected).copied() {
+                picker.pending_delete = Some(item.id);
+                app.status = "Delete session? Enter confirm · Esc cancel".to_owned();
+            } else {
+                app.status = "No session selected to delete".to_owned();
             }
             drop(filtered);
             app.session_picker = Some(picker);
@@ -25910,6 +26031,8 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         });
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
@@ -27731,6 +27854,8 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         });
         assert!(matches!(
@@ -27773,6 +27898,8 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir,
         }
     }
@@ -27817,6 +27944,7 @@ mod tests {
             &picker.query,
             picker.scope,
             picker.current_dir.as_deref(),
+            picker.sort,
         );
         assert_eq!(
             filtered.iter().map(|item| item.id).collect::<Vec<_>>(),
@@ -27843,6 +27971,7 @@ mod tests {
                 &picker.query,
                 picker.scope,
                 picker.current_dir.as_deref(),
+                picker.sort,
             )
             .len(),
             2,
@@ -27876,7 +28005,14 @@ mod tests {
             session_item(elsewhere, "elsewhere", Some("/work/other")),
         ];
         assert_eq!(
-            filtered_session_picker_items(&items, "", SessionScope::Current, None).len(),
+            filtered_session_picker_items(
+                &items,
+                "",
+                SessionScope::Current,
+                None,
+                SessionSort::Recent
+            )
+            .len(),
             2,
             "Current without a working directory behaves like All"
         );
@@ -27941,6 +28077,156 @@ mod tests {
             .expect("Ctrl+R opens the rename editor");
         assert_eq!(rename.session_id, beta);
         assert_eq!(rename.name, "beta notes");
+    }
+
+    #[test]
+    fn session_picker_sorts_by_recent_or_name() {
+        let zeta = SessionId::new();
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(zeta, "zeta", None),
+                session_item(alpha, "alpha", None),
+                session_item(beta, "Beta", None),
+            ],
+            None,
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.sort, SessionSort::Recent);
+        assert_eq!(
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+                picker.sort,
+            )
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+            [zeta, alpha, beta],
+            "Recent keeps the store order"
+        );
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.sort, SessionSort::Name);
+        assert_eq!(picker.selected, 0, "the sort change resets the selection");
+        assert_eq!(
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+                picker.sort,
+            )
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+            [alpha, beta, zeta],
+            "Name sorts case-insensitively"
+        );
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::ResumeTab(id) => assert_eq!(id, alpha),
+            _ => panic!("Enter resumes the first session in name order"),
+        }
+    }
+
+    #[test]
+    fn session_picker_delete_requires_confirmation() {
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha", None),
+                session_item(beta, "beta", None),
+            ],
+            None,
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                80,
+            ),
+            Action::None
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.pending_delete, Some(beta));
+        assert_eq!(picker.query, "", "Ctrl+D is not typed into the query");
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.pending_delete, Some(beta));
+        assert_eq!(
+            picker.query, "",
+            "other keys do not edit the query while confirming"
+        );
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80,
+            ),
+            Action::None
+        ));
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().pending_delete,
+            None,
+            "Esc cancels the deletion"
+        );
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::DeleteSession(id) => assert_eq!(id, beta),
+            _ => panic!("Enter confirms the pending deletion"),
+        }
+        let picker = app
+            .session_picker
+            .as_ref()
+            .expect("the picker stays open for the delete result");
+        assert_eq!(picker.pending_delete, None);
     }
 
     #[test]

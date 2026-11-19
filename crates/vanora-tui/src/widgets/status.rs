@@ -66,9 +66,13 @@ pub(crate) fn status_line(
             }
             BranchPickerKind::Fork => " · ↑/↓ select · Enter open · Esc cancel".to_owned(),
         }
-    } else if app.session_picker.is_some() {
-        " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel"
-            .to_owned()
+    } else if let Some(picker) = &app.session_picker {
+        if picker.pending_delete.is_some() {
+            " · Delete session? Enter confirm · Esc/n cancel".to_owned()
+        } else {
+            " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
+                .to_owned()
+        }
     } else if app.prompt_autocomplete_menu.is_some() {
         " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
     } else if app.tool_detail_focus.is_some() {

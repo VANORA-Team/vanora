@@ -980,6 +980,30 @@ impl SessionStore {
         Ok(snapshot)
     }
 
+    /// Delete a persisted session file.
+    ///
+    /// The session is held under an exclusive lock while `<id>.jsonl` is
+    /// removed. Only that file is deleted; other sessions and the session
+    /// directory are untouched. The matching lock file is removed after the
+    /// lock is released.
+    pub fn delete_session(&self, id: SessionId) -> Result<(), SessionError> {
+        let result = {
+            let _lock = self.lock(id, LockKind::Exclusive)?;
+            let path = self.session_path(id);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Err(SessionError::SessionNotFound(id))
+                }
+                Err(source) => Err(SessionError::io(path, source)),
+            }
+        };
+        // The lock file is disposable: leaving a stale one is harmless, so a
+        // cleanup failure must not turn a successful deletion into an error.
+        let _ = fs::remove_file(self.sessions_dir.join(format!("{id}.lock")));
+        result
+    }
+
     /// Set the display name stored at `metadata.name`.
     ///
     /// This only updates object metadata. Scalar and array metadata return
@@ -2302,6 +2326,48 @@ mod tests {
         assert_eq!(
             store.load(session.id).unwrap().display_name(),
             Some("second")
+        );
+    }
+
+    #[test]
+    fn delete_session_removes_only_the_requested_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let keep = store.create(SessionMetadata::empty()).unwrap();
+        let remove = store.create(SessionMetadata::empty()).unwrap();
+
+        store.delete_session(remove.id).unwrap();
+
+        assert!(matches!(
+            store.load(remove.id),
+            Err(SessionError::SessionNotFound(id)) if id == remove.id
+        ));
+        assert_eq!(
+            store
+                .list_sessions()
+                .unwrap()
+                .iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>(),
+            [keep.id]
+        );
+        assert!(store.load(keep.id).is_ok(), "other sessions still load");
+        assert!(
+            !store.session_path(remove.id).exists(),
+            "the deleted session file is gone"
+        );
+        assert!(
+            !store
+                .sessions_dir()
+                .join(format!("{}.lock", remove.id))
+                .exists(),
+            "the lock file is cleaned up"
+        );
+
+        let error = store.delete_session(remove.id).unwrap_err();
+        assert!(
+            matches!(error, SessionError::SessionNotFound(id) if id == remove.id),
+            "deleting twice reports the missing session: {error}"
         );
     }
 }

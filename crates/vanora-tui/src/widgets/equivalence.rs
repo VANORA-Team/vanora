@@ -174,9 +174,9 @@ mod tests {
     use super::*;
     use crate::{
         App, BranchPicker, BranchPickerKind, InteractionKind, PromptAutocompleteMenu, RunState,
-        SessionId, SessionPicker, SessionScope, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
-        ThinkingSelection, TodoStatus, UiInteractionRequest, display_width, format_token_count,
-        goal_panel_lines,
+        SessionId, SessionPicker, SessionScope, SessionSort, SessionUsageTotals, Tab, TabHit,
+        ThinkingLevel, ThinkingSelection, TodoStatus, UiInteractionRequest, display_width,
+        format_token_count, goal_panel_lines,
         image_protocol::ImageProtocol,
         keymap, plan_step_line, sanitize_single_line, theme, thinking_selection_label,
         truncate_to_width,
@@ -474,15 +474,40 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         });
         let resume_row = row(&resume);
-        for hint in ["type to search", "Tab scope", "Ctrl+R rename"] {
+        for hint in [
+            "type to search",
+            "Tab scope",
+            "Ctrl+R rename",
+            "Ctrl+S sort",
+            "Ctrl+D delete",
+        ] {
             assert!(
                 resume_row.contains(hint),
                 "the resume row carries {hint:?}: {resume_row:?}"
             );
         }
+
+        let mut pending_delete = test_app();
+        pending_delete.session_picker = Some(SessionPicker {
+            items: Vec::new(),
+            selected: 0,
+            rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            pending_delete: Some(SessionId::new()),
+            sort: SessionSort::Recent,
+            current_dir: None,
+        });
+        let pending_row = row(&pending_delete);
+        assert!(
+            pending_row.contains("Delete session? Enter confirm · Esc/n cancel"),
+            "the pending delete row asks for confirmation: {pending_row:?}"
+        );
 
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
@@ -952,6 +977,8 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         });
         resume_picker.status = "Resume session".to_owned();
@@ -1467,9 +1494,13 @@ mod tests {
                 }
                 BranchPickerKind::Fork => " · ↑/↓ select · Enter open · Esc cancel".to_owned(),
             }
-        } else if app.session_picker.is_some() {
-            " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel"
-                .to_owned()
+        } else if let Some(picker) = &app.session_picker {
+            if picker.pending_delete.is_some() {
+                " · Delete session? Enter confirm · Esc/n cancel".to_owned()
+            } else {
+                " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Ctrl+S sort · Ctrl+D delete · Esc cancel"
+                    .to_owned()
+            }
         } else if app.prompt_autocomplete_menu.is_some() {
             " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
         } else if app.tool_detail_focus.is_some() {

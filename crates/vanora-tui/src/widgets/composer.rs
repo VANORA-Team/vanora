@@ -365,7 +365,7 @@ mod tests {
         AccessPanel, BranchPicker, BranchPickerKind, DurablePanel, DurableTaskDetail,
         InteractionKind, ModelPicker, RemoteAccess, RemoteCreatedGrant, RemoteDurableTask,
         RemoteGrantPermission, RemoteSessionGrant, ScopedModelsEditor, SessionId, SessionPicker,
-        SessionScope, SettingsPicker, ThemePicker, UiInteractionRequest,
+        SessionScope, SessionSort, SettingsPicker, ThemePicker, UiInteractionRequest,
         widgets::{
             equivalence::{assert_same_row, assert_same_rows, test_app},
             init_test_theme,
@@ -794,6 +794,8 @@ mod tests {
             rename: None,
             query: String::new(),
             scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
             current_dir: None,
         });
         let branch_picker = |kind: BranchPickerKind| {
