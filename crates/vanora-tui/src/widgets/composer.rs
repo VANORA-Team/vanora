@@ -103,8 +103,8 @@ pub(crate) fn interaction_rows(
 /// The row under the editor content for every state that shows a hint instead of input.
 ///
 /// The pickers and panels own their overlays but not this one-line hint, so only their
-/// presence is read here. The editor and question input rows are not hints: they return
-/// `None` and the caller paints the input layout instead.
+/// presence is read here. The editor while editing or running, and the question input row,
+/// are not hints: they return `None` and the caller paints the input layout instead.
 pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
     if let Some(panel) = &app.access_panel {
         return Some(text::line(vec![text::plain(access_panel_controls(panel))]));
@@ -153,7 +153,7 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
         ))]));
     }
     match app.state {
-        RunState::Editing => None,
+        RunState::Editing | RunState::Running => None,
         RunState::AwaitingInteraction => {
             match app.current_interaction().map(|request| request.kind()) {
                 Some(InteractionKind::Permission { .. }) => Some(text::line(vec![text::plain(
@@ -561,6 +561,29 @@ mod tests {
             }
         }
         assert_eq!(cases, 17 * 3);
+    }
+
+    #[test]
+    fn a_running_editor_keeps_its_prompt_instead_of_a_hint() {
+        init_test_theme();
+        let mut running = test_app();
+        running.state = RunState::Running;
+        assert!(
+            hint_row(&running).is_none(),
+            "the running editor paints the prompt, not the hint row"
+        );
+        for state in [
+            RunState::Connecting,
+            RunState::Cancelling,
+            RunState::Uncertain,
+        ] {
+            let mut app = test_app();
+            app.state = state;
+            assert!(
+                hint_row(&app).is_some(),
+                "{state:?} keeps the tab hint as its input row"
+            );
+        }
     }
 
     #[test]
@@ -1064,7 +1087,7 @@ mod tests {
             ))
         } else {
             match app.state {
-                RunState::Editing => None,
+                RunState::Editing | RunState::Running => None,
                 RunState::AwaitingInteraction => {
                     match app.current_interaction().map(UiInteractionRequest::kind) {
                         Some(InteractionKind::Permission { .. }) => Some(
