@@ -1368,6 +1368,7 @@ enum SettingsRow {
     AutoResizeImages,
     BlockImages,
     HardwareCursor,
+    TerminalProgress,
 }
 
 impl SettingsRow {
@@ -1394,6 +1395,7 @@ impl SettingsRow {
             Self::AutoResizeImages => "Auto-resize images",
             Self::BlockImages => "Block images",
             Self::HardwareCursor => "Hardware cursor",
+            Self::TerminalProgress => "Terminal progress",
         }
     }
 
@@ -1434,6 +1436,9 @@ impl SettingsRow {
             Self::AutoResizeImages => "Resize images to the model's limits before sending them",
             Self::BlockImages => "Reject clipboard images and hide image previews",
             Self::HardwareCursor => "Keep the terminal cursor visible while the TUI runs",
+            Self::TerminalProgress => {
+                "Show the terminal's progress indicator while the agent works"
+            }
         }
     }
 }
@@ -5130,6 +5135,7 @@ fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::AutoResizeImages,
         SettingsRow::BlockImages,
         SettingsRow::HardwareCursor,
+        SettingsRow::TerminalProgress,
     ]
 }
 
@@ -5153,6 +5159,7 @@ fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         auto_resize_images: app.auto_resize_images,
         block_images: app.block_images,
         show_hardware_cursor: app.show_hardware_cursor,
+        show_terminal_progress: app.show_terminal_progress,
     }
 }
 
@@ -5196,6 +5203,7 @@ fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::AutoResizeImages => on_off(app.auto_resize_images).to_owned(),
         SettingsRow::BlockImages => on_off(app.block_images).to_owned(),
         SettingsRow::HardwareCursor => on_off(app.show_hardware_cursor).to_owned(),
+        SettingsRow::TerminalProgress => on_off(app.show_terminal_progress).to_owned(),
     }
 }
 
@@ -7283,6 +7291,7 @@ struct App {
     auto_resize_images: bool,
     block_images: bool,
     show_hardware_cursor: bool,
+    show_terminal_progress: bool,
     /// The resource groups the startup header lists, in Context/Skills/Prompts/Themes order.
     startup_resources: Vec<(String, Vec<String>)>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
@@ -7988,6 +7997,7 @@ impl App {
             auto_resize_images: tui_preferences.auto_resize_images,
             block_images: tui_preferences.block_images,
             show_hardware_cursor: tui_preferences.show_hardware_cursor,
+            show_terminal_progress: tui_preferences.show_terminal_progress,
             startup_resources: Vec::new(),
             toggled_thinking_runs: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
@@ -8294,6 +8304,12 @@ impl App {
             return ProgramStatus::error(self.program_outcome.error_message());
         }
         self.program_outcome.status(self.session_name.as_deref())
+    }
+
+    /// Whether a run or a manual compaction is in progress, which is when the
+    /// terminal's progress indicator stays active.
+    fn terminal_progress_active(&self) -> bool {
+        self.manual_compaction_pending || self.state == RunState::Running
     }
 
     fn pending_remote_agent_setting(&self) -> Option<SharedAgentSettingPending> {
@@ -11225,8 +11241,9 @@ struct TerminalState {
     // Bumped whenever the alternate screen is entered or left, so the frame
     // loop knows the terminal no longer shows the previous frame.
     generation: u64,
-    // The OSC 7501 status and window title the terminal was told last. They
-    // outlive the alternate screen, so the session clears and re-reports them.
+    // The OSC 7501 status, window title, and OSC 9;4 progress the terminal was
+    // told last. They outlive the alternate screen, so the session clears and
+    // re-reports them.
     program_status: ProgramStatusReporter,
 }
 
@@ -13345,6 +13362,23 @@ pub async fn run() -> Result<()> {
                                         ),
                                     };
                                 }
+                                SettingsRow::TerminalProgress => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_show_terminal_progress();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.show_terminal_progress = value;
+                                    app.status =
+                                        match preferences::set_show_terminal_progress(value) {
+                                            Ok(()) => {
+                                                format!("Terminal progress: {}", on_off(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Terminal progress: {} · could not save: {}",
+                                                on_off(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
+                                }
                             }
                         }
                         Action::SelectModel(value) => {
@@ -13735,14 +13769,20 @@ pub async fn run() -> Result<()> {
                 // sleeps, and let the generation check repaint once it is ours again.
                 dirty = false;
             } else {
-                // OSC 7501 and the window title are out-of-band: they move no cell,
-                // so writing them next to the frame cannot desynchronise ratatui's
-                // buffer. Only a changed status or title is written, never a frame
-                // that would just repeat the previous report.
+                // OSC 7501, the window title, and OSC 9;4 are out-of-band: they move
+                // no cell, so writing them next to the frame cannot desynchronise
+                // ratatui's buffer. Only a changed status, title, or progress state is
+                // written, never a frame that would just repeat the previous report.
                 let app = &tabs[active_tab].app;
-                let program_sequences = terminal_state
+                let mut program_sequences = terminal_state
                     .program_status
                     .update(app.program_status(), app.session_name.as_deref());
+                program_sequences.extend(
+                    terminal_state.program_status.update_progress(
+                        app.terminal_progress_active(),
+                        app.show_terminal_progress,
+                    ),
+                );
                 if !program_sequences.is_empty() {
                     let mut stdout = io::stdout();
                     for sequence in program_sequences {
@@ -27059,6 +27099,66 @@ mod tests {
     }
 
     #[test]
+    fn session_info_splits_the_prompt_into_cached_and_uncached_tokens_and_reports_cost() {
+        let stats = vanora_core::SessionStatsSnapshot {
+            tokens: vanora_core::SessionStatsTokens {
+                input: 1_000,
+                output: 200,
+                cache_read: 600,
+                cache_write: 100,
+                total: 1_900,
+            },
+            cost: 1.5,
+            ..vanora_core::SessionStatsSnapshot::default()
+        };
+        let mut transcript = Transcript::default();
+        append_session_info(&mut transcript, None, None, &stats);
+
+        let text = transcript.text.as_str();
+        assert!(text.contains("Input: 1,700"), "{text}");
+        assert!(text.contains("Cached: 600 (35.3%)"), "{text}");
+        assert!(
+            text.contains("Uncached: 1,100 (100 written to cache)"),
+            "{text}"
+        );
+        assert!(text.contains("Output: 200"), "{text}");
+        assert!(text.contains("Cost\nTotal: $1.500"), "{text}");
+
+        // A free session reports no cost section, and without a cache there is no
+        // cached/uncached split.
+        let mut transcript = Transcript::default();
+        append_session_info(
+            &mut transcript,
+            None,
+            None,
+            &vanora_core::SessionStatsSnapshot {
+                tokens: vanora_core::SessionStatsTokens {
+                    input: 40,
+                    ..vanora_core::SessionStatsTokens::default()
+                },
+                ..vanora_core::SessionStatsSnapshot::default()
+            },
+        );
+        let text = transcript.text.as_str();
+        assert!(!text.contains("Cost"), "{text}");
+        assert!(!text.contains("Cached:"), "{text}");
+        assert!(!text.contains("Uncached:"), "{text}");
+    }
+
+    #[test]
+    fn terminal_progress_tracks_the_active_run_and_compaction() {
+        let mut app = test_app();
+        assert!(!app.terminal_progress_active());
+
+        app.state = RunState::Running;
+        assert!(app.terminal_progress_active());
+
+        app.state = RunState::Editing;
+        app.manual_compaction_pending = true;
+        assert!(app.terminal_progress_active());
+    }
+
+    #[test]
     fn selecting_the_current_leaf_does_not_create_a_branch() {
         let (tree, _root, assistant, _sibling) = sample_session_tree();
         let mut app = test_app();
@@ -27591,9 +27691,10 @@ mod tests {
                 SettingsRow::AutoResizeImages,
                 SettingsRow::BlockImages,
                 SettingsRow::HardwareCursor,
+                SettingsRow::TerminalProgress,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 21);
+        assert_eq!(available_settings_rows(&app).len(), 22);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -27627,6 +27728,10 @@ mod tests {
         );
         assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "off");
         assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "off");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::TerminalProgress),
+            "off"
+        );
         app.show_thinking_blocks = false;
         app.quiet_startup = true;
         app.double_escape_action = preferences::DoubleEscapeAction::Fork;
@@ -27637,6 +27742,7 @@ mod tests {
         app.auto_resize_images = false;
         app.block_images = true;
         app.show_hardware_cursor = true;
+        app.show_terminal_progress = true;
         assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
@@ -27653,6 +27759,10 @@ mod tests {
         );
         assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "on");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::TerminalProgress),
+            "on"
+        );
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
         assert_eq!(queue_mode_label(QueueMode::All), "all");

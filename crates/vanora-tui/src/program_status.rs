@@ -1,4 +1,5 @@
-//! Out-of-band terminal state: the OSC 7501 program status and the window title.
+//! Out-of-band terminal state: the OSC 7501 program status, the OSC 9;4
+//! progress indicator, and the window title.
 //!
 //! A terminal that implements the program status protocol shows whether the
 //! agent is working, blocked on the user, done, or failed, which is what tmux
@@ -19,6 +20,22 @@ const CLEAR_SEQUENCE: &str = "\x1b]7501;state=clear\x1b\\";
 
 /// An empty OSC 0, which lets the shell title the window again with its next prompt.
 const DEFAULT_TITLE_SEQUENCE: &str = "\x1b]0;\x07";
+
+/// Shows the terminal's indeterminate progress indicator while a run is active.
+const PROGRESS_ACTIVE_SEQUENCE: &str = "\x1b]9;4;3\x07";
+
+/// Clears an indicator shown by [`PROGRESS_ACTIVE_SEQUENCE`].
+const PROGRESS_CLEAR_SEQUENCE: &str = "\x1b]9;4;0\x07";
+
+/// The OSC 9;4 sequence for an active or a settled run. Terminals that do not
+/// implement the progress protocol ignore it.
+pub(crate) fn progress_sequence(active: bool) -> &'static str {
+    if active {
+        PROGRESS_ACTIVE_SEQUENCE
+    } else {
+        PROGRESS_CLEAR_SEQUENCE
+    }
+}
 
 /// Terminals discard reports whose text contains control characters, so a
 /// message is flattened to one line. The protocol caps the decoded text at
@@ -156,13 +173,16 @@ impl ProgramOutcome {
     }
 }
 
-/// Writes the program status and title to a terminal, each only when it changes.
+/// Writes the program status, title, and progress indicator to a terminal, each
+/// only when it changes.
 #[derive(Debug, Default)]
 pub(crate) struct ProgramStatusReporter {
     /// The status the terminal was told about last.
     status: Option<ProgramStatus>,
     /// The session title the terminal was told about last.
     title: Option<String>,
+    /// Whether the terminal was last told that a run is active.
+    progress: Option<bool>,
 }
 
 impl ProgramStatusReporter {
@@ -188,6 +208,25 @@ impl ProgramStatusReporter {
         sequences
     }
 
+    /// Sequences that show or clear the terminal progress indicator. `enabled`
+    /// is the `terminal.showTerminalProgress` setting: while it is off nothing
+    /// is shown, though turning it off clears a bar written earlier. Only a
+    /// change is written, so a frame loop may call this on every frame.
+    pub(crate) fn update_progress(&mut self, active: bool, enabled: bool) -> Vec<String> {
+        if !enabled {
+            return if self.progress.take() == Some(true) {
+                vec![progress_sequence(false).to_owned()]
+            } else {
+                Vec::new()
+            };
+        }
+        if self.progress == Some(active) {
+            return Vec::new();
+        }
+        self.progress = Some(active);
+        vec![progress_sequence(active).to_owned()]
+    }
+
     /// Sequences that repeat the reported values after the terminal was re-entered.
     pub(crate) fn replay(&self) -> Vec<String> {
         let mut sequences = Vec::new();
@@ -196,6 +235,9 @@ impl ProgramStatusReporter {
         }
         if let Some(title) = &self.title {
             sequences.push(title_sequence(title));
+        }
+        if let Some(active) = self.progress {
+            sequences.push(progress_sequence(active).to_owned());
         }
         sequences
     }
@@ -208,6 +250,9 @@ impl ProgramStatusReporter {
         }
         if self.title.take().is_some() {
             sequences.push(DEFAULT_TITLE_SEQUENCE.to_owned());
+        }
+        if self.progress.take().is_some() {
+            sequences.push(PROGRESS_CLEAR_SEQUENCE.to_owned());
         }
         sequences
     }
@@ -454,6 +499,61 @@ mod tests {
                 "\x1b]0;vanora - Fix login\x07".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn progress_sequences_show_and_clear_the_indicator() {
+        assert_eq!(progress_sequence(true), "\x1b]9;4;3\x07");
+        assert_eq!(progress_sequence(false), "\x1b]9;4;0\x07");
+    }
+
+    #[test]
+    fn progress_is_written_only_when_it_changes() {
+        let mut reporter = ProgramStatusReporter::default();
+
+        assert_eq!(
+            reporter.update_progress(true, true),
+            vec!["\x1b]9;4;3\x07".to_owned()]
+        );
+        // Every frame of the run repeats the same value, which stays silent.
+        assert!(reporter.update_progress(true, true).is_empty());
+        assert_eq!(
+            reporter.update_progress(false, true),
+            vec!["\x1b]9;4;0\x07".to_owned()]
+        );
+        assert!(reporter.update_progress(false, true).is_empty());
+    }
+
+    #[test]
+    fn a_disabled_setting_shows_no_progress_and_clears_an_active_bar() {
+        let mut reporter = ProgramStatusReporter::default();
+
+        // A tab whose setting starts off never writes a progress sequence.
+        assert!(reporter.update_progress(false, false).is_empty());
+        assert!(reporter.update_progress(true, false).is_empty());
+        assert!(reporter.replay().is_empty());
+
+        // Turning the setting off mid-run clears the bar exactly once.
+        assert_eq!(
+            reporter.update_progress(true, true),
+            vec!["\x1b]9;4;3\x07".to_owned()]
+        );
+        assert_eq!(
+            reporter.update_progress(true, false),
+            vec!["\x1b]9;4;0\x07".to_owned()]
+        );
+        assert!(reporter.update_progress(true, false).is_empty());
+        assert!(reporter.replay().is_empty());
+    }
+
+    #[test]
+    fn progress_survives_a_terminal_round_trip() {
+        let mut reporter = ProgramStatusReporter::default();
+        reporter.update_progress(true, true);
+
+        assert_eq!(reporter.replay(), vec!["\x1b]9;4;3\x07".to_owned()]);
+        assert_eq!(reporter.clear(), vec!["\x1b]9;4;0\x07".to_owned()]);
+        assert!(reporter.replay().is_empty());
     }
 
     #[test]

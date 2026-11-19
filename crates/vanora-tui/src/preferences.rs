@@ -31,6 +31,7 @@ const ENABLE_SKILL_COMMANDS: &str = "enableSkillCommands";
 const TERMINAL: &str = "terminal";
 const SHOW_IMAGES: &str = "showImages";
 const IMAGE_WIDTH_CELLS: &str = "imageWidthCells";
+const SHOW_TERMINAL_PROGRESS: &str = "showTerminalProgress";
 const IMAGES: &str = "images";
 const AUTO_RESIZE: &str = "autoResize";
 const BLOCK_IMAGES: &str = "blockImages";
@@ -90,6 +91,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) auto_resize_images: bool,
     pub(crate) block_images: bool,
     pub(crate) show_hardware_cursor: bool,
+    /// `terminal.showTerminalProgress`: report runs through the terminal's OSC 9;4 indicator.
+    pub(crate) show_terminal_progress: bool,
 }
 
 impl Default for TuiPreferences {
@@ -109,6 +112,7 @@ impl Default for TuiPreferences {
             auto_resize_images: true,
             block_images: false,
             show_hardware_cursor: false,
+            show_terminal_progress: false,
         }
     }
 }
@@ -175,6 +179,10 @@ impl TuiPreferences {
             value.get(SHOW_HARDWARE_CURSOR),
             defaults.show_hardware_cursor,
         );
+        let show_terminal_progress = bool_setting(
+            terminal.and_then(|section| section.get(SHOW_TERMINAL_PROGRESS)),
+            defaults.show_terminal_progress,
+        );
         Self {
             editor_padding_x,
             output_pad,
@@ -190,6 +198,7 @@ impl TuiPreferences {
             auto_resize_images,
             block_images,
             show_hardware_cursor,
+            show_terminal_progress,
         }
     }
 
@@ -287,6 +296,10 @@ impl TuiPreferences {
 
     pub(crate) fn next_show_hardware_cursor(self) -> bool {
         !self.show_hardware_cursor
+    }
+
+    pub(crate) fn next_show_terminal_progress(self) -> bool {
+        !self.show_terminal_progress
     }
 }
 
@@ -495,6 +508,16 @@ pub(crate) fn set_show_hardware_cursor(value: bool) -> Result<()> {
     })
 }
 
+pub(crate) fn set_show_terminal_progress(value: bool) -> Result<()> {
+    persist_nested(
+        &[TERMINAL, SHOW_TERMINAL_PROGRESS],
+        json!(value),
+        |preferences| {
+            preferences.show_terminal_progress = value;
+        },
+    )
+}
+
 pub(crate) fn set_task_completion_notification_mode(
     value: TaskCompletionNotificationMode,
 ) -> Result<()> {
@@ -555,6 +578,7 @@ mod tests {
         assert!(defaults.auto_resize_images);
         assert!(!defaults.block_images);
         assert!(!defaults.show_hardware_cursor);
+        assert!(!defaults.show_terminal_progress);
 
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
@@ -566,7 +590,11 @@ mod tests {
             "doubleEscapeAction": "fork",
             "treeFilterMode": "user-only",
             "enableSkillCommands": false,
-            "terminal": {"showImages": false, "imageWidthCells": 500},
+            "terminal": {
+                "showImages": false,
+                "imageWidthCells": 500,
+                "showTerminalProgress": true
+            },
             "images": {"autoResize": false, "blockImages": true},
             "showHardwareCursor": true
         }));
@@ -587,6 +615,7 @@ mod tests {
         assert!(!clamped.auto_resize_images);
         assert!(clamped.block_images);
         assert!(clamped.show_hardware_cursor);
+        assert!(clamped.show_terminal_progress);
 
         let invalid = TuiPreferences::from_json(&json!({
             "hideThinkingBlock": "yes",
@@ -594,7 +623,11 @@ mod tests {
             "doubleEscapeAction": "explode",
             "treeFilterMode": "everything",
             "enableSkillCommands": "no",
-            "terminal": {"showImages": "no", "imageWidthCells": "wide"},
+            "terminal": {
+                "showImages": "no",
+                "imageWidthCells": "wide",
+                "showTerminalProgress": "yes"
+            },
             "images": {"autoResize": 1, "blockImages": null},
             "showHardwareCursor": "always"
         }));
@@ -608,6 +641,7 @@ mod tests {
         assert!(invalid.auto_resize_images);
         assert!(!invalid.block_images);
         assert!(!invalid.show_hardware_cursor);
+        assert!(!invalid.show_terminal_progress);
 
         let low = TuiPreferences::from_json(&json!({
             "editorPaddingX": 0.0 - 4.0,
@@ -661,6 +695,7 @@ mod tests {
         persist_nested_value(&path, &["defaultThinkingLevel"], json!("high")).unwrap();
         persist_nested_value(&path, &["terminal", "showImages"], json!(false)).unwrap();
         persist_nested_value(&path, &["terminal", "imageWidthCells"], json!(80)).unwrap();
+        persist_nested_value(&path, &["terminal", "showTerminalProgress"], json!(true)).unwrap();
         persist_nested_value(&path, &["images", "autoResize"], json!(false)).unwrap();
         persist_nested_value(&path, &["images", "blockImages"], json!(true)).unwrap();
         persist_value(&path, SHOW_HARDWARE_CURSOR, json!(true)).unwrap();
@@ -672,6 +707,7 @@ mod tests {
         assert_eq!(value["defaultThinkingLevel"], "high");
         assert_eq!(value["terminal"]["showImages"], false);
         assert_eq!(value["terminal"]["imageWidthCells"], 80);
+        assert_eq!(value["terminal"]["showTerminalProgress"], true);
         assert_eq!(value["images"]["autoResize"], false);
         assert_eq!(value["images"]["blockImages"], true);
         assert_eq!(value["showHardwareCursor"], true);
@@ -682,6 +718,7 @@ mod tests {
         assert!(!loaded.auto_resize_images);
         assert!(loaded.block_images);
         assert!(loaded.show_hardware_cursor);
+        assert!(loaded.show_terminal_progress);
 
         fs::write(
             &path,
@@ -745,6 +782,7 @@ mod tests {
         assert!(!preferences.next_auto_resize_images());
         assert!(preferences.next_block_images());
         assert!(preferences.next_show_hardware_cursor());
+        assert!(preferences.next_show_terminal_progress());
         preferences.image_width_cells = 60;
         for expected in [80, 20, 40, 60] {
             preferences.image_width_cells = preferences.next_image_width_cells();
