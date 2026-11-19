@@ -528,6 +528,7 @@ enum UiEvent {
     SessionNameInfo(Option<String>),
     SessionInfoFinished {
         session_name: Option<String>,
+        session_file: Option<PathBuf>,
         stats: Option<vanora_core::SessionStatsSnapshot>,
         error: Option<String>,
         uncertain: bool,
@@ -5715,6 +5716,7 @@ fn handle_tui_session_info_command(
     };
     if let Some(reader) = reader {
         let event_tx = event_tx.clone();
+        let session_file = reader.session_file();
         app.session_info_pending = true;
         app.status = "Reading session information…".to_owned();
         clear_submitted_command(app, prompt);
@@ -5723,18 +5725,21 @@ fn handle_tui_session_info_command(
             let event = match result {
                 Ok(Ok(snapshot)) => UiEvent::SessionInfoFinished {
                     session_name: snapshot.session_name,
+                    session_file,
                     stats: Some(snapshot.stats),
                     error: None,
                     uncertain: false,
                 },
                 Ok(Err(error)) => UiEvent::SessionInfoFinished {
                     session_name: None,
+                    session_file,
                     stats: None,
                     error: Some(format!("{error:#}")),
                     uncertain: false,
                 },
                 Err(error) => UiEvent::SessionInfoFinished {
                     session_name: None,
+                    session_file,
                     stats: None,
                     error: Some(format!("session reader task failed: {error}")),
                     uncertain: false,
@@ -8716,6 +8721,7 @@ impl App {
             }
             UiEvent::SessionInfoFinished {
                 session_name,
+                session_file,
                 stats,
                 error,
                 uncertain,
@@ -8734,7 +8740,12 @@ impl App {
                 } else if let Some(stats) = stats {
                     self.apply_context_usage(&stats);
                     self.session_usage = Some(session_usage_totals(&stats));
-                    append_session_info(&mut self.transcript, session_name.as_deref(), &stats);
+                    append_session_info(
+                        &mut self.transcript,
+                        session_name.as_deref(),
+                        session_file.as_deref(),
+                        &stats,
+                    );
                     self.status = "Session information".to_owned();
                     self.follow_output();
                 } else {
@@ -14066,6 +14077,7 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                         SessionSettingRequest::SessionInfo(request) => {
                             let _ = event_tx.send((tab_id, UiEvent::SessionInfoFinished {
                                 session_name: request.session_name,
+                                session_file: None,
                                 stats: None,
                                 error: Some(
                                     "connection was lost while reading session information; reconnect and request it again"
@@ -15944,6 +15956,7 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                             event_tx
                                 .send((tab_id, UiEvent::SessionInfoFinished {
                                     session_name: request.session_name,
+                                    session_file: None,
                                     stats,
                                     error,
                                     uncertain: false,
@@ -16899,12 +16912,13 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::SessionInfo(_request) => {
-                            let result = session
-                                .session_read_handle()
-                                .map(|reader| reader.load())
-                                .unwrap_or_else(|| {
-                                    Err(anyhow::anyhow!("session reader is unavailable"))
-                                });
+                            let reader = session.session_read_handle();
+                            let session_file = reader
+                                .as_ref()
+                                .and_then(|reader| reader.session_file());
+                            let result = reader.map(|reader| reader.load()).unwrap_or_else(|| {
+                                Err(anyhow::anyhow!("session reader is unavailable"))
+                            });
                             let (session_name, stats, error) = match result {
                                 Ok(snapshot) => {
                                     (snapshot.session_name, Some(session.session_stats()), None)
@@ -16914,6 +16928,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                             event_tx
                                 .send((tab_id, UiEvent::SessionInfoFinished {
                                     session_name,
+                                    session_file,
                                     stats,
                                     error,
                                     uncertain: false,
@@ -20544,6 +20559,7 @@ fn session_usage_totals(stats: &vanora_core::SessionStatsSnapshot) -> SessionUsa
 fn append_session_info(
     transcript: &mut Transcript,
     session_name: Option<&str>,
+    session_file: Option<&Path>,
     stats: &vanora_core::SessionStatsSnapshot,
 ) {
     fn line(transcript: &mut Transcript, label: &str, value: &str) {
@@ -20566,7 +20582,13 @@ fn append_session_info(
     if let Some(name) = session_name.filter(|name| !name.is_empty()) {
         line(transcript, "Name:", &sanitize_single_line(name));
     }
-    if let Some(path) = stats.session_file.as_deref() {
+    if let Some(path) = session_file {
+        line(
+            transcript,
+            "File:",
+            &sanitize_single_line(&path.display().to_string()),
+        );
+    } else if let Some(path) = stats.session_file.as_deref() {
         line(transcript, "File:", &sanitize_single_line(path));
     } else if stats.session_id.is_none() {
         line(transcript, "File:", "In-memory");
@@ -25785,6 +25807,39 @@ mod tests {
         transcript.replace_history_after_header(history);
 
         assert_eq!(transcript.text, "[session id: old-session]\n\nnew text\n");
+    }
+
+    #[test]
+    fn session_info_reports_the_session_file_or_in_memory_storage() {
+        let stats = vanora_core::SessionStatsSnapshot {
+            session_id: Some("session-1".to_owned()),
+            ..vanora_core::SessionStatsSnapshot::default()
+        };
+        let mut transcript = Transcript::default();
+        append_session_info(
+            &mut transcript,
+            Some("demo"),
+            Some(Path::new("/sessions/session-1.jsonl")),
+            &stats,
+        );
+        assert!(
+            transcript.text.contains("File: /sessions/session-1.jsonl"),
+            "{}",
+            transcript.text
+        );
+
+        let mut transcript = Transcript::default();
+        append_session_info(
+            &mut transcript,
+            None,
+            None,
+            &vanora_core::SessionStatsSnapshot::default(),
+        );
+        assert!(
+            transcript.text.contains("File: In-memory"),
+            "{}",
+            transcript.text
+        );
     }
 
     #[test]
