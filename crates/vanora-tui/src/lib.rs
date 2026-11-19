@@ -9068,6 +9068,11 @@ pub async fn run() -> Result<()> {
                                     &mut tabs[active_tab].app,
                                     &prompt,
                                 )
+                                || handle_tui_trust_command(
+                                    &mut tabs[active_tab].app,
+                                    &theme::settings_path(),
+                                    &prompt,
+                                )
                                 || handle_tui_durable_command(
                                     &mut tabs[active_tab].app,
                                     tab_id,
@@ -21622,6 +21627,73 @@ mod tests {
             reload
                 .iter()
                 .any(|item| item.value == "reload" && item.label == "/reload")
+        );
+    }
+
+    #[test]
+    fn slash_autocomplete_includes_trust() {
+        let trust = prompt_command_suggestions("trust", RunState::Editing, &[]);
+        assert!(trust.iter().any(|item| {
+            item.value == "trust"
+                && item.label == "/trust"
+                && item.description == "Save project trust decision for future sessions"
+        }));
+    }
+
+    #[test]
+    fn trust_command_reports_when_the_project_has_no_plugins() {
+        let workspace = tempfile::tempdir().unwrap();
+        let settings_path = workspace.path().join("settings.json");
+        let mut app = test_app();
+        app.workspace_root = Some(workspace.path().to_path_buf());
+
+        assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+
+        assert_eq!(app.status, "No project plugins to trust");
+        assert!(!settings_path.exists());
+    }
+
+    #[test]
+    fn trust_command_saves_project_plugin_hashes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let plugin = workspace.path().join(".vanora/plugins/demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            json!({
+                "apiVersion": 1,
+                "name": "demo",
+                "version": "0.1.0",
+                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(plugin.join("index.js"), "module.exports = function () {};").unwrap();
+        let settings_path = workspace.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"theme":"light","trustedPlugins":{"old":"sha256:old"}}"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.workspace_root = Some(workspace.path().to_path_buf());
+
+        assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+
+        assert_eq!(
+            app.status,
+            "Trusted 1 project plugin(s) for future sessions"
+        );
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
+        assert!(
+            value["trustedPlugins"]["demo"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
         );
     }
 

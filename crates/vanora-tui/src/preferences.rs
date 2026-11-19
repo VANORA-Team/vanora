@@ -22,6 +22,7 @@ const OUTPUT_PAD: &str = "outputPad";
 const DEFAULT_MODEL: &str = "defaultModel";
 const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
 const NOTIFICATIONS: &str = "notifications";
+const TRUSTED_PLUGINS: &str = "trustedPlugins";
 const TASK_COMPLETION: &str = "taskCompletion";
 const HIDE_THINKING_BLOCK: &str = "hideThinkingBlock";
 const QUIET_STARTUP: &str = "quietStartup";
@@ -560,6 +561,28 @@ pub(crate) fn default_model(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Merge project plugin trust hashes into the user settings file, preserving
+/// unrelated settings and plugins trusted previously.
+pub(crate) fn merge_trusted_plugins(path: &Path, plugins: &[(String, String)]) -> Result<()> {
+    let mut settings = read_settings_value(path)?;
+    let trusted = settings
+        .as_object_mut()
+        .context("Vanora settings must contain a JSON object")?
+        .entry(TRUSTED_PLUGINS.to_owned())
+        .or_insert_with(|| json!({}));
+    let trusted = trusted
+        .as_object_mut()
+        .context("Vanora trustedPlugins setting must contain a JSON object")?;
+    for (name, hash) in plugins {
+        trusted.insert(name.clone(), Value::String(hash.clone()));
+    }
+    let trusted = settings
+        .get(TRUSTED_PLUGINS)
+        .cloned()
+        .context("Vanora trustedPlugins setting was not written")?;
+    persist_value(path, TRUSTED_PLUGINS, trusted)
+}
+
 /// Merge one nested settings key path such as `compaction.enabled` into the
 /// user settings file, preserving unrelated keys at every level.
 pub(crate) fn persist_nested_value(path: &Path, keys: &[&str], value: Value) -> Result<()> {
@@ -978,6 +1001,29 @@ mod tests {
         assert_eq!(value["theme"], "light");
         assert_eq!(value["compaction"]["enabled"], false);
         assert_eq!(value["compaction"]["reserveTokens"], 8);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn merging_trusted_plugins_preserves_other_settings_and_plugins() {
+        let path = temp_settings_path("trusted-plugins");
+        fs::write(
+            &path,
+            r#"{"theme":"light","trustedPlugins":{"old":"sha256:old"}}"#,
+        )
+        .unwrap();
+
+        merge_trusted_plugins(
+            &path,
+            &[(String::from("project"), String::from("sha256:new"))],
+        )
+        .unwrap();
+
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
+        assert_eq!(value["trustedPlugins"]["project"], "sha256:new");
 
         let _ = fs::remove_file(path);
     }

@@ -24,6 +24,7 @@ mod quickjs;
 mod trust;
 
 pub(crate) use actions::PluginActions;
+pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
 
 /// Stable plugin identifier.

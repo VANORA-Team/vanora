@@ -849,6 +849,12 @@ pub(crate) fn prompt_command_suggestions(
             "<level>",
             false,
         ),
+        (
+            "trust",
+            "Save project trust decision for future sessions",
+            "",
+            false,
+        ),
     ];
 
     let builtin_values = COMMANDS

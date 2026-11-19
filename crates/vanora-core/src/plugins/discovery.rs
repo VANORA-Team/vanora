@@ -113,6 +113,32 @@ fn is_trusted(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) -> Plugin
         .is_some_and(|trusted| trusted == &hash))
 }
 
+/// Hashes every plugin under the workspace's project plugin directory.
+///
+/// Only `<workspace>/.vanora/plugins` is scanned. Invalid manifests are skipped
+/// like discovery does, duplicate names keep the first directory in sorted
+/// order, and the result is sorted by plugin name.
+pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, String)>> {
+    let mut plugins = Vec::new();
+    let mut names = HashSet::new();
+    add_directory(
+        &workspace.join(".vanora/plugins"),
+        PluginSource::Project,
+        &mut plugins,
+        &mut names,
+    );
+
+    let mut hashes = plugins
+        .into_iter()
+        .map(|plugin| {
+            let hash = compute_plugin_hash(&plugin.root)?;
+            Ok((plugin.manifest.name, hash))
+        })
+        .collect::<PluginResult<Vec<_>>>()?;
+    hashes.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(hashes)
+}
+
 fn resolve_setting_path(workspace: &Path, raw: &str) -> PathBuf {
     let path = PathBuf::from(raw);
     if path.is_absolute() {
@@ -249,6 +275,55 @@ mod tests {
 
         // The global duplicate is not loaded.
         assert!(!discovered.iter().any(|plugin| plugin.root == global_plugin));
+    }
+
+    #[test]
+    fn project_plugin_hashes_cover_only_project_plugins() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let project = write_plugin(&workspace.path().join(".vanora/plugins"), "project");
+        write_plugin(&user.path().join("plugins"), "global");
+
+        let hashes = project_plugin_hashes(workspace.path()).unwrap();
+
+        assert_eq!(
+            hashes,
+            vec![(
+                String::from("project"),
+                compute_plugin_hash(&project).unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn project_plugin_hashes_keep_the_first_duplicate_name() {
+        let workspace = tempdir().unwrap();
+        let plugins = workspace.path().join(".vanora/plugins");
+        let first = write_plugin(&plugins, "a");
+        let second = write_plugin(&plugins, "b");
+        for directory in [&first, &second] {
+            fs::write(
+                directory.join("plugin.json"),
+                serde_json::json!({
+                    "apiVersion": 1,
+                    "name": "shared",
+                    "version": "0.1.0",
+                    "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        fs::write(second.join("index.js"), "module.exports = 1;").unwrap();
+
+        assert_eq!(
+            project_plugin_hashes(workspace.path()).unwrap(),
+            vec![(String::from("shared"), compute_plugin_hash(&first).unwrap())]
+        );
+        assert_ne!(
+            compute_plugin_hash(&first).unwrap(),
+            compute_plugin_hash(&second).unwrap()
+        );
     }
 
     #[test]

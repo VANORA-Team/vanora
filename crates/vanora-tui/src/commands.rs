@@ -1836,6 +1836,51 @@ pub(crate) fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let Some(argument) = trimmed.strip_prefix("/trust") else {
+        return false;
+    };
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    if !argument.trim().is_empty() {
+        app.status = "Use /trust without arguments".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let Some(workspace) = app.workspace_root.as_deref() else {
+        app.status = "No project workspace to trust".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    };
+    match vanora_core::plugins::project_plugin_hashes(workspace) {
+        Ok(plugins) if plugins.is_empty() => {
+            app.status = "No project plugins to trust".to_owned();
+        }
+        Ok(plugins) => {
+            app.status = match preferences::merge_trusted_plugins(settings_path, &plugins) {
+                Ok(()) => format!(
+                    "Trusted {} project plugin(s) for future sessions",
+                    plugins.len()
+                ),
+                Err(error) => format!(
+                    "Could not save project trust: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                ),
+            };
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not hash project plugins: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
     output_path.to_ascii_lowercase().ends_with(".jsonl")
 }
