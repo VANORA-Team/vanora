@@ -1634,7 +1634,11 @@ module.exports = function (vanora) {
             workspace: crate::tool_fs::ToolWorkspace::local(root).expect("workspace"),
             command_executor: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             interaction: None,
-            permission_mode: crate::PermissionMode::Allow,
+            permissions: crate::permissions::SessionPermissions::new(
+                crate::legacy_permission_policy(crate::PermissionMode::Allow),
+                crate::permissions::PermissionRules::empty(),
+                false,
+            ),
             allowed_tools: std::sync::Mutex::new(std::collections::HashSet::new()),
             mcp: crate::mcp::McpClientManager::empty(root.to_path_buf()),
             cancellation: crate::CancellationToken::new(),
