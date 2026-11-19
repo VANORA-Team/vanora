@@ -1123,6 +1123,11 @@ struct SessionPicker {
     items: Vec<SessionPickerItem>,
     selected: usize,
     rename: Option<SessionRenameEditor>,
+    query: String,
+    scope: SessionScope,
+    /// The current tab's working directory; the `Current` scope filters on it and `None` behaves
+    /// like `All`.
+    current_dir: Option<PathBuf>,
 }
 
 struct SessionRenameEditor {
@@ -1135,6 +1140,54 @@ struct SessionPickerItem {
     id: SessionId,
     name: String,
     entries: usize,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionScope {
+    All,
+    Current,
+}
+
+impl SessionScope {
+    fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::Current,
+            Self::Current => Self::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Current => "Current",
+        }
+    }
+}
+
+/// The sessions the picker shows: `Current` keeps the sessions created in the tab's working
+/// directory, and a non-empty query keeps the names or ids that contain it, case-insensitively.
+fn filtered_session_picker_items<'a>(
+    items: &'a [SessionPickerItem],
+    query: &str,
+    scope: SessionScope,
+    current_dir: Option<&Path>,
+) -> Vec<&'a SessionPickerItem> {
+    let query = query.to_lowercase();
+    items
+        .iter()
+        .filter(|item| match scope {
+            SessionScope::All => true,
+            SessionScope::Current => {
+                current_dir.is_some_and(|dir| item.cwd.as_deref() == Some(dir))
+            }
+        })
+        .filter(|item| {
+            query.is_empty()
+                || item.name.to_lowercase().contains(&query)
+                || item.id.to_string().to_lowercase().contains(&query)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -3416,7 +3469,12 @@ fn handle_tui_import_command(app: &mut App, store: Option<&SessionStore>, prompt
     true
 }
 
-fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt: &str) -> bool {
+fn handle_tui_resume_command(
+    app: &mut App,
+    store: Option<&SessionStore>,
+    current_dir: Option<PathBuf>,
+    prompt: &str,
+) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/resume") else {
         return false;
@@ -3454,6 +3512,7 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
                         .or(summary.first_message_preview)
                         .unwrap_or_else(|| "(unnamed)".to_owned()),
                     entries: summary.entry_count,
+                    cwd: summary.cwd.map(PathBuf::from),
                 })
                 .collect::<Vec<_>>();
             if items.is_empty() {
@@ -3463,6 +3522,9 @@ fn handle_tui_resume_command(app: &mut App, store: Option<&SessionStore>, prompt
                     items,
                     selected: 0,
                     rename: None,
+                    query: String::new(),
+                    scope: SessionScope::All,
+                    current_dir,
                 });
                 app.status = "Resume session".to_owned();
             }
@@ -11986,6 +12048,7 @@ pub async fn run() -> Result<()> {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             let session_reader = tabs[active_tab].session_reader.clone();
                             let session_id = tabs[active_tab].session_id;
+                            let current_dir = tabs[active_tab].autocomplete_root.clone();
                             let remote_durable = match &mode {
                                 SessionMode::Remote(remote) => {
                                     Some((remote.client.clone(), remote.access.clone()))
@@ -12033,6 +12096,7 @@ pub async fn run() -> Result<()> {
                                         SessionMode::Local(local) => Some(&local.settings.store),
                                         SessionMode::Remote(_) => None,
                                     },
+                                    current_dir,
                                     &prompt,
                                 )
                                 || handle_tui_clone_command(
@@ -12522,12 +12586,14 @@ pub async fn run() -> Result<()> {
                             );
                         }
                         Action::OpenResume => {
+                            let current_dir = tabs[active_tab].autocomplete_root.clone();
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
                                 match &mode {
                                     SessionMode::Local(local) => Some(&local.settings.store),
                                     SessionMode::Remote(_) => None,
                                 },
+                                current_dir,
                                 "/resume",
                             );
                         }
@@ -19559,8 +19625,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             app.session_picker = Some(picker);
             return Action::None;
         }
+        let filtered = filtered_session_picker_items(
+            &picker.items,
+            &picker.query,
+            picker.scope,
+            picker.current_dir.as_deref(),
+        );
         if keymap.matches(&key, keymap::SESSION_RENAME) {
-            if let Some(item) = picker.items.get(picker.selected) {
+            if let Some(item) = filtered.get(picker.selected).copied() {
                 let current_name = if item.name == "(unnamed)" {
                     String::new()
                 } else {
@@ -19575,33 +19647,50 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             } else {
                 app.status = "No session selected to rename".to_owned();
             }
+            drop(filtered);
             app.session_picker = Some(picker);
             return Action::None;
         }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                picker.selected = picker.selected.saturating_sub(1);
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => {
+                picker.selected = (picker.selected + 1).min(filtered.len().saturating_sub(1));
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                picker.selected = (picker.selected + 10).min(filtered.len().saturating_sub(1));
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
+            KeyCode::Tab => {
+                picker.scope = picker.scope.toggle();
+                picker.selected = 0;
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(character);
+                picker.selected = 0;
             }
             KeyCode::Enter => {
-                if let Some(item) = picker.items.get(picker.selected) {
+                if let Some(item) = filtered.get(picker.selected).copied() {
                     app.status = format!("Resuming session {}…", item.id);
                     return Action::ResumeTab(item.id);
                 }
-                app.session_picker = Some(picker);
-                return Action::None;
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
                 app.status = "Resume cancelled".to_owned();
                 return Action::None;
             }
-            _ => {
-                app.session_picker = Some(picker);
-                return Action::None;
-            }
+            _ => {}
         }
+        drop(filtered);
         app.session_picker = Some(picker);
         return Action::None;
     }
@@ -25532,6 +25621,9 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir: None,
         });
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
@@ -27279,9 +27371,13 @@ mod tests {
                 id,
                 name: "old".to_owned(),
                 entries: 1,
+                cwd: None,
             }],
             selected: 0,
             rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir: None,
         });
         assert!(matches!(
             handle_key(
@@ -27311,6 +27407,186 @@ mod tests {
             }
             _ => panic!("session picker rename should dispatch RenameSession"),
         }
+    }
+
+    fn session_picker_with(
+        items: Vec<SessionPickerItem>,
+        current_dir: Option<PathBuf>,
+    ) -> SessionPicker {
+        SessionPicker {
+            items,
+            selected: 0,
+            rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir,
+        }
+    }
+
+    fn session_item(id: SessionId, name: &str, cwd: Option<&str>) -> SessionPickerItem {
+        SessionPickerItem {
+            id,
+            name: name.to_owned(),
+            entries: 1,
+            cwd: cwd.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn session_picker_query_filters_and_backspace_restores_the_list() {
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha notes", None),
+                session_item(beta, "beta notes", None),
+            ],
+            None,
+        ));
+
+        for character in "BETA".chars() {
+            assert!(matches!(
+                handle_key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                    80,
+                ),
+                Action::None
+            ));
+        }
+        let picker = app.session_picker.as_ref().expect("the picker stays open");
+        assert_eq!(picker.query, "BETA");
+        assert_eq!(picker.selected, 0, "typing resets the selection");
+        let filtered = filtered_session_picker_items(
+            &picker.items,
+            &picker.query,
+            picker.scope,
+            picker.current_dir.as_deref(),
+        );
+        assert_eq!(
+            filtered.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![beta],
+            "the name matches case-insensitively"
+        );
+
+        for _ in 0..4 {
+            assert!(matches!(
+                handle_key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                    80,
+                ),
+                Action::None
+            ));
+        }
+        let picker = app.session_picker.as_ref().expect("the picker stays open");
+        assert_eq!(picker.query, "");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+            )
+            .len(),
+            2,
+            "an empty query shows every session again"
+        );
+
+        for character in "beta".chars() {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::ResumeTab(id) => assert_eq!(id, beta),
+            _ => panic!("Enter resumes the filtered session"),
+        }
+    }
+
+    #[test]
+    fn session_picker_tab_scopes_to_the_current_directory() {
+        let local = SessionId::new();
+        let elsewhere = SessionId::new();
+        let current = PathBuf::from("/work/project");
+        let items = vec![
+            session_item(local, "local", Some("/work/project")),
+            session_item(elsewhere, "elsewhere", Some("/work/other")),
+        ];
+        assert_eq!(
+            filtered_session_picker_items(&items, "", SessionScope::Current, None).len(),
+            2,
+            "Current without a working directory behaves like All"
+        );
+
+        let mut app = test_app();
+        app.session_picker = Some(SessionPicker {
+            selected: 1,
+            ..session_picker_with(items, Some(current))
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                80,
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().expect("the picker stays open");
+        assert_eq!(picker.scope, SessionScope::Current);
+        assert_eq!(picker.selected, 0, "the scope change resets the selection");
+        match handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        ) {
+            Action::ResumeTab(id) => assert_eq!(id, local),
+            _ => panic!("Enter resumes the session in the current directory"),
+        }
+    }
+
+    #[test]
+    fn session_picker_rename_uses_the_filtered_selection() {
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha notes", None),
+                session_item(beta, "beta notes", None),
+            ],
+            None,
+        ));
+        for character in "beta".chars() {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
+        }
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        let rename = app
+            .session_picker
+            .as_ref()
+            .and_then(|picker| picker.rename.as_ref())
+            .expect("Ctrl+R opens the rename editor");
+        assert_eq!(rename.session_id, beta);
+        assert_eq!(rename.name, "beta notes");
     }
 
     #[test]

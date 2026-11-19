@@ -16,9 +16,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, BranchPickerKind, InteractionKind, ThinkingSelection, display_width,
-    filtered_model_picker_items, keymap, login, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, scoped_selection_label, settings_row_value,
-    streaming_arguments_preview, theme, thinking_selection_label, widgets::text,
+    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
+    scoped_selection_label, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -296,7 +297,16 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.session_picker else {
         return Vec::new();
     };
-    let mut rows = vec![header_row("── Resume session ──")];
+    let query = sanitize_single_line(&picker.query);
+    let title = if query.is_empty() {
+        format!("── Resume session · {} · search: ──", picker.scope.label())
+    } else {
+        format!(
+            "── Resume session · {} · search: {query} ──",
+            picker.scope.label()
+        )
+    };
+    let mut rows = vec![header_row(title)];
     if let Some(rename) = &picker.rename {
         let cursor = rename.cursor.min(rename.name.graphemes(true).count());
         let (before, after) = rename
@@ -316,13 +326,18 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             text::plain(sanitize_single_line(after)),
         ]));
     }
+    let filtered = filtered_session_picker_items(
+        &picker.items,
+        &picker.query,
+        picker.scope,
+        picker.current_dir.as_deref(),
+    );
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    for (index, item) in picker
-        .items
+        .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    for (index, item) in filtered
         .iter()
         .enumerate()
         .skip(start)
@@ -337,11 +352,11 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             width,
         ));
     }
-    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+    if filtered.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
             "  ({}/{})",
             picker.selected + 1,
-            picker.items.len()
+            filtered.len()
         )));
     }
     block(rows)
@@ -604,6 +619,7 @@ fn login_panel(app: &App) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
 
     use ratatui::text::Line;
 
@@ -612,10 +628,10 @@ mod tests {
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
         ModelPicker, PromptAutocompleteItem, RunState, ScopedModelsEditor, ScopedModelsEditorItem,
-        SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor, SessionTreeFilter,
-        SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker,
-        ThinkingLevel, ThinkingPicker, TreeLabelEditor, UiInteractionRequest, overlay_lines,
-        scoped_model_key, wrap_text,
+        SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope,
+        SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall,
+        ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor, UiInteractionRequest,
+        overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -667,8 +683,24 @@ mod tests {
                 id: SessionId::new(),
                 name: format!("session {index}"),
                 entries: index + 3,
+                cwd: None,
             })
             .collect()
+    }
+
+    fn session_picker_state(
+        items: Vec<SessionPickerItem>,
+        selected: usize,
+        rename: Option<SessionRenameEditor>,
+    ) -> SessionPicker {
+        SessionPicker {
+            items,
+            selected,
+            rename,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir: None,
+        }
     }
 
     fn branch_items(count: usize) -> Vec<BranchPickerItem> {
@@ -808,46 +840,53 @@ mod tests {
             push(
                 format!("session picker selected {label}"),
                 app_with(|app| {
-                    app.session_picker = Some(SessionPicker {
-                        items: session_items(3),
-                        selected,
-                        rename: None,
-                    });
+                    app.session_picker =
+                        Some(session_picker_state(session_items(3), selected, None));
                 }),
             );
         }
         push(
             "session picker scrolled".to_owned(),
             app_with(|app| {
-                app.session_picker = Some(SessionPicker {
-                    items: session_items(11),
-                    selected: 10,
-                    rename: None,
-                });
+                app.session_picker = Some(session_picker_state(session_items(11), 10, None));
             }),
         );
         push(
             "session picker with no items".to_owned(),
             app_with(|app| {
-                app.session_picker = Some(SessionPicker {
-                    items: Vec::new(),
-                    selected: 0,
-                    rename: None,
-                });
+                app.session_picker = Some(session_picker_state(Vec::new(), 0, None));
+            }),
+        );
+        push(
+            "session picker filtered and scoped".to_owned(),
+            app_with(|app| {
+                let mut items = session_items(12);
+                for (index, item) in items.iter_mut().enumerate() {
+                    item.cwd = Some(PathBuf::from(if index == 0 {
+                        "/work/other"
+                    } else {
+                        "/work/project"
+                    }));
+                }
+                let mut picker = session_picker_state(items, 10, None);
+                picker.query = "session".to_owned();
+                picker.scope = SessionScope::Current;
+                picker.current_dir = Some(PathBuf::from("/work/project"));
+                app.session_picker = Some(picker);
             }),
         );
         push(
             "session picker rename editor".to_owned(),
             app_with(|app| {
-                app.session_picker = Some(SessionPicker {
-                    items: session_items(3),
-                    selected: 1,
-                    rename: Some(SessionRenameEditor {
+                app.session_picker = Some(session_picker_state(
+                    session_items(3),
+                    1,
+                    Some(SessionRenameEditor {
                         session_id: SessionId::new(),
                         name: "release notes".to_owned(),
                         cursor: 7,
                     }),
-                });
+                ));
             }),
         );
 
@@ -1125,15 +1164,15 @@ mod tests {
                     items: vec!["dark".to_owned(), "light".to_owned(), "custom".to_owned()],
                     selected: 2,
                 });
-                app.session_picker = Some(SessionPicker {
-                    items: session_items(12),
-                    selected: 11,
-                    rename: Some(SessionRenameEditor {
+                app.session_picker = Some(session_picker_state(
+                    session_items(12),
+                    11,
+                    Some(SessionRenameEditor {
                         session_id: SessionId::new(),
                         name: "renamed".to_owned(),
                         cursor: 3,
                     }),
-                });
+                ));
                 app.branch_picker = Some(BranchPicker {
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
@@ -1187,11 +1226,7 @@ mod tests {
                     ],
                     selected: 2,
                 });
-                app.session_picker = Some(SessionPicker {
-                    items: session_items(2),
-                    selected: 0,
-                    rename: None,
-                });
+                app.session_picker = Some(session_picker_state(session_items(2), 0, None));
                 login::open_test_auth_type_panel(app);
             }),
         );
@@ -1202,7 +1237,7 @@ mod tests {
     #[test]
     fn overlay_rows_match_the_frozen_ansi_overlay() {
         let cases = overlay_cases();
-        assert_eq!(cases.len(), 45, "every overlay state stays covered");
+        assert_eq!(cases.len(), 46, "every overlay state stays covered");
         for (label, app) in cases {
             for width in WIDTHS {
                 let legacy = legacy_transcript_overlay(&app, frame_width(width));
@@ -1340,6 +1375,40 @@ mod tests {
             row_text(&rows[2]).trim_end().ends_with("default"),
             "an empty description becomes the default marker: {:?}",
             row_text(&rows[2])
+        );
+    }
+
+    #[test]
+    fn session_picker_header_shows_the_scope_and_search() {
+        init_test_theme();
+        let mut items = session_items(3);
+        items[0].cwd = Some(PathBuf::from("/work/other"));
+        for item in items.iter_mut().skip(1) {
+            item.cwd = Some(PathBuf::from("/work/project"));
+        }
+        let mut picker = session_picker_state(items, 0, None);
+        picker.query = "SESSION 2".to_owned();
+        picker.scope = SessionScope::Current;
+        picker.current_dir = Some(PathBuf::from("/work/project"));
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[1]),
+            "── Resume session · Current · search: SESSION 2 ──",
+            "the header carries the scope and the query"
+        );
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert!(
+            body[2].starts_with("→ session 2"),
+            "the filtered match is the selected row: {:?}",
+            body[2]
+        );
+        assert!(
+            !body
+                .iter()
+                .any(|row| row.contains("session 0") || row.contains("session 1")),
+            "the scope and query hide the other sessions: {body:?}"
         );
     }
 
@@ -1571,7 +1640,16 @@ mod tests {
             }
         }
         if let Some(picker) = &app.session_picker {
-            overlay.push_str(&theme::foreground("accent", "\n── Resume session ──\n"));
+            let query = sanitize_single_line(&picker.query);
+            let title = if query.is_empty() {
+                format!("── Resume session · {} · search: ──", picker.scope.label())
+            } else {
+                format!(
+                    "── Resume session · {} · search: {query} ──",
+                    picker.scope.label()
+                )
+            };
+            overlay.push_str(&theme::foreground("accent", &format!("\n{title}\n")));
             if let Some(rename) = &picker.rename {
                 let cursor = rename.cursor.min(rename.name.graphemes(true).count());
                 let (before, after) = rename
@@ -1592,13 +1670,18 @@ mod tests {
                     sanitize_single_line(after)
                 ));
             }
+            let filtered = filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+            );
             const VISIBLE_PICKER_ITEMS: usize = 10;
             let start = picker
                 .selected
                 .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            for (index, item) in picker
-                .items
+                .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+            for (index, item) in filtered
                 .iter()
                 .enumerate()
                 .skip(start)
@@ -1614,10 +1697,10 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
-            if picker.items.len() > VISIBLE_PICKER_ITEMS {
+            if filtered.len() > VISIBLE_PICKER_ITEMS {
                 overlay.push_str(&theme::foreground(
                     "muted",
-                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+                    &format!("  ({}/{})", picker.selected + 1, filtered.len()),
                 ));
                 overlay.push('\n');
             }

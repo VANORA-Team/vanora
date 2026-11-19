@@ -174,7 +174,7 @@ mod tests {
     use super::*;
     use crate::{
         App, BranchPicker, BranchPickerKind, InteractionKind, PromptAutocompleteMenu, RunState,
-        SessionId, SessionPicker, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
+        SessionId, SessionPicker, SessionScope, SessionUsageTotals, Tab, TabHit, ThinkingLevel,
         ThinkingSelection, TodoStatus, UiInteractionRequest, display_width, format_token_count,
         goal_panel_lines,
         image_protocol::ImageProtocol,
@@ -428,12 +428,17 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir: None,
         });
         let resume_row = row(&resume);
-        assert!(
-            resume_row.contains("Ctrl+R rename"),
-            "the resume row offers rename: {resume_row:?}"
-        );
+        for hint in ["type to search", "Tab scope", "Ctrl+R rename"] {
+            assert!(
+                resume_row.contains(hint),
+                "the resume row carries {hint:?}: {resume_row:?}"
+            );
+        }
 
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
@@ -891,9 +896,11 @@ mod tests {
             items: Vec::new(),
             selected: 0,
             rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            current_dir: None,
         });
-        resume_picker.status =
-            "Resume session · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel".to_owned();
+        resume_picker.status = "Resume session".to_owned();
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
             items: Vec::new(),
@@ -1390,7 +1397,8 @@ mod tests {
                 BranchPickerKind::Fork => " · ↑/↓ select · Enter open · Esc cancel".to_owned(),
             }
         } else if app.session_picker.is_some() {
-            " · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel".to_owned()
+            " · type to search · Tab scope · ↑/↓ select · Enter open · Ctrl+R rename · Esc cancel"
+                .to_owned()
         } else if app.prompt_autocomplete_menu.is_some() {
             " · ↑/↓ select · Tab/Enter complete · Esc dismiss".to_owned()
         } else if app.tool_detail_focus.is_some() {
