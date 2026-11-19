@@ -73,8 +73,8 @@ use vanora_core::{
     RawImageContent, RetryControlHandle, RunConfig, SessionDefaults, SessionError,
     SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
     SessionSnapshot, SessionStartConfig, SessionStore, SessionTreeOrder, SkillCatalog,
-    ThinkingLevel, ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
-    pi_events::PiJsonEventMapper, pi_iso_timestamp,
+    ThinkingLevel, ThinkingSelection, VanoraSettings, configured_chat_models_with_config,
+    parse_image_contents, pi_events::PiJsonEventMapper, pi_iso_timestamp,
 };
 use vanora_durable::{
     ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
@@ -1187,6 +1187,7 @@ pub struct SessionManager {
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
     session_defaults: SessionDefaults,
+    settings: Arc<VanoraSettings>,
 }
 
 fn user_data_directory() -> PathBuf {
@@ -1245,6 +1246,10 @@ impl SessionManager {
         prompt_templates: Arc<PromptTemplates>,
         skills: Arc<SkillCatalog>,
     ) -> Self {
+        let settings = Arc::new(VanoraSettings::load(
+            &config.tool_dir,
+            &user_data_directory(),
+        ));
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 database_directory.join("rpc-requests.sqlite"),
@@ -1254,6 +1259,7 @@ impl SessionManager {
             prompt_templates,
             skills,
             session_defaults: SessionDefaults::default(),
+            settings,
         }
     }
 
@@ -1271,6 +1277,7 @@ impl SessionManager {
     }
 
     fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
+        agent.set_settings(Arc::clone(&self.settings));
         agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
         agent.set_skill_catalog(Arc::clone(&self.skills));
         self.supervisor.register(agent)

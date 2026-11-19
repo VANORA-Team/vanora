@@ -52,14 +52,18 @@
       }
       return result.value;
     }
+    const signal = {};
+    Object.defineProperty(signal, "aborted", {
+      get() {
+        return globalThis.__vanoraAborted();
+      }
+    });
+    signal.addEventListener = () => {};
+    signal.removeEventListener = () => {};
     return {
       cwd: data.cwd || "",
       sessionId: data.sessionId || "",
-      signal: {
-        aborted: false,
-        addEventListener() {},
-        removeEventListener() {}
-      },
+      signal,
       log(level, message) {
         hostLog(String(level), String(message));
       },

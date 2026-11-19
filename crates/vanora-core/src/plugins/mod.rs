@@ -150,6 +150,12 @@ pub enum PluginEventName {
     AgentSettled,
     TurnStart,
     TurnEnd,
+    MessageStart,
+    MessageUpdate,
+    MessageEnd,
+    ToolExecutionStart,
+    ToolExecutionUpdate,
+    ToolExecutionEnd,
 }
 
 /// Error codes exposed by the plugin host.

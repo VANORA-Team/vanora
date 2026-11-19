@@ -22,6 +22,7 @@ use crate::{
 
 pub(crate) struct PluginActions {
     pub session_info: Value,
+    pub session_messages: Arc<Mutex<Vec<Value>>>,
     pub session_entries: Arc<Mutex<vanora_session::SessionSnapshot>>,
     pub model_info: Value,
     pub settings: Option<Arc<VanoraSettings>>,
@@ -51,7 +52,12 @@ impl PluginActions {
             }
             "session.messages" => {
                 self.require_session_read(permissions)?;
-                self.session_entries()
+                let messages = self
+                    .session_messages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(json!({ "messages": messages, "total": messages.len() }))
             }
             "session.entries" => {
                 self.require_session_read(permissions)?;
@@ -209,7 +215,7 @@ impl PluginActions {
                 format!("cannot serialize session entries: {error}"),
             )
         })?;
-        Ok(json!({ "messages": entries, "entries": entries, "total": snapshot.entries.len() }))
+        Ok(json!({ "entries": entries, "total": snapshot.entries.len() }))
     }
 
     async fn exec(&self, params: Value, permissions: &PluginPermissions) -> PluginResult<Value> {

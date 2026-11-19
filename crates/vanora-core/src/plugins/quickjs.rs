@@ -454,6 +454,12 @@ fn event_name(event: PluginEventName) -> &'static str {
         PluginEventName::AgentSettled => "agent_settled",
         PluginEventName::TurnStart => "turn_start",
         PluginEventName::TurnEnd => "turn_end",
+        PluginEventName::MessageStart => "message_start",
+        PluginEventName::MessageUpdate => "message_update",
+        PluginEventName::MessageEnd => "message_end",
+        PluginEventName::ToolExecutionStart => "tool_execution_start",
+        PluginEventName::ToolExecutionUpdate => "tool_execution_update",
+        PluginEventName::ToolExecutionEnd => "tool_execution_end",
     }
 }
 
@@ -470,6 +476,12 @@ fn event_from_str(name: &str) -> Option<PluginEventName> {
         "agent_settled" => PluginEventName::AgentSettled,
         "turn_start" => PluginEventName::TurnStart,
         "turn_end" => PluginEventName::TurnEnd,
+        "message_start" => PluginEventName::MessageStart,
+        "message_update" => PluginEventName::MessageUpdate,
+        "message_end" => PluginEventName::MessageEnd,
+        "tool_execution_start" => PluginEventName::ToolExecutionStart,
+        "tool_execution_update" => PluginEventName::ToolExecutionUpdate,
+        "tool_execution_end" => PluginEventName::ToolExecutionEnd,
         _ => return None,
     })
 }
@@ -716,11 +728,14 @@ async fn load_state(
                 .set("__vanoraLog", log)
                 .map_err(|error| format!("install log bridge: {error}"))?;
             let action_sender = action_sender.clone();
-            let current_actions = Arc::clone(current_actions);
+            let action_current_actions = Arc::clone(current_actions);
             let action = Function::new(
                 ctx.clone(),
                 move |method: String, params_json: String| -> String {
-                    let current = current_actions.lock().ok().and_then(|guard| guard.clone());
+                    let current = action_current_actions
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
                     let Some((actions, permissions)) = current else {
                         return json!({
                             "ok": false,
@@ -765,6 +780,18 @@ async fn load_state(
             ctx.globals()
                 .set("__vanoraAction", action)
                 .map_err(|error| format!("install action bridge: {error}"))?;
+            let abort_current_actions = Arc::clone(current_actions);
+            let aborted = Function::new(ctx.clone(), move || -> bool {
+                abort_current_actions
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .is_some_and(|(actions, _permissions)| actions.cancellation.is_cancelled())
+            })
+            .map_err(|error| format!("create abort bridge: {error}"))?;
+            ctx.globals()
+                .set("__vanoraAborted", aborted)
+                .map_err(|error| format!("install abort bridge: {error}"))?;
             let fs_write = Function::new(
                 ctx.clone(),
                 move |path: String, content: String, cwd: String| {
@@ -1619,6 +1646,7 @@ module.exports = function (vanora) {
                 "thinkingLevel": null,
                 "mode": "headless"
             }),
+            session_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
             session_entries: Arc::new(std::sync::Mutex::new(vanora_session::SessionSnapshot {
                 id: vanora_session::SessionId::new(),
                 created_at_ms: 0,

@@ -4379,6 +4379,56 @@ fn plugin_notification(event: &AgentEvent) -> Option<(plugins::PluginEventName, 
                 "usage": usage,
             }),
         ),
+        AgentEvent::MessageStart { message } => (
+            Event::MessageStart,
+            serde_json::json!({ "message": message }),
+        ),
+        AgentEvent::TextDelta { text } => {
+            (Event::MessageUpdate, serde_json::json!({ "delta": text }))
+        }
+        AgentEvent::MessageEnd { message } => {
+            (Event::MessageEnd, serde_json::json!({ "message": message }))
+        }
+        AgentEvent::ToolCallStart {
+            id, name, input, ..
+        } => (
+            Event::ToolExecutionStart,
+            serde_json::json!({
+                "toolCallId": id,
+                "toolName": name,
+                "input": input,
+            }),
+        ),
+        AgentEvent::ToolCallOutput {
+            id,
+            delta,
+            truncated,
+        } => (
+            Event::ToolExecutionUpdate,
+            serde_json::json!({
+                "toolCallId": id,
+                "delta": delta,
+                "truncated": truncated,
+            }),
+        ),
+        AgentEvent::ToolCallEnd {
+            id,
+            name,
+            content,
+            is_error,
+            details,
+            duration_ms,
+        } => (
+            Event::ToolExecutionEnd,
+            serde_json::json!({
+                "toolCallId": id,
+                "toolName": name,
+                "content": content,
+                "isError": is_error,
+                "details": details,
+                "durationMs": duration_ms,
+            }),
+        ),
         _ => return None,
     })
 }
@@ -4555,7 +4605,7 @@ impl AgentSession {
         self.settings = Some(settings);
     }
 
-    fn plugin_actions(&self) -> Arc<plugins::PluginActions> {
+    fn plugin_actions(&self, cancellation: &CancellationToken) -> Arc<plugins::PluginActions> {
         let session_id = self
             .read_snapshot
             .lock()
@@ -4586,6 +4636,11 @@ impl AgentSession {
             ThinkingSelection::Off => Some("off".to_owned()),
             ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
         };
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect::<Vec<_>>();
         Arc::new(plugins::PluginActions {
             session_info: serde_json::json!({
                 "id": session_id,
@@ -4595,6 +4650,7 @@ impl AgentSession {
                 "thinkingLevel": thinking,
                 "mode": "tui",
             }),
+            session_messages: Arc::new(Mutex::new(messages)),
             session_entries: Arc::clone(&self.read_snapshot),
             model_info: model,
             settings: self.settings.clone(),
@@ -4604,7 +4660,7 @@ impl AgentSession {
             permissions: self.permission.clone(),
             allowed_tools: Mutex::new(self.session_allowed_tools.clone()),
             mcp: self.mcp.clone(),
-            cancellation: CancellationToken::new(),
+            cancellation: cancellation.clone(),
             image_resize: self.provider.model_image_resize().cloned(),
         })
     }
@@ -6101,7 +6157,7 @@ impl AgentSession {
             "text": text,
             "source": "interactive",
         });
-        let actions = self.plugin_actions();
+        let actions = self.plugin_actions(&CancellationToken::new());
         self.plugins
             .bus_with_actions(Some(actions))
             .input(&mut payload, &self.tool_dir, &session_id)
@@ -6132,7 +6188,7 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
-        let actions = self.plugin_actions();
+        let actions = self.plugin_actions(&CancellationToken::new());
         let appended = self
             .plugins
             .bus_with_actions(Some(actions))
@@ -6163,7 +6219,7 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
-        let actions = self.plugin_actions();
+        let actions = self.plugin_actions(&CancellationToken::new());
         match self
             .plugins
             .execute_command_with_actions(name, args, &self.tool_dir, &session_id, Some(actions))
@@ -6189,7 +6245,7 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
-        let actions = self.plugin_actions();
+        let actions = self.plugin_actions(&CancellationToken::new());
         self.plugins
             .bus_with_actions(Some(actions))
             .session_event(
@@ -6248,7 +6304,7 @@ impl AgentSession {
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
-        let plugin_actions = self.plugin_actions();
+        let plugin_actions = self.plugin_actions(cancellation);
         if !self.plugins_started && !self.plugins.is_empty() {
             self.plugins
                 .bus_with_actions(Some(Arc::clone(&plugin_actions)))
