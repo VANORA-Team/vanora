@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora-channel", "crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-im", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
+members = ["crates/vanora-channel", "crates/vanora-channel-telegram", "crates/vanora-cli", "crates/vanora-client", "crates/vanora-core", "crates/vanora-durable", "crates/vanora-im", "crates/vanora-protocol", "crates/vanora-server", "crates/vanora-session", "crates/vanora-tui"]
 default-members = ["crates/vanora-cli"]
 exclude = ["vendor/vanora-sandbox"]
 resolver = "3"
