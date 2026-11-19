@@ -66,15 +66,15 @@ use vanora_client::{
     serialized_record_size,
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
-    BashExecutionResult, COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData,
-    ConfiguredProviderModels, EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig,
-    ModelCycleDirection, ModelRecord, NavigateTreeOptions, PermissionMode, PromptTemplateCommand,
-    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
-    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
-    SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel,
-    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
-    ToolPath, VanoraSettings,
+    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
+    BashControlHandle, BashExecutionResult, BranchSummaryData, COMPACTION_ENTRY_KIND,
+    CancellationToken, CompactionEntryData, ConfiguredProviderModels, EntryId, GoalState,
+    GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection, ModelRecord,
+    NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates, ProviderApi,
+    ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
+    SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
+    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
+    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -13858,6 +13858,10 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
             append_compaction_summary(&mut transcript, entry);
             continue;
         }
+        if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
+            append_branch_summary(&mut transcript, entry);
+            continue;
+        }
         if entry.kind != "message" {
             continue;
         }
@@ -13976,35 +13980,90 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
     Ok(transcript)
 }
 
-fn append_compaction_summary(transcript: &mut Transcript, entry: &vanora_core::SessionEntry) {
-    let Some(data) = CompactionEntryData::from_entry(entry) else {
-        return;
-    };
+/// Width of the dim rules that frame a summary card. The transcript is a text buffer without a
+/// known terminal width, so a card uses a fixed rule instead of drawing to the live width.
+const SUMMARY_CARD_RULE_WIDTH: usize = 60;
+
+/// Appends a summary entry as a card: dim rule, coloured title, markdown summary, optional dim
+/// details, dim rule.
+fn append_summary_card(
+    transcript: &mut Transcript,
+    title: &str,
+    title_color: &str,
+    details: &str,
+    summary: &str,
+    empty_notice: &str,
+) {
     if !transcript.is_empty() && !transcript.ends_with('\n') {
         transcript.push('\n');
     }
     transcript.push('\n');
-    transcript.begin_theme_style("warning", None);
-    transcript.push_str("[compaction summary]");
-    if data.tokens_before > 0 {
-        transcript.push_str(&format!(
-            " · estimated context before compaction: {} tokens",
-            data.tokens_before
-        ));
-    }
-    transcript.end_theme_style();
+    let rule = "─".repeat(SUMMARY_CARD_RULE_WIDTH);
+    transcript.push_theme_style("dim", None, &rule);
     transcript.push('\n');
-    if data.summary.trim().is_empty() {
-        transcript.begin_theme_style("muted", None);
-        transcript.push_str("Provider-native compaction with no text summary.");
-        transcript.end_theme_style();
+    transcript.push_theme_style(title_color, None, title);
+    transcript.push('\n');
+    if summary.trim().is_empty() {
+        transcript.push_theme_style("dim", None, empty_notice);
         transcript.push('\n');
     } else {
         transcript.begin_markdown();
-        transcript.push_str(&sanitize_terminal_text(&data.summary));
+        transcript.push_str(&sanitize_terminal_text(summary));
         transcript.end_markdown();
         transcript.push('\n');
     }
+    if !details.is_empty() {
+        transcript.push_theme_style("dim", None, details);
+        transcript.push('\n');
+    }
+    transcript.push_theme_style("dim", None, &rule);
+    transcript.push('\n');
+}
+
+fn append_branch_summary(transcript: &mut Transcript, entry: &vanora_core::SessionEntry) {
+    let Some(data) = BranchSummaryData::from_entry(entry) else {
+        return;
+    };
+    let mut details = format!("from {}", sanitize_single_line(&data.from_id));
+    if let Some(total_tokens) = data
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.get("total_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|tokens| *tokens > 0)
+    {
+        details.push_str(&format!(" · {total_tokens} tokens"));
+    }
+    append_summary_card(
+        transcript,
+        "[branch summary]",
+        "warning",
+        &details,
+        &data.summary,
+        "Branch summary with no text summary.",
+    );
+}
+
+fn append_compaction_summary(transcript: &mut Transcript, entry: &vanora_core::SessionEntry) {
+    let Some(data) = CompactionEntryData::from_entry(entry) else {
+        return;
+    };
+    let details = if data.tokens_before > 0 {
+        format!(
+            "estimated context before compaction: {} tokens",
+            data.tokens_before
+        )
+    } else {
+        String::new()
+    };
+    append_summary_card(
+        transcript,
+        "[compaction summary]",
+        "accent",
+        &details,
+        &data.summary,
+        "Provider-native compaction with no text summary.",
+    );
 }
 
 fn append_assistant_content(transcript: &mut Transcript, payload: &serde_json::Value) {
@@ -27425,6 +27484,154 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(text, "compaction: checkpoint summary text");
+    }
+
+    #[test]
+    fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
+        let user = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: None,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({"type": "user", "payload": "earlier prompt"}),
+        };
+        let assistant = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: Some(user.id),
+            created_at_ms: 1,
+            kind: "message".to_owned(),
+            data: json!({
+                "type": "assistant",
+                "payload": {"content": [{"type": "text", "text": "earlier reply"}]}
+            }),
+        };
+        let branch_summary = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: Some(assistant.id),
+            created_at_ms: 2,
+            kind: BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
+            data: json!({
+                "fromId": assistant.id.to_string(),
+                "summary": "branch summary text",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 15
+                }
+            }),
+        };
+        let compaction = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: Some(branch_summary.id),
+            created_at_ms: 3,
+            kind: COMPACTION_ENTRY_KIND.to_owned(),
+            data: json!({
+                "summary": "checkpoint summary text",
+                "firstKeptEntryId": user.id.to_string(),
+                "tokensBefore": 12_345,
+                "fromHook": false
+            }),
+        };
+        let snapshot = vanora_core::SessionSnapshot {
+            id: vanora_core::SessionId::new(),
+            created_at_ms: 0,
+            metadata: vanora_core::SessionMetadata::empty(),
+            active_leaf: Some(compaction.id),
+            entries: vec![user, assistant, branch_summary, compaction],
+        };
+
+        let transcript = transcript_from_snapshot(&snapshot).unwrap();
+        let text = &transcript.text;
+        let rule = "─".repeat(SUMMARY_CARD_RULE_WIDTH);
+        let rule_offsets = text
+            .match_indices(&rule)
+            .map(|(offset, _)| offset)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rule_offsets.len(),
+            4,
+            "one top and bottom rule per card: {text}"
+        );
+
+        let branch_title = text.find("[branch summary]").expect("branch card title");
+        let branch_from = text
+            .find(&format!(
+                "from {}",
+                branch_summary.data["fromId"].as_str().unwrap()
+            ))
+            .expect("branch card source entry");
+        let branch_tokens = text.find("· 15 tokens").expect("branch card tokens");
+        let branch_body = text
+            .find("branch summary text")
+            .expect("branch summary body");
+        let compaction_title = text
+            .find("[compaction summary]")
+            .expect("compaction card title");
+        let compaction_tokens = text
+            .find("estimated context before compaction: 12345 tokens")
+            .expect("compaction card tokens");
+        let compaction_body = text
+            .find("checkpoint summary text")
+            .expect("compaction summary body");
+        let reply = text.find("earlier reply").expect("assistant reply");
+
+        assert!(reply < rule_offsets[0], "branch card opens after the reply");
+        assert!(rule_offsets[0] < branch_title);
+        assert!(branch_title < branch_body);
+        assert!(branch_body < branch_from);
+        assert!(branch_from < branch_tokens);
+        assert!(
+            branch_tokens < rule_offsets[1],
+            "branch card closes after its details"
+        );
+        assert!(rule_offsets[1] < compaction_title);
+        assert!(compaction_title < compaction_body);
+        assert!(compaction_body < compaction_tokens);
+        assert!(
+            compaction_tokens < rule_offsets[2],
+            "compaction card closes after its details"
+        );
+        assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn empty_summary_cards_render_fallback_notices() {
+        let branch_summary = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: None,
+            created_at_ms: 0,
+            kind: BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
+            data: json!({"fromId": "root", "summary": "   "}),
+        };
+        let compaction = vanora_core::SessionEntry {
+            id: vanora_core::EntryId::new(),
+            parent_id: Some(branch_summary.id),
+            created_at_ms: 1,
+            kind: COMPACTION_ENTRY_KIND.to_owned(),
+            data: json!({"summary": "", "tokensBefore": 0}),
+        };
+        let snapshot = vanora_core::SessionSnapshot {
+            id: vanora_core::SessionId::new(),
+            created_at_ms: 0,
+            metadata: vanora_core::SessionMetadata::empty(),
+            active_leaf: Some(compaction.id),
+            entries: vec![branch_summary, compaction],
+        };
+
+        let transcript = transcript_from_snapshot(&snapshot).unwrap();
+        let text = &transcript.text;
+        assert_eq!(
+            text.matches(&"─".repeat(SUMMARY_CARD_RULE_WIDTH)).count(),
+            4
+        );
+        assert!(text.contains("[branch summary]"));
+        assert!(text.contains("from root"));
+        assert!(text.contains("Branch summary with no text summary."));
+        assert!(text.contains("[compaction summary]"));
+        assert!(text.contains("Provider-native compaction with no text summary."));
+        assert!(!text.contains("estimated context before compaction"));
     }
 
     #[test]
