@@ -451,9 +451,9 @@ fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width
                     fence_closer_index(&lines, index + 1, fence_char, fence_len)
                 && let Some(rendered) = mermaid::render(
                     &lines[index + 1..close_index].join("\n"),
-                    layout
-                        .width
-                        .saturating_sub(display_width(&crate::preferences::markdown_code_block_indent())),
+                    layout.width.saturating_sub(display_width(
+                        &crate::preferences::markdown_code_block_indent(),
+                    )),
                 )
             {
                 block_spacing(rows, &mut last_was_paragraph);
