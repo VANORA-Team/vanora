@@ -758,11 +758,10 @@ mod tests {
         glyph_token: &str,
         active: bool,
         tab_width: usize,
-        tick: usize,
     ) -> String {
         let tab_width = tab_width.max(1);
         let title_width = tab_width.saturating_sub(6);
-        let title = tab_strip::tab_title_for_width(title, title_width, tick, active);
+        let title = tab_strip::tab_title_for_width(title, title_width);
         let padded_title = format!(
             "{title}{}",
             " ".repeat(title_width.saturating_sub(display_width(&title)))
@@ -825,7 +824,6 @@ mod tests {
                     glyph_token,
                     index == selected,
                     widths[index],
-                    tick,
                 )
             })
             .collect::<Vec<_>>();

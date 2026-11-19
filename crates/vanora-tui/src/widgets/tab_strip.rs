@@ -8,7 +8,11 @@ use crate::{
 
 /// Whether `app.spinner_frame` still changes what is on screen, so the frame
 /// loop has to repaint without a state change.
-pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, width: usize) -> bool {
+///
+/// Overflowing tab titles are truncated, not scrolled, so only the running
+/// spinner animates. The strip width is still passed by the frame loop but no
+/// longer changes the answer.
+pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, _width: usize) -> bool {
     if tabs
         .iter()
         .any(|tab| tab_activity(tab) == TabActivity::Running)
@@ -18,19 +22,14 @@ pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, width: usize) -
     let Some(active) = tabs.get(active_tab) else {
         return false;
     };
-    if matches!(
+    matches!(
         active.app.state,
         RunState::Running
             | RunState::Cancelling
             | RunState::Connecting
             | RunState::AwaitingInteraction
             | RunState::Uncertain
-    ) {
-        return true;
-    }
-    // A capped title is marqueed by `tab_title_for_width`, so every tick moves it.
-    let title_width = tab_widths(tabs, width)[active_tab].saturating_sub(6);
-    crate::display_width(&active.title) > title_width
+    )
 }
 
 /// Whether the tab is running, waiting for a reply, failed, or idle.
@@ -71,54 +70,15 @@ pub(crate) fn tab_status_glyph(tab: &Tab, tick: usize) -> (String, &'static str)
     }
 }
 
-/// The title windows scrolled into a capped active tab, with a gap between
-/// repeats so the loop is visible.
-fn marquee_tab_title(title: &str, width: usize, offset: usize) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-
-    if width == 0 {
-        return String::new();
-    }
-    let graphemes = title.graphemes(true).collect::<Vec<_>>();
-    if graphemes.is_empty() {
-        return String::new();
-    }
-    let gap = 3usize;
-    let period = graphemes.len() + gap;
-    let start = offset % period;
-    let mut rendered = String::new();
-    let mut columns = 0usize;
-    for step in 0..period.saturating_mul(2) {
-        let index = (start + step) % period;
-        let grapheme = graphemes.get(index).copied().unwrap_or(" ");
-        let grapheme_width = crate::display_width(grapheme);
-        if columns + grapheme_width > width {
-            break;
-        }
-        rendered.push_str(grapheme);
-        columns += grapheme_width;
-    }
-    rendered
-}
-
-/// The title cells a label shows: the title when it fits, the marquee when the
-/// active tab overflows, and — for the ANSI path — an ellipsis-truncated title.
+/// The title cells a label shows: the title when it fits, otherwise the title
+/// clipped to `width` with an ellipsis. The result never depends on the tick, so
+/// an overflowing title cannot animate the frame.
 ///
-/// `render_tab_label` builds the truncated cells itself because
-/// `truncate_to_width` leaves style resets inside the string it returns, which a
-/// span would paint as literal text.
-pub(crate) fn tab_title_for_width(title: &str, width: usize, tick: usize, active: bool) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if crate::display_width(title) <= width {
-        return title.to_owned();
-    }
-    if active {
-        marquee_tab_title(title, width, tick / 12)
-    } else {
-        crate::truncate_to_width(title, width, "…", false)
-    }
+/// `render_tab_label` builds the clipped cells itself because `truncate_to_width`
+/// leaves style resets inside the string it returns, which a span would paint as
+/// literal text.
+pub(crate) fn tab_title_for_width(title: &str, width: usize) -> String {
+    crate::truncate_to_width(title, width, "…", false)
 }
 
 /// One tab: rounded borders, the activity glyph, the title, and the close mark.
@@ -128,7 +88,6 @@ fn render_tab_label(
     glyph_token: &'static str,
     active: bool,
     tab_width: usize,
-    tick: usize,
 ) -> Line<'static> {
     let tab_width = tab_width.max(1);
     let title_width = tab_width.saturating_sub(6);
@@ -139,8 +98,8 @@ fn render_tab_label(
         text::span(theme::fg(glyph_token), glyph),
         text::span(border_style, " "),
     ];
-    if active || crate::display_width(title) <= title_width {
-        let title = tab_title_for_width(title, title_width, tick, active);
+    if crate::display_width(title) <= title_width {
+        let title = tab_title_for_width(title, title_width);
         let padding = title_width.saturating_sub(crate::display_width(&title));
         spans.push(text::span(
             title_style,
@@ -289,7 +248,6 @@ pub(crate) fn tab_strip(
                 glyph_token,
                 index == selected,
                 widths[index],
-                tick,
             )
         })
         .collect::<Vec<_>>();
@@ -333,32 +291,48 @@ mod tests {
     }
 
     #[test]
-    fn tab_titles_shorten_and_marquee_overflow() {
-        let inactive = tab_title_for_width("a very long session title", 8, 0, false);
+    fn tab_titles_truncate_without_scrolling() {
+        init_test_theme();
+        let title = tab_title_for_width("a very long session title", 8);
         assert!(
-            crate::display_width(&inactive) <= 8,
-            "{inactive:?} exceeds the cap"
+            crate::display_width(&title) <= 8,
+            "{title:?} exceeds the cap"
         );
-        assert!(inactive.contains('…'), "{inactive:?} lost its ellipsis");
+        assert!(title.contains('…'), "{title:?} lost its ellipsis");
+        assert_eq!(tab_title_for_width("short", 8), "short");
 
-        let first = tab_title_for_width("a very long session title", 8, 0, true);
-        let later = tab_title_for_width("a very long session title", 8, 120, true);
-        assert!(crate::display_width(&first) <= 8);
-        assert!(crate::display_width(&later) <= 8);
-        assert_ne!(first, later);
+        // An overflowing title is truncated once, so a later tick paints the same row.
+        let tabs = vec![test_tab(1, "fix the login bug", RunState::Editing)];
+        let (first, first_hits) = tab_strip(&tabs, 0, 12, 0);
+        let (later, later_hits) = tab_strip(&tabs, 0, 12, 12);
+        let text = label_text(&first);
+        assert!(text.contains('…'), "{text:?} lost its ellipsis");
+        assert_eq!(text, label_text(&later), "{text:?} moved on the next tick");
+        assert_eq!(first_hits, later_hits);
+    }
+
+    #[test]
+    fn frame_animation_follows_the_spinner_only() {
+        init_test_theme();
+        let long_title = vec![test_tab(1, "fix the login bug", RunState::Editing)];
+        assert!(!frame_is_animated(&long_title, 0, 12));
+
+        let running = vec![test_tab(1, "fix the login bug", RunState::Running)];
+        assert!(frame_is_animated(&running, 0, 12));
     }
 
     #[test]
     fn tab_labels_keep_rounded_border_close_and_exact_width() {
         init_test_theme();
-        let active = render_tab_label("session title", "·".to_owned(), "muted", true, 14, 0);
+        let active = render_tab_label("session title", "·".to_owned(), "muted", true, 14);
         assert_eq!(text::line_width(&active), 14);
         let active_text = label_text(&active);
         assert!(active_text.starts_with('╭'), "{active_text:?}");
         assert!(active_text.ends_with("×╮"), "{active_text:?}");
         assert!(active_text.contains('·'));
+        assert!(active_text.contains('…'), "{active_text:?}");
 
-        let inactive = render_tab_label("session title", "·".to_owned(), "muted", false, 14, 0);
+        let inactive = render_tab_label("session title", "·".to_owned(), "muted", false, 14);
         assert_eq!(text::line_width(&inactive), 14);
         assert!(label_text(&inactive).contains('…'));
     }
