@@ -19,6 +19,7 @@ use crate::theme;
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const EDITOR_PADDING_X: &str = "editorPaddingX";
 const OUTPUT_PAD: &str = "outputPad";
+const DEFAULT_MODEL: &str = "defaultModel";
 const AUTOCOMPLETE_MAX_VISIBLE: &str = "autocompleteMaxVisible";
 const NOTIFICATIONS: &str = "notifications";
 const TASK_COMPLETION: &str = "taskCompletion";
@@ -182,6 +183,17 @@ fn read_settings_value(path: &Path) -> Result<Value> {
     }
     let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
+}
+
+/// The top-level `defaultModel` setting, if the settings file names one.
+pub(crate) fn default_model(path: &Path) -> Option<String> {
+    read_settings_value(path)
+        .ok()?
+        .get(DEFAULT_MODEL)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
 }
 
 /// Merge one nested settings key path such as `compaction.enabled` into the
@@ -362,6 +374,27 @@ mod tests {
         assert_eq!(value["theme"], "light");
         assert_eq!(value["compaction"]["enabled"], false);
         assert_eq!(value["compaction"]["reserveTokens"], 8);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn default_model_reads_the_top_level_setting() {
+        let path = temp_settings_path("default-model");
+        assert_eq!(default_model(&path), None);
+
+        fs::write(
+            &path,
+            r#"{"defaultModel":"openai/gpt-6.1-sol","theme":"light"}"#,
+        )
+        .unwrap();
+        assert_eq!(default_model(&path).as_deref(), Some("openai/gpt-6.1-sol"));
+
+        fs::write(&path, r#"{"defaultModel":"  "}"#).unwrap();
+        assert_eq!(default_model(&path), None);
+
+        fs::write(&path, r#"{"defaultModel":42}"#).unwrap();
+        assert_eq!(default_model(&path), None);
 
         let _ = fs::remove_file(path);
     }

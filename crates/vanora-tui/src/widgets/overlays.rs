@@ -478,6 +478,19 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
+/// The model picker's description column, marked when the item is the saved default.
+fn model_picker_description(app: &App, item: &crate::PromptAutocompleteItem) -> String {
+    let mut description = sanitize_single_line(&item.description);
+    if app.default_model_value.as_deref() == Some(item.value.as_str()) {
+        if description.is_empty() {
+            description = "default".to_owned();
+        } else {
+            description.push_str(" · default");
+        }
+    }
+    description
+}
+
 fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.model_picker else {
         return Vec::new();
@@ -507,7 +520,7 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
                 " "
             };
             let label = format!("{current} {}", item.value);
-            let description = sanitize_single_line(&item.description);
+            let description = model_picker_description(app, item);
             rows.push(select_row(
                 &label,
                 &description,
@@ -1282,6 +1295,55 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_marks_the_default_model() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.default_model_value = Some("test-provider/model-1".to_owned());
+            app.model_picker = Some(ModelPicker {
+                items: model_items(3),
+                query: String::new(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        let default_row = rows
+            .iter()
+            .find(|row| row_text(row).contains("test-provider/model-1"))
+            .expect("the default model row is visible");
+        assert!(
+            row_text(default_row)
+                .trim_end()
+                .ends_with("Model 1 · default"),
+            "the default marker trails the description: {:?}",
+            row_text(default_row)
+        );
+        let other_row = rows
+            .iter()
+            .find(|row| row_text(row).contains("test-provider/model-0"))
+            .expect("the other model row is visible");
+        assert!(
+            !row_text(other_row).contains("default"),
+            "only the default model carries the marker: {:?}",
+            row_text(other_row)
+        );
+
+        let app = app_with(|app| {
+            app.default_model_value = Some("test-provider/model-0".to_owned());
+            app.model_picker = Some(ModelPicker {
+                items: vec![model_item("test-provider/model-0", "")],
+                query: String::new(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        assert!(
+            row_text(&rows[2]).trim_end().ends_with("default"),
+            "an empty description becomes the default marker: {:?}",
+            row_text(&rows[2])
+        );
+    }
+
+    #[test]
     fn tree_rows_render_the_whole_indented_label_without_a_description_column() {
         init_test_theme();
         let deep = format!("{}deep entry", "│   ".repeat(12));
@@ -1717,7 +1779,7 @@ mod tests {
                         " "
                     };
                     let label = format!("{current} {}", item.value);
-                    let description = sanitize_single_line(&item.description);
+                    let description = model_picker_description(app, item);
                     overlay.push_str(&legacy_select_row(
                         &label,
                         &description,

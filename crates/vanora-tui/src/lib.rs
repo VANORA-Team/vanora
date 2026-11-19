@@ -67,13 +67,14 @@ use vanora_client::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BashControlHandle,
-    BashExecutionResult, COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData, EntryId,
-    GoalState, GoalStatus, LocalToolFileSystem, ModelConfig, ModelCycleDirection,
-    NavigateTreeOptions, PermissionMode, PromptTemplateCommand, PromptTemplates, ProviderApi,
-    ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent, RunConfig, ScopedModel,
-    SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
-    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
-    TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem, ToolPath, VanoraSettings,
+    BashExecutionResult, COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData,
+    ConfiguredProviderModels, EntryId, GoalState, GoalStatus, LocalToolFileSystem, ModelConfig,
+    ModelCycleDirection, ModelRecord, NavigateTreeOptions, PermissionMode, PromptTemplateCommand,
+    PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions, QueueMode, RawImageContent,
+    RunConfig, ScopedModel, SessionDefaults, SessionId, SessionReadHandle, SessionStore, Skill,
+    SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel,
+    ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, ToolFileSystem,
+    ToolPath, VanoraSettings,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
@@ -5891,6 +5892,7 @@ fn open_model_picker(app: &mut App) {
         .as_deref()
         .and_then(|current| items.iter().position(|item| item.value == current))
         .unwrap_or(0);
+    app.default_model_value = preferences::default_model(&theme::settings_path());
     app.model_picker = Some(ModelPicker {
         items,
         query: String::new(),
@@ -5899,6 +5901,19 @@ fn open_model_picker(app: &mut App) {
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Select a model".to_owned();
+}
+
+/// Save the picker's selected `provider/model` as the user's `defaultModel` setting.
+fn save_default_model_value(app: &mut App, settings_path: &Path, value: &str) {
+    app.default_model_value = Some(value.to_owned());
+    let saved = preferences::persist_nested_value(settings_path, &["defaultModel"], json!(value));
+    app.status = match saved {
+        Ok(()) => format!("Default model: {value}"),
+        Err(error) => format!(
+            "Default model: {value} · settings save failed: {}",
+            sanitize_terminal_text(&format!("{error:#}"))
+        ),
+    };
 }
 
 fn select_tui_model(
@@ -6945,6 +6960,8 @@ struct App {
     thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     prompt_resource_items: Vec<PromptAutocompleteItem>,
     current_model_value: Option<String>,
+    /// The `defaultModel` setting last read from or written to the user settings file.
+    default_model_value: Option<String>,
     last_assistant_text: Option<String>,
     /// Provider-reported model of the last assistant response when it differed
     /// from the selected model, such as an OpenRouter router picking a concrete
@@ -7619,6 +7636,7 @@ impl App {
             thinking_autocomplete_items: Vec::new(),
             prompt_resource_items: Vec::new(),
             current_model_value: None,
+            default_model_value: None,
             last_assistant_text: None,
             last_routed_model: None,
             pending_images: Vec::new(),
@@ -11334,6 +11352,16 @@ pub async fn run() -> Result<()> {
             }
             restore_session_model_selection(&mut args, &store, id)?;
         }
+        // The saved default only applies to the automatic selection; an explicit --provider,
+        // --model, VANORA_PROVIDER, or a resumed session's model wins over it.
+        let configured_default_model = if args.provider.is_none()
+            && args.model.is_none()
+            && env::var_os("VANORA_PROVIDER").is_none()
+        {
+            vanora_settings.default_model.clone()
+        } else {
+            None
+        };
         let provider_name = args
             .provider
             .clone()
@@ -11392,17 +11420,21 @@ pub async fn run() -> Result<()> {
                 .iter()
                 .flat_map(|provider| provider.models.iter().cloned())
                 .collect::<Vec<_>>();
-            let (selected_provider, selected_model) =
-                vanora_core::select_configured_chat_model(&candidates).with_context(|| {
-                    if let Some(requested_provider) = &requested_provider {
-                        format!(
-                            "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                            requested_provider.id()
-                        )
-                    } else {
-                        "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
-                    }
-                })?;
+            let (selected_provider, selected_model) = select_configured_default_model(
+                &candidates,
+                configured_default_model.as_deref(),
+            )
+            .or_else(|| vanora_core::select_configured_chat_model(&candidates))
+            .with_context(|| {
+                if let Some(requested_provider) = &requested_provider {
+                    format!(
+                        "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
+                        requested_provider.id()
+                    )
+                } else {
+                    "no authenticated provider chat model is available; configure provider auth or pass --provider and --model".to_owned()
+                }
+            })?;
             let auth = vanora_core::apply_configured_model_auth(
                 &selected_provider.provider,
                 &selected_model.id,
@@ -19232,6 +19264,16 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
             return Action::None;
         }
         let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let value = filtered.get(picker.selected).map(|item| item.value.clone());
+            drop(filtered);
+            match value {
+                Some(value) => save_default_model_value(app, &theme::settings_path(), &value),
+                None => app.status = "No matching models".to_owned(),
+            }
+            app.model_picker = Some(picker);
+            return Action::None;
+        }
         match key.code {
             KeyCode::Up => {
                 picker.selected = if picker.selected == 0 {
@@ -23282,6 +23324,54 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
+/// Split a `defaultModel` setting into an optional provider filter and a model ID.
+///
+/// The setting accepts Pi's `provider/model` form (split at the first slash so model IDs may
+/// contain slashes) or a bare model ID, which keeps Pi's initial-provider choice.
+fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.split_once('/') {
+        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+            Some((Some(provider), model))
+        }
+        Some(_) => None,
+        None => Some((None, value)),
+    }
+}
+
+/// Prefer the configured `defaultModel` over Pi's initial-model pick when it names an
+/// authenticated model. A bare model ID keeps the provider Pi's resolver selected.
+fn select_configured_default_model<'a>(
+    providers: &'a [ConfiguredProviderModels],
+    default_model: Option<&str>,
+) -> Option<(&'a ConfiguredProviderModels, &'a ModelRecord)> {
+    let (provider_filter, model_id) = default_model_identity(default_model?)?;
+    match provider_filter {
+        Some(provider_id) => providers.iter().find_map(|provider| {
+            (provider.provider.id() == provider_id)
+                .then(|| {
+                    provider
+                        .models
+                        .iter()
+                        .find(|model| model.id == model_id)
+                        .map(|model| (provider, model))
+                })
+                .flatten()
+        }),
+        None => {
+            let (provider, _) = vanora_core::select_configured_chat_model(providers)?;
+            provider
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| (provider, model))
+        }
+    }
+}
+
 fn restore_session_model_selection(
     args: &mut Args,
     store: &SessionStore,
@@ -23348,6 +23438,27 @@ mod tests {
             is_error: false,
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn default_model_setting_splits_provider_and_model() {
+        assert_eq!(
+            default_model_identity("openai/gpt-6.1-sol"),
+            Some((Some("openai"), "gpt-6.1-sol"))
+        );
+        assert_eq!(
+            default_model_identity("openrouter/moonshotai/kimi-k2.7-code"),
+            Some((Some("openrouter"), "moonshotai/kimi-k2.7-code")),
+            "the provider is only the part before the first slash"
+        );
+        assert_eq!(
+            default_model_identity("gpt-6.1-sol"),
+            Some((None, "gpt-6.1-sol")),
+            "a bare model ID keeps Pi's provider choice"
+        );
+        assert_eq!(default_model_identity("  "), None);
+        assert_eq!(default_model_identity("openai/"), None);
+        assert_eq!(default_model_identity("/gpt-6.1-sol"), None);
     }
 
     #[test]
@@ -25600,6 +25711,25 @@ mod tests {
     }
 
     #[test]
+    fn saving_the_model_picker_default_writes_default_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+
+        let mut app = test_app();
+        save_default_model_value(&mut app, &path, "test-provider/model-1");
+        assert_eq!(
+            app.default_model_value.as_deref(),
+            Some("test-provider/model-1")
+        );
+        assert_eq!(app.status, "Default model: test-provider/model-1");
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["defaultModel"], "test-provider/model-1");
+        assert_eq!(value["theme"], "light");
+    }
+
+    #[test]
     fn saving_thinking_writes_default_thinking_level() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -27094,6 +27224,26 @@ mod tests {
         handle_key(&mut app, key(KeyCode::F(5)), 80);
         assert!(app.model_picker.is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ctrl_s_without_a_model_match_keeps_the_picker_open() {
+        let mut app = test_app();
+        app.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert!(app.model_picker.is_some());
+        assert_eq!(app.status, "No matching models");
     }
 
     #[test]
