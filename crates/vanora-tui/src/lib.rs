@@ -4719,6 +4719,33 @@ fn spawn_clipboard_paste(
     });
 }
 
+/// Reports the clipboard paste a key or a mouse press asked for before the clipboard read starts:
+/// the status row says what happened, and the returned target is what to read.
+fn clipboard_paste_request(app: &mut App) -> Option<ClipboardPasteTarget> {
+    match clipboard_paste_target(app) {
+        Some(target) => {
+            app.status = "Reading clipboard…".to_owned();
+            Some(target)
+        }
+        None => {
+            app.status =
+                "Clipboard paste is available while editing or answering a question".to_owned();
+            None
+        }
+    }
+}
+
+/// Starts the clipboard paste that the Ctrl+V action and a right click both run.
+fn request_clipboard_paste(
+    app: &mut App,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    if let Some(target) = clipboard_paste_request(app) {
+        spawn_clipboard_paste(event_tx, tab_id, target);
+    }
+}
+
 fn spawn_clipboard_copy(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     tab_id: usize,
@@ -7372,6 +7399,9 @@ struct App {
     /// The plain text of every transcript document row the last painted frame drew from, which is
     /// what an open search matches against.
     last_transcript_text: Vec<String>,
+    /// The document row that starts each user prompt of the last painted frame, in document order,
+    /// which is what a prompt jump scrolls to.
+    last_user_prompt_rows: Vec<usize>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -8064,6 +8094,7 @@ impl App {
             transcript_selection: None,
             search: None,
             last_transcript_text: Vec::new(),
+            last_user_prompt_rows: Vec::new(),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -13386,17 +13417,8 @@ pub async fn run() -> Result<()> {
                             select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value);
                         }
                         Action::PasteClipboard => {
-                            match clipboard_paste_target(&tabs[active_tab].app) {
-                                Some(target) => {
-                                    tabs[active_tab].app.status = "Reading clipboard…".to_owned();
-                                    spawn_clipboard_paste(&event_tx, tabs[active_tab].id, target);
-                                }
-                                None => {
-                                    tabs[active_tab].app.status =
-                                        "Clipboard paste is available while editing or answering a question"
-                                            .to_owned();
-                                }
-                            }
+                            let tab_id = tabs[active_tab].id;
+                            request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
                         }
                         Action::CycleThinkingLevel => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
@@ -13720,6 +13742,12 @@ pub async fn run() -> Result<()> {
                             }
                         }
                     }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        // The press pastes, like Ctrl+V, and leaves a live transcript drag
+                        // selection to the paste path: only a left press drops the selection.
+                        let tab_id = tabs[active_tab].id;
+                        request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
+                    }
                     MouseEventKind::ScrollUp => {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.scroll_from_bottom =
@@ -13835,6 +13863,7 @@ pub async fn run() -> Result<()> {
                     // Replacing the rows truncates them when the document got shorter, so a
                     // search never matches a row the last frame no longer drew.
                     app.last_transcript_text = std::mem::take(&mut last_rows.transcript_text);
+                    app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
                 }
                 clock.mark(Instant::now());
                 dirty = false;
@@ -18612,13 +18641,44 @@ fn scroll_to_transcript_search_match(app: &mut App) {
         let Some(&row) = search.matches.get(search.current) else {
             return;
         };
-        let total = app.last_transcript_text.len();
-        let rows = app.transcript_rows.max(1);
-        total
-            .saturating_sub(1 + row + rows / 2)
-            .min(total.saturating_sub(1))
+        transcript_center_offset(app, row)
     };
     app.scroll_from_bottom = offset;
+}
+
+/// The `scroll_from_bottom` that puts document row `row` in the middle of the transcript window.
+fn transcript_center_offset(app: &App, row: usize) -> usize {
+    let total = app.last_transcript_text.len();
+    let rows = app.transcript_rows.max(1);
+    total
+        .saturating_sub(1 + row + rows / 2)
+        .min(total.saturating_sub(1))
+}
+
+/// The `scroll_from_bottom` that walks the transcript to the user prompt before or after the
+/// prompt the window shows in its middle row.
+///
+/// `transcript_center_offset` leaves the centred row on the window's middle row, so the middle row
+/// is what a prompt jump measures from: the same key walks the prompts one at a time, and a jump
+/// with no prompt on that side of the middle keeps the offset it had.
+fn adjacent_prompt_offset(app: &App, forward: bool) -> usize {
+    let total = app.last_transcript_text.len();
+    let rows = app.transcript_rows.max(1);
+    let top = total
+        .saturating_sub(rows)
+        .saturating_sub(app.scroll_from_bottom);
+    let middle = top.saturating_add(rows.saturating_sub(1) / 2);
+    let target = if forward {
+        app.last_user_prompt_rows.iter().find(|row| **row > middle)
+    } else {
+        app.last_user_prompt_rows
+            .iter()
+            .rev()
+            .find(|row| **row < middle)
+    };
+    target.map_or(app.scroll_from_bottom, |&row| {
+        transcript_center_offset(app, row)
+    })
 }
 
 /// Moves the open search to the next match, wrapping at the ends.
@@ -18677,9 +18737,9 @@ fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &Ke
 
 /// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
 ///
-/// The page steps use the transcript rows of the last painted frame. Prompt jumps are listed in
-/// the keymap for remapping but have no behaviour yet, so they report no scroll; the search keys
-/// run their own handler, which scrolls to the selected match.
+/// The page steps use the transcript rows of the last painted frame, and the prompt jumps the user
+/// prompt rows of that frame; the search keys run their own handler, which scrolls to the selected
+/// match.
 fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
     let rows = app.transcript_rows.max(1);
     let scroll = app.scroll_from_bottom;
@@ -18695,6 +18755,10 @@ fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Opti
         Some(scroll.saturating_add(1))
     } else if keymap.matches(key, keymap::ALT_SCREEN_LINE_DOWN) {
         Some(scroll.saturating_sub(1))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_PREVIOUS_PROMPT) {
+        Some(adjacent_prompt_offset(app, false))
+    } else if keymap.matches(key, keymap::ALT_SCREEN_NEXT_PROMPT) {
+        Some(adjacent_prompt_offset(app, true))
     } else if keymap.matches(key, keymap::ALT_SCREEN_TOP) {
         // The transcript window clamps an oversized offset to the first row, and the frame that
         // paints it trims the offset back to the real document length.
@@ -22028,6 +22092,8 @@ struct DrawnRows {
     document_rows: usize,
     /// The plain text of every transcript document row the frame drew from.
     transcript_text: Vec<String>,
+    /// The document row that starts each user prompt the frame drew from.
+    user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -22046,6 +22112,9 @@ struct TranscriptHitRows {
     document_rows: usize,
     /// The plain text of every document row the paint covered, indexed by document row.
     document_text: Vec<String>,
+    /// The document row that starts each user prompt, in document order; one entry per run of
+    /// consecutive band rows.
+    user_prompts: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -22653,6 +22722,17 @@ fn draw_transcript_lines(
             .min(usize::from(u16::MAX)) as u16;
     }
     if let Some(rendered) = rendered {
+        // A prompt jump walks the whole document, not just the rows this window painted, so a
+        // prompt above or below the window is still reachable. The band paints every row of a
+        // user message, and only the row that opens a run of band rows is a prompt start.
+        let mut in_prompt = false;
+        for cached_line in 0..rendered.line_count() {
+            let band = rendered.line_is_band(cached_line);
+            if band && !in_prompt {
+                hits.user_prompts.push(lines.document_line(cached_line));
+            }
+            in_prompt = band;
+        }
         for (detail_id, line) in rendered.tool_detail_lines() {
             let line = lines.document_line(*line);
             if line >= start && line < end {
@@ -23023,6 +23103,7 @@ fn draw(
     let images = hits.images;
     let transcript_rows = hits.transcript;
     let transcript_text = hits.document_text;
+    let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
     if chat_bottom_row > transcript_start {
         paint_line(frame, chat_bottom_row, rule_row(safe_width));
@@ -23121,6 +23202,7 @@ fn draw(
         painted_rows: output_rows,
         document_rows: hits.document_rows,
         transcript_text,
+        user_prompt_rows,
         selection_expired,
     }
 }
@@ -24736,6 +24818,152 @@ mod tests {
             Action::None
         ));
         assert_eq!(app.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
+        init_test_theme();
+        let width = 20u16;
+        let mut transcript = Transcript::default();
+        append_user_transcript_message(
+            &mut transcript,
+            "first prompt long enough to wrap across several transcript rows",
+            "",
+        );
+        transcript.begin_markdown();
+        transcript.push_str("first reply\n");
+        transcript.end_markdown();
+        append_user_transcript_message(&mut transcript, "second prompt", "");
+        transcript.begin_markdown();
+        transcript.push_str("second reply\n");
+        transcript.end_markdown();
+
+        let app = test_app();
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, 40)).expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let request = TranscriptRenderRequest {
+            expanded: &app.expanded_tool_details,
+            focused: None,
+            width: usize::from(width),
+            workspace_root: None,
+            hide_thinking: false,
+            toggled_thinking: &app.toggled_thinking_runs,
+            tool_details_key: "Ctrl+O",
+        };
+        let (bands, rows, hits) = transcript.with_rendered(&request, |rendered| {
+            let bands = (0..rendered.line_count())
+                .map(|index| rendered.line_is_band(index))
+                .collect::<Vec<_>>();
+            let rows = (0..rendered.line_count())
+                .map(|index| line_text(rendered.line(index)))
+                .collect::<Vec<_>>();
+            let lines = TranscriptLines::with_cached(
+                vec![text::line(vec![text::plain("header")])],
+                rendered,
+                Vec::new(),
+            );
+            let hits = draw_transcript_lines(
+                &mut frame,
+                &app,
+                &lines,
+                Some(rendered),
+                TranscriptWindow {
+                    start_row: 0,
+                    rows: 40,
+                    left_pad: 0,
+                    image_protocol: ImageProtocol::Off,
+                    selectable: true,
+                },
+            );
+            (bands, rows, hits)
+        });
+
+        // The window opens on one document row of its own, so a prompt row is that row past the
+        // cached line the band starts on.
+        let message_row = |needle: &str| {
+            rows.iter()
+                .position(|row| row.contains(needle))
+                .expect("the message row is rendered")
+        };
+        let first = message_row("first prompt");
+        let second = message_row("second prompt");
+        assert_eq!(
+            hits.user_prompts,
+            vec![first + 1, second + 1],
+            "one prompt row per user message, in document rows"
+        );
+        assert!(bands[first] && bands[second], "both rows start a band");
+        assert!(
+            bands[first + 1..second].iter().any(|band| *band),
+            "the first message's band covers more rows than the row it reports"
+        );
+        assert!(
+            !bands[second - 1],
+            "the reply between the messages is out of the band"
+        );
+    }
+
+    #[test]
+    fn alt_screen_prompt_jumps_centre_the_previous_and_next_prompt() {
+        let mut app = test_app();
+        app.transcript_rows = 10;
+        app.last_transcript_text = (0..40).map(|row| format!("row {row}")).collect();
+        app.last_user_prompt_rows = vec![2, 15, 28];
+        let up = || KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+        let down = || KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+
+        assert!(matches!(handle_key(&mut app, up(), 80), Action::None));
+        assert_eq!(
+            app.scroll_from_bottom, 6,
+            "the prompt above the window middle (row 34) is row 28, centred"
+        );
+        assert!(matches!(handle_key(&mut app, down(), 80), Action::None));
+        assert_eq!(
+            app.scroll_from_bottom, 6,
+            "the last prompt has no successor, so the offset stays"
+        );
+        handle_key(&mut app, up(), 80);
+        assert_eq!(app.scroll_from_bottom, 19, "row 15 is the prompt above");
+        handle_key(&mut app, down(), 80);
+        assert_eq!(app.scroll_from_bottom, 6, "row 28 is the prompt below");
+        handle_key(&mut app, up(), 80);
+        handle_key(&mut app, up(), 80);
+        assert_eq!(
+            app.scroll_from_bottom, 32,
+            "row 2 cannot be centred, so the window stops at the document start"
+        );
+        handle_key(&mut app, up(), 80);
+        assert_eq!(
+            app.scroll_from_bottom, 32,
+            "the first prompt has no predecessor, so the offset stays"
+        );
+        handle_key(&mut app, down(), 80);
+        assert_eq!(app.scroll_from_bottom, 19, "the walk turns around");
+    }
+
+    #[test]
+    fn an_open_interaction_keeps_prompt_jump_keys_off_the_transcript() {
+        let mut app = test_app();
+        app.transcript_rows = 10;
+        app.last_transcript_text = (0..40).map(|row| format!("row {row}")).collect();
+        app.last_user_prompt_rows = vec![2, 15, 28];
+        app.scroll_from_bottom = 4;
+        app.state = RunState::AwaitingInteraction;
+        app.pending_interactions.push_back(question_interaction());
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, 4,
+            "the interaction owns Ctrl+Up, not the transcript"
+        );
     }
 
     #[test]
@@ -26740,6 +26968,54 @@ mod tests {
         ));
         assert!(app.status.contains("clipboard exploded"));
         assert!(app.prompt.is_empty());
+    }
+
+    #[test]
+    fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
+        let selection = TranscriptSelection {
+            anchor: TranscriptCell { row: 2, column: 4 },
+            cursor: TranscriptCell { row: 3, column: 1 },
+            dragged: true,
+            window_start: 0,
+        };
+        let mut app = test_app();
+        app.transcript_selection = Some(selection);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        // The clipboard read is a task, so the test only needs the runtime context that lets the
+        // request spawn it; nothing drives the task, and no real clipboard is read.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                80
+            ),
+            Action::PasteClipboard
+        ));
+        request_clipboard_paste(&mut app, 7, &event_tx);
+
+        assert_eq!(app.status, "Reading clipboard…");
+        assert_eq!(
+            app.transcript_selection,
+            Some(selection),
+            "a right click keeps the transcript selection a left press drops"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the paste reports its status without waiting for the clipboard"
+        );
+
+        let mut blocked = test_app();
+        blocked.show_todos = true;
+        request_clipboard_paste(&mut blocked, 7, &event_tx);
+        assert_eq!(
+            blocked.status,
+            "Clipboard paste is available while editing or answering a question"
+        );
     }
 
     #[test]
