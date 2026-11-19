@@ -148,6 +148,10 @@ fn assert_state(state: &RpcSessionState, expected: SessionDefaults) {
         expected.auto_compaction_enabled
     );
     assert_eq!(state.auto_retry_enabled, expected.auto_retry_enabled);
+    // An attached queue reports an empty queue as empty texts, never as
+    // missing texts.
+    assert_eq!(state.pending_steering, Some(Vec::new()));
+    assert_eq!(state.pending_follow_up, Some(Vec::new()));
 }
 
 struct SessionSocket {

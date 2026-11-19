@@ -65,16 +65,16 @@ use tokio::{
 };
 use uuid::Uuid;
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
-    CancellationToken, EntryId, ImageContent, InteractionClient, InteractionEvent,
-    InteractionIdAllocator, InteractionKind, InteractionReceiver, InteractionRequest,
-    InteractionResponse as CoreInteractionResponse, ManualCompactionResult, ModelConfig,
-    ModelCycleDirection, ModelRecord, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
-    RetryControlHandle, RunConfig, SessionDefaults, SessionError, SessionForkPosition, SessionId,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionSnapshot, SessionStartConfig,
-    SessionStore, SessionTreeOrder, SkillCatalog, ThinkingLevel, ThinkingSelection,
-    configured_chat_models_with_config, parse_image_contents, pi_events::PiJsonEventMapper,
-    pi_iso_timestamp,
+    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
+    BashControlHandle, CancellationToken, EntryId, ImageContent, InteractionClient,
+    InteractionEvent, InteractionIdAllocator, InteractionKind, InteractionReceiver,
+    InteractionRequest, InteractionResponse as CoreInteractionResponse, ManualCompactionResult,
+    ModelConfig, ModelCycleDirection, ModelRecord, PromptBehavior, PromptTemplates, QueueMode,
+    RawImageContent, RetryControlHandle, RunConfig, SessionDefaults, SessionError,
+    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
+    SessionSnapshot, SessionStartConfig, SessionStore, SessionTreeOrder, SkillCatalog,
+    ThinkingLevel, ThinkingSelection, configured_chat_models_with_config, parse_image_contents,
+    pi_events::PiJsonEventMapper, pi_iso_timestamp,
 };
 use vanora_durable::{
     ConversationId, DurableTaskId, EntryRecord, SignalDelivery, SubmissionId, TaskRequestConflict,
@@ -5730,8 +5730,9 @@ async fn handle_idle_command(
             }
         }
         RpcCommand::GetState { id } => {
-            let queue = queue.status();
-            events.publish_queue_state(queue);
+            let queue = queue.snapshot();
+            let queue_status = queue_status_from_snapshot(&queue);
+            events.publish_queue_state(queue_status);
             let bash_running = events.is_bash_running();
             let compacting = events.is_compacting();
             let state = vanora_protocol::RpcSessionState {
@@ -5741,16 +5742,20 @@ async fn handle_idle_command(
                     agent.model_info().map_err(|error| format!("{error:#}"))?,
                 )),
                 message_count: agent.message_count(),
-                is_busy: Some(session_is_busy(queue, bash_running, compacting)),
+                is_busy: Some(session_is_busy(queue_status, bash_running, compacting)),
                 is_bash_running: Some(bash_running),
                 is_compacting: Some(compacting),
                 pending_message_count: Some(
-                    queue.steering_count.saturating_add(queue.follow_up_count),
+                    queue_status
+                        .steering_count
+                        .saturating_add(queue_status.follow_up_count),
                 ),
-                pending_steering_count: Some(queue.steering_count),
-                pending_follow_up_count: Some(queue.follow_up_count),
-                steering_mode: Some(rpc_queue_mode(queue.steering_mode)),
-                follow_up_mode: Some(rpc_queue_mode(queue.follow_up_mode)),
+                pending_steering_count: Some(queue_status.steering_count),
+                pending_follow_up_count: Some(queue_status.follow_up_count),
+                pending_steering: Some(queue.steering.clone()),
+                pending_follow_up: Some(queue.follow_up.clone()),
+                steering_mode: Some(rpc_queue_mode(queue_status.steering_mode)),
+                follow_up_mode: Some(rpc_queue_mode(queue_status.follow_up_mode)),
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 auto_compaction_enabled: agent.auto_compaction_enabled(),
                 auto_retry_enabled: agent.auto_retry_enabled(),
@@ -6366,12 +6371,12 @@ fn capture_session_snapshot(
         }
         None => (reader.load_flat()?, None),
     };
-    let queue = queue.status();
-    events.publish_queue_state(queue);
+    let queue = queue.snapshot();
+    events.publish_queue_state(queue_status_from_snapshot(&queue));
     let activity = events.snapshot_activity();
     let state = session_state_from_snapshot(
         &snapshot,
-        Some(queue),
+        Some(&queue),
         activity.active_bash.is_some(),
         activity.active_compaction.is_some(),
     );
@@ -6397,26 +6402,41 @@ fn capture_session_snapshot(
     })
 }
 
+/// Counts, modes, and running state of one queue read, so a session state never
+/// pairs counts with texts from a different queue moment.
+fn queue_status_from_snapshot(snapshot: &AgentQueueSnapshot) -> AgentQueueStatus {
+    AgentQueueStatus {
+        running: snapshot.running,
+        steering_count: snapshot.steering.len(),
+        follow_up_count: snapshot.follow_up.len(),
+        steering_mode: snapshot.steering_mode,
+        follow_up_mode: snapshot.follow_up_mode,
+    }
+}
+
 fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
-    queue: Option<AgentQueueStatus>,
+    queue: Option<&AgentQueueSnapshot>,
     bash_running: bool,
     compacting: bool,
 ) -> RpcSessionState {
+    let queue_status = queue.map(queue_status_from_snapshot);
     RpcSessionState {
         session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
         session_name: snapshot.session_name.clone(),
         model: snapshot.model.clone().map(public_model_info),
         message_count: snapshot.message_count,
-        is_busy: queue.map(|queue| session_is_busy(queue, bash_running, compacting)),
-        is_bash_running: queue.map(|_| bash_running),
-        is_compacting: queue.map(|_| compacting),
-        pending_message_count: queue
-            .map(|queue| queue.steering_count.saturating_add(queue.follow_up_count)),
-        pending_steering_count: queue.map(|queue| queue.steering_count),
-        pending_follow_up_count: queue.map(|queue| queue.follow_up_count),
-        steering_mode: queue.map(|queue| rpc_queue_mode(queue.steering_mode)),
-        follow_up_mode: queue.map(|queue| rpc_queue_mode(queue.follow_up_mode)),
+        is_busy: queue_status.map(|status| session_is_busy(status, bash_running, compacting)),
+        is_bash_running: queue_status.map(|_| bash_running),
+        is_compacting: queue_status.map(|_| compacting),
+        pending_message_count: queue_status
+            .map(|status| status.steering_count.saturating_add(status.follow_up_count)),
+        pending_steering_count: queue_status.map(|status| status.steering_count),
+        pending_follow_up_count: queue_status.map(|status| status.follow_up_count),
+        pending_steering: queue.map(|queue| queue.steering.clone()),
+        pending_follow_up: queue.map(|queue| queue.follow_up.clone()),
+        steering_mode: queue_status.map(|status| rpc_queue_mode(status.steering_mode)),
+        follow_up_mode: queue_status.map(|status| rpc_queue_mode(status.follow_up_mode)),
         thinking_level: rpc_thinking_level(snapshot.thinking_selection),
         auto_compaction_enabled: snapshot.auto_compaction_enabled,
         auto_retry_enabled: snapshot.auto_retry_enabled,
@@ -6451,11 +6471,11 @@ fn session_read_response(
             id.clone(),
             "get_state",
             session_read_value(reader, |snapshot| {
-                let queue = queue.status();
-                events.publish_queue_state(queue);
+                let queue = queue.snapshot();
+                events.publish_queue_state(queue_status_from_snapshot(&queue));
                 Ok(serde_json::to_value(session_state_from_snapshot(
                     &snapshot,
-                    Some(queue),
+                    Some(&queue),
                     events.is_bash_running(),
                     events.is_compacting(),
                 ))?)

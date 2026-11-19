@@ -593,6 +593,16 @@ pub struct RpcSessionState {
     /// Number of follow-up messages awaiting delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_follow_up_count: Option<usize>,
+    /// Texts of the steering messages awaiting delivery, in delivery order.
+    /// Snapshot-only readers may omit the field when the runtime queue is not
+    /// attached; a missing field means the texts are unknown, not that the
+    /// queue is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_steering: Option<Vec<String>>,
+    /// Texts of the follow-up messages awaiting delivery, in delivery order.
+    /// Omitted and interpreted like [`Self::pending_steering`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_follow_up: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering_mode: Option<RpcQueueMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1444,6 +1454,50 @@ mod tests {
         assert_eq!(wire["pendingMessageCount"], 7);
         assert!(wire.get("pendingSteeringCount").is_none());
         assert!(wire.get("pendingFollowUpCount").is_none());
+    }
+
+    #[test]
+    fn session_state_round_trips_pending_message_texts() {
+        let state = RpcSessionState {
+            pending_steering_count: Some(2),
+            pending_follow_up_count: Some(1),
+            pending_steering: Some(vec!["steer now".to_owned(), "steer later".to_owned()]),
+            pending_follow_up: Some(vec!["follow up".to_owned()]),
+            ..RpcSessionState::default()
+        };
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["pendingSteering"], json!(["steer now", "steer later"]));
+        assert_eq!(wire["pendingFollowUp"], json!(["follow up"]));
+        assert_eq!(wire["pendingSteeringCount"], 2);
+        assert_eq!(wire["pendingFollowUpCount"], 1);
+        assert_eq!(
+            serde_json::from_value::<RpcSessionState>(wire).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn session_state_omits_and_accepts_missing_pending_message_texts() {
+        let wire = serde_json::to_value(RpcSessionState::default()).unwrap();
+        assert!(wire.get("pendingSteering").is_none());
+        assert!(wire.get("pendingFollowUp").is_none());
+
+        let state: RpcSessionState = serde_json::from_value(json!({
+            "pendingMessageCount": 2,
+            "pendingSteeringCount": 1,
+            "pendingFollowUpCount": 1,
+        }))
+        .unwrap();
+        assert_eq!(state.pending_steering, None);
+        assert_eq!(state.pending_follow_up, None);
+        assert_eq!(state.pending_steering_count, Some(1));
+        assert_eq!(state.pending_follow_up_count, Some(1));
+
+        let empty: RpcSessionState =
+            serde_json::from_value(json!({ "pendingSteering": [], "pendingFollowUp": [] }))
+                .unwrap();
+        assert_eq!(empty.pending_steering, Some(Vec::new()));
+        assert_eq!(empty.pending_follow_up, Some(Vec::new()));
     }
 
     #[test]

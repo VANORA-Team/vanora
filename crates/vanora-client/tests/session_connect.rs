@@ -1270,6 +1270,75 @@ async fn snapshot_restores_compaction_before_the_replayed_end() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn session_snapshot_decodes_pending_message_texts() {
+    let (listener, client) = listener_and_client().await;
+    let queued = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": 11,
+        "state": {
+            "sessionId": SESSION_ID,
+            "messageCount": 2,
+            "pendingMessageCount": 2,
+            "pendingSteeringCount": 1,
+            "pendingFollowUpCount": 1,
+            "pendingSteering": ["apply this steering input"],
+            "pendingFollowUp": ["then this follow-up"],
+        },
+        "entries": [],
+        "leafId": null,
+    });
+    let counts_only = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "cursor": 12,
+        "state": {
+            "sessionId": SESSION_ID,
+            "messageCount": 2,
+            "pendingMessageCount": 2,
+            "pendingSteeringCount": 1,
+            "pendingFollowUpCount": 1,
+        },
+        "entries": [],
+        "leafId": null,
+    });
+    let server = tokio::spawn(async move {
+        for body in [queued, counts_only] {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &body.to_string(),
+            )
+            .await;
+        }
+    });
+
+    let snapshot = client.session_snapshot(SESSION_ID).await.unwrap();
+    assert_eq!(
+        snapshot.state.pending_steering,
+        Some(vec!["apply this steering input".to_owned()])
+    );
+    assert_eq!(
+        snapshot.state.pending_follow_up,
+        Some(vec!["then this follow-up".to_owned()])
+    );
+    assert_eq!(snapshot.state.pending_steering_count, Some(1));
+    assert_eq!(snapshot.state.pending_follow_up_count, Some(1));
+
+    // A snapshot without the arrays keeps its counts and reports unknown texts.
+    let legacy = client.session_snapshot(SESSION_ID).await.unwrap();
+    assert_eq!(legacy.state.pending_steering, None);
+    assert_eq!(legacy.state.pending_follow_up, None);
+    assert_eq!(legacy.state.pending_steering_count, Some(1));
+    assert_eq!(legacy.state.pending_follow_up_count, Some(1));
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn serve_linear_snapshot(depth: usize) -> (RemoteServerClient, JoinHandle<()>) {
     let (listener, client) = listener_and_client().await;
     let server = tokio::spawn(async move {

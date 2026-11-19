@@ -582,6 +582,14 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     assert_eq!(queued_follow_up["runId"], run_id);
     let queued = snapshot(&viewer, &session_id).await;
     assert_queue_snapshot(&queued, 1, 1, true);
+    assert_eq!(
+        queued.state.pending_steering,
+        Some(vec![steering.to_owned()])
+    );
+    assert_eq!(
+        queued.state.pending_follow_up,
+        Some(vec![follow_up.to_owned()])
+    );
     let (mut view_writer, mut view_reader) = viewer
         .connect_session_after(&session_id, Some(before_queue.cursor))
         .await
@@ -604,6 +612,8 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     assert_eq!(queried["pendingSteeringCount"], 1);
     assert_eq!(queried["pendingFollowUpCount"], 1);
     assert_eq!(queried["pendingMessageCount"], 2);
+    assert_eq!(queried["pendingSteering"], json!([steering]));
+    assert_eq!(queried["pendingFollowUp"], json!([follow_up]));
 
     request_success(
         &mut writer,
@@ -639,6 +649,8 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     .await;
     let delivered = snapshot(&viewer, &session_id).await;
     assert_queue_snapshot(&delivered, 0, 0, false);
+    assert_eq!(delivered.state.pending_steering, Some(Vec::new()));
+    assert_eq!(delivered.state.pending_follow_up, Some(Vec::new()));
     let user_messages = delivered
         .entries
         .entries
@@ -690,6 +702,11 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     let pending = snapshot(&viewer, &session_id).await;
     assert!(pending.active_run.is_none());
     assert_queue_snapshot(&pending, 0, 1, true);
+    assert_eq!(pending.state.pending_steering, Some(Vec::new()));
+    assert_eq!(
+        pending.state.pending_follow_up,
+        Some(vec![retained.to_owned()])
+    );
     let cleared = request_success(
         &mut writer,
         &mut reader,
