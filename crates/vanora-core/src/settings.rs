@@ -460,9 +460,9 @@ fn read_task_completion_notification_mode(
     path: &Path,
     fields: &Map<String, Value>,
 ) -> Option<TaskCompletionNotificationMode> {
-    let notifications = match fields.get("notifications") {
-        None => return None,
-        Some(value) => match value.as_object() {
+    let notifications = {
+        let value = fields.get("notifications")?;
+        match value.as_object() {
             Some(value) => value,
             None => {
                 eprintln!(
@@ -471,7 +471,7 @@ fn read_task_completion_notification_mode(
                 );
                 return None;
             }
-        },
+        }
     };
     read_setting(
         path,
