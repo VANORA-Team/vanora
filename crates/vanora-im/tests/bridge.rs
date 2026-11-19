@@ -601,22 +601,23 @@ async fn image_paths_outside_the_spool_are_not_read() {
                 .any(|action| action["type"] == "edit" && final_text(action))
         })
         .await;
-    let requests = requests.lock().expect("requests");
-    let user = requests[0]["messages"]
-        .as_array()
-        .expect("messages")
-        .iter()
-        .find(|message| message["role"] == "user")
-        .expect("user message")
-        .to_string();
-    assert!(
-        !user.contains("image_url"),
-        "the path outside the spool became an image: {user}"
-    );
-    assert!(
-        user.contains("secret.png"),
-        "the rejected attachment is reported: {user}"
-    );
-    drop(requests);
+    {
+        let requests = requests.lock().expect("requests");
+        let user = requests[0]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message")
+            .to_string();
+        assert!(
+            !user.contains("image_url"),
+            "the path outside the spool became an image: {user}"
+        );
+        assert!(
+            user.contains("secret.png"),
+            "the rejected attachment is reported: {user}"
+        );
+    }
     harness.stop().await;
 }
