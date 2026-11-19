@@ -1589,6 +1589,18 @@ fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) 
     output
 }
 
+/// Highlights one output line as `language`, carrying block-comment state across rows.
+///
+/// This is the fence highlighter the markdown renderer uses, exposed for the tool card's read
+/// preview. A language outside the highlighter's set falls back to plain code styling.
+pub(crate) fn highlight_tool_line(
+    language: &str,
+    line: &str,
+    in_block_comment: &mut bool,
+) -> Vec<Span<'static>> {
+    highlight_code_line(line, language, in_block_comment).spans
+}
+
 fn code_string_end(line: &str, start: usize, delimiter: char) -> usize {
     let mut escaped = false;
     for (offset, character) in line[start + delimiter.len_utf8()..].char_indices() {

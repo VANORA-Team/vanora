@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{
     ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_summary,
-    widgets::text,
+    widgets::{markdown, text},
 };
 
 /// The status label, its color and the background of one call state.
@@ -127,8 +127,10 @@ fn collapsed(
             collapsed_bash_preview(output_preview, width, tool_details_key, output_style);
         (notice, preview, None)
     } else if detail.name == "read" {
+        let path = detail.input.get("path").and_then(Value::as_str);
         let (preview, notice) = collapsed_read_preview(
             output_preview,
+            path,
             detail.is_error,
             tool_details_key,
             output_style,
@@ -163,6 +165,9 @@ fn collapsed(
         tool_call_summary(detail, workspace_root)
     );
     let mut lines = vec![styled_row(card.row("toolTitle"), title)];
+    if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
+        lines.extend(collapsed_edit_preview(&detail.input, tool_details_key));
+    }
     if let Some(preview_start_notice) = preview_start_notice {
         lines.push(muted_row(preview_start_notice));
     }
@@ -549,8 +554,41 @@ pub(crate) fn collapsed_write_preview(
     (preview, notice)
 }
 
+/// The markdown fence languages the tool card can highlight, keyed by file extension.
+const HIGHLIGHTED_READ_EXTENSIONS: &[&str] = &[
+    "rust",
+    "rs",
+    "javascript",
+    "js",
+    "jsx",
+    "typescript",
+    "ts",
+    "tsx",
+    "python",
+    "py",
+    "json",
+    "jsonc",
+    "bash",
+    "sh",
+    "shell",
+    "zsh",
+    "go",
+    "toml",
+    "yaml",
+    "yml",
+];
+
+/// The highlighter language a read path names, when its extension is one markdown knows.
+fn read_preview_language(path: &str) -> Option<String> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    HIGHLIGHTED_READ_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some(extension)
+}
+
 pub(crate) fn collapsed_read_preview(
     output: &str,
+    path: Option<&str>,
     is_error: bool,
     tool_details_key: &str,
     style: Style,
@@ -560,15 +598,117 @@ pub(crate) fn collapsed_read_preview(
     if !is_error || output.is_empty() {
         return (Vec::new(), None);
     }
+    let language = path.and_then(read_preview_language);
+    let mut in_block_comment = false;
     let output_lines = output.lines().collect::<Vec<_>>();
     let preview = output_lines
         .iter()
         .take(MAX_ERROR_LINES)
-        .map(|line| styled_row(style, sanitize_terminal_text(line)))
+        .map(|line| {
+            let sanitized = sanitize_terminal_text(line);
+            match &language {
+                Some(language) => text::line(markdown::highlight_tool_line(
+                    language,
+                    &sanitized,
+                    &mut in_block_comment,
+                )),
+                None => styled_row(style, sanitized),
+            }
+        })
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
     let notice = (omitted_lines > 0).then(|| more_lines_hint(omitted_lines, tool_details_key));
     (preview, notice)
+}
+
+/// The `+`/`-`/context lines of an edit call's input diff, capped at the preview length.
+///
+/// Returns the rows and how many the cap hides, or `None` when the input carries no replacement.
+fn edit_preview_rows(input: &Value) -> Option<(Vec<(char, String)>, usize)> {
+    const MAX_PREVIEW_LINES: usize = 12;
+
+    input.get("path").and_then(Value::as_str)?;
+    let pairs = match input.get("edits").and_then(Value::as_array) {
+        Some(edits) => edits
+            .iter()
+            .filter_map(|edit| {
+                Some((
+                    edit.get("oldText")?.as_str()?,
+                    edit.get("newText")?.as_str()?,
+                ))
+            })
+            .collect::<Vec<_>>(),
+        None => vec![(
+            input.get("oldText").and_then(Value::as_str)?,
+            input.get("newText").and_then(Value::as_str)?,
+        )],
+    };
+
+    let mut rows = Vec::new();
+    let mut changed = false;
+    for (old, new) in pairs {
+        let old_lines = old.lines().collect::<Vec<_>>();
+        let new_lines = new.lines().collect::<Vec<_>>();
+        let prefix = old_lines
+            .iter()
+            .zip(&new_lines)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let max_suffix = old_lines.len().min(new_lines.len()).saturating_sub(prefix);
+        let suffix = old_lines
+            .iter()
+            .rev()
+            .zip(new_lines.iter().rev())
+            .take(max_suffix)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let removed = &old_lines[prefix..old_lines.len() - suffix];
+        let added = &new_lines[prefix..new_lines.len() - suffix];
+        changed |= !removed.is_empty() || !added.is_empty();
+        rows.extend(
+            old_lines[..prefix]
+                .iter()
+                .map(|line| (' ', (*line).to_owned())),
+        );
+        rows.extend(removed.iter().map(|line| ('-', (*line).to_owned())));
+        rows.extend(added.iter().map(|line| ('+', (*line).to_owned())));
+        rows.extend(
+            old_lines[old_lines.len() - suffix..]
+                .iter()
+                .map(|line| (' ', (*line).to_owned())),
+        );
+    }
+    if !changed {
+        return None;
+    }
+    let hidden = rows.len().saturating_sub(MAX_PREVIEW_LINES);
+    rows.truncate(MAX_PREVIEW_LINES);
+    Some((rows, hidden))
+}
+
+/// The call-stage diff preview of an edit, built from its input until the result diff arrives.
+fn collapsed_edit_preview(input: &Value, tool_details_key: &str) -> Vec<Line<'static>> {
+    let Some((rows, hidden)) = edit_preview_rows(input) else {
+        return Vec::new();
+    };
+    let mut lines = rows
+        .into_iter()
+        .map(|(marker, line)| {
+            let color = match marker {
+                '+' => "toolDiffAdded",
+                '-' => "toolDiffRemoved",
+                _ => "toolDiffContext",
+            };
+            text::line(vec![text::span(
+                theme::fg(color),
+                sanitize_terminal_text(&format!("{marker}{line}")),
+            )])
+        })
+        .collect::<Vec<_>>();
+    if hidden > 0 {
+        lines.push(muted_row(more_lines_hint(hidden, tool_details_key)));
+    }
+    lines
 }
 
 pub(crate) fn render_tool_result_details(
@@ -792,7 +932,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 184);
+        assert_eq!(cases, 192);
     }
 
     #[test]
@@ -828,8 +968,13 @@ mod tests {
     #[test]
     fn collapsed_read_preview_hides_success_output() {
         init_test_theme();
-        let (preview, notice) =
-            collapsed_read_preview("line 1\nline 2", false, "Ctrl+O", theme::fg("toolOutput"));
+        let (preview, notice) = collapsed_read_preview(
+            "line 1\nline 2",
+            Some("src/lib.rs"),
+            false,
+            "Ctrl+O",
+            theme::fg("toolOutput"),
+        );
 
         assert!(preview.is_empty());
         assert!(notice.is_none());
@@ -842,7 +987,13 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let (preview, notice) = collapsed_read_preview(&output, true, "Ctrl+O", theme::fg("error"));
+        let (preview, notice) = collapsed_read_preview(
+            &output,
+            Some("notes.md"),
+            true,
+            "Ctrl+O",
+            theme::fg("error"),
+        );
 
         assert_eq!(
             texts(&preview),
@@ -851,6 +1002,53 @@ mod tests {
         assert_eq!(
             notice.as_deref(),
             Some("... (2 more lines, Ctrl+O to expand)")
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_highlights_a_known_extension() {
+        init_test_theme();
+        let (preview, notice) = collapsed_read_preview(
+            "fn main() {\n    let answer = 42;\n}",
+            Some("src/main.rs"),
+            true,
+            "Ctrl+O",
+            theme::fg("error"),
+        );
+
+        assert!(notice.is_none());
+        assert_eq!(
+            texts(&preview),
+            ["fn main() {", "    let answer = 42;", "}"]
+        );
+        assert!(
+            preview[0]
+                .spans
+                .iter()
+                .any(|span| span.content == "fn" && span.style == theme::fg("syntaxKeyword")),
+            "the keyword keeps its syntax colour: {:?}",
+            preview[0].spans
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_keeps_plain_rows_for_unknown_extensions() {
+        init_test_theme();
+        let (preview, _) = collapsed_read_preview(
+            "fn main() {\n}",
+            Some("notes.md"),
+            true,
+            "Ctrl+O",
+            theme::fg("error"),
+        );
+
+        assert_eq!(texts(&preview), ["fn main() {", "}"]);
+        assert!(
+            preview
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style == theme::fg("error")),
+            "an unknown extension keeps the plain output colour"
         );
     }
 
@@ -898,6 +1096,115 @@ mod tests {
             notice.as_deref(),
             Some("... (3 more lines, 13 total, Ctrl+O to expand)")
         );
+    }
+
+    #[test]
+    fn collapsed_edit_preview_marks_removed_and_added_lines() {
+        init_test_theme();
+        let input = json!({
+            "path": "src/lib.rs",
+            "oldText": "fn old() {\n    // gone\n}",
+            "newText": "fn old() {\n    // kept\n}"
+        });
+        let lines = collapsed_edit_preview(&input, "Ctrl+O");
+
+        assert_eq!(
+            texts(&lines),
+            [" fn old() {", "-    // gone", "+    // kept", " }"]
+        );
+        assert_eq!(lines[0].spans[0].style, theme::fg("toolDiffContext"));
+        assert_eq!(lines[1].spans[0].style, theme::fg("toolDiffRemoved"));
+        assert_eq!(lines[2].spans[0].style, theme::fg("toolDiffAdded"));
+    }
+
+    #[test]
+    fn collapsed_edit_preview_reads_the_edits_array() {
+        init_test_theme();
+        let input = json!({
+            "path": "src/lib.rs",
+            "edits": [
+                {"oldText": "a", "newText": "b"},
+                {"oldText": "c", "newText": "d"}
+            ]
+        });
+        let lines = collapsed_edit_preview(&input, "Ctrl+O");
+
+        assert_eq!(texts(&lines), ["-a", "+b", "-c", "+d"]);
+    }
+
+    #[test]
+    fn collapsed_edit_preview_caps_at_twelve_rows() {
+        init_test_theme();
+        let content = (1..=20)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = json!({"path": "out.txt", "oldText": "", "newText": content});
+        let lines = collapsed_edit_preview(&input, "Ctrl+O");
+
+        assert_eq!(lines.len(), 13);
+        assert_eq!(text_of(&lines[0]), "+1");
+        assert_eq!(text_of(&lines[11]), "+12");
+        assert_eq!(text_of(&lines[12]), "... (8 more lines, Ctrl+O to expand)");
+    }
+
+    #[test]
+    fn collapsed_edit_preview_needs_a_path_and_a_change() {
+        init_test_theme();
+        assert!(
+            collapsed_edit_preview(&json!({"oldText": "a", "newText": "b"}), "Ctrl+O").is_empty(),
+            "a missing path has no preview"
+        );
+        assert!(
+            collapsed_edit_preview(
+                &json!({"path": "src/lib.rs", "oldText": "a", "newText": "a"}),
+                "Ctrl+O"
+            )
+            .is_empty(),
+            "an unchanged replacement has no diff rows"
+        );
+    }
+
+    #[test]
+    fn running_edit_card_previews_the_input_diff() {
+        init_test_theme();
+        let detail = running(tool_detail(
+            "edit",
+            json!({"path": "src/lib.rs", "oldText": "old", "newText": "new"}),
+        ));
+        let lines = render(&detail, false, false, 80, None, "Ctrl+O");
+
+        assert_eq!(
+            card_texts(&lines),
+            ["", "   edit: src/lib.rs", " -old", " +new", ""]
+        );
+    }
+
+    #[test]
+    fn running_edit_card_prefers_the_server_preview_diff() {
+        init_test_theme();
+        let mut detail = running(tool_detail(
+            "edit",
+            json!({"path": "src/lib.rs", "oldText": "old", "newText": "new"}),
+        ));
+        detail.preview_details = Some(json!({
+            "diff": "-server\n+server",
+            "editDiff": {
+                "path": "src/lib.rs",
+                "replacementCount": 1,
+                "addedLines": 1,
+                "removedLines": 1
+            }
+        }));
+        let lines = render(&detail, false, false, 80, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+
+        assert!(
+            rows.iter().all(|row| !row.contains("-old")),
+            "the input preview does not repeat the server diff: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("-server")));
+        assert!(rows.iter().any(|row| row.contains("+server")));
     }
 
     #[test]
@@ -1145,6 +1452,10 @@ mod tests {
             }),
         );
         edit_expanded.preview_details = Some(edit_diff);
+        let edit_running = running(tool_detail(
+            "edit",
+            json!({"path": "src/lib.rs", "oldText": "old", "newText": "new"}),
+        ));
         let mut calls = tool_detail("mcp", json!({"tool": "search"}));
         calls.result_details = Some(json!({
             "calls": [
@@ -1275,6 +1586,7 @@ mod tests {
             ),
             ("edit diff preview", with_output(edit, "")),
             ("edit expanded args", edit_expanded),
+            ("edit running preview", edit_running),
             ("todo list preview", todo),
             ("todo list empty", todo_empty),
             (
@@ -1404,24 +1716,79 @@ mod tests {
 
     fn legacy_collapsed_read_preview(
         output: &str,
+        path: Option<&str>,
         is_error: bool,
         tool_details_key: &str,
+        background: &str,
     ) -> (Vec<String>, Option<String>) {
         const MAX_ERROR_LINES: usize = 10;
 
         if !is_error || output.is_empty() {
             return (Vec::new(), None);
         }
+        let language = path.and_then(read_preview_language);
+        let mut in_block_comment = false;
         let output_lines = output.lines().collect::<Vec<_>>();
         let preview = output_lines
             .iter()
             .take(MAX_ERROR_LINES)
-            .map(|line| sanitize_terminal_text(line))
+            .map(|line| {
+                let sanitized = sanitize_terminal_text(line);
+                match &language {
+                    Some(language) => {
+                        let mut spans = markdown::highlight_tool_line(
+                            language,
+                            &sanitized,
+                            &mut in_block_comment,
+                        );
+                        let band = theme::bg(background);
+                        for span in &mut spans {
+                            span.style = span.style.patch(band);
+                        }
+                        text::to_ansi(&[text::line(spans)])
+                    }
+                    None => theme::styled(Some("error"), Some(background), &sanitized),
+                }
+            })
             .collect::<Vec<_>>();
         let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
         let notice =
             (omitted_lines > 0).then(|| legacy_more_lines_hint(omitted_lines, tool_details_key));
         (preview, notice)
+    }
+
+    /// The input diff the call stage paints before the server's preview diff arrives.
+    fn legacy_collapsed_edit_preview(
+        input: &Value,
+        tool_details_key: &str,
+        background: &str,
+    ) -> Vec<String> {
+        let Some((rows, hidden)) = edit_preview_rows(input) else {
+            return Vec::new();
+        };
+        let mut lines = rows
+            .into_iter()
+            .map(|(marker, line)| {
+                let color = match marker {
+                    '+' => "toolDiffAdded",
+                    '-' => "toolDiffRemoved",
+                    _ => "toolDiffContext",
+                };
+                theme::styled(
+                    Some(color),
+                    Some(background),
+                    &sanitize_terminal_text(&format!("{marker}{line}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        if hidden > 0 {
+            lines.push(theme::styled(
+                Some("muted"),
+                Some(background),
+                &legacy_more_lines_hint(hidden, tool_details_key),
+            ));
+        }
+        lines
     }
 
     /// The rows the ANSI path paints: the frozen builder's rows, each carrying the SGR state in
@@ -1500,10 +1867,13 @@ mod tests {
                     legacy_collapsed_bash_preview(output_preview, width, tool_details_key);
                 (omitted_notice, preview, None)
             } else if detail.name == "read" {
+                let path = detail.input.get("path").and_then(Value::as_str);
                 let (preview, omitted_notice) = legacy_collapsed_read_preview(
                     output_preview,
+                    path,
                     detail.is_error,
                     tool_details_key,
+                    background,
                 );
                 (None, preview, omitted_notice)
             } else if detail.name == "find" {
@@ -1540,6 +1910,13 @@ mod tests {
                 background,
                 width,
             ));
+            if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
+                rows.extend(
+                    legacy_collapsed_edit_preview(&detail.input, tool_details_key, background)
+                        .iter()
+                        .map(|row| legacy_band_row(row, background, width)),
+                );
+            }
             if let Some(preview_start_notice) = preview_start_notice {
                 rows.push(legacy_band_row(
                     &theme::styled(Some("muted"), Some(background), &preview_start_notice),
@@ -1554,15 +1931,19 @@ mod tests {
                     "toolOutput"
                 };
                 rows.extend(preview_lines.iter().map(|line| {
-                    legacy_band_row(
-                        &theme::styled(
-                            Some(output_color),
-                            Some(background),
-                            &sanitize_terminal_text(line),
-                        ),
-                        background,
-                        width,
-                    )
+                    if detail.name == "read" {
+                        legacy_band_row(line, background, width)
+                    } else {
+                        legacy_band_row(
+                            &theme::styled(
+                                Some(output_color),
+                                Some(background),
+                                &sanitize_terminal_text(line),
+                            ),
+                            background,
+                            width,
+                        )
+                    }
                 }));
                 if let Some(more_notice) = more_notice {
                     rows.push(legacy_band_row(
