@@ -21984,16 +21984,14 @@ fn draw(
     let status_row = pending_start_row.saturating_sub(1);
     let chat_bottom_row = status_row.saturating_sub(1);
     // The tab strip is the only pinned row. Everything between it and the dock is one document
-    // that scrolls, so the header line and the progress summary scroll away with the history.
+    // that scrolls, so the header rows and the progress summary scroll away with the history.
     let transcript_start = 1usize;
     let keymap = app.keymap.current();
     let (tab_strip, tab_hits) =
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
     paint_line(frame, 0, tab_strip);
-    let mut document_prefix = vec![
-        widgets::header::header(app),
-        widgets::progress::progress_summary(app),
-    ];
+    let mut document_prefix = widgets::header::header(app);
+    document_prefix.push(widgets::progress::progress_summary(app));
     if app.show_progress_details && !app.show_todos && !app.show_goal {
         let panel_lines = widgets::progress::progress_panel(app);
         if !panel_lines.is_empty() {

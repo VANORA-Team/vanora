@@ -184,13 +184,13 @@ mod tests {
     };
 
     #[test]
-    fn header_paints_the_same_cells_as_the_ansi_row() {
+    fn header_paints_the_same_cells_as_the_ansi_rows() {
         init_test_theme();
         let app = test_app();
 
         let mut cases = 0;
         for width in [20u16, 40, 120] {
-            assert_same_row(
+            assert_same_rows(
                 &format!("header width {width}"),
                 &header::header(&app),
                 &legacy_header(&app),
@@ -621,16 +621,26 @@ mod tests {
         let buffer = terminal.backend().buffer().clone();
         let (ansi_tabs, _) = legacy_tab_strip(&tabs, 0, usize::from(width), 0);
         let footer = legacy_footer_lines(&app, &tabs, 0, usize::from(width));
-        // The tab strip is the pinned row; the header line and the progress summary open the
+        // The tab strip is the pinned row; the header rows and the progress summary open the
         // scrolling document below it.
-        for (row, label, ansi) in [
-            (0u16, "tab strip", ansi_tabs),
-            (1, "header", legacy_header(&app)),
-            (2, "progress summary", legacy_progress_summary(&app)),
-            (height - 2, "footer pwd", footer[0].clone()),
-            (height - 1, "footer stats", footer[1].clone()),
-        ] {
-            assert_same_frame_row(label, &buffer, row, &ansi, width);
+        let header_rows = legacy_header(&app);
+        let mut rows = vec![(0u16, "tab strip".to_owned(), ansi_tabs)];
+        rows.extend(header_rows.iter().enumerate().map(|(index, ansi)| {
+            (
+                (index + 1) as u16,
+                format!("header row {index}"),
+                ansi.clone(),
+            )
+        }));
+        rows.push((
+            (header_rows.len() + 1) as u16,
+            "progress summary".to_owned(),
+            legacy_progress_summary(&app),
+        ));
+        rows.push((height - 2, "footer pwd".to_owned(), footer[0].clone()));
+        rows.push((height - 1, "footer stats".to_owned(), footer[1].clone()));
+        for (row, label, ansi) in rows {
+            assert_same_frame_row(&label, &buffer, row, &ansi, width);
         }
     }
 
@@ -979,24 +989,37 @@ mod tests {
         app
     }
 
-    fn legacy_header(app: &App) -> String {
+    fn legacy_header(app: &App) -> Vec<String> {
         let version = env!("CARGO_PKG_VERSION");
         let keymap = app.keymap.current();
         let header_hint = format!(
-            "Ctrl+C clear · Ctrl+D exit · {} new · {} switch · {} model · {} details · {} thinking · {} goal/TODO",
-            keymap.display_keys(keymap::TAB_NEW),
-            keymap.display_keys(keymap::TAB_NEXT),
-            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
+            "{} interrupt · {}/{} clear/exit · / commands · ! bash · {} more",
+            keymap.display_keys(keymap::APP_INTERRUPT),
+            keymap.display_keys(keymap::APP_CLEAR),
+            keymap.display_keys(keymap::APP_EXIT),
             keymap.display_keys(keymap::TOOLS_EXPAND),
-            keymap.display_keys(keymap::THINKING_TOGGLE),
-            keymap.display_keys(keymap::PROGRESS_TOGGLE),
         );
-        format!(
-            " {} {}  {} ",
-            theme::foreground("accent", "Vanora"),
-            theme::foreground("dim", &format!("v{version}")),
-            theme::foreground("muted", &header_hint)
-        )
+        let help = format!(
+            "Press {} to show full startup help.",
+            keymap.display_keys(keymap::TOOLS_EXPAND)
+        );
+        vec![
+            format!(
+                " {}  {}",
+                theme::foreground("accent", "Vanora"),
+                theme::foreground("dim", &format!("v{version}"))
+            ),
+            format!(" {}", theme::foreground("muted", &header_hint)),
+            format!(" {}", theme::foreground("dim", &help)),
+            " ".to_owned(),
+            format!(
+                " {}",
+                theme::foreground(
+                    "dim",
+                    "Vanora can explain its own features and look up its docs. Ask it how to use or extend Vanora."
+                )
+            ),
+        ]
     }
 
     fn legacy_render_tab_label(
