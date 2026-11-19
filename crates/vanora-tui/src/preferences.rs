@@ -40,6 +40,7 @@ const SHOW_HARDWARE_CURSOR: &str = "showHardwareCursor";
 const FULLSCREEN_SCROLLBAR: &str = "fullscreenScrollbar";
 const FULLSCREEN_COPY_ON_SELECT: &str = "fullscreenCopyOnSelect";
 const FULLSCREEN_WHEEL_SCROLL_LINES: &str = "fullscreenWheelScrollLines";
+const TUI_MODE: &str = "tuiMode";
 const MARKDOWN: &str = "markdown";
 const MERMAID: &str = "mermaid";
 const CODE_BLOCK_INDENT: &str = "codeBlockIndent";
@@ -79,6 +80,40 @@ impl ScrollbarMode {
             Self::Auto => Self::Always,
             Self::Always => Self::Hidden,
             Self::Hidden => Self::Auto,
+        }
+    }
+}
+
+/// Where the TUI paints. Pi 1.5.2 defaults to the alternate screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TuiMode {
+    /// Paint into the terminal's main screen so finished frames stay in scrollback.
+    Regular,
+    /// Paint into the alternate screen.
+    #[default]
+    Fullscreen,
+}
+
+impl TuiMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "regular" => Some(Self::Regular),
+            "fullscreen" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Regular => Self::Fullscreen,
+            Self::Fullscreen => Self::Regular,
         }
     }
 }
@@ -177,6 +212,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) fullscreen_copy_on_select: bool,
     /// `fullscreenWheelScrollLines`: transcript rows per wheel notch; `None` means automatic.
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
+    /// `tuiMode`: paint the TUI into the main screen or the alternate screen. Read once at startup.
+    pub(crate) tui_mode: TuiMode,
     /// `markdown.mermaid`: render supported mermaid fences as diagrams, or keep them as code.
     pub(crate) markdown_mermaid: MarkdownMermaidMode,
     /// `markdown.codeBlockIndent`: the spaces in front of fenced code lines.
@@ -204,6 +241,7 @@ impl Default for TuiPreferences {
             fullscreen_scrollbar: ScrollbarMode::Auto,
             fullscreen_copy_on_select: true,
             fullscreen_wheel_scroll_lines: None,
+            tui_mode: TuiMode::Fullscreen,
             markdown_mermaid: MarkdownMermaidMode::Streaming,
             markdown_code_block_indent: "  ".to_owned(),
         }
@@ -294,6 +332,11 @@ impl TuiPreferences {
                 .or(defaults.fullscreen_wheel_scroll_lines),
             None => defaults.fullscreen_wheel_scroll_lines,
         };
+        let tui_mode = value
+            .get(TUI_MODE)
+            .and_then(Value::as_str)
+            .and_then(TuiMode::parse)
+            .unwrap_or(defaults.tui_mode);
         let markdown = value.get(MARKDOWN).and_then(Value::as_object);
         let markdown_mermaid = markdown
             .and_then(|section| section.get(MERMAID))
@@ -325,6 +368,7 @@ impl TuiPreferences {
             fullscreen_scrollbar,
             fullscreen_copy_on_select,
             fullscreen_wheel_scroll_lines,
+            tui_mode,
             markdown_mermaid,
             markdown_code_block_indent,
         }
@@ -446,6 +490,10 @@ impl TuiPreferences {
             Some(5) => Some(10),
             Some(_) => None,
         }
+    }
+
+    pub(crate) fn next_tui_mode(&self) -> TuiMode {
+        self.tui_mode.next()
     }
 
     pub(crate) fn next_markdown_mermaid(&self) -> MarkdownMermaidMode {
@@ -729,6 +777,12 @@ pub(crate) fn set_fullscreen_wheel_scroll_lines(value: Option<usize>) -> Result<
     })
 }
 
+pub(crate) fn set_tui_mode(value: TuiMode) -> Result<()> {
+    persist(TUI_MODE, json!(value.as_str()), |preferences| {
+        preferences.tui_mode = value;
+    })
+}
+
 pub(crate) fn set_markdown_mermaid(value: MarkdownMermaidMode) -> Result<()> {
     persist_nested(&[MARKDOWN, MERMAID], json!(value.as_str()), |preferences| {
         preferences.markdown_mermaid = value;
@@ -810,6 +864,7 @@ mod tests {
         assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
         assert!(defaults.fullscreen_copy_on_select);
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
+        assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
         assert_eq!(defaults.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(defaults.markdown_code_block_indent, "  ");
 
@@ -833,6 +888,7 @@ mod tests {
             "fullscreenScrollbar": "hidden",
             "fullscreenCopyOnSelect": false,
             "fullscreenWheelScrollLines": 500,
+            "tuiMode": "regular",
             "markdown": {"mermaid": "off", "codeBlockIndent": "    "}
         }));
         assert_eq!(clamped.editor_padding_x, 3);
@@ -856,6 +912,7 @@ mod tests {
         assert_eq!(clamped.fullscreen_scrollbar, ScrollbarMode::Hidden);
         assert!(!clamped.fullscreen_copy_on_select);
         assert_eq!(clamped.fullscreen_wheel_scroll_lines, Some(100));
+        assert_eq!(clamped.tui_mode, TuiMode::Regular);
         assert_eq!(clamped.markdown_mermaid, MarkdownMermaidMode::Off);
         assert_eq!(clamped.markdown_code_block_indent, "    ");
 
@@ -875,6 +932,7 @@ mod tests {
             "fullscreenScrollbar": "sometimes",
             "fullscreenCopyOnSelect": "no",
             "fullscreenWheelScrollLines": "lots",
+            "tuiMode": "windowed",
             "markdown": {"mermaid": "maybe", "codeBlockIndent": "abcdefghijk"}
         }));
         assert!(!invalid.hide_thinking_block);
@@ -891,6 +949,7 @@ mod tests {
         assert_eq!(invalid.fullscreen_scrollbar, ScrollbarMode::Auto);
         assert!(invalid.fullscreen_copy_on_select);
         assert_eq!(invalid.fullscreen_wheel_scroll_lines, None);
+        assert_eq!(invalid.tui_mode, TuiMode::Fullscreen);
         assert_eq!(invalid.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(invalid.markdown_code_block_indent, "  ");
 
@@ -957,6 +1016,7 @@ mod tests {
         persist_value(&path, FULLSCREEN_SCROLLBAR, json!("hidden")).unwrap();
         persist_value(&path, FULLSCREEN_COPY_ON_SELECT, json!(false)).unwrap();
         persist_value(&path, FULLSCREEN_WHEEL_SCROLL_LINES, json!(10)).unwrap();
+        persist_value(&path, TUI_MODE, json!("regular")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, MERMAID], json!("off")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, CODE_BLOCK_INDENT], json!("    ")).unwrap();
 
@@ -974,6 +1034,7 @@ mod tests {
         assert_eq!(value["fullscreenScrollbar"], "hidden");
         assert_eq!(value["fullscreenCopyOnSelect"], false);
         assert_eq!(value["fullscreenWheelScrollLines"], 10);
+        assert_eq!(value["tuiMode"], "regular");
         assert_eq!(value["markdown"]["mermaid"], "off");
         assert_eq!(value["markdown"]["codeBlockIndent"], "    ");
 
@@ -987,6 +1048,7 @@ mod tests {
         assert_eq!(loaded.fullscreen_scrollbar, ScrollbarMode::Hidden);
         assert!(!loaded.fullscreen_copy_on_select);
         assert_eq!(loaded.fullscreen_wheel_scroll_lines, Some(10));
+        assert_eq!(loaded.tui_mode, TuiMode::Regular);
         assert_eq!(loaded.markdown_mermaid, MarkdownMermaidMode::Off);
         assert_eq!(loaded.markdown_code_block_indent, "    ");
 
@@ -1134,6 +1196,10 @@ mod tests {
             preferences.fullscreen_wheel_scroll_lines =
                 preferences.next_fullscreen_wheel_scroll_lines();
             assert_eq!(preferences.fullscreen_wheel_scroll_lines, expected);
+        }
+        for expected in [TuiMode::Regular, TuiMode::Fullscreen] {
+            preferences.tui_mode = preferences.next_tui_mode();
+            assert_eq!(preferences.tui_mode, expected);
         }
         for expected in [MarkdownMermaidMode::Off, MarkdownMermaidMode::Streaming] {
             preferences.markdown_mermaid = preferences.next_markdown_mermaid();

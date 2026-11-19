@@ -11,6 +11,7 @@ pub(crate) mod image_protocol;
 mod input;
 mod keymap;
 mod login;
+mod main_screen;
 mod paint;
 mod preferences;
 mod program_status;
@@ -1468,6 +1469,7 @@ enum SettingsRow {
     Model,
     ThinkingLevel,
     Theme,
+    TuiMode,
     AutoCompaction,
     AutoRetry,
     TaskCompletionNotifications,
@@ -1500,6 +1502,7 @@ impl SettingsRow {
             Self::Model => "Model",
             Self::ThinkingLevel => "Thinking level",
             Self::Theme => "Theme",
+            Self::TuiMode => "TUI mode",
             Self::AutoCompaction => "Auto-compaction",
             Self::AutoRetry => "Auto-retry",
             Self::TaskCompletionNotifications => "Task completion notifications",
@@ -1532,6 +1535,9 @@ impl SettingsRow {
             Self::Model => "Select the model for this session",
             Self::ThinkingLevel => "Reasoning effort for the current model",
             Self::Theme => "Color theme for the interface",
+            Self::TuiMode => {
+                "Paint in the main screen so finished frames stay in scrollback, or fullscreen; restart to apply"
+            }
             Self::AutoCompaction => "Automatically compact context when it gets too large",
             Self::AutoRetry => "Automatically retry transient provider errors",
             Self::TaskCompletionNotifications => {
@@ -7746,6 +7752,9 @@ struct TerminalIo(Arc<Mutex<TerminalState>>);
 #[derive(Default)]
 struct TerminalState {
     restored: bool,
+    tui_mode: preferences::TuiMode,
+    /// Row history for `tuiMode=regular`; unused in fullscreen mode.
+    main_screen: main_screen::MainScreenRenderer,
     terminal_focused: bool,
     keyboard_enhancement_pushed: bool,
     modify_other_keys_active: bool,
@@ -7769,6 +7778,10 @@ impl TerminalIo {
         self.lock().generation
     }
 
+    fn tui_mode(&self) -> preferences::TuiMode {
+        self.lock().tui_mode
+    }
+
     fn is_terminal_focused(&self) -> bool {
         self.lock().terminal_focused
     }
@@ -7782,7 +7795,18 @@ impl TerminalIo {
         if !state.restored {
             state.restored = true;
             let program_status = state.program_status.clear();
+            if state.tui_mode == preferences::TuiMode::Regular {
+                // Leave the shell prompt below the last main-screen frame. The
+                // frame itself stays on screen and in scrollback.
+                let finish = state.main_screen.finish();
+                if !finish.is_empty() {
+                    let mut stdout = io::stdout();
+                    let _ = stdout.write_all(finish.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
             restore_terminal(
+                state.tui_mode,
                 state.keyboard_enhancement_pushed,
                 state.modify_other_keys_active,
                 &program_status,
@@ -7793,10 +7817,13 @@ impl TerminalIo {
 }
 
 impl TerminalSession {
-    fn enter() -> Result<Self> {
+    fn enter(tui_mode: preferences::TuiMode) -> Result<Self> {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let session = Self {
-            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState::default()))),
+            terminal_io: TerminalIo(Arc::new(Mutex::new(TerminalState {
+                tui_mode,
+                ..TerminalState::default()
+            }))),
         };
         if let Err(error) = session.enter_modes() {
             session.terminal_io.restore();
@@ -7827,27 +7854,44 @@ impl TerminalSession {
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
+        let tui_mode = self.terminal_io.tui_mode();
         let show_hardware_cursor = preferences::current().show_hardware_cursor;
-        let enter_result = if show_hardware_cursor {
-            execute!(
-                stdout,
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableMouseCapture,
-                Print("\x1b[?1004h")
-            )
+        // The main screen keeps scrollback, so regular mode never enters the
+        // alternate screen and never captures the mouse; the terminal's own
+        // wheel scrolling moves the scrollback instead. It always hides the
+        // hardware cursor because `draw` paints the fake cursor into the frame.
+        let enter_result = if tui_mode == preferences::TuiMode::Regular {
+            execute!(stdout, Hide, EnableBracketedPaste, Print("\x1b[?1004h"))
         } else {
-            execute!(
-                stdout,
-                EnterAlternateScreen,
-                Hide,
-                EnableBracketedPaste,
-                EnableMouseCapture,
-                Print("\x1b[?1004h")
-            )
+            match show_hardware_cursor {
+                true => {
+                    execute!(
+                        stdout,
+                        EnterAlternateScreen,
+                        EnableBracketedPaste,
+                        EnableMouseCapture,
+                        Print("\x1b[?1004h")
+                    )
+                }
+                false => {
+                    execute!(
+                        stdout,
+                        EnterAlternateScreen,
+                        Hide,
+                        EnableBracketedPaste,
+                        EnableMouseCapture,
+                        Print("\x1b[?1004h")
+                    )
+                }
+            }
         };
         if let Err(error) = enter_result {
-            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
+            restore_terminal(
+                tui_mode,
+                keyboard_enhancement_pushed,
+                modify_other_keys_active,
+                &[],
+            );
             return Err(error).context("enter alternate screen");
         }
         #[cfg(unix)]
@@ -7863,7 +7907,7 @@ impl TerminalSession {
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                 )
             ) {
-                restore_terminal(false, modify_other_keys_active, &[]);
+                restore_terminal(tui_mode, false, modify_other_keys_active, &[]);
                 return Err(error).context("enable enhanced terminal keyboard input");
             }
             keyboard_enhancement_pushed = true;
@@ -7874,7 +7918,7 @@ impl TerminalSession {
             // confirms Kitty is unsupported; a timeout leaves input mode alone.
             if matches!(terminal::supports_keyboard_enhancement(), Ok(false)) {
                 if let Err(error) = execute!(stdout, Print("\x1b[>4;2m")) {
-                    restore_terminal(keyboard_enhancement_pushed, false, &[]);
+                    restore_terminal(tui_mode, keyboard_enhancement_pushed, false, &[]);
                     return Err(error).context("enable modifyOtherKeys fallback");
                 }
                 modify_other_keys_active = true;
@@ -7884,9 +7928,17 @@ impl TerminalSession {
         // EnableMouseCapture turns on normal tracking (1000), button-event tracking (1002) and
         // all-motion tracking (1003). Drag selection needs the motion events a held button
         // reports, so keep 1002 on; 1003 stays off so pointing the mouse without a button held
-        // still reports nothing.
-        if let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002h")) {
-            restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
+        // still reports nothing. Main-screen mode leaves the mouse to the terminal so its wheel
+        // and selection operate on the scrollback.
+        if tui_mode == preferences::TuiMode::Fullscreen
+            && let Err(error) = execute!(stdout, Print("\x1b[?1003l\x1b[?1002h"))
+        {
+            restore_terminal(
+                tui_mode,
+                keyboard_enhancement_pushed,
+                modify_other_keys_active,
+                &[],
+            );
             return Err(error)
                 .context("limit terminal mouse events to button drags and wheel input");
         }
@@ -7917,6 +7969,7 @@ impl Drop for TerminalSession {
 }
 
 fn restore_terminal(
+    tui_mode: preferences::TuiMode,
     _keyboard_enhancement_pushed: bool,
     modify_other_keys_active: bool,
     program_status: &[String],
@@ -7932,7 +7985,9 @@ fn restore_terminal(
     }
     let _ = write!(stdout, "\x1b[?1004l");
     let _ = execute!(stdout, DisableBracketedPaste);
-    let _ = execute!(stdout, DisableMouseCapture);
+    if tui_mode == preferences::TuiMode::Fullscreen {
+        let _ = execute!(stdout, DisableMouseCapture);
+    }
     #[cfg(unix)]
     if _keyboard_enhancement_pushed {
         // Pop before leaving the alternate screen; Kitty stores these flags
@@ -7944,7 +7999,9 @@ fn restore_terminal(
     }
     let _ = execute!(stdout, ResetColor);
     let _ = execute!(stdout, Show);
-    let _ = execute!(stdout, LeaveAlternateScreen);
+    if tui_mode == preferences::TuiMode::Fullscreen {
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
     let _ = stdout.flush();
     let _ = terminal::disable_raw_mode();
 }
@@ -8286,6 +8343,9 @@ pub async fn run() -> Result<()> {
         None => theme::initialize(args.use_theme.as_deref())?,
     }
     preferences::initialize(theme::settings_path());
+    // `tuiMode` is read once: switching it repaints the whole screen model, so the
+    // settings picker only persists the value and asks for a restart.
+    let tui_mode = preferences::current().tui_mode;
     let prompt = args.prompt.join(" ");
     let keybindings_path = args.keybindings.clone().or_else(|| {
         user_config_dir()
@@ -8780,7 +8840,7 @@ pub async fn run() -> Result<()> {
         )
     };
     let termination_signal = TerminationSignal::new()?;
-    let session = TerminalSession::enter()?;
+    let session = TerminalSession::enter(tui_mode)?;
     let terminal_io = session.terminal_io();
     let terminal_io_for_listener = terminal_io.clone();
     let termination_listener = tokio::spawn(async move {
@@ -8806,6 +8866,22 @@ pub async fn run() -> Result<()> {
     let mut pending_input = VecDeque::from(terminal_colors::take_pending_input());
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("create terminal")?;
+    // Regular mode renders each frame into an offscreen buffer so the same
+    // `draw` output can be diffed into the main screen; fullscreen mode paints
+    // through the crossterm backend above.
+    let mut main_terminal = None;
+    let mut main_screen_size = None;
+    if tui_mode == preferences::TuiMode::Regular {
+        let (width, height) = terminal::size().context("read terminal size")?;
+        main_terminal = Some(
+            Terminal::new(ratatui::backend::TestBackend::new(
+                width.max(1),
+                height.max(1),
+            ))
+            .context("create main-screen terminal")?,
+        );
+        main_screen_size = Some((width.max(1), height.max(1)));
+    }
     let mut clock = FrameClock::new();
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
@@ -8959,7 +9035,7 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        let (width, _) = terminal::size().context("read terminal size")?;
+        let (width, height) = terminal::size().context("read terminal size")?;
 
         if let Some(terminal_event) =
             next_terminal_event(&mut deferred_terminal_events, &mut pending_input)?
@@ -9690,6 +9766,22 @@ pub async fn run() -> Result<()> {
                                 }
                                 SettingsRow::Theme => {
                                     handle_tui_theme_command(&mut tabs[active_tab].app, "/theme");
+                                }
+                                SettingsRow::TuiMode => {
+                                    let value =
+                                        app_tui_preferences(&tabs[active_tab].app).next_tui_mode();
+                                    tabs[active_tab].app.status =
+                                        match preferences::set_tui_mode(value) {
+                                            Ok(()) => format!(
+                                                "TUI mode: {} · restart to apply",
+                                                value.as_str()
+                                            ),
+                                            Err(error) => format!(
+                                                "TUI mode: {} · could not save: {}",
+                                                value.as_str(),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
                                 }
                                 SettingsRow::ThinkingLevel => {
                                     cycle_tui_thinking_level(
@@ -10554,30 +10646,74 @@ pub async fn run() -> Result<()> {
                 }
                 if terminal_state.generation != seen_generation {
                     seen_generation = terminal_state.generation;
-                    // ratatui still holds the previous frame, and the alternate screen
-                    // it was drawn on is gone, so forget the buffers and repaint every
-                    // cell. `Terminal::clear` would do that too, but it first
-                    // round-trips a cursor position query that fails on terminals which
-                    // do not answer it.
-                    let area = Rect::from(terminal.size().context("read terminal size")?);
-                    terminal
-                        .resize(area)
-                        .context("reset terminal after re-enter")?;
-                    // The re-entered alternate screen shows no image of the screen that was
-                    // left, so every preview is placed again on the next frame.
-                    image_painter.forget();
+                    if tui_mode == preferences::TuiMode::Regular {
+                        // The main screen still shows the last frame and whatever was
+                        // printed while the terminal was released (the external editor
+                        // banner), so start a fresh frame below it.
+                        terminal_state.main_screen.reset();
+                        main_screen_size = None;
+                    } else {
+                        // ratatui still holds the previous frame, and the alternate screen
+                        // it was drawn on is gone, so forget the buffers and repaint every
+                        // cell. `Terminal::clear` would do that too, but it first
+                        // round-trips a cursor position query that fails on terminals which
+                        // do not answer it.
+                        let area = Rect::from(terminal.size().context("read terminal size")?);
+                        terminal
+                            .resize(area)
+                            .context("reset terminal after re-enter")?;
+                        // The re-entered alternate screen shows no image of the screen that was
+                        // left, so every preview is placed again on the next frame.
+                        image_painter.forget();
+                    }
                 }
-                terminal
-                    .draw(|frame| {
-                        last_rows = draw(
-                            &tabs[active_tab].app,
-                            &tabs,
-                            active_tab,
-                            frame,
-                            image_protocol,
-                        );
-                    })
-                    .context("draw TUI")?;
+                if let Some(main_terminal) = main_terminal.as_mut() {
+                    // The offscreen buffer is the full frame the main-screen writer
+                    // diffs; a size change repaints it and clears the scrollback.
+                    let size = (width.max(1), height.max(1));
+                    if main_screen_size != Some(size) {
+                        *main_terminal =
+                            Terminal::new(ratatui::backend::TestBackend::new(size.0, size.1))
+                                .context("create main-screen terminal")?;
+                        main_screen_size = Some(size);
+                    }
+                    main_terminal
+                        .draw(|frame| {
+                            last_rows = draw(
+                                &tabs[active_tab].app,
+                                &tabs,
+                                active_tab,
+                                frame,
+                                image_protocol,
+                            );
+                        })
+                        .context("draw TUI")?;
+                    let lines = main_screen::buffer_to_lines(main_terminal.backend().buffer());
+                    let output = terminal_state.main_screen.render(
+                        lines,
+                        usize::from(size.0),
+                        usize::from(size.1),
+                    );
+                    if !output.is_empty() {
+                        let mut stdout = io::stdout();
+                        stdout
+                            .write_all(output.as_bytes())
+                            .context("write main-screen frame")?;
+                        stdout.flush().context("flush main-screen frame")?;
+                    }
+                } else {
+                    terminal
+                        .draw(|frame| {
+                            last_rows = draw(
+                                &tabs[active_tab].app,
+                                &tabs,
+                                active_tab,
+                                frame,
+                                image_protocol,
+                            );
+                        })
+                        .context("draw TUI")?;
+                }
                 // The frame dropped a selection whose transcript window moved (a scroll, or
                 // streamed output while following) or whose overlay took the rows away.
                 if last_rows.selection_expired {
@@ -10601,15 +10737,18 @@ pub async fn run() -> Result<()> {
                 }
                 clock.mark(Instant::now());
                 dirty = false;
-                // The graphics sequences follow the frame, under the lock that makes the frame
-                // atomic: they have to land on the rows ratatui just painted, and must not be
-                // interleaved with its writes. A terminal that takes the sequence draws over the
-                // blanked thumbnail cells; one that ignores it keeps the frame as drawn.
-                let sequences = image_painter.frame(&last_rows.images);
-                if !sequences.is_empty() {
-                    let mut stdout = io::stdout();
-                    let _ = stdout.write_all(&sequences);
-                    let _ = stdout.flush();
+                if tui_mode == preferences::TuiMode::Fullscreen {
+                    // The graphics sequences follow the frame, under the lock that makes the frame
+                    // atomic: they have to land on the rows ratatui just painted, and must not be
+                    // interleaved with its writes. A terminal that takes the sequence draws over the
+                    // blanked thumbnail cells; one that ignores it keeps the frame as drawn. The
+                    // main-screen writer has no cell-positioned image pass yet, so it skips them.
+                    let sequences = image_painter.frame(&last_rows.images);
+                    if !sequences.is_empty() {
+                        let mut stdout = io::stdout();
+                        let _ = stdout.write_all(&sequences);
+                        let _ = stdout.flush();
+                    }
                 }
             }
         }
@@ -22284,6 +22423,7 @@ mod tests {
                 SettingsRow::Model,
                 SettingsRow::ThinkingLevel,
                 SettingsRow::Theme,
+                SettingsRow::TuiMode,
                 SettingsRow::AutoCompaction,
                 SettingsRow::AutoRetry,
                 SettingsRow::TaskCompletionNotifications,
@@ -22310,7 +22450,7 @@ mod tests {
                 SettingsRow::CodeIndent,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 27);
+        assert_eq!(available_settings_rows(&app).len(), 28);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -22351,6 +22491,7 @@ mod tests {
         assert_eq!(settings_row_value(&app, SettingsRow::Scrollbar), "auto");
         assert_eq!(settings_row_value(&app, SettingsRow::CopyOnSelect), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::WheelScroll), "auto");
+        assert_eq!(settings_row_value(&app, SettingsRow::TuiMode), "fullscreen");
         assert_eq!(settings_row_value(&app, SettingsRow::Mermaid), "streaming");
         assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
         app.show_thinking_blocks = false;
@@ -25524,8 +25665,8 @@ mod tests {
             RunState::Editing,
         )];
         let mut app = test_app();
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))
-            .expect("test terminal");
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
         let mut frame = terminal.get_frame();
         let closed = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
 
@@ -25534,8 +25675,8 @@ mod tests {
             matches: vec![0],
             current: 0,
         });
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))
-            .expect("test terminal");
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
         let mut frame = terminal.get_frame();
         let open = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
         assert_eq!(
