@@ -246,6 +246,20 @@ fn interaction(app: &App) -> Vec<Line<'static>> {
     block(rows)
 }
 
+/// pi's one-line description for a thinking level, shown beside the level in the picker.
+fn thinking_level_description(level: &str) -> &'static str {
+    match level {
+        "off" => "No reasoning",
+        "minimal" => "Very brief reasoning (~1k tokens)",
+        "low" => "Light reasoning (~2k tokens)",
+        "medium" => "Moderate reasoning (~8k tokens)",
+        "high" => "Deep reasoning (~16k tokens)",
+        "xhigh" => "Extra-high reasoning (~32k tokens)",
+        "max" => "Maximum reasoning",
+        _ => "",
+    }
+}
+
 fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.thinking_picker else {
         return Vec::new();
@@ -256,14 +270,19 @@ fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         selection => Some(thinking_selection_label(selection)),
     };
     for (index, item) in picker.items.iter().enumerate() {
+        let description = thinking_level_description(&item.value);
         let description = if current == Some(item.value.as_str()) {
-            "current"
+            if description.is_empty() {
+                "current".to_owned()
+            } else {
+                format!("{description} · current")
+            }
         } else {
-            ""
+            description.to_owned()
         };
         rows.push(select_row(
             &item.value,
-            description,
+            &description,
             index == picker.selected,
             width,
         ));
@@ -1607,14 +1626,19 @@ mod tests {
                 selection => Some(thinking_selection_label(selection)),
             };
             for (index, item) in picker.items.iter().enumerate() {
+                let description = thinking_level_description(&item.value);
                 let description = if current == Some(item.value.as_str()) {
-                    "current"
+                    if description.is_empty() {
+                        "current".to_owned()
+                    } else {
+                        format!("{description} · current")
+                    }
                 } else {
-                    ""
+                    description.to_owned()
                 };
                 overlay.push_str(&legacy_select_row(
                     &item.value,
-                    description,
+                    &description,
                     index == picker.selected,
                     width,
                 ));
