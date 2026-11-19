@@ -1828,6 +1828,10 @@ pub(crate) fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     true
 }
 
+pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
+    output_path.to_ascii_lowercase().ends_with(".jsonl")
+}
+
 pub(crate) fn handle_tui_export_command(
     app: &mut App,
     session_reader: Option<&SessionReadHandle>,
@@ -1846,7 +1850,13 @@ pub(crate) fn handle_tui_export_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    match reader.export_html((!output_path.is_empty()).then_some(output_path)) {
+    let output_path = (!output_path.is_empty()).then_some(output_path);
+    let export = if output_path.is_some_and(is_jsonl_export_path) {
+        reader.export_jsonl(output_path)
+    } else {
+        reader.export_html(output_path)
+    };
+    match export {
         Ok(path) => {
             app.status = format!("Exported session to {}", path.display());
             app.transcript

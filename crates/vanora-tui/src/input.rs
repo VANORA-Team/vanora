@@ -802,6 +802,12 @@ pub(crate) fn prompt_command_suggestions(
             "<path>|clear",
             false,
         ),
+        (
+            "import",
+            "Import an exported session file and resume it",
+            "<path>",
+            false,
+        ),
         ("login", "Sign in to a provider", "[provider]", false),
         (
             "logout",
@@ -818,6 +824,12 @@ pub(crate) fn prompt_command_suggestions(
         ("name", "Show or change the session name", "[name]", false),
         ("new", "Start a new session tab", "", false),
         ("quit", "Quit Vanora", "", false),
+        (
+            "reload",
+            "Reload settings, themes, prompts, skills, and keybindings",
+            "",
+            false,
+        ),
         ("resume", "Resume a saved session", "[session-id]", false),
         (
             "scoped-models",
@@ -826,6 +838,7 @@ pub(crate) fn prompt_command_suggestions(
             false,
         ),
         ("session", "Show session details and usage", "", false),
+        ("settings", "Show or change session settings", "", false),
         ("steer", "Steer the current turn", "<message>", true),
         ("theme", "Choose the TUI theme", "", false),
         ("todos", "Show the session TODO list", "", false),

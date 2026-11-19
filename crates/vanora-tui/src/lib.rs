@@ -21054,6 +21054,39 @@ mod tests {
     }
 
     #[test]
+    fn slash_autocomplete_includes_settings_import_and_reload() {
+        let settings = prompt_command_suggestions("settings", RunState::Editing, &[]);
+        assert!(
+            settings
+                .iter()
+                .any(|item| item.value == "settings" && item.label == "/settings")
+        );
+
+        let import = prompt_command_suggestions("import", RunState::Editing, &[]);
+        assert!(import.iter().any(|item| {
+            item.value == "import"
+                && item.label == "/import"
+                && item.description.starts_with("<path> · ")
+        }));
+
+        let reload = prompt_command_suggestions("reload", RunState::Editing, &[]);
+        assert!(
+            reload
+                .iter()
+                .any(|item| item.value == "reload" && item.label == "/reload")
+        );
+    }
+
+    #[test]
+    fn export_path_selects_jsonl_only_for_jsonl_suffix() {
+        assert!(is_jsonl_export_path("session.jsonl"));
+        assert!(is_jsonl_export_path("archive/SESSION.JSONL"));
+        assert!(!is_jsonl_export_path("session.html"));
+        assert!(!is_jsonl_export_path("session"));
+        assert!(!is_jsonl_export_path("session.jsonl.html"));
+    }
+
+    #[test]
     fn importing_an_exported_session_starts_a_resume() {
         let source_directory = tempfile::tempdir().unwrap();
         let target_directory = tempfile::tempdir().unwrap();

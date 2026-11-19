@@ -429,6 +429,39 @@ impl SessionReadHandle {
         )
     }
 
+    /// Write the session's raw JSONL records to a file.
+    /// A relative output path is resolved from the session working directory.
+    /// Only a persistent session has a JSONL file to export.
+    pub fn export_jsonl(&self, output_path: Option<&str>) -> Result<PathBuf> {
+        let SessionReadSource::Persistent { store, id } = &self.source else {
+            anyhow::bail!("JSONL export is unavailable for an in-memory session");
+        };
+        let path =
+            resolve_jsonl_export_path(&self.working_directory, *id, output_path.map(Path::new))?;
+        if let Ok(store_dir) = store.sessions_dir().canonicalize()
+            && path.starts_with(&store_dir)
+            && path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("jsonl") || extension.eq_ignore_ascii_case("lock")
+            })
+        {
+            anyhow::bail!(
+                "JSONL export would overwrite session storage at {}",
+                path.display()
+            );
+        }
+
+        let context = || format!("write JSONL session export at {}", path.display());
+        let directory = path
+            .parent()
+            .context("JSONL export path has no parent directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
+        store
+            .export_jsonl(*id, file.as_file_mut())
+            .with_context(context)?;
+        file.persist(&path).with_context(context)?;
+        Ok(path)
+    }
+
     /// Load a consistent snapshot, including the nested entry tree.
     pub fn load(&self) -> Result<SessionReadSnapshot> {
         let mut snapshot = self.load_flat()?;
@@ -780,5 +813,121 @@ fn json_fits_depth(value: &Value, remaining: usize) -> bool {
                 .all(|value| json_fits_depth(value, remaining))
         }),
         _ => true,
+    }
+}
+
+fn resolve_jsonl_export_path(
+    working_directory: &Path,
+    session_id: SessionId,
+    output_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let mut path = match output_path.map(Path::as_os_str) {
+        Some(path) if path.to_str().is_some_and(|path| path.trim().is_empty()) => {
+            anyhow::bail!("JSONL export output path cannot be empty")
+        }
+        Some(path) if path == "~" => {
+            home_directory().context("cannot expand `~` because the home directory is unknown")?
+        }
+        Some(path) if path.as_encoded_bytes().starts_with(b"~/") => {
+            let suffix = match path.to_str() {
+                Some(path) => Path::new(&path[2..]),
+                None => Path::new(path).strip_prefix("~")?,
+            };
+            home_directory()
+                .context("cannot expand `~` because the home directory is unknown")?
+                .join(suffix)
+        }
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!("vanora-session-{session_id}.jsonl")),
+    };
+    if !path.is_absolute() {
+        path = working_directory.join(path);
+    }
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("JSONL export path must name a file"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("JSONL export path has no parent directory"))?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("resolve JSONL export directory {}", parent.display()))?;
+    Ok(parent.join(file_name))
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionMetadata;
+
+    #[test]
+    fn export_jsonl_writes_a_resumable_file_relative_to_the_working_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let metadata = SessionMetadata::new(serde_json::json!({"cwd": directory.path()}));
+        let created = store.create(metadata).unwrap();
+        store
+            .append(
+                created.id,
+                "message",
+                serde_json::json!({"role": "user", "content": "hi"}),
+            )
+            .unwrap();
+        let reader = SessionReadHandle {
+            source: SessionReadSource::Persistent {
+                store: store.clone(),
+                id: created.id,
+            },
+            working_directory: directory.path().to_path_buf(),
+            compaction_active: Arc::new(AtomicBool::new(false)),
+        };
+
+        let path = reader.export_jsonl(Some("export.jsonl")).unwrap();
+        assert_eq!(path.file_name().unwrap(), "export.jsonl");
+        assert_eq!(
+            path.parent().unwrap(),
+            directory.path().canonicalize().unwrap()
+        );
+
+        let target_directory = tempfile::tempdir().unwrap();
+        let target = SessionStore::from_data_dir(target_directory.path());
+        let imported = target
+            .import_jsonl(std::fs::File::open(&path).unwrap())
+            .unwrap();
+        assert_eq!(imported.id, created.id);
+        assert_eq!(imported.entries.len(), 1);
+
+        let default_path = reader.export_jsonl(None).unwrap();
+        assert_eq!(
+            default_path.file_name().unwrap().to_str().unwrap(),
+            format!("vanora-session-{}.jsonl", created.id)
+        );
+    }
+
+    #[test]
+    fn export_jsonl_rejects_in_memory_sessions() {
+        let reader = SessionReadHandle {
+            source: SessionReadSource::Memory(Arc::new(Mutex::new(
+                vanora_session::SessionSnapshot {
+                    id: SessionId::new(),
+                    created_at_ms: 0,
+                    metadata: SessionMetadata::empty(),
+                    entries: Vec::new(),
+                    active_leaf: None,
+                },
+            ))),
+            working_directory: PathBuf::from("."),
+            compaction_active: Arc::new(AtomicBool::new(false)),
+        };
+
+        let error = reader.export_jsonl(Some("export.jsonl")).unwrap_err();
+        assert!(error.to_string().contains("in-memory"));
     }
 }
