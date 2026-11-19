@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use ratatui::{
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
 };
 use serde_json::Value;
@@ -66,7 +66,7 @@ pub(crate) fn render(
         .map(|duration| format!(" · {duration} ms"))
         .unwrap_or_default();
     if show_details {
-        expanded(detail, focused, &card, &duration)
+        expanded(detail, focused, &card, &duration, width)
     } else {
         collapsed(
             detail,
@@ -75,7 +75,6 @@ pub(crate) fn render(
             workspace_root,
             tool_details_key,
             &card,
-            &duration,
         )
     }
 }
@@ -87,7 +86,6 @@ fn collapsed(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
     card: &CardStyle,
-    duration: &str,
 ) -> Vec<Line<'static>> {
     let output_style = card.row(if detail.is_error {
         "error"
@@ -196,8 +194,11 @@ fn collapsed(
             output_shown_lines(detail),
         ));
     }
-    lines.push(muted_row(format!("{}{duration}", card.status)));
-    lines
+    let mut card_lines = Vec::with_capacity(lines.len() + 2);
+    card_lines.push(card_blank_row(card, width));
+    card_lines.extend(lines.into_iter().map(|line| card_row(line, width)));
+    card_lines.push(card_blank_row(card, width));
+    card_lines
 }
 
 fn expanded(
@@ -205,6 +206,7 @@ fn expanded(
     focused: bool,
     card: &CardStyle,
     duration: &str,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
     let title = format!(
@@ -275,6 +277,9 @@ fn expanded(
         }
     }
     rows.finish()
+        .into_iter()
+        .map(|line| card_row(line, width))
+        .collect()
 }
 
 /// Collects card rows the way the ANSI builder concatenated strings: appended
@@ -333,6 +338,43 @@ impl Rows {
 /// One row of `text` in `style`, with no newlines kept.
 fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(style, text)])
+}
+
+/// The one column of padding the card box puts on either side of its content.
+const CARD_INSET: usize = 1;
+
+/// The full-width blank row the box paints above and below a collapsed card.
+fn card_blank_row(card: &CardStyle, width: usize) -> Line<'static> {
+    styled_row(theme::bg(card.background), " ".repeat(width))
+}
+
+/// One card row laid out the way pi's `Box(1, 1, bg)` paints it: an inset column on each side and
+/// the gap to `width` filled with the background the row already carries. A row without a
+/// background keeps the inset only, so the card's plain notices stay transparent.
+fn card_row(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let used = text::line_width(&line);
+    if used == 0 {
+        return line;
+    }
+    let Some(background) = row_background(&line) else {
+        line.spans.insert(0, text::plain(" "));
+        return line;
+    };
+    let padding = Style::new().bg(background);
+    let fill = width.saturating_sub(used + CARD_INSET);
+    if fill > 0 {
+        line.spans.push(text::span(padding, " ".repeat(fill)));
+    }
+    line.spans.insert(0, text::span(padding, " "));
+    line
+}
+
+/// The background a row pads with: the one its last painted span carries, if any.
+fn row_background(line: &Line<'static>) -> Option<Color> {
+    line.spans
+        .iter()
+        .rev()
+        .find_map(|span| span.style.bg.filter(|color| *color != Color::Reset))
 }
 
 fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
@@ -695,7 +737,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        AnsiStyleTracker, update_style_tracker_from_text,
+        AnsiStyleTracker, display_width, update_style_tracker_from_text,
         widgets::{equivalence::assert_same_rows, init_test_theme},
         wrap_text,
     };
@@ -709,6 +751,15 @@ mod tests {
 
     fn texts(lines: &[Line<'_>]) -> Vec<String> {
         lines.iter().map(text_of).collect()
+    }
+
+    /// The card rows with the box's trailing fill trimmed: the leading inset stays, so a row keeps
+    /// the column the box adds in front of the text.
+    fn card_texts(lines: &[Line<'_>]) -> Vec<String> {
+        texts(lines)
+            .into_iter()
+            .map(|text| text.trim_end().to_owned())
+            .collect()
     }
 
     #[test]
@@ -875,28 +926,29 @@ mod tests {
             "Ctrl+O",
         );
         assert_eq!(
-            texts(&hidden),
+            card_texts(&hidden),
             [
-                "  $ cargo test",
-                "... (3 earlier lines, Ctrl+O to expand)",
-                "4",
-                "5",
-                "6",
-                "7",
-                "8",
-                "completed",
+                "",
+                "   $ cargo test",
+                " ... (3 earlier lines, Ctrl+O to expand)",
+                " 4",
+                " 5",
+                " 6",
+                " 7",
+                " 8",
+                "",
             ]
         );
 
         let complete = render(&bash("1\n2\n3"), false, false, 80, None, "Ctrl+O");
         assert_eq!(
-            texts(&complete),
-            ["  $ cargo test", "1", "2", "3", "completed"]
+            card_texts(&complete),
+            ["", "   $ cargo test", " 1", " 2", " 3", ""]
         );
     }
 
     #[test]
-    fn collapsed_card_moves_status_and_duration_to_the_trailing_row() {
+    fn collapsed_card_boxes_its_content_in_the_state_background() {
         init_test_theme();
         let bash = |output: &str| {
             with_output(
@@ -908,10 +960,18 @@ mod tests {
         let mut finished = bash("ok");
         finished.duration_ms = Some(1234);
         let finished = render(&finished, false, false, 80, None, "Ctrl+O");
+        assert_eq!(card_texts(&finished), ["", "   $ cargo test", " ok", ""]);
         assert_eq!(
-            texts(&finished),
-            ["  $ cargo test", "ok", "completed · 1234 ms"]
+            texts(&finished)
+                .iter()
+                .map(|row| display_width(row))
+                .collect::<Vec<_>>(),
+            [80, 80, 80, 80],
+            "the blank rows and the content rows all fill the width"
         );
+        assert_eq!(finished[0].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(finished[3].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(finished[1].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
 
         let running_card = render(
             &running(bash("compiling")),
@@ -921,15 +981,46 @@ mod tests {
             None,
             "Ctrl+O",
         );
-        assert_eq!(
-            texts(&running_card).last().map(String::as_str),
-            Some("running")
-        );
-
         let failed_card = render(&failed(bash("boom")), false, false, 80, None, "Ctrl+O");
         assert_eq!(
-            texts(&failed_card).last().map(String::as_str),
-            Some("failed")
+            running_card[0].spans[0].style.bg,
+            theme::bg("toolPendingBg").bg
+        );
+        assert_eq!(
+            failed_card[0].spans[0].style.bg,
+            theme::bg("toolErrorBg").bg
+        );
+        for card in [&finished, &running_card, &failed_card] {
+            let rows = card_texts(card);
+            let status_word = |word: &str| rows.iter().any(|row| row.contains(word));
+            assert!(
+                !status_word("completed")
+                    && !status_word("running")
+                    && !status_word("failed")
+                    && !status_word(" ms"),
+                "the collapsed card carries no status word: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_card_insets_and_fills_every_backgrounded_row() {
+        init_test_theme();
+        let mut expandable =
+            with_output(tool_detail("bash", json!({"command": "cargo test"})), "ok");
+        expandable.output_truncated = true;
+        let lines = render(&expandable, true, false, 60, None, "Ctrl+O");
+
+        let rows = card_texts(&lines);
+        assert_eq!(rows[0], "   bash · completed · − Hide details");
+        assert_eq!(display_width(&texts(&lines)[0]), 60);
+        assert_eq!(rows[1], " Input:");
+        assert_eq!(rows[5], " [tool result: bash]");
+        assert_eq!(rows[7], " [Earlier live output omitted from this preview.]");
+        assert_eq!(
+            display_width(&texts(&lines)[7]),
+            display_width(" [Earlier live output omitted from this preview.]"),
+            "a row without a background is inset, not filled"
         );
     }
 
@@ -1425,32 +1516,39 @@ mod tests {
                 if focused { "› " } else { "  " },
                 tool_call_summary(detail, workspace_root)
             );
-            let mut collapsed = theme::styled(Some("toolTitle"), Some(background), &title);
+            // The collapsed card is pi's `Box(1, 1, bg)`: a full-width blank row on either side
+            // and every content row inset and filled to the width.
+            let mut rows = vec![legacy_blank_row(background, width)];
+            rows.push(legacy_band_row(
+                &theme::styled(Some("toolTitle"), Some(background), &title),
+                background,
+                width,
+            ));
             if let Some(preview_start_notice) = preview_start_notice {
-                collapsed.push('\n');
-                collapsed.push_str(&theme::foreground("muted", &preview_start_notice));
+                rows.push(legacy_inset_row(&theme::foreground(
+                    "muted",
+                    &preview_start_notice,
+                )));
             }
             if !preview_lines.is_empty() {
-                collapsed.push('\n');
-                collapsed.push_str(
-                    &preview_lines
-                        .iter()
-                        .map(|line| {
-                            theme::styled(
-                                Some(if detail.is_error {
-                                    "error"
-                                } else {
-                                    "toolOutput"
-                                }),
-                                Some(background),
-                                &sanitize_terminal_text(line),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
+                let output_color = if detail.is_error {
+                    "error"
+                } else {
+                    "toolOutput"
+                };
+                rows.extend(preview_lines.iter().map(|line| {
+                    legacy_band_row(
+                        &theme::styled(
+                            Some(output_color),
+                            Some(background),
+                            &sanitize_terminal_text(line),
+                        ),
+                        background,
+                        width,
+                    )
+                }));
                 if let Some(more_notice) = more_notice {
-                    collapsed.push_str(&format!("\n{}", theme::foreground("muted", &more_notice)));
+                    rows.push(legacy_inset_row(&theme::foreground("muted", &more_notice)));
                 }
             }
             if detail.name == "write"
@@ -1459,37 +1557,30 @@ mod tests {
             {
                 let (preview, notice) =
                     legacy_collapsed_search_preview(output, 10, tool_details_key);
-                if !preview.is_empty() {
-                    collapsed.push('\n');
-                    collapsed.push_str(
-                        &preview
-                            .iter()
-                            .map(|line| theme::foreground("error", line))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                }
+                rows.extend(
+                    preview
+                        .iter()
+                        .map(|line| legacy_inset_row(&theme::foreground("error", line))),
+                );
                 if let Some(notice) = notice {
-                    collapsed.push_str(&format!("\n{}", theme::foreground("muted", &notice)));
+                    rows.push(legacy_inset_row(&theme::foreground("muted", &notice)));
                 }
             }
             if detail.output_truncated {
-                collapsed.push_str(&format!(
-                    "\n{}",
-                    theme::foreground("muted", "… earlier live output omitted")
-                ));
+                rows.push(legacy_inset_row(&theme::foreground(
+                    "muted",
+                    "… earlier live output omitted",
+                )));
             }
             if let Some(preview_details) = detail.preview_details.as_ref() {
                 for line in
                     legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
                 {
-                    collapsed.push('\n');
-                    collapsed.push_str(&line);
+                    rows.push(legacy_inset_rows(&line));
                 }
             }
-            collapsed.push('\n');
-            collapsed.push_str(&theme::foreground("muted", &format!("{status}{duration}")));
-            return collapsed;
+            rows.push(legacy_blank_row(background, width));
+            return rows.join("\n");
         }
 
         let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
@@ -1499,19 +1590,31 @@ mod tests {
             sanitize_single_line(&detail.name)
         );
         let mut expanded = format!(
-            "{}{}\n{}\n{}\n",
-            theme::styled(Some("toolTitle"), Some(background), &title),
-            theme::styled(
-                Some(status_color),
-                Some(background),
-                &format!(" · {status}{duration} · − Hide details")
+            "{}\n{}\n{}\n",
+            legacy_band_row(
+                &format!(
+                    "{}{}",
+                    theme::styled(Some("toolTitle"), Some(background), &title),
+                    theme::styled(
+                        Some(status_color),
+                        Some(background),
+                        &format!(" · {status}{duration} · − Hide details")
+                    )
+                ),
+                background,
+                width,
             ),
-            theme::styled(Some("muted"), Some(background), "Input:"),
-            theme::styled(
-                Some("toolOutput"),
-                Some(background),
-                &sanitize_terminal_text(&input)
-            )
+            legacy_band_row(
+                &theme::styled(Some("muted"), Some(background), "Input:"),
+                background,
+                width,
+            ),
+            legacy_band_rows(
+                &sanitize_terminal_text(&input),
+                "toolOutput",
+                background,
+                width,
+            ),
         );
         if let Some(output) = detail.output.as_deref() {
             let label = if detail.is_error {
@@ -1522,22 +1625,27 @@ mod tests {
             let label_color = if detail.is_error { "error" } else { "success" };
             expanded.push_str(&format!(
                 "{}\n{}\n",
-                theme::styled(
-                    Some(label_color),
-                    Some(background),
-                    &format!(
-                        "[{label}: {}{duration}]",
-                        sanitize_single_line(&detail.name)
-                    )
+                legacy_band_row(
+                    &theme::styled(
+                        Some(label_color),
+                        Some(background),
+                        &format!(
+                            "[{label}: {}{duration}]",
+                            sanitize_single_line(&detail.name)
+                        )
+                    ),
+                    background,
+                    width,
                 ),
-                theme::styled(
-                    Some(if detail.is_error {
+                legacy_band_rows(
+                    &sanitize_terminal_text(output),
+                    if detail.is_error {
                         "error"
                     } else {
                         "toolOutput"
-                    }),
-                    Some(background),
-                    &sanitize_terminal_text(output)
+                    },
+                    background,
+                    width,
                 )
             ));
         }
@@ -1545,7 +1653,7 @@ mod tests {
             for line in
                 legacy_render_tool_result_details(result_details, legacy_shown_lines(detail))
             {
-                expanded.push_str(&line);
+                expanded.push_str(&legacy_inset_rows(&line));
                 expanded.push('\n');
             }
         }
@@ -1553,24 +1661,83 @@ mod tests {
             for line in
                 legacy_render_tool_result_details(preview_details, legacy_shown_lines(detail))
             {
-                expanded.push_str(&line);
+                expanded.push_str(&legacy_inset_rows(&line));
                 expanded.push('\n');
             }
         }
         if detail.output_truncated {
-            expanded.push_str(&theme::foreground(
+            expanded.push_str(&legacy_inset_row(&theme::foreground(
                 "muted",
                 "[Earlier live output omitted from this preview.]",
-            ));
+            )));
             expanded.push('\n');
         }
         for image_preview in &detail.image_previews {
-            expanded.push_str(&text::to_ansi(image_preview));
+            for (index, row) in image_preview.iter().enumerate() {
+                if index > 0 {
+                    expanded.push('\n');
+                }
+                expanded.push_str(&text::to_ansi(&[card_row(row.clone(), width)]));
+            }
             if !image_preview.last().is_some_and(text::is_blank_row) {
                 expanded.push('\n');
             }
         }
         expanded
+    }
+
+    /// The full-width blank row the card box paints on either side of a collapsed card.
+    fn legacy_blank_row(background: &str, width: usize) -> String {
+        theme::background(background, &" ".repeat(width))
+    }
+
+    /// One backgrounded card row: the inset column, the styled `row`, and the fill to `width` in
+    /// the card background.
+    fn legacy_band_row(row: &str, background: &str, width: usize) -> String {
+        let used = display_width(row);
+        if used == 0 {
+            return String::new();
+        }
+        let fill = width.saturating_sub(used + 1);
+        format!(
+            "{}{row}{}",
+            theme::background(background, " "),
+            if fill > 0 {
+                theme::background(background, &" ".repeat(fill))
+            } else {
+                String::new()
+            }
+        )
+    }
+
+    /// The rows of `text`, each styled in `foreground`/`background` and boxed as a card row.
+    fn legacy_band_rows(text: &str, foreground: &str, background: &str, width: usize) -> String {
+        text.split('\n')
+            .map(|row| {
+                legacy_band_row(
+                    &theme::styled(Some(foreground), Some(background), row),
+                    background,
+                    width,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One card row that paints no background: the plain inset column in front of `row`.
+    fn legacy_inset_row(row: &str) -> String {
+        if display_width(row) == 0 {
+            return row.to_owned();
+        }
+        format!(" {row}")
+    }
+
+    /// The rows of `text`, each with the card's plain inset column in front of it.
+    fn legacy_inset_rows(text: &str) -> String {
+        text.split('\n')
+            .map(legacy_inset_row)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn legacy_shown_lines(detail: &ToolCallDetails) -> usize {
