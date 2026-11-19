@@ -1,0 +1,3550 @@
+//! Fixed built-in tool set used by the headless agent runtime.
+
+mod bash;
+mod edit;
+mod find;
+mod grep;
+mod ls;
+mod process;
+mod read;
+mod write;
+
+use self::{
+    bash::run_shell, edit::edit_file, find::find_files, grep::grep_files, ls::list_directory,
+    process::run_process, read::read_file, write::write_file,
+};
+use crate::{
+    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
+    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
+    PlanDecision, PromptBehavior, StrictSampling, SubagentConfig, TodoState,
+    mcp::McpClientManager,
+    model::{PiInputContent, ToolCall, ToolSpec},
+    permissions::{
+        Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionRules, PlanState,
+        RuleAction, SessionPermissions, classify_tool, decide, is_protected_path,
+    },
+    plugins::{PluginActions, PluginManager},
+    subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
+    subagent_runtime::{
+        BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
+        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus,
+        execute_subagent_invocation,
+    },
+    subagent_workspace::IsolatedSubagentWorkspace,
+    subagents::{SubagentDefinition, discover_agents},
+    tool_command::{SandboxPermissions, ToolCommandExecutor},
+    tool_fs::ToolWorkspace,
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tempfile::Builder as TempFileBuilder;
+
+pub(crate) use self::bash::run_rpc_bash;
+
+const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
+
+const TOOL_OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(100);
+
+const MAX_SEARCH_OUTPUT_BYTES: usize = 50 * 1024;
+
+const MAX_SEARCH_WALK_ENTRIES: usize = 100_000;
+
+const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
+
+const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
+
+/// Result returned to the model after a built-in tool call.
+#[derive(Clone)]
+pub(crate) struct ToolResult {
+    pub content: String,
+    pub is_error: bool,
+    /// Extra structured blocks appended after the legacy text projection.
+    pub content_blocks: Vec<PiInputContent>,
+    pub details: Option<Value>,
+    /// Usage reported by model calls made by this tool, when any.
+    pub usage: Option<crate::ProviderUsage>,
+    /// Ordered model-visible content, when the legacy text projection loses order.
+    pub ordered_content: Option<Vec<PiInputContent>>,
+    /// Structured value exposed only to CodeMode nested calls.
+    pub codemode_value: Option<Value>,
+}
+
+impl ToolResult {
+    pub(crate) fn text(content: String, is_error: bool) -> Self {
+        Self {
+            content,
+            is_error,
+            content_blocks: Vec::new(),
+            details: None,
+            usage: None,
+            ordered_content: None,
+            codemode_value: None,
+        }
+    }
+}
+
+pub(crate) fn finalize_tool_result(mut result: ToolResult) -> ToolResult {
+    let (content, truncation) = limit_output_with_details(result.content);
+    result.content = content;
+    result.details = merge_tool_details(result.details, truncation);
+    result
+}
+
+fn merge_tool_details(base: Option<Value>, extra: Option<Value>) -> Option<Value> {
+    match (base, extra) {
+        (None, details) | (details, None) => details,
+        (Some(mut base), Some(extra)) => {
+            if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            } else {
+                return Some(extra);
+            }
+            Some(base)
+        }
+    }
+}
+
+pub(crate) fn truncation_details(
+    omitted_bytes: usize,
+    omitted_lines: Option<usize>,
+    reason: &str,
+) -> Option<Value> {
+    if omitted_bytes == 0 && omitted_lines.unwrap_or_default() == 0 {
+        return None;
+    }
+    let mut details = json!({
+        "truncation": {
+            "truncated": true,
+            "omittedBytes": omitted_bytes,
+            "fullOutput": {
+                "available": false,
+                "reason": reason,
+            }
+        }
+    });
+    if let Some(omitted_lines) = omitted_lines {
+        details["truncation"]["omittedLines"] = json!(omitted_lines);
+    }
+    Some(details)
+}
+
+fn limit_output_with_details(output: String) -> (String, Option<Value>) {
+    if output.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return (output, None);
+    }
+    let original_len = output.len();
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted_bytes = original_len.saturating_sub(end);
+    let omitted_lines = output[end..].lines().count();
+    (
+        format!("{}\n[tool output truncated]", &output[..end]),
+        truncation_details(
+            omitted_bytes,
+            Some(omitted_lines),
+            "The tool result exceeded its output limit; the full output was not saved.",
+        ),
+    )
+}
+
+pub(crate) fn definitions() -> Vec<ToolSpec> {
+    let subagent_task = json!({
+        "type":"object",
+        "properties":{
+            "agent":{"type":"string"},
+            "task":{"type":"string"},
+            "cwd":{"type":"string"}
+        },
+        "required":["agent","task"],
+        "additionalProperties":false
+    });
+    vec![
+        ToolSpec {
+            name: "read".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths must stay inside the workspace.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "grep".to_owned(),
+            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB are skipped with a notice; shorter output lines are shortened.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Search pattern (regex or literal string)."},
+                    "path": {"type": "string", "description": "File or directory to search; defaults to the working directory."},
+                    "glob": {"type": "string", "description": "Filter files by glob relative to path. A pattern without `/` matches file names at any depth."},
+                    "ignoreCase": {"type": "boolean", "description": "Search without case sensitivity; defaults to false."},
+                    "literal": {"type": "boolean", "description": "Treat pattern as literal text instead of a regular expression; defaults to false."},
+                    "context": {"type": "number", "description": "Number of lines before and after each match; defaults to 0."},
+                    "limit": {"type": "number", "description": "Maximum number of matches to return; defaults to 100."}
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "find".to_owned(),
+            description: "Find files and directories by a glob pattern relative to the search directory. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth."},"path":{"type":"string","description":"Directory to search in (default: current directory)."},"limit":{"type":"number","description":"Maximum number of results (default: 1000)."}},"required":["pattern"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "ls".to_owned(),
+            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; metadata is read only for the entries that will be shown.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)."},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)."}},"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "bash".to_owned(),
+            description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated","with_additional_permissions"],"description":"Use the session sandbox by default. Escalation requires approval and a justification."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "process".to_owned(),
+            description: "Manage a persistent shell process. Start long-running commands and receive a session ID, then read output, write to stdin, or terminate the process in later calls. `start` accepts an optional `timeout` in seconds that terminates the process group when it expires, and `tty: true` to allocate a PTY for terminal-oriented programs; the default uses separate pipes. Stdin writes have a bounded wait and may be partially delivered if the process stops reading. Use bash for short commands.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "read", "write", "terminate"]},
+                    "command": {"type": "string", "description": "Shell command to start."},
+                    "sessionId": {"type": "string", "description": "ID returned by process start."},
+                    "input": {"type": "string", "description": "Exact text to write to stdin; include a newline when the process expects Enter. If the write times out, some input may already have been delivered."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
+                    "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
+                    "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
+                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated", "with_additional_permissions"], "description": "Use the session sandbox by default. Escalation requires approval and a justification."},
+                    "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"required": ["command"], "properties": {"action": {"const": "start"}}, "not": {"anyOf": [{"required": ["sessionId"]}, {"required": ["input"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "read"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId", "input"], "properties": {"action": {"const": "write"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}},
+                    {"required": ["sessionId"], "properties": {"action": {"const": "terminate"}}, "not": {"anyOf": [{"required": ["command"]}, {"required": ["input"]}, {"required": ["waitMs"]}, {"required": ["timeout"]}, {"required": ["tty"]}]}}
+                ],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "lsp".to_owned(),
+            description: "Query a language server for code intelligence: definition, references, hover, document symbols, or workspace symbols. `path` selects the language server by file extension and must stay inside the workspace. `line` and `character` are 1-based; `character` counts Unicode characters, not bytes. Definitions and references return at most `limit` locations (default 100). `workspace_symbols` searches every file handled by that server and needs `query`. Servers come from ~/.vanora/lsp.json; built-in presets cover Rust, C/C++, TypeScript/JavaScript, Python, Go, and Lua. This tool only reads: it never edits files.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["definition", "references", "hover", "document_symbols", "workspace_symbols"]},
+                    "path": {"type": "string", "description": "Workspace file whose language server handles the request."},
+                    "line": {"type": "integer", "minimum": 1, "description": "1-based line for definition, references, and hover."},
+                    "character": {"type": "integer", "minimum": 1, "description": "1-based Unicode character column for definition, references, and hover."},
+                    "query": {"type": "string", "description": "Symbol name fragment for workspace_symbols."},
+                    "includeDeclaration": {"type": "boolean", "description": "Include the declaration in references; defaults to false."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum results (default 100)."},
+                    "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Request timeout in milliseconds; defaults to the configured timeout."}
+                },
+                "required": ["operation", "path"],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "lsp_diagnostics".to_owned(),
+            description: "Report compiler and analyzer diagnostics for one file (`path`) or up to 50 files (`paths`). Uses pull diagnostics when the server supports them, otherwise waits for published diagnostics; the first call can take as long as the server needs to start. `severity` is errors, warnings (errors and warnings), or all. This tool only runs when called; edits do not trigger it automatically.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File to check; provide either path or paths."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 50, "description": "Files to check; provide either path or paths."},
+                    "severity": {"type": "string", "enum": ["errors", "warnings", "all"], "description": "Diagnostics to include; defaults to warnings (errors and warnings)."},
+                    "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "Timeout per file in milliseconds; defaults to the configured timeout."}
+                },
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "edit".to_owned(),
+            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths must stay inside the workspace.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {
+                        "anyOf": [
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "oldText": {"type": "string"},
+                                        "newText": {"type": "string"}
+                                    },
+                                    "required": ["oldText", "newText"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "oldText": {"type": "string"},
+                                    "newText": {"type": "string"}
+                                },
+                                "required": ["oldText", "newText"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "JSON string containing an edit object or an array of edit objects"
+                            }
+                        ]
+                    },
+                    "oldText": {"type": "string"},
+                    "newText": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"}
+                },
+                "required": ["path"],
+                "anyOf": [
+                    {"required": ["edits"]},
+                    {"required": ["oldText", "newText"]},
+                    {"required": ["old_text", "new_text"]}
+                ],
+                "allOf": [
+                    {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["oldText"], "not": {"required": ["newText"]}},
+                                {"required": ["newText"], "not": {"required": ["oldText"]}},
+                                {"required": ["old_text"], "not": {"required": ["new_text"]}},
+                                {"required": ["new_text"], "not": {"required": ["old_text"]}}
+                            ]
+                        }
+                    },
+                    {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["oldText", "old_text"]},
+                                {"required": ["oldText", "new_text"]},
+                                {"required": ["newText", "old_text"]},
+                                {"required": ["newText", "new_text"]}
+                            ]
+                        }
+                    },
+                    {
+                        "not": {
+                            "required": ["edits"],
+                            "properties": {"edits": {"type": "array", "maxItems": 0}},
+                            "not": {
+                                "anyOf": [
+                                    {"required": ["oldText", "newText"]},
+                                    {"required": ["old_text", "new_text"]}
+                                ]
+                            }
+                        }
+                    }
+                ],
+                "additionalProperties": false
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "write".to_owned(),
+            description: "Create or overwrite a text file in the working directory. Automatically creates missing parent directories. Paths must stay inside the workspace.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            }),
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "ask".to_owned(),
+            description: "Ask the user a question and wait for their answer. Optionally provide choices.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "goal".to_owned(),
+            description: "Manage the persistent outcome contract for this session. Set an objective with success criteria, verification surface, and constraints; update progress; inspect it; or complete it with concrete evidence. Pause, resume, or clear only when the user explicitly requests that lifecycle change.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["set", "update", "complete", "get", "pause", "resume", "clear"]},
+                    "title": {"type": "string"},
+                    "description": {"type": ["string", "null"]},
+                    "success_criteria": {"type": ["string", "null"]},
+                    "verification": {"type": ["string", "null"]},
+                    "constraints": {"type": ["string", "null"]},
+                    "progress": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "summary": {"type": ["string", "null"]}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"properties": {"action": {"const": "set"}}, "required": ["title"], "not": {"anyOf": [{"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
+                    {"properties": {"action": {"const": "update"}}, "required": ["progress"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["evidence"]}, {"required": ["summary"]}]}},
+                    {"properties": {"action": {"const": "complete"}}, "required": ["evidence"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}]}},
+                    {"properties": {"action": {"const": "get"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "pause"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "resume"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }},
+                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["title"]}, {"required": ["description"]}, {"required": ["success_criteria"]}, {"required": ["verification"]}, {"required": ["constraints"]}, {"required": ["progress"]}, {"required": ["evidence"]}, {"required": ["summary"]}] }}
+                ],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "todo".to_owned(),
+            description: "Manage the session's persistent TODO checklist. Add items with a title and optional details, list all items, update an item's title/details/status, remove an item, or clear the list. Status values are pending, in_progress, completed, and blocked. Keep this checklist for actionable steps; use goal for the overall objective.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "update", "remove", "clear"]},
+                    "id": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"},
+                    "details": {"type": ["string", "null"]},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]}
+                },
+                "required": ["action"],
+                "oneOf": [
+                    {"properties": {"action": {"const": "add"}}, "required": ["title"], "not": {"anyOf": [{"required": ["id"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "list"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "update"}}, "required": ["id"], "anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]},
+                    {"properties": {"action": {"const": "remove"}}, "required": ["id"], "not": {"anyOf": [{"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}},
+                    {"properties": {"action": {"const": "clear"}}, "not": {"anyOf": [{"required": ["id"]}, {"required": ["title"]}, {"required": ["details"]}, {"required": ["status"]}]}}
+                ],
+                "additionalProperties": false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "subagent".to_owned(),
+            description: "List configured subagents, inspect persisted workspaces, run one agent on a task, multiple agents in parallel, or a sequential chain, or start and manage a background invocation. Each invocation requires a local Git worktree snapshot: parallel tasks get separate worktrees; chain tasks share one worktree. Custom filesystems, non-Git folders, and unsupported command executors fail closed. Worktree results are retained for review and never merged automatically. This isolates ordinary repository-relative writes only; it is not an OS sandbox, and Bash/process can still use Git history, absolute paths, `git -C`, or external resources to affect the parent checkout or other files. Use start for work that should continue while the conversation proceeds; use status, wait, and result with its taskId. Use message with a running taskId to queue steering input (delivered at the next turn boundary) or follow-up input (delivered when the task would otherwise stop); messages stay inside the task's isolated worktree and permission context and are not persisted. Cancel requests cooperative cancellation; cancelling a wait only stops waiting, not the background task. Use workspaces to find persisted worktrees after cancellation or interruption. Background task metadata is persisted at `<workspace>/.vanora/subagents/tasks.json` and restored on later sessions; tasks still running when the process stops are reported as interrupted and are not resumed. At most 8 background invocations run at once; up to 64 task records are retained, pruning the oldest terminal records. List agents first when their IDs are unknown. Project-defined agents require user confirmation before start. Child agents use their definition's tools and instructions and cannot start further subagents. Background child tools use the configured permission mode and fail closed when an interactive approval would be needed.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["list","workspaces","start","status","wait","cancel","result","message"]},
+                    "taskId":{"type":"string","minLength":1},
+                    "timeoutMs":{"type":"integer","minimum":0,"maximum":30000},
+                    "message":{"type":"string","minLength":1},
+                    "mode":{"type":"string","enum":["steer","follow_up"]},
+                    "agent":{"type":"string"},
+                    "task":{"type":"string"},
+                    "cwd":{"type":"string"},
+                    "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "agentScope":{"type":"string","enum":["user","project","both"]}
+                },
+                "oneOf":[
+                    {"properties":{"action":{"const":"list"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"workspaces"}},"required":["action"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"start"},"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["action"],"oneOf":[{"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},{"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["chain"]}]}},{"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["cwd"]},{"required":["tasks"]}]}}],"additionalProperties":false},
+                    {"properties":{"action":{"const":"status"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"wait"},"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"cancel"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"result"},"taskId":{"type":"string","minLength":1}},"required":["action","taskId"],"additionalProperties":false},
+                    {"properties":{"action":{"const":"message"},"taskId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"]}},"required":["action","taskId","message"],"additionalProperties":false},
+                    {"properties":{"agent":{"type":"string"},"task":{"type":"string"},"cwd":{"type":"string"},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["agent","task"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["tasks"],"not":{"required":["action"]},"additionalProperties":false},
+                    {"properties":{"chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},"agentScope":{"type":"string","enum":["user","project","both"]}},"required":["chain"],"not":{"required":["action"]},"additionalProperties":false}
+                ],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "exit_plan_mode".to_owned(),
+            description: "Leave plan mode by presenting the complete implementation plan for approval. Only available while plan mode is active. The user can approve and run, approve with automatic workspace edits, keep planning, or reject the plan. Do not call this tool before the plan is complete.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"plan":{"type":"string","minLength":1,"description":"The complete plan to execute, including the steps and files involved."}},"required":["plan"],"additionalProperties":false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "codemode".to_owned(),
+            description: crate::codemode::create_description(&[], None, None),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "code":{"type":"string","minLength":1},
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Return a running cell after this many milliseconds instead of waiting for the script to finish. Omit to wait for completion."}
+                },
+                "required":["code"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "codemode_wait".to_owned(),
+            description: "Wait for a background CodeMode cell started by codemode with `yield_time_ms`. Returns the final script result, or a running result with the output produced so far when the yield window expires. Use the `cell_id` from the running result.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "cell_id":{"type":"string","minLength":1},
+                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Maximum time to wait before returning the running output. Defaults to 10000 ms."}
+                },
+                "required":["cell_id"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "codemode_terminate".to_owned(),
+            description: "Cancel a background CodeMode cell and return its partial output. Cancels the script and aborts its worker. Unknown or expired cell ids report an error.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "cell_id":{"type":"string","minLength":1}
+                },
+                "required":["cell_id"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
+            name: "tool_search".to_owned(),
+            description: "Search deferred tool metadata with BM25 and expose matching tools for your next model call. Use this for MCP tools that were not included in the initial tool list. Newly loaded tools are not callable until the next model request.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "query":{"type":"string","description":"Search query for deferred tools."},
+                    "limit":{"type":"integer","minimum":1,"description":"Maximum number of tools to load. Defaults to 8."}
+                },
+                "required":["query"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: Some(crate::ToolExecutionMode::Sequential),
+        },
+    ]
+}
+
+pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
+    let definitions = definitions();
+    let Some(allowed_tools) = allowed_tools else {
+        return Ok(definitions);
+    };
+
+    for name in allowed_tools {
+        if name == "subagent" {
+            bail!("child agents cannot invoke the subagent tool recursively");
+        }
+        if !definitions.iter().any(|tool| tool.name == name.as_str()) {
+            bail!("subagent definition names an unsupported tool {name:?}");
+        }
+    }
+
+    Ok(definitions
+        .into_iter()
+        .filter(|tool| allowed_tools.contains(&tool.name))
+        .collect())
+}
+
+/// Merge plugin tools into the built-in catalog.
+///
+/// Plugin tools are model-visible only in the top-level session; callers that
+/// run codemode or a subagent pass `None` (ADR-024).
+pub(crate) fn definitions_for_with_plugins(
+    allowed_tools: Option<&HashSet<String>>,
+    plugins: Option<&PluginManager>,
+) -> Result<Vec<ToolSpec>> {
+    let Some(plugins) = plugins else {
+        return definitions_for(allowed_tools);
+    };
+
+    let mut definitions = definitions();
+    for tool in plugins.tools() {
+        if definitions
+            .iter()
+            .any(|existing| existing.name == tool.name)
+        {
+            bail!("plugin tool {:?} conflicts with a built-in tool", tool.name);
+        }
+        definitions.push(ToolSpec {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            input_schema: tool.parameters.clone(),
+            constrained_sampling: None,
+            execution_mode: Some(tool.execution_mode),
+        });
+    }
+
+    let Some(allowed_tools) = allowed_tools else {
+        return Ok(definitions);
+    };
+    for name in allowed_tools {
+        if name == "subagent" {
+            bail!("child agents cannot invoke the subagent tool recursively");
+        }
+        if !definitions.iter().any(|tool| tool.name == *name) {
+            bail!("subagent definition names an unsupported tool {name:?}");
+        }
+    }
+    Ok(definitions
+        .into_iter()
+        .filter(|tool| allowed_tools.contains(&tool.name))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
+    pub call: &'a ToolCall,
+    pub root: &'a Path,
+    pub workspace: &'a ToolWorkspace,
+    pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
+    pub permissions: &'a mut SessionPermissions,
+    pub interaction: Option<&'a InteractionClient>,
+    pub session_allowed_tools: &'a mut HashSet<String>,
+    pub mcp: &'a mut McpClientManager,
+    pub goal: &'a mut GoalState,
+    pub todos: &'a mut TodoState,
+    pub persist_goal: &'a mut PG,
+    pub persist_todos: &'a mut PT,
+    pub persist_plan: &'a mut PP,
+    pub emit_event: &'a mut EE,
+    pub codemode_store: &'a mut crate::codemode::CodeModeStore,
+    pub persist_codemode_store: &'a mut PC,
+    pub subagent_config: &'a SubagentConfig,
+    pub background_subagents: Option<&'a BackgroundSubagentManager>,
+    pub cancellation: &'a CancellationToken,
+    pub allowed_tools: Option<&'a HashSet<String>>,
+    pub model_image_resize: Option<&'a crate::ModelImageResizeOptions>,
+    pub execution_started_at: &'a mut Option<Instant>,
+    pub plugins: Option<&'a PluginManager>,
+    pub session_id: &'a str,
+    pub plugin_actions: Option<Arc<PluginActions>>,
+}
+
+pub(crate) async fn execute<PG, PT, PP, EE, PC>(
+    context: ToolExecuteContext<'_, PG, PT, PP, EE, PC>,
+) -> ToolResult
+where
+    PG: FnMut(&GoalState) -> Result<()>,
+    PT: FnMut(&TodoState) -> Result<()>,
+    PP: FnMut(&PlanState) -> Result<()>,
+    EE: FnMut(AgentEvent) -> Result<()>,
+    PC: FnMut(&crate::codemode::StoreWrites) -> Result<()>,
+{
+    let ToolExecuteContext {
+        call,
+        root,
+        workspace,
+        command_executor,
+        permissions,
+        interaction,
+        session_allowed_tools,
+        mcp,
+        goal,
+        todos,
+        persist_goal,
+        persist_todos,
+        persist_plan,
+        emit_event,
+        codemode_store,
+        persist_codemode_store,
+        subagent_config,
+        background_subagents,
+        cancellation,
+        allowed_tools,
+        model_image_resize,
+        execution_started_at,
+        plugins,
+        session_id,
+        plugin_actions,
+    } = context;
+
+    *execution_started_at = None;
+    if let Some(message) = call.arguments_error_message() {
+        return error_result(message);
+    }
+
+    if let Some(allowed_tools) = allowed_tools
+        && !allowed_tools.contains(&call.name)
+    {
+        return error_result(format!(
+            "tool error: subagent definition does not allow tool {:?}",
+            call.name
+        ));
+    }
+
+    let is_known_tool = definitions()
+        .iter()
+        .any(|tool| tool.name.as_str() == call.name)
+        || mcp
+            .definitions()
+            .iter()
+            .any(|tool| tool.name.as_str() == call.name)
+        || plugins
+            .is_some_and(|plugins| plugins.tools().any(|tool| tool.name.as_str() == call.name));
+    if !is_known_tool {
+        return error_result(format!("tool error: unknown tool: {}", call.name));
+    }
+
+    let mut call = call.clone();
+    if let Some(plugins) = plugins {
+        let mut payload = json!({
+            "toolCallId": call.id,
+            "toolName": call.name,
+            "input": call.input,
+        });
+        match plugins
+            .bus_with_actions(plugin_actions.clone())
+            .tool_call(&mut payload, root, session_id)
+            .await
+        {
+            Ok(decision) => {
+                if decision.block {
+                    return error_result(format!(
+                        "tool call blocked: {}",
+                        decision
+                            .reason
+                            .unwrap_or_else(|| "blocked by plugin".to_owned())
+                    ));
+                }
+                if let Some(input) = decision.input {
+                    call.input = input;
+                }
+            }
+            Err(error) => {
+                return error_result(format!("tool call blocked: {error:#}"));
+            }
+        }
+    }
+
+    let authorized = match authorize(
+        &call,
+        permissions,
+        interaction,
+        session_allowed_tools,
+        cancellation,
+    )
+    .await
+    {
+        Ok(authorized) => authorized,
+        Err(error) => return error_result(format!("tool permission error: {error:#}")),
+    };
+    *execution_started_at = Some(Instant::now());
+    let call = authorized.call();
+
+    if let Some(plugins) = plugins
+        && plugins.tools().any(|tool| tool.name.as_str() == call.name)
+    {
+        return match plugins
+            .execute_tool_with_actions(
+                &call.name,
+                call.input.clone(),
+                root,
+                session_id,
+                plugin_actions.clone(),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => error_result(format!("tool error: {error:#}")),
+        };
+    }
+
+    if let Some(result) = dispatch_stateless(
+        call,
+        root,
+        workspace,
+        command_executor,
+        interaction,
+        mcp,
+        cancellation,
+        model_image_resize,
+        emit_event,
+    )
+    .await
+    {
+        return result;
+    }
+
+    let result = match call.name.as_str() {
+        "exit_plan_mode" => {
+            let plan = match string_arg(&call.input, "plan") {
+                Ok(plan) => plan,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            permissions.plan.set_plan(plan.to_owned());
+            if let Err(error) = persist_plan(&permissions.plan) {
+                return error_result(format!(
+                    "tool error: could not persist plan state: {error:#}"
+                ));
+            }
+            let Some(interaction) = interaction else {
+                return error_result(
+                    "tool error: plan approval requires an interaction frontend".to_owned(),
+                );
+            };
+            let request = interaction.request(InteractionKind::PlanApproval {
+                plan: plan.to_owned(),
+            });
+            let response = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    return error_result("tool error: Operation aborted".to_owned());
+                }
+                response = request => response,
+            };
+            let decision = match response {
+                Ok(InteractionResponse::Plan(decision)) => decision,
+                Ok(_) => {
+                    return error_result(
+                        "tool error: plan approval received a response of the wrong kind"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return error_result(format!("tool error: plan approval failed: {error:#}"));
+                }
+            };
+            match decision {
+                PlanDecision::Execute => {
+                    permissions.plan.deactivate(&mut permissions.policy);
+                    if let Err(error) = persist_plan(&permissions.plan) {
+                        return error_result(format!(
+                            "tool error: could not persist plan state: {error:#}"
+                        ));
+                    }
+                    return finalize_tool_result(ToolResult::text(
+                        "Plan approved. Plan mode is off; continue with the work.".to_owned(),
+                        false,
+                    ));
+                }
+                PlanDecision::AcceptEdits => {
+                    permissions.plan.deactivate(&mut permissions.policy);
+                    permissions.policy.edit = crate::permissions::EditMode::AcceptWorkspace;
+                    if let Err(error) = persist_plan(&permissions.plan) {
+                        return error_result(format!(
+                            "tool error: could not persist plan state: {error:#}"
+                        ));
+                    }
+                    return finalize_tool_result(ToolResult::text(
+                        "Plan approved with automatic workspace edits. Plan mode is off; continue with the work.".to_owned(),
+                        false,
+                    ));
+                }
+                PlanDecision::KeepPlanning => {
+                    return finalize_tool_result(ToolResult::text(
+                        "Plan kept. Continue planning; call exit_plan_mode again when the plan is ready.".to_owned(),
+                        false,
+                    ));
+                }
+                PlanDecision::Deny => {
+                    return error_result(
+                        "tool error: the user rejected the plan; keep planning and revise it"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        "goal" => goal.execute(&call.input),
+        "todo" => todos.execute(&call.input),
+        "codemode_wait" => {
+            return Box::pin(crate::codemode::execute_wait(
+                &call.input,
+                permission_mode_for_policy(permissions.policy),
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+            ))
+            .await;
+        }
+        "codemode_terminate" => {
+            return Box::pin(crate::codemode::execute_terminate(
+                &call.input,
+                permission_mode_for_policy(permissions.policy),
+                interaction,
+                session_allowed_tools,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+            ))
+            .await;
+        }
+        "codemode" => {
+            let result = Box::pin(crate::codemode::execute(
+                &call.id,
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permissions,
+                interaction,
+                session_allowed_tools,
+                mcp,
+                goal,
+                todos,
+                persist_goal,
+                persist_todos,
+                persist_plan,
+                emit_event,
+                codemode_store,
+                persist_codemode_store,
+                subagent_config,
+                background_subagents,
+                cancellation,
+                allowed_tools,
+                model_image_resize,
+            ))
+            .await;
+            return result;
+        }
+        "subagent" => {
+            return match Box::pin(run_subagents(
+                &call.input,
+                root,
+                workspace,
+                command_executor,
+                permission_mode_for_policy(permissions.policy),
+                interaction,
+                session_allowed_tools,
+                subagent_config,
+                background_subagents,
+                cancellation,
+            ))
+            .await
+            {
+                Ok((content, is_error)) => {
+                    finalize_tool_result(ToolResult::text(content, is_error))
+                }
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
+        }
+        name => Err(anyhow::anyhow!("unknown tool: {name}")),
+    };
+    match result {
+        Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    }
+}
+
+/// Whether a tool can run through [`execute_parallel_tool`] without borrowing
+/// mutable agent-session state.
+pub(crate) fn is_stateless_tool(name: &str) -> bool {
+    is_mcp_resource_tool(name)
+        || name.starts_with("mcp__")
+        || matches!(
+            name,
+            "read"
+                | "grep"
+                | "find"
+                | "ls"
+                | "write"
+                | "edit"
+                | "bash"
+                | "process"
+                | "ask"
+                | "lsp"
+                | "lsp_diagnostics"
+        )
+}
+
+/// Execute an independent tool after the agent loop has completed its permission
+/// check. The [`AuthorizedCall`] token makes the permission boundary explicit:
+/// this entry point cannot dispatch a call that never passed [`authorize`].
+/// Tools that borrow mutable agent-session state are rejected here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_parallel_tool(
+    authorized: AuthorizedCall,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    interaction: Option<&InteractionClient>,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> ToolResult {
+    let call = authorized.call();
+    if let Some(message) = call.arguments_error_message() {
+        return error_result(message);
+    }
+
+    match dispatch_stateless(
+        call,
+        root,
+        workspace,
+        command_executor,
+        interaction,
+        mcp,
+        cancellation,
+        model_image_resize,
+        emit_event,
+    )
+    .await
+    {
+        Some(result) => result,
+        None => error_result(format!(
+            "tool error: unsupported parallel tool: {}",
+            call.name
+        )),
+    }
+}
+
+/// Run one CodeMode `subagent` call on a dedicated thread so its foreground
+/// agent future, which is intentionally not `Send`, can run alongside other
+/// nested calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_subagent_nested(
+    call: ToolCall,
+    root: PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    session_allowed_tools: HashSet<String>,
+    config: SubagentConfig,
+    background_subagents: Option<BackgroundSubagentManager>,
+    cancellation: CancellationToken,
+) -> (ToolResult, HashSet<String>) {
+    let call_cancellation = CancellationToken::new();
+    let call_cancellation_for_thread = call_cancellation.clone();
+    let guard = CancelOnDrop(call_cancellation.clone());
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = sender.send((
+                    Err(anyhow::anyhow!("create subagent runtime: {error}")),
+                    HashSet::new(),
+                ));
+                return;
+            }
+        };
+        let result = runtime.block_on(async move {
+            let mut allowed = session_allowed_tools;
+            let result = run_subagents(
+                &call.input,
+                &root,
+                &workspace,
+                &command_executor,
+                permission_mode,
+                interaction.as_ref(),
+                &mut allowed,
+                &config,
+                background_subagents.as_ref(),
+                &call_cancellation_for_thread,
+            )
+            .await;
+            (result, allowed)
+        });
+        let _ = sender.send(result);
+    });
+    let (result, allowed) = tokio::select! {
+        result = receiver => result.unwrap_or_else(|_| {
+            (
+                Err(anyhow::anyhow!("subagent worker stopped")),
+                HashSet::new(),
+            )
+        }),
+        _ = cancellation.cancelled() => {
+            call_cancellation.cancel();
+            (
+                Err(anyhow::anyhow!("subagent execution cancelled")),
+                HashSet::new(),
+            )
+        }
+    };
+    drop(guard);
+    let result = match result {
+        Ok((content, is_error)) => finalize_tool_result(ToolResult::text(content, is_error)),
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    };
+    (result, allowed)
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Execute the tools that do not borrow mutable agent-session state.
+///
+/// Both the direct and parallel dispatch paths call this function, so
+/// permission-adjacent behavior, cancellation, output limits, and error
+/// formatting cannot diverge between them. Returns `None` for tools that need
+/// the direct path's mutable session state.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_stateless(
+    call: &ToolCall,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    interaction: Option<&InteractionClient>,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Option<ToolResult> {
+    if is_mcp_resource_tool(&call.name) {
+        return Some(finalize_tool_result(
+            execute_mcp_resource_tool(
+                &call.name,
+                &call.input,
+                mcp,
+                cancellation,
+                call.id.starts_with("codemode-"),
+            )
+            .await,
+        ));
+    }
+
+    let result = match call.name.as_str() {
+        "read" => {
+            return Some(
+                match read_file(&call.input, workspace, model_image_resize, cancellation).await {
+                    Ok(output) => finalize_tool_result(ToolResult {
+                        content: output.content,
+                        is_error: false,
+                        content_blocks: output.content_blocks,
+                        details: output.details,
+                        usage: None,
+                        ordered_content: None,
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "grep" => {
+            return Some(
+                match grep_files(&call.input, workspace, cancellation).await {
+                    Ok((content, details)) => finalize_tool_result(ToolResult {
+                        content,
+                        is_error: false,
+                        content_blocks: Vec::new(),
+                        details,
+                        usage: None,
+                        ordered_content: None,
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "find" => find_files(&call.input, workspace, cancellation).await,
+        "ls" => list_directory(&call.input, workspace, cancellation).await,
+        "write" => write_file(&call.input, workspace, cancellation).await,
+        "edit" => {
+            return Some(
+                match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await {
+                    Ok(output) => finalize_tool_result(ToolResult {
+                        content: output.content,
+                        is_error: false,
+                        content_blocks: Vec::new(),
+                        details: Some(output.details),
+                        usage: None,
+                        ordered_content: None,
+                        codemode_value: None,
+                    }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "bash" => {
+            return Some(
+                match run_shell(
+                    &call.input,
+                    root,
+                    command_executor.as_ref(),
+                    cancellation,
+                    &call.id,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "process" => {
+            return Some(
+                match run_process(
+                    &call.input,
+                    root,
+                    command_executor.as_ref(),
+                    cancellation,
+                    &call.id,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(result) => finalize_tool_result(result),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "lsp" => {
+            return Some(
+                match crate::lsp::execute_navigation(&call.input, workspace, cancellation).await {
+                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "lsp_diagnostics" => {
+            return Some(
+                match crate::lsp::execute_diagnostics(&call.input, workspace, cancellation).await {
+                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        "ask" => ask_user(&call.input, interaction).await,
+        name if name.starts_with("mcp__") => {
+            return Some(finalize_tool_result(
+                mcp.call_tool(name, &call.input, cancellation).await,
+            ));
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+        Err(error) => error_result(format!("tool error: {error:#}")),
+    })
+}
+
+/// Proof that a tool call passed the permission boundary.
+///
+/// Only [`authorize`] constructs this token, so both dispatch entry points
+/// require it before any tool can run.
+pub(crate) struct AuthorizedCall {
+    call: ToolCall,
+}
+
+impl AuthorizedCall {
+    pub(crate) fn call(&self) -> &ToolCall {
+        &self.call
+    }
+}
+
+pub(crate) async fn authorize(
+    call: &ToolCall,
+    permissions: &mut SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+) -> Result<AuthorizedCall> {
+    if call.name == "exit_plan_mode" {
+        let permission_call = PermissionCall::new(&call.name, &call.input);
+        if let Some(rule) = permissions.rules.deny_match(&permission_call) {
+            bail!("denied by permission rule {rule}");
+        }
+        if !permissions.plan.is_active() {
+            bail!("exit_plan_mode is only available while plan mode is active");
+        }
+        return Ok(AuthorizedCall { call: call.clone() });
+    }
+    // CodeMode gates every nested tool, model call, and store write with this
+    // same permission state, so the outer script container itself is not a
+    // side effect. Deny and ask rules still apply to the container.
+    if matches!(call.name.as_str(), "codemode" | "tool_search") {
+        let permission_call = PermissionCall::new(&call.name, &call.input);
+        if let Some(rule) = permissions.rules.deny_match(&permission_call) {
+            bail!("denied by permission rule {rule}");
+        }
+        if permissions.rules.ask_match(&permission_call).is_some() {
+            let key = session_permission_key(call);
+            return request_permission(
+                call,
+                interaction,
+                &key,
+                session_allowed_tools,
+                cancellation,
+                "an ask rule matches this tool",
+            )
+            .await;
+        }
+        return Ok(AuthorizedCall { call: call.clone() });
+    }
+
+    let permission_call = PermissionCall::new(&call.name, &call.input);
+    let boundary = permission_boundary(call, permissions);
+    let decision = decide(
+        &permission_call,
+        &PermissionContext::new(permissions.policy, boundary, &permissions.rules)
+            .with_plan_active(permissions.plan.is_active()),
+    );
+    let permission_key = session_permission_key(call);
+
+    match decision.action {
+        RuleAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
+        RuleAction::Deny => bail!("{}", decision.reason),
+        RuleAction::Ask => {}
+    }
+
+    // A session grant skips the ordinary approval, but never an explicit ask
+    // rule: rules are the user's standing policy for this exact call.
+    if permissions.rules.ask_match(&permission_call).is_none()
+        && session_allowed_tools.contains(&permission_key)
+    {
+        return Ok(AuthorizedCall { call: call.clone() });
+    }
+
+    request_permission(
+        call,
+        interaction,
+        &permission_key,
+        session_allowed_tools,
+        cancellation,
+        &decision.reason,
+    )
+    .await
+}
+
+async fn request_permission(
+    call: &ToolCall,
+    interaction: Option<&InteractionClient>,
+    permission_key: &str,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+    reason: &str,
+) -> Result<AuthorizedCall> {
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "tool {:?} requires permission ({reason}), but no interaction frontend is connected",
+            call.name
+        )
+    })?;
+    let permission_request = interaction.request(InteractionKind::Permission {
+        tool_name: call.name.clone(),
+        input: call.input.clone(),
+    });
+    // Every permission prompt is cancellable. write/edit settle after
+    // cancellation, so an uncancellable prompt would keep an aborted turn
+    // waiting for an answer that can no longer be used.
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        response = permission_request => response,
+    }
+    .context("permission request failed; refusing to run the tool")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => {
+            Ok(AuthorizedCall { call: call.clone() })
+        }
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            session_allowed_tools.insert(permission_key.to_owned());
+            Ok(AuthorizedCall { call: call.clone() })
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied permission to run tool {:?}", call.name)
+        }
+        InteractionResponse::Answer(_) => {
+            bail!(
+                "permission request for tool {:?} received an answer",
+                call.name
+            )
+        }
+        InteractionResponse::Plan(_) => {
+            bail!(
+                "permission request for tool {:?} received a plan decision",
+                call.name
+            )
+        }
+    }
+}
+
+/// Report how much confinement the caller can enforce for this call.
+///
+/// File tools are confined by [`ToolWorkspace`]; shell tools are confined only
+/// when a sandbox executor was actually constructed. A path outside the
+/// workspace or a policy-protected path never counts as inside.
+fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Boundary {
+    if matches!(
+        classify_tool(&call.name, &call.input),
+        crate::permissions::ToolCapability::ReadOnly | crate::permissions::ToolCapability::State
+    ) {
+        return Boundary::InsideSandbox;
+    }
+
+    if let Some(path) = call.input.get("path").and_then(Value::as_str) {
+        let path = Path::new(path);
+        if is_protected_path(path) {
+            return Boundary::ProtectedPath;
+        }
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Boundary::OutsideSandbox;
+        }
+        return Boundary::InsideSandbox;
+    }
+
+    if matches!(call.name.as_str(), "bash" | "process") {
+        if matches!(
+            sandbox_permissions(&call.input),
+            Some("require_escalated" | "with_additional_permissions")
+        ) {
+            return Boundary::OutsideSandbox;
+        }
+        return if permissions.sandbox_active {
+            Boundary::InsideSandbox
+        } else {
+            Boundary::SandboxUnavailable
+        };
+    }
+
+    Boundary::OutsideSandbox
+}
+
+fn sandbox_permissions(input: &Value) -> Option<&str> {
+    input.get("sandboxPermissions").and_then(Value::as_str)
+}
+
+pub(crate) fn permission_mode_for_policy(policy: PermissionPolicy) -> PermissionMode {
+    if policy.sandbox == crate::permissions::SandboxMode::ReadOnly {
+        PermissionMode::ReadOnly
+    } else if policy.approval == crate::permissions::ApprovalPolicy::Never
+        || policy.sandbox == crate::permissions::SandboxMode::DangerFullAccess
+    {
+        PermissionMode::Allow
+    } else {
+        PermissionMode::Ask
+    }
+}
+
+#[cfg(test)]
+fn is_side_effecting(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        // Enumerate the known read-only tools explicitly. Unknown tools,
+        // future tools, MCP calls, and unrecognized action variants fail closed
+        // through the permission gate instead of being treated as read-only.
+        // The control tools only change session-owned goal, TODO, and CodeMode
+        // state. CodeMode gates nested tools, store writes, and model calls
+        // internally, so the outer call does not need a second prompt.
+        "read"
+        | "grep"
+        | "find"
+        | "ls"
+        | "ask"
+        | "goal"
+        | "todo"
+        | "codemode"
+        | "codemode_wait"
+        | "codemode_terminate"
+        | "lsp"
+        | "lsp_diagnostics"
+        | "list_mcp_resources"
+        | "list_mcp_resource_templates"
+        | "read_mcp_resource" => false,
+        // Treat only output inspection as read-only. Fail closed for missing
+        // or future action variants so adding a process operation cannot
+        // accidentally bypass the permission guard.
+        "process" => !matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("read")
+        ),
+        "subagent" => !matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("list" | "workspaces" | "status" | "wait" | "result")
+        ),
+        _ => true,
+    }
+}
+
+/// Session grants are per action variant for tools whose actions have different
+/// side effects. Approving `process terminate` must not authorize `process start`.
+fn session_permission_key(call: &ToolCall) -> String {
+    match call.name.as_str() {
+        "bash" => format!(
+            "bash:{}",
+            call.input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        "write" | "edit" => format!(
+            "{}:{}",
+            call.name,
+            call.input.get("path").and_then(Value::as_str).unwrap_or("")
+        ),
+        "process" => {
+            let action = call
+                .input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if action == "start" {
+                format!(
+                    "process:start:{}",
+                    call.input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                )
+            } else {
+                format!("process:{action}")
+            }
+        }
+        "subagent" => format!(
+            "subagent:{}",
+            call.input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("start")
+        ),
+        _ => call.name.clone(),
+    }
+}
+
+fn is_mcp_resource_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+    )
+}
+
+async fn execute_mcp_resource_tool(
+    name: &str,
+    input: &Value,
+    mcp: &McpClientManager,
+    cancellation: &CancellationToken,
+    include_structured_result: bool,
+) -> ToolResult {
+    let result = match name {
+        "list_mcp_resources" => {
+            let server = match optional_string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let cursor = match optional_string_arg(input, "cursor") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            mcp.list_resources(server, cursor, cancellation).await
+        }
+        "list_mcp_resource_templates" => {
+            let server = match optional_string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let cursor = match optional_string_arg(input, "cursor") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            mcp.list_resource_templates(server, cursor, cancellation)
+                .await
+        }
+        "read_mcp_resource" => {
+            let server = match string_arg(input, "server") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            let uri = match string_arg(input, "uri") {
+                Ok(value) => value,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
+            };
+            match mcp.read_resource(server, uri, cancellation).await {
+                Ok(result) => {
+                    return mcp_resource_read_result(
+                        server,
+                        uri,
+                        result,
+                        include_structured_result,
+                    )
+                    .await;
+                }
+                Err(error) => Err(error),
+            }
+        }
+        _ => return error_result(format!("tool error: unknown MCP resource tool {name:?}")),
+    };
+
+    match result {
+        Ok(value) => {
+            let content =
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            ToolResult {
+                content,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: include_structured_result.then(|| json!({"mcpResourceResult": value})),
+                usage: None,
+                ordered_content: None,
+                codemode_value: None,
+            }
+        }
+        Err(error) => error_result(format!("MCP resource request failed: {error:#}")),
+    }
+}
+
+async fn mcp_resource_read_result(
+    server: &str,
+    uri: &str,
+    result: Value,
+    include_structured_result: bool,
+) -> ToolResult {
+    let Some(contents) = result.get("contents").and_then(Value::as_array) else {
+        return error_result("MCP resources/read result has no contents array".to_owned());
+    };
+
+    let mut blocks = Vec::with_capacity(contents.len());
+    for resource in contents {
+        if resource.get("text").is_some() {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        }
+        let mime_type = resource
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        if mime_type.starts_with("image/") || crate::mcp::mcp_is_text_mime_type(mime_type) {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        }
+
+        let Some(encoded) = resource.get("blob").and_then(Value::as_str) else {
+            blocks.push(json!({"type": "resource", "resource": resource}));
+            continue;
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let bytes = match STANDARD.decode(encoded) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_result(format!(
+                    "MCP resource {uri:?} from server {server:?} contains invalid base64 data: {error}"
+                ));
+            }
+        };
+        let mut file = match TempFileBuilder::new()
+            .prefix("vanora-mcp-resource-")
+            .tempfile()
+        {
+            Ok(file) => file,
+            Err(error) => {
+                return error_result(format!("could not save MCP binary resource: {error}"));
+            }
+        };
+        if let Err(error) = file.as_file_mut().write_all(&bytes) {
+            return error_result(format!("could not save MCP binary resource: {error}"));
+        }
+        let path = match file.keep() {
+            Ok((file, path)) => {
+                drop(file);
+                path
+            }
+            Err(error) => {
+                return error_result(format!(
+                    "could not retain MCP binary resource: {}",
+                    error.error
+                ));
+            }
+        };
+        let resource_uri = resource.get("uri").and_then(Value::as_str).unwrap_or(uri);
+        blocks.push(json!({
+            "type": "text",
+            "text": format!(
+                "[binary resource {resource_uri} ({mime_type}) saved to {}]",
+                path.display()
+            )
+        }));
+    }
+
+    let converted = crate::mcp::mcp_result_content(&json!({"content": blocks})).await;
+    let content =
+        if converted.content.is_empty() || converted.content == "MCP tool returned no content" {
+            format!("Read resource {uri:?} from MCP server {server:?}.")
+        } else {
+            format!(
+                "Read resource {uri:?} from MCP server {server:?}:\n{}",
+                converted.content
+            )
+        };
+    ToolResult {
+        content,
+        is_error: converted.is_error,
+        content_blocks: converted.content_blocks,
+        details: include_structured_result.then(|| {
+            json!({
+                "mcpResourceResult": {
+                    "server": server,
+                    "uri": uri,
+                    "contents": contents
+                }
+            })
+        }),
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    }
+}
+
+fn optional_string_arg<'a>(input: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    match input.get(name) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => bail!("tool field {name:?} must be a string"),
+    }
+}
+
+async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Result<String> {
+    let question = string_arg(input, "question")?;
+    let choices = match input.get("choices") {
+        None => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("ask tool choices must contain only strings")
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => bail!("ask tool field \"choices\" must be an array of strings"),
+    };
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!("ask tool requires an interaction frontend, but none is connected")
+    })?;
+    match interaction
+        .request(InteractionKind::Question {
+            question: question.to_owned(),
+            choices,
+        })
+        .await
+        .context("user question failed; no answer was assumed")?
+    {
+        InteractionResponse::Answer(answer) => Ok(answer),
+        InteractionResponse::Permission(_) => {
+            bail!("question request received a permission decision")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("question request received a plan decision")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagents(
+    input: &Value,
+    root: &Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+    config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    cancellation: &CancellationToken,
+) -> Result<(String, bool)> {
+    let action = input.get("action").and_then(Value::as_str);
+    match action {
+        Some("list") => return list_subagents(input, config),
+        Some("workspaces") => {
+            let managed_root = config
+                .agent_user_dir
+                .parent()
+                .context("subagent isolation requires a configured Vanora data directory")?
+                .join("subagent-worktrees");
+            return Ok((
+                crate::subagent_workspace::list_managed_workspaces(&managed_root)?,
+                false,
+            ));
+        }
+        Some("status") => {
+            validate_background_control_input(input, "status")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.snapshot(background_task_id(input)?)?;
+            return Ok((format_background_snapshot(&snapshot, false), false));
+        }
+        Some("result") => {
+            validate_background_control_input(input, "result")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.snapshot(background_task_id(input)?)?;
+            let is_error = matches!(
+                snapshot.status,
+                BackgroundSubagentStatus::Failed
+                    | BackgroundSubagentStatus::Cancelled
+                    | BackgroundSubagentStatus::Interrupted
+            );
+            return Ok((format_background_snapshot(&snapshot, true), is_error));
+        }
+        Some("cancel") => {
+            validate_background_control_input(input, "cancel")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let snapshot = manager.cancel(background_task_id(input)?)?;
+            let content = if snapshot.status == BackgroundSubagentStatus::Cancelling {
+                format!(
+                    "Cancellation requested for background subagent task {}.",
+                    snapshot.task_id
+                )
+            } else {
+                format_background_snapshot(&snapshot, false)
+            };
+            return Ok((content, false));
+        }
+        Some("message") => {
+            validate_background_control_input(input, "message")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let task_id = background_task_id(input)?;
+            let message = input
+                .get("message")
+                .and_then(Value::as_str)
+                .context("subagent message action requires a non-empty message")?;
+            let behavior = background_message_behavior(input)?;
+            let outcome = manager.message(task_id, message, behavior)?;
+            return Ok((
+                format_background_message_outcome(task_id, behavior, outcome),
+                false,
+            ));
+        }
+        Some("wait") => {
+            validate_background_control_input(input, "wait")?;
+            let manager = background_subagents
+                .context("background subagent lifecycle is unavailable in this agent")?;
+            let timeout_ms = input
+                .get("timeoutMs")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|value| *value <= MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
+                        .context("subagent wait timeoutMs must be an integer from 0 to 30000")
+                })
+                .transpose()?
+                .unwrap_or(MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64);
+            let snapshot = manager
+                .wait(
+                    background_task_id(input)?,
+                    cancellation,
+                    Some(Duration::from_millis(timeout_ms)),
+                )
+                .await?;
+            let Some(snapshot) = snapshot else {
+                let snapshot = manager.snapshot(background_task_id(input)?)?;
+                return Ok((
+                    format!(
+                        "Wait timed out; background subagent task {} is {}.",
+                        snapshot.task_id,
+                        snapshot.status.as_str()
+                    ),
+                    false,
+                ));
+            };
+            let is_error = matches!(
+                snapshot.status,
+                BackgroundSubagentStatus::Failed
+                    | BackgroundSubagentStatus::Cancelled
+                    | BackgroundSubagentStatus::Interrupted
+            );
+            return Ok((format_background_snapshot(&snapshot, true), is_error));
+        }
+        Some("start") | None => {}
+        Some(other) => bail!("unknown subagent action {other:?}"),
+    }
+
+    let invocation_input = if action == Some("start") {
+        let mut invocation = input.clone();
+        invocation
+            .as_object_mut()
+            .context("subagent start input must be a JSON object")?
+            .remove("action");
+        invocation
+    } else {
+        input.clone()
+    };
+    let parsed = parse_subagent_invocation(&invocation_input)?;
+    let definitions = discover_agents(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        parsed.agent_scope,
+    )?
+    .into_iter()
+    .map(|definition| (definition.id.clone(), definition))
+    .collect::<BTreeMap<_, _>>();
+
+    let project_agent_names = if parsed.agent_scope == AgentScope::User {
+        HashSet::new()
+    } else {
+        discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::Project,
+        )?
+        .into_iter()
+        .map(|definition| definition.id)
+        .collect::<HashSet<_>>()
+    };
+    let tasks = invocation_tasks(&parsed.invocation);
+    for task in &tasks {
+        if !definitions.contains_key(&task.agent) {
+            bail!(
+                "subagent {:?} was not found in the selected {:?} agent scope",
+                task.agent,
+                parsed.agent_scope
+            );
+        }
+    }
+
+    let requested_project_agents = tasks
+        .iter()
+        .filter(|task| project_agent_names.contains(&task.agent))
+        .map(|task| task.agent.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if !requested_project_agents.is_empty() {
+        confirm_project_agents(
+            &requested_project_agents,
+            &definitions,
+            input,
+            interaction,
+            session_allowed_tools,
+        )
+        .await?;
+    }
+
+    let task_count = tasks.len();
+    if action == Some("start") {
+        let manager = background_subagents
+            .context("background subagent lifecycle is unavailable in this agent")?;
+        if cancellation.is_cancelled() {
+            bail!("background subagent start was cancelled before launch");
+        }
+        let invocation = parsed.invocation;
+        let start = BackgroundSubagentStart::from_invocation(
+            &invocation,
+            config.request_options.session_id.clone(),
+        );
+        let config = config.clone();
+        let root = root.to_path_buf();
+        let workspace = workspace.clone();
+        let command_executor = Arc::clone(command_executor);
+        let task_id = manager.start(start, move |context| async move {
+            let (task_cancellation, inbox) = context.into_parts();
+            let (output, is_error) = execute_subagent_work(
+                invocation,
+                definitions,
+                root,
+                workspace,
+                command_executor,
+                config,
+                permission_mode,
+                None,
+                task_cancellation,
+                Some(&inbox),
+            )
+            .await?;
+            Ok(BackgroundSubagentResult {
+                output: limit_output(output),
+                is_error,
+            })
+        })?;
+        return Ok((
+            format!(
+                "Started background subagent task {task_id} ({task_count} task(s)). Use action `status`, `wait`, `cancel`, or `result` with taskId `{task_id}` to manage it."
+            ),
+            false,
+        ));
+    }
+
+    let (output, any_error) = execute_subagent_work(
+        parsed.invocation,
+        definitions,
+        root.to_path_buf(),
+        workspace.clone(),
+        Arc::clone(command_executor),
+        config.clone(),
+        permission_mode,
+        interaction.cloned(),
+        cancellation.clone(),
+        None,
+    )
+    .await?;
+    Ok((output, any_error))
+}
+
+fn validate_background_control_input(input: &Value, action: &str) -> Result<()> {
+    let object = input
+        .as_object()
+        .context("subagent lifecycle input must be a JSON object")?;
+    let allowed_fields: &[&str] = match action {
+        "wait" => &["action", "taskId", "timeoutMs"],
+        "message" => &["action", "taskId", "message", "mode"],
+        _ => &["action", "taskId"],
+    };
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed_fields.contains(&field.as_str()))
+    {
+        bail!("unknown subagent {action} field {field:?}");
+    }
+    if object.get("action").and_then(Value::as_str) != Some(action) {
+        bail!("subagent lifecycle action must be {action:?}");
+    }
+    background_task_id(input)?;
+    if let Some(value) = object.get("timeoutMs")
+        && action == "wait"
+        && value
+            .as_u64()
+            .is_none_or(|value| value > MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
+    {
+        bail!("subagent wait timeoutMs must be an integer from 0 to 30000");
+    }
+    if action == "message" {
+        if object
+            .get("message")
+            .and_then(Value::as_str)
+            .is_none_or(|message| message.trim().is_empty())
+        {
+            bail!("subagent message action requires a non-empty message");
+        }
+        background_message_behavior(input)?;
+    }
+    Ok(())
+}
+
+fn background_message_behavior(input: &Value) -> Result<PromptBehavior> {
+    match input.get("mode") {
+        None => Ok(PromptBehavior::Steer),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "steer" => Ok(PromptBehavior::Steer),
+            "follow_up" => Ok(PromptBehavior::FollowUp),
+            _ => bail!("subagent message mode must be `steer` or `follow_up`"),
+        },
+        Some(_) => bail!("subagent message mode must be a string"),
+    }
+}
+
+fn format_background_message_outcome(
+    task_id: &str,
+    behavior: PromptBehavior,
+    outcome: BackgroundSubagentMessageOutcome,
+) -> String {
+    match outcome {
+        BackgroundSubagentMessageOutcome::Accepted => match behavior {
+            PromptBehavior::Steer => format!(
+                "Message accepted for background subagent task {task_id}; it will be delivered after the current assistant/tool turn and before the next model request."
+            ),
+            PromptBehavior::FollowUp => format!(
+                "Follow-up accepted for background subagent task {task_id}; it will be delivered when the task would otherwise stop, starting another turn."
+            ),
+        },
+        BackgroundSubagentMessageOutcome::Interrupted => format!(
+            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart."
+        ),
+        BackgroundSubagentMessageOutcome::NotRunning(status) => format!(
+            "Background subagent task {task_id} is {} and cannot receive messages.",
+            status.as_str()
+        ),
+    }
+}
+
+fn background_task_id(input: &Value) -> Result<&str> {
+    input
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|task_id| !task_id.trim().is_empty())
+        .context("subagent lifecycle action requires a non-empty taskId")
+}
+
+fn format_background_snapshot(
+    snapshot: &BackgroundSubagentSnapshot,
+    include_output: bool,
+) -> String {
+    let mut output = format!(
+        "Background subagent task {} is {}.",
+        snapshot.task_id,
+        snapshot.status.as_str()
+    );
+    if let Some(error) = &snapshot.error {
+        output.push_str(&format!("\nError: {error}"));
+    }
+    if include_output && let Some(result) = &snapshot.output {
+        output.push_str("\n\n");
+        output.push_str(result);
+    }
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_subagent_work(
+    invocation: SubagentInvocation,
+    definitions: BTreeMap<String, SubagentDefinition>,
+    root: PathBuf,
+    workspace: ToolWorkspace,
+    command_executor: Arc<dyn ToolCommandExecutor>,
+    config: SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<InteractionClient>,
+    cancellation: CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+) -> Result<(String, bool)> {
+    let managed_root = config
+        .agent_user_dir
+        .parent()
+        .context("subagent isolation requires a configured Vanora data directory")?
+        .join("subagent-worktrees");
+    if cancellation.is_cancelled() {
+        bail!("subagent execution cancelled before workspace isolation");
+    }
+
+    match invocation {
+        SubagentInvocation::Parallel(tasks) => {
+            // Every parallel child creates its own branch/worktree. A failed
+            // setup is a task error; it never falls back to the parent tree.
+            let results = execute_subagent_invocation(
+                &SubagentInvocation::Parallel(tasks),
+                |task| {
+                    let definition = definitions.get(&task.agent).cloned();
+                    let root = root.clone();
+                    let workspace = workspace.clone();
+                    let command_executor = Arc::clone(&command_executor);
+                    let config = config.clone();
+                    let managed_root = managed_root.clone();
+                    let interaction = interaction.clone();
+                    let cancellation = cancellation.clone();
+                    async move {
+                        let definition = definition.ok_or_else(|| {
+                            anyhow::anyhow!("subagent {:?} was not found", task.agent)
+                        })?;
+                        let isolated = IsolatedSubagentWorkspace::prepare(
+                            &root,
+                            &workspace,
+                            &command_executor,
+                            &managed_root,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "subagent {:?} was not started because an isolated Git worktree could not be created",
+                                task.agent
+                            )
+                        })?;
+                        let result = run_isolated_subagent_task(
+                            task,
+                            definition,
+                            &isolated,
+                            &config,
+                            permission_mode,
+                            interaction.as_ref(),
+                            &cancellation,
+                            inbox,
+                        )
+                        .await;
+                        let delivery = match isolated.finish().await {
+                            Ok(delivery) => delivery,
+                            Err(error) => isolated.failure_delivery(&format!("{error:#}")),
+                        };
+                        match result {
+                            Ok(output) => Ok(format!("{output}\n\n{delivery}")),
+                            Err(error) => Err(anyhow::anyhow!("{error:#}\n\n{delivery}")),
+                        }
+                    }
+                },
+            )
+            .await?;
+            let (output, any_error) = format_subagent_results(results);
+            Ok((output, any_error))
+        }
+        invocation @ (SubagentInvocation::Single(_) | SubagentInvocation::Chain(_)) => {
+            // Single and chained tasks share one isolated branch. This keeps
+            // chain output visible to the next task without exposing the
+            // parent's working tree.
+            let isolated = IsolatedSubagentWorkspace::prepare(
+                &root,
+                &workspace,
+                &command_executor,
+                &managed_root,
+            )
+            .await
+            .context(
+                "subagent was not started because an isolated Git worktree could not be created",
+            )?;
+            let results = execute_subagent_invocation(&invocation, |task| {
+                let definition = definitions.get(&task.agent).cloned();
+                let isolated = isolated.clone();
+                let config = config.clone();
+                let interaction = interaction.clone();
+                let cancellation = cancellation.clone();
+                async move {
+                    let definition = definition.ok_or_else(|| {
+                        anyhow::anyhow!("subagent {:?} was not found", task.agent)
+                    })?;
+                    run_isolated_subagent_task(
+                        task,
+                        definition,
+                        &isolated,
+                        &config,
+                        permission_mode,
+                        interaction.as_ref(),
+                        &cancellation,
+                        inbox,
+                    )
+                    .await
+                }
+            })
+            .await?;
+            let (mut output, mut any_error) = format_subagent_results(results);
+            let delivery = match isolated.finish().await {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    any_error = true;
+                    isolated.failure_delivery(&format!("{error:#}"))
+                }
+            };
+            output.push_str("\n\n");
+            output.push_str(&delivery);
+            Ok((output, any_error))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_isolated_subagent_task(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    isolated: &IsolatedSubagentWorkspace,
+    config: &SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+) -> Result<String> {
+    let (child_root, child_workspace) = isolated.task_workspace(task.cwd.as_deref()).await?;
+    run_one_subagent(
+        task,
+        definition,
+        &child_root,
+        &child_workspace,
+        isolated.command_executor(),
+        isolated.worktree_root(),
+        config,
+        permission_mode,
+        interaction,
+        cancellation,
+        inbox,
+    )
+    .await
+}
+
+fn format_subagent_results(
+    results: Vec<crate::subagent_runtime::SubagentExecutionResult<String>>,
+) -> (String, bool) {
+    let mut any_error = false;
+    let mut output = format!("Subagent results ({} task(s)):\n", results.len());
+    for (index, result) in results.into_iter().enumerate() {
+        output.push_str(&format!("\n{}. {}", index + 1, result.agent));
+        if let Some(cwd) = result.cwd {
+            output.push_str(&format!(" [cwd: {}]", cwd.display()));
+        }
+        match result.result {
+            Ok(text) => {
+                output.push('\n');
+                output.push_str(&text);
+            }
+            Err(error) => {
+                any_error = true;
+                output.push_str(" failed:\n");
+                output.push_str(&error);
+            }
+        }
+        output.push('\n');
+    }
+    (output, any_error)
+}
+
+fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, bool)> {
+    let scope = match input.get("agentScope") {
+        None => AgentScope::User,
+        Some(Value::String(scope)) => match scope.as_str() {
+            "user" => AgentScope::User,
+            "project" => AgentScope::Project,
+            "both" => AgentScope::Both,
+            _ => bail!("`agentScope` must be `user`, `project`, or `both`"),
+        },
+        Some(_) => bail!("`agentScope` must be a string"),
+    };
+    if let Some(object) = input.as_object()
+        && let Some(field) = object
+            .keys()
+            .find(|field| !["action", "agentScope"].contains(&field.as_str()))
+    {
+        bail!("unknown subagent listing field {field:?}");
+    }
+
+    let definitions = discover_agents(&config.agent_user_dir, &config.agent_project_dir, scope)?;
+    let scope_name = match scope {
+        AgentScope::User => "user",
+        AgentScope::Project => "project",
+        AgentScope::Both => "user and project",
+    };
+    if definitions.is_empty() {
+        return Ok((format!("No {scope_name} subagents are configured."), false));
+    }
+
+    let project_ids = if scope == AgentScope::Both {
+        discover_agents(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            AgentScope::Project,
+        )?
+        .into_iter()
+        .map(|definition| definition.id)
+        .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    let mut output = format!("Configured {scope_name} subagents:");
+    for definition in definitions {
+        let source = if scope == AgentScope::Project || project_ids.contains(&definition.id) {
+            "project"
+        } else {
+            "user"
+        };
+        output.push_str(&format!(
+            "\n- `{}` ({source}): {}",
+            definition.id, definition.description
+        ));
+    }
+    if scope != AgentScope::User {
+        output.push_str("\nProject agents will require your confirmation before they run.");
+    }
+    Ok((output, false))
+}
+
+fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
+    match invocation {
+        SubagentInvocation::Single(task) => vec![task],
+        SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
+            tasks.iter().collect()
+        }
+    }
+}
+
+async fn confirm_project_agents(
+    names: &std::collections::BTreeSet<String>,
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    input: &Value,
+    interaction: Option<&InteractionClient>,
+    session_allowed_tools: &mut HashSet<String>,
+) -> Result<()> {
+    let ungranted_names = names
+        .iter()
+        .filter(|name| {
+            definitions.get(*name).is_none_or(|definition| {
+                !session_allowed_tools.contains(&project_subagent_grant_key(definition))
+            })
+        })
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    if ungranted_names.is_empty() {
+        return Ok(());
+    }
+
+    let interaction = interaction.ok_or_else(|| {
+        anyhow::anyhow!(
+            "project-defined subagents require explicit user confirmation, but no interaction frontend is connected"
+        )
+    })?;
+    let invocation = input.clone();
+    let response = interaction
+        .request(InteractionKind::Permission {
+            tool_name: "project subagent".to_owned(),
+            input: json!({"agents": ungranted_names, "invocation": invocation}),
+        })
+        .await
+        .context("project subagent confirmation failed; refusing to run project definitions")?;
+
+    match response {
+        InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            for name in &ungranted_names {
+                let definition = definitions.get(name).with_context(|| {
+                    format!("project subagent {name:?} disappeared before its grant was stored")
+                })?;
+                session_allowed_tools.insert(project_subagent_grant_key(definition));
+            }
+            Ok(())
+        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            bail!("user denied execution of project-defined subagents")
+        }
+        InteractionResponse::Answer(_) => {
+            bail!("project subagent confirmation received an answer instead of a permission")
+        }
+        InteractionResponse::Plan(_) => {
+            bail!("project subagent confirmation received a plan decision")
+        }
+    }
+}
+
+fn project_subagent_grant_key(definition: &SubagentDefinition) -> String {
+    let mut key = PROJECT_SUBAGENT_GRANT_PREFIX.to_owned();
+    append_grant_component(&mut key, &definition.id);
+    append_grant_component(&mut key, &definition.name);
+    append_grant_component(&mut key, &definition.description);
+    key.push_str(&definition.tools.len().to_string());
+    key.push(':');
+    for tool in &definition.tools {
+        append_grant_component(&mut key, tool);
+    }
+    match &definition.model {
+        Some(model) => {
+            key.push('1');
+            append_grant_component(&mut key, model);
+        }
+        None => key.push('0'),
+    }
+    append_grant_component(&mut key, &definition.instructions);
+    key
+}
+
+fn append_grant_component(key: &mut String, value: &str) {
+    key.push_str(&value.len().to_string());
+    key.push(':');
+    key.push_str(value);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_subagent(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    child_root: &Path,
+    child_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    worktree_root: &Path,
+    config: &SubagentConfig,
+    permission_mode: PermissionMode,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+) -> Result<String> {
+    if cancellation.is_cancelled() {
+        bail!("subagent execution cancelled before start");
+    }
+    let allowed_tools = if definition.tools.is_empty() {
+        definitions()
+            .into_iter()
+            .filter(|tool| tool.name != "subagent")
+            .map(|tool| tool.name.to_owned())
+            .collect::<HashSet<_>>()
+    } else {
+        definition.tools.iter().cloned().collect::<HashSet<_>>()
+    };
+    // Validate the definition before making a provider request. This also
+    // rejects `subagent`, which is deliberately unavailable inside children.
+    definitions_for(Some(&allowed_tools))?;
+    let provider = config.provider_client(definition.model.as_deref())?;
+    let system_prompt = format!(
+        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review. This is not an OS sandbox: Bash/process can access Git history, the parent checkout via absolute paths or `git -C`, and external resources. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
+        config.system_prompt.as_str(),
+        definition.name,
+        definition.description,
+        worktree_root.display(),
+        child_root.display(),
+    );
+    let system_prompt = if definition.instructions.is_empty() {
+        system_prompt
+    } else {
+        format!(
+            "{system_prompt}\n\nAdditional instructions:\n{}",
+            definition.instructions
+        )
+    };
+
+    let mut messages = Vec::new();
+    let mut child_goal = GoalState::default();
+    let mut child_todos = TodoState::default();
+    let mut session_allowed_tools = HashSet::new();
+    let mut child_mid_convo = crate::agent::MidConvoState::default();
+    let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
+    let mut no_persist_message = |_message: &crate::model::Message| Ok(());
+    let mut no_persist_goal = |_goal: &GoalState| Ok(());
+    let mut no_persist_todos = |_todos: &TodoState| Ok(());
+    let mut sink = |_event| Ok(());
+    let mut child_permissions = SessionPermissions::new(
+        crate::legacy_permission_policy(permission_mode),
+        PermissionRules::empty(),
+        false,
+    );
+    let cancelled = crate::agent::run_prompt(
+        &provider,
+        &mut messages,
+        child_root,
+        child_workspace,
+        command_executor,
+        &mut child_permissions,
+        config.tool_execution_mode,
+        interaction,
+        &mut session_allowed_tools,
+        &mut child_mcp,
+        None,
+        "",
+        None,
+        &mut child_goal,
+        &mut child_todos,
+        config,
+        None,
+        &mut child_mid_convo,
+        task.task,
+        cancellation,
+        inbox,
+        &system_prompt,
+        Some(&allowed_tools),
+        &mut no_persist_message,
+        &mut no_persist_goal,
+        &mut no_persist_todos,
+        &config.request_options,
+        &mut sink,
+    )
+    .await?;
+    if cancelled || cancellation.is_cancelled() {
+        bail!("subagent execution cancelled");
+    }
+
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            crate::model::Message::Assistant {
+                text, tool_calls, ..
+            } if tool_calls.is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .context("subagent completed without a final assistant response")
+}
+
+fn error_result(message: String) -> ToolResult {
+    finalize_tool_result(ToolResult::text(message, true))
+}
+
+fn normalize_glob_pattern(pattern: &str) -> String {
+    let pattern = if cfg!(windows) {
+        pattern.replace('\\', "/")
+    } else {
+        pattern.to_owned()
+    };
+    pattern.trim_start_matches("./").to_owned()
+}
+
+/// Match Pi's `truncateHead`: keep complete output rows and never split a path or line.
+fn truncate_to_complete_lines(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let Some(end) = text.as_bytes()[..=limit.min(text.len())]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+    else {
+        text.clear();
+        return;
+    };
+    text.truncate(end);
+}
+
+fn append_notices(output: &mut String, notices: &[String]) {
+    if !notices.is_empty() {
+        output.push_str("\n\n[");
+        output.push_str(&notices.join(". "));
+        output.push(']');
+    }
+}
+
+pub(crate) fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub(crate) struct ToolOutputEventEmitter {
+    id: String,
+    pending: String,
+    pending_truncated: bool,
+    last_emitted_at: Option<Instant>,
+}
+
+impl ToolOutputEventEmitter {
+    pub(crate) fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            pending: String::new(),
+            pending_truncated: false,
+            last_emitted_at: None,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        text: &str,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.append_bounded(text);
+        let now = Instant::now();
+        if self
+            .last_emitted_at
+            .is_none_or(|last| now.duration_since(last) >= TOOL_OUTPUT_EVENT_INTERVAL)
+        {
+            self.flush(now, emit_event)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.flush(Instant::now(), emit_event)
+    }
+
+    fn append_bounded(&mut self, text: &str) {
+        if text.len() > TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES {
+            let mut start = text.len() - TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            self.pending_truncated = true;
+            self.pending.clear();
+            self.pending.push_str(&text[start..]);
+            return;
+        }
+
+        self.pending.push_str(text);
+        if self.pending.len() > TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES {
+            let mut remove = self.pending.len() - TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES;
+            while !self.pending.is_char_boundary(remove) {
+                remove += 1;
+            }
+            self.pending.drain(..remove);
+            self.pending_truncated = true;
+        }
+    }
+
+    fn flush(
+        &mut self,
+        now: Instant,
+        emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let delta = std::mem::take(&mut self.pending);
+        let truncated = std::mem::take(&mut self.pending_truncated);
+        emit_event(AgentEvent::ToolCallOutput {
+            id: self.id.clone(),
+            delta,
+            truncated,
+        })?;
+        self.last_emitted_at = Some(now);
+        Ok(())
+    }
+}
+
+fn tty_arg(input: &Value) -> Result<bool> {
+    match input.get("tty") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .context("tool input field `tty` must be a boolean"),
+    }
+}
+
+fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
+    input
+        .get(name)
+        .and_then(Value::as_str)
+        .with_context(|| format!("tool input requires string field {name:?}"))
+}
+
+fn sandbox_permissions_arg(input: &Value) -> Result<SandboxPermissions> {
+    match input.get("sandboxPermissions").and_then(Value::as_str) {
+        None | Some("use_default") => Ok(SandboxPermissions::UseDefault),
+        Some("require_escalated") => Ok(SandboxPermissions::RequireEscalated),
+        Some("with_additional_permissions") => Ok(SandboxPermissions::WithAdditionalPermissions),
+        Some(other) => bail!(
+            "sandboxPermissions must be use_default, require_escalated, or with_additional_permissions; got {other:?}"
+        ),
+    }
+}
+
+fn validate_escalation(input: &Value, permissions: SandboxPermissions) -> Result<()> {
+    if permissions == SandboxPermissions::UseDefault {
+        return Ok(());
+    }
+    let justification = input
+        .get("justification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if justification.is_empty() {
+        bail!("sandbox escalation requires a non-empty justification");
+    }
+    Ok(())
+}
+
+fn bash_timeout(input: &Value) -> Result<Option<Duration>> {
+    let Some(seconds) = number_arg(input, "timeout")? else {
+        return Ok(None);
+    };
+    if seconds <= 0.0 {
+        bail!("Invalid timeout: must be a finite number of seconds");
+    }
+    const MAX_TIMEOUT_MS: f64 = i32::MAX as f64;
+    let timeout_ms = seconds * 1_000.0;
+    if timeout_ms > MAX_TIMEOUT_MS {
+        bail!(
+            "Invalid timeout: maximum is {} seconds",
+            MAX_TIMEOUT_MS / 1_000.0
+        );
+    }
+    Ok(Some(Duration::from_secs_f64(seconds)))
+}
+
+fn number_arg(input: &Value, name: &str) -> Result<Option<f64>> {
+    match input.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .with_context(|| format!("tool input field {name:?} must be a number")),
+    }
+}
+
+fn limit_output(output: String) -> String {
+    if output.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return output;
+    }
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[tool output truncated]", &output[..end])
+}
+
+#[cfg(test)]
+mod skill_read_tests {
+    use std::fs;
+
+    use crate::{skills::SkillCatalog, tool_fs::LocalToolFileSystem};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn selected_skill_resources_extend_only_native_read() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("workspace");
+        let bundle = sandbox.path().join("documentation");
+        let references = bundle.join("references");
+        fs::create_dir(&root)?;
+        fs::create_dir_all(&references)?;
+        fs::write(
+            bundle.join("SKILL.md"),
+            "---\nname: documentation\ndescription: Documentation workflow\n---\nRead references/style.md.\n",
+        )?;
+        let reference = references.join("style.md");
+        fs::write(&reference, "Use descriptive headings.\n")?;
+        let reference = reference.canonicalize()?;
+        let outside = sandbox.path().join("outside.md");
+        fs::write(&outside, "Outside the selected skill.\n")?;
+
+        let mut local = ToolWorkspace::local(root)?;
+        let catalog = Arc::new(SkillCatalog::discover(
+            None,
+            &[],
+            std::slice::from_ref(&bundle),
+        ));
+        local.set_skill_catalog(Arc::clone(&catalog));
+        let cancellation = CancellationToken::new();
+        let read_reference = json!({ "path": reference });
+        let output = read_file(&read_reference, &local, None, &cancellation).await?;
+        assert_eq!(output.content, "Use descriptive headings.\n");
+
+        assert!(
+            read_file(&json!({ "path": outside }), &local, None, &cancellation)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_file(
+                &json!({ "path": "../documentation/references/style.md" }),
+                &local,
+                None,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_file(
+                &json!({ "path": reference, "content": "changed" }),
+                &local,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            edit_file(
+                &json!({
+                    "path": reference,
+                    "edits": [{"oldText": "Use descriptive headings.", "newText": "changed"}],
+                }),
+                "edit-reference",
+                &local,
+                &cancellation,
+                &mut |_| Ok(()),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            find_files(
+                &json!({ "path": bundle, "pattern": "*.md" }),
+                &local,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(reference)?,
+            "Use descriptive headings.\n"
+        );
+
+        let mut custom = ToolWorkspace::new(local.root.clone(), Arc::new(LocalToolFileSystem));
+        custom.set_skill_catalog(catalog);
+        assert!(
+            read_file(&read_reference, &custom, None, &cancellation)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_read_checks_canonical_destination() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().join("workspace");
+        let explicit = sandbox.path().join("standalone.md");
+        let neighbor = sandbox.path().join("outside.txt");
+        let bundle = sandbox.path().join("documentation");
+        fs::create_dir(&root)?;
+        fs::create_dir(&bundle)?;
+        fs::write(
+            bundle.join("SKILL.md"),
+            "---\nname: documentation\ndescription: Documentation workflow\n---\nBundled instructions.\n",
+        )?;
+        fs::write(
+            &explicit,
+            "---\nname: standalone\ndescription: Standalone instructions\n---\nSelected.\n",
+        )?;
+        fs::write(&neighbor, "Outside the selected skill.\n")?;
+
+        let mut workspace = ToolWorkspace::local(root)?;
+        let catalog = SkillCatalog::discover(None, &[], &[bundle.clone(), explicit.clone()]);
+        workspace.set_skill_catalog(Arc::new(catalog));
+        let cancellation = CancellationToken::new();
+        let read_explicit = json!({ "path": explicit.canonicalize()? });
+        assert!(
+            read_file(&read_explicit, &workspace, None, &cancellation)
+                .await?
+                .content
+                .contains("Selected.")
+        );
+
+        fs::remove_file(&explicit)?;
+        symlink(&neighbor, &explicit)?;
+        assert!(
+            read_file(&read_explicit, &workspace, None, &cancellation)
+                .await
+                .is_err()
+        );
+
+        let bundle_link = bundle.canonicalize()?.join("outside.txt");
+        symlink(&neighbor, &bundle_link)?;
+        assert!(
+            read_file(
+                &json!({ "path": bundle_link }),
+                &workspace,
+                None,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tool_alignment_tests {
+    use std::fs;
+
+    use crate::{
+        InteractionEvent,
+        tool_command::{
+            LocalToolCommandExecutor, ToolCommandSessionSnapshot, ToolCommandSessionStatus,
+        },
+    };
+
+    use super::*;
+    use super::{
+        bash::{BashTruncation, bash_timeout_status},
+        grep::MAX_GREP_LINE_BYTES,
+        process::format_process_snapshot,
+    };
+
+    fn tool_call(name: &str, input: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call-{name}"),
+            name: name.to_owned(),
+            input,
+            arguments_error: None,
+        }
+    }
+
+    #[test]
+    fn lsp_tools_are_registered_read_only_and_parallel_safe() {
+        let specs = definitions();
+        for name in ["lsp", "lsp_diagnostics"] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(spec.execution_mode, None);
+            assert!(!is_side_effecting(&tool_call(name, json!({}))));
+            assert!(is_stateless_tool(name));
+        }
+    }
+
+    fn process_session_id(content: &str) -> String {
+        content
+            .split('`')
+            .nth(1)
+            .expect("process output names its session")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn bash_drains_output_after_exit_before_finalizing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let result = run_shell(
+            &json!({
+                "command": "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf 'FINAL-TAIL-SENTINEL\\n'",
+                "yieldMs": 10000
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-bash-tail",
+            &mut emit,
+        )
+        .await?;
+        assert!(
+            result.content.contains("FINAL-TAIL-SENTINEL"),
+            "missing final tail: {}",
+            result.content
+        );
+        let full_output_path = result
+            .details
+            .as_ref()
+            .and_then(|details| details["truncation"]["fullOutput"]["path"].as_str())
+            .context("expected a full-output file for truncated bash output")?;
+        let full_output = fs::read_to_string(full_output_path)?;
+        assert!(
+            full_output.contains("FINAL-TAIL-SENTINEL"),
+            "full output did not contain the final tail"
+        );
+        let _ = fs::remove_file(full_output_path);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let start = run_shell(
+            &json!({
+                "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'",
+                "yieldMs": 50
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-bash-utf8",
+            &mut emit,
+        )
+        .await?;
+        let session_id = process_session_id(&start.content);
+        let mut output = start.content;
+        for _ in 0..5 {
+            let read = run_process(
+                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
+                &root,
+                &executor,
+                &cancellation,
+                "call-process-utf8",
+                &mut emit,
+            )
+            .await?;
+            output.push_str(&read.content);
+            if output.contains('€') {
+                break;
+            }
+        }
+        assert!(output.contains('€'), "decoded output was {output:?}");
+        assert!(
+            !output.contains('\u{fffd}'),
+            "decoded output was {output:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_reads_keep_a_split_utf8_sequence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let start = run_process(
+            &json!({
+                "action": "start",
+                "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'; sleep 0.2",
+                "waitMs": 100
+            }),
+            &root,
+            &executor,
+            &cancellation,
+            "call-process-split-start",
+            &mut emit,
+        )
+        .await?;
+        let session_id = process_session_id(&start.content);
+        let mut output = start.content;
+        for _ in 0..5 {
+            let read = run_process(
+                &json!({"action": "read", "sessionId": session_id, "waitMs": 250}),
+                &root,
+                &executor,
+                &cancellation,
+                "call-process-split-read",
+                &mut emit,
+            )
+            .await?;
+            output.push_str(&read.content);
+            if output.contains('€') {
+                break;
+            }
+        }
+        assert!(output.contains('€'), "decoded output was {output:?}");
+        assert!(
+            !output.contains('\u{fffd}'),
+            "decoded output was {output:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grep_skips_an_overlong_line_and_continues() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut contents = vec![b'a'; MAX_GREP_LINE_BYTES + 10];
+        contents.push(b'\n');
+        contents.extend_from_slice(b"needle\n");
+        fs::write(directory.path().join("large.txt"), contents)?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let (content, details) = grep_files(
+            &json!({"pattern": "needle", "path": "large.txt"}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(content.contains("needle"), "grep output was {content:?}");
+        assert!(
+            content.contains("scan limit and were skipped"),
+            "grep output was {content:?}"
+        );
+        assert_eq!(
+            details
+                .as_ref()
+                .and_then(|details| details["linesSkipped"].as_u64()),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_limit_notice_matches_pi() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(directory.path().join(name), "x")?;
+        }
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let content = find_files(
+            &json!({"pattern": "*.txt", "limit": 1}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert!(
+            content.contains("[1 results limit reached]"),
+            "find output was {content:?}"
+        );
+        assert!(
+            !content.contains("Use limit="),
+            "find output was {content:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ls_not_a_directory_error_uses_the_resolved_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("file.txt");
+        fs::write(&file, "x")?;
+        let file = file.canonicalize()?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let error = match list_directory(
+            &json!({"path": "file.txt"}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected a Not a directory error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("Not a directory: {}", file.display())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_edit_no_change_matches_pi_message() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("file.txt"), "hello\n")?;
+        let workspace = ToolWorkspace::local(directory.path())?;
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+        let error = match edit_file(
+            &json!({"path": "file.txt", "oldText": "hello", "newText": "hello"}),
+            "call-edit",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected a no-change error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "No changes made to file.txt. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bash_truncation_notice_is_single_inline_block() {
+        let truncation = BashTruncation {
+            truncated: true,
+            truncated_by_lines: true,
+            total_lines: 10,
+            output_lines: 3,
+            total_bytes: 1000,
+            output_bytes: 300,
+            last_line_partial: false,
+            last_line_bytes: 0,
+        };
+        assert_eq!(
+            truncation.notice(Some("/tmp/full.log")),
+            Some("[Showing lines 8-10 of 10. Full output: /tmp/full.log]".to_owned())
+        );
+    }
+
+    #[test]
+    fn bash_timeout_status_uses_the_configured_timeout() {
+        assert_eq!(
+            bash_timeout_status(Some(Duration::from_millis(500))),
+            "Command timed out after 0.5 seconds"
+        );
+        assert_eq!(bash_timeout_status(None), "Command timed out");
+    }
+
+    #[test]
+    fn running_timed_out_process_mentions_its_timeout() {
+        let (content, _, _) = format_process_snapshot(ToolCommandSessionSnapshot {
+            id: "cmd-1".to_owned(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            combined_output: Some(b"output".to_vec()),
+            combined_output_text: Some("output".to_owned()),
+            stdout_truncated_bytes: 0,
+            stderr_truncated_bytes: 0,
+            status: ToolCommandSessionStatus::Running,
+            timed_out: true,
+        });
+        assert!(
+            content.contains("reached its timeout and is being terminated"),
+            "process output was {content:?}"
+        );
+    }
+
+    fn test_permissions(mode: PermissionMode) -> SessionPermissions {
+        SessionPermissions::new(
+            crate::legacy_permission_policy(mode),
+            PermissionRules::empty(),
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
+        let mut permissions = SessionPermissions::new(
+            crate::permissions::PermissionPreset::Plan.policy(),
+            PermissionRules::empty(),
+            false,
+        );
+        permissions.plan.activate(&mut permissions.policy);
+        let mut allowed = HashSet::new();
+        authorize(
+            &tool_call("read", json!({"path": "src/main.rs"})),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("read is allowed in plan mode");
+        authorize(
+            &tool_call("exit_plan_mode", json!({"plan": "1. Wire it"})),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("exit_plan_mode is allowed in plan mode");
+
+        for name in ["write", "edit", "bash"] {
+            let mut plan_permissions = permissions.clone();
+            let error = match authorize(
+                &tool_call(name, json!({"path": "src/main.rs", "command": "true"})),
+                &mut plan_permissions,
+                None,
+                &mut HashSet::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("{name} was authorized in plan mode"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("plan mode"),
+                "{name} returned {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn control_tools_need_no_prompt_in_ask_or_read_only() {
+        for name in ["goal", "todo", "codemode"] {
+            for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+                let mut allowed = HashSet::new();
+                let mut permissions = test_permissions(mode);
+                authorize(
+                    &tool_call(name, json!({})),
+                    &mut permissions,
+                    None,
+                    &mut allowed,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{name} was not authorized in {mode} mode: {error:?}")
+                });
+                assert!(allowed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_and_bash_still_fail_closed_without_a_frontend() {
+        for name in ["write", "bash"] {
+            for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+                let mut permissions = test_permissions(mode);
+                let error = match authorize(
+                    &tool_call(name, json!({})),
+                    &mut permissions,
+                    None,
+                    &mut HashSet::new(),
+                    &CancellationToken::new(),
+                )
+                .await
+                {
+                    Ok(_) => panic!("{name} was authorized in {mode} mode without a frontend"),
+                    Err(error) => error,
+                };
+                let expected = if mode == PermissionMode::Ask {
+                    "requires permission"
+                } else {
+                    "read-only"
+                };
+                assert!(
+                    error.to_string().contains(expected),
+                    "{name} in {mode} mode returned {error:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_escalation_requires_a_permission_prompt() {
+        let mut permissions = test_permissions(PermissionMode::Ask);
+        let call = tool_call(
+            "bash",
+            json!({
+                "command": "cat /etc/hostname",
+                "sandboxPermissions": "require_escalated",
+                "justification": "inspect the host name"
+            }),
+        );
+        let error = match authorize(
+            &call,
+            &mut permissions,
+            None,
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("escalation ran without an approval"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires permission"),
+            "unexpected error: {error:?}"
+        );
+
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected an escalation permission request");
+            };
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowOnce,
+                ))
+                .unwrap();
+        });
+        authorize(
+            &call,
+            &mut permissions,
+            Some(&client),
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("approved escalation must run");
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_are_side_effecting_under_ask() {
+        let mut allowed = HashSet::new();
+        let mut permissions = test_permissions(PermissionMode::Ask);
+        let error = match authorize(
+            &tool_call("future_tool", json!({})),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("unknown tool was authorized without prompting"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires permission"),
+            "authorization error was {error:?}"
+        );
+    }
+
+    #[test]
+    fn subagent_message_input_is_validated() {
+        validate_background_control_input(
+            &json!({"action":"message","taskId":"task-1","message":"keep going"}),
+            "message",
+        )
+        .unwrap();
+        assert_eq!(
+            background_message_behavior(&json!({"mode":"follow_up"})).unwrap(),
+            PromptBehavior::FollowUp
+        );
+        assert_eq!(
+            background_message_behavior(&json!({})).unwrap(),
+            PromptBehavior::Steer
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"   "}),
+                "message",
+            )
+            .is_err(),
+            "whitespace-only messages must be rejected"
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"hi","unknown":true}),
+                "message",
+            )
+            .is_err(),
+            "unknown message fields must be rejected"
+        );
+        assert!(
+            validate_background_control_input(
+                &json!({"action":"message","taskId":"task-1","message":"hi","mode":"later"}),
+                "message",
+            )
+            .is_err(),
+            "unsupported modes must be rejected"
+        );
+        assert!(
+            format_background_message_outcome(
+                "task-1",
+                PromptBehavior::FollowUp,
+                BackgroundSubagentMessageOutcome::Accepted,
+            )
+            .contains("otherwise stop")
+        );
+        assert!(
+            format_background_message_outcome(
+                "task-1",
+                PromptBehavior::Steer,
+                BackgroundSubagentMessageOutcome::NotRunning(BackgroundSubagentStatus::Cancelled),
+            )
+            .contains("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_is_scoped_to_the_process_action() {
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected a permission request");
+            };
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
+        });
+        let mut allowed = HashSet::new();
+        let mut permissions = test_permissions(PermissionMode::Ask);
+        let terminate = tool_call("process", json!({"action": "terminate", "sessionId": "x"}));
+        authorize(
+            &terminate,
+            &mut permissions,
+            Some(&client),
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
+        assert_eq!(allowed, HashSet::from([session_permission_key(&terminate)]));
+        let start = tool_call("process", json!({"action": "start", "command": "true"}));
+        let error = match authorize(
+            &start,
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("process start reused the terminate grant"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires permission"),
+            "authorization error was {error:?}"
+        );
+    }
+}

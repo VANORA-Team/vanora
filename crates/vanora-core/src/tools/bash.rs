@@ -1,0 +1,887 @@
+//! `bash` tool: command execution, streaming output, and background sessions.
+
+use super::{
+    ToolOutputEventEmitter, ToolResult, bash_timeout, format_size, sandbox_permissions_arg,
+    string_arg, truncation_details, tty_arg, validate_escalation,
+};
+use crate::{
+    AgentEvent, BashExecutionResult, CancellationToken,
+    tool_command::{
+        SandboxPermissions, ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
+        ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
+    },
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    path::Path,
+    time::{Duration, Instant},
+};
+use tempfile::{Builder as TempFileBuilder, NamedTempFile};
+
+const MAX_BASH_OUTPUT_LINES: usize = 2_000;
+
+const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
+
+const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
+
+const BASH_YIELD_MAX_MS: u64 = 30_000;
+
+const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
+
+pub(super) struct BashTruncation {
+    pub(super) truncated: bool,
+    pub(super) truncated_by_lines: bool,
+    pub(super) total_lines: usize,
+    pub(super) output_lines: usize,
+    pub(super) total_bytes: u64,
+    pub(super) output_bytes: usize,
+    pub(super) last_line_partial: bool,
+    pub(super) last_line_bytes: usize,
+}
+
+impl BashTruncation {
+    pub(super) fn notice(&self, full_output_path: Option<&str>) -> Option<String> {
+        if !self.truncated {
+            return None;
+        }
+        let start_line = self.total_lines - self.output_lines + 1;
+        let end_line = self.total_lines;
+        let full_output = full_output_path
+            .map(|path| format!(" Full output: {path}"))
+            .unwrap_or_default();
+        if self.last_line_partial {
+            Some(format!(
+                "[Showing last {} of line {end_line} (line is {}).{full_output}]",
+                format_size(self.output_bytes),
+                format_size(self.last_line_bytes)
+            ))
+        } else if self.truncated_by_lines {
+            Some(format!(
+                "[Showing lines {start_line}-{end_line} of {}.{full_output}]",
+                self.total_lines
+            ))
+        } else {
+            Some(format!(
+                "[Showing lines {start_line}-{end_line} of {} ({} limit).{full_output}]",
+                self.total_lines,
+                format_size(MAX_BASH_OUTPUT_BYTES)
+            ))
+        }
+    }
+}
+
+pub(super) fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
+    // Pi counts lines without the trailing empty item, but returns the original text if it fits.
+    let mut lines = if content.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect::<Vec<_>>()
+    };
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    let total_bytes = content.len();
+    let total_lines = lines.len();
+    if total_lines <= MAX_BASH_OUTPUT_LINES && total_bytes <= MAX_BASH_OUTPUT_BYTES {
+        return (
+            content.to_owned(),
+            BashTruncation {
+                truncated: false,
+                truncated_by_lines: false,
+                total_lines,
+                output_lines: total_lines,
+                total_bytes: total_bytes as u64,
+                output_bytes: total_bytes,
+                last_line_partial: false,
+                last_line_bytes: 0,
+            },
+        );
+    }
+
+    let mut output_lines = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut truncated_by_lines = true;
+    let mut last_line_partial = false;
+    let mut last_line_bytes = 0usize;
+    for index in (0..lines.len()).rev().take(MAX_BASH_OUTPUT_LINES) {
+        let line = lines[index];
+        let line_bytes = line.len() + usize::from(!output_lines.is_empty());
+        if output_bytes + line_bytes > MAX_BASH_OUTPUT_BYTES {
+            truncated_by_lines = false;
+            if output_lines.is_empty() {
+                last_line_bytes = line.len();
+                let mut start = line.len().saturating_sub(MAX_BASH_OUTPUT_BYTES);
+                while !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                let truncated_line = &line[start..];
+                output_lines.push(truncated_line);
+                last_line_partial = true;
+            }
+            break;
+        }
+        output_lines.push(line);
+        output_bytes += line_bytes;
+    }
+    output_lines.reverse();
+
+    let output = output_lines.join("\n");
+    let truncation = BashTruncation {
+        truncated: true,
+        truncated_by_lines,
+        total_lines,
+        output_lines: output_lines.len(),
+        total_bytes: total_bytes as u64,
+        output_bytes: output.len(),
+        last_line_partial,
+        last_line_bytes,
+    };
+    (output, truncation)
+}
+
+pub(super) async fn run_shell(
+    input: &Value,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
+    let command_text = string_arg(input, "command")?;
+    let timeout = bash_timeout(input)?;
+    let sandbox_permissions = sandbox_permissions_arg(input)?;
+    validate_escalation(input, sandbox_permissions)?;
+    let started_at = Instant::now();
+    let working_directory = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("Operation aborted"),
+        result = executor.working_directory(root) => result?,
+    };
+    let yield_wait = bash_yield(input)?;
+    let tty = tty_arg(input)?;
+    run_shell_with_session(
+        command_text,
+        working_directory,
+        timeout,
+        yield_wait,
+        tty,
+        sandbox_permissions,
+        started_at,
+        executor,
+        cancellation,
+        call_id,
+        emit_event,
+    )
+    .await
+}
+
+/// Run a command in a persistent session and yield its session ID when it is
+/// still running after `yield_wait`. This keeps a long command from holding the
+/// conversation: the model can keep working and use the `process` tool to read
+/// output, write stdin, or terminate the process.
+#[allow(clippy::too_many_arguments)]
+async fn run_shell_with_session(
+    command_text: &str,
+    working_directory: crate::tool_fs::ToolPath,
+    timeout: Option<Duration>,
+    yield_wait: Duration,
+    tty: bool,
+    sandbox_permissions: SandboxPermissions,
+    started_at: Instant,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
+    let mut output = BashOutputAccumulator::default();
+    let mut decoder = LossyUtf8Stream::default();
+    let mut output_events = ToolOutputEventEmitter::new(call_id);
+    let mut discarded_bytes = 0usize;
+
+    let mut snapshot = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            // The model never received a session ID, so report the same abort
+            // result as the running path instead of a permission-style error.
+            return Ok(tool_error_result("Command aborted".to_owned(), None));
+        }
+        result = executor.start_session(ToolCommandSessionStart {
+            command: command_text.to_owned(),
+            working_directory,
+            initial_wait: Duration::ZERO,
+            timeout,
+            tty,
+            sandbox_permissions,
+        }) => result?,
+    };
+    let session_id = snapshot.id.clone();
+    push_session_output(
+        &mut snapshot,
+        &mut decoder,
+        &mut output,
+        &mut output_events,
+        &mut discarded_bytes,
+        emit_event,
+    )?;
+
+    let yield_deadline = Instant::now() + yield_wait;
+    let mut aborted = false;
+    while matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+        let remaining = yield_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait = remaining.min(BASH_YIELD_POLL);
+        snapshot = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                aborted = true;
+                break;
+            }
+            result = executor.read_session(&session_id, wait) => result?,
+        };
+        push_session_output(
+            &mut snapshot,
+            &mut decoder,
+            &mut output,
+            &mut output_events,
+            &mut discarded_bytes,
+            emit_event,
+        )?;
+    }
+
+    if aborted {
+        // The model never received this session ID, so terminate the process
+        // group instead of leaving an unreachable background process.
+        if let Ok(mut final_snapshot) = executor.terminate_session(&session_id).await {
+            push_session_output(
+                &mut final_snapshot,
+                &mut decoder,
+                &mut output,
+                &mut output_events,
+                &mut discarded_bytes,
+                emit_event,
+            )?;
+        }
+        let final_chunk = decoder.finish();
+        output.push(&final_chunk);
+        output_events.push(&final_chunk, emit_event)?;
+        output_events.finish(emit_event)?;
+        let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
+        if let Some(notice) = truncation.notice(full_output_path.as_deref()) {
+            combined.push_str("\n\n");
+            combined.push_str(&notice);
+        }
+        if truncation.truncated && full_output_path.is_none() {
+            let full_output_notice = match full_output_error.as_deref() {
+                Some(error) => format!("[Full output unavailable: {error}]"),
+                None => "[Full output unavailable]".to_owned(),
+            };
+            combined.push_str(&format!("\n\n{full_output_notice}"));
+        }
+        append_bash_status(&mut combined, "Command aborted");
+        let unavailable_reason = full_output_error
+            .as_deref()
+            .map(|error| format!("Full output could not be saved: {error}"))
+            .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
+        return Ok(tool_error_result(
+            combined,
+            bash_output_truncation_details(
+                &truncation,
+                full_output_path.as_deref(),
+                &unavailable_reason,
+            ),
+        ));
+    }
+
+    let running = matches!(snapshot.status, ToolCommandSessionStatus::Running);
+    if !running {
+        let final_chunk = decoder.finish();
+        output.push(&final_chunk);
+        output_events.push(&final_chunk, emit_event)?;
+    }
+    output_events.finish(emit_event)?;
+
+    let (mut combined, truncation, full_output_path, full_output_error) = output.finish(true);
+    let raw_display_output = combined.clone();
+    if let Some(notice) = truncation.notice(full_output_path.as_deref()) {
+        combined.push_str("\n\n");
+        combined.push_str(&notice);
+    }
+    if truncation.truncated && full_output_path.is_none() {
+        let full_output_notice = match full_output_error.as_deref() {
+            Some(error) => format!("[Full output unavailable: {error}]"),
+            None => "[Full output unavailable]".to_owned(),
+        };
+        combined.push_str(&format!("\n\n{full_output_notice}"));
+    }
+    if discarded_bytes > 0 {
+        combined.push_str(&format!(
+            "\n[{discarded_bytes} earlier output bytes were dropped by the process session buffer]"
+        ));
+    }
+    let unavailable_reason = if running {
+        "The command is still running; the file contains output received before the process session handoff.".to_owned()
+    } else {
+        full_output_error
+            .as_deref()
+            .map(|error| format!("Full output could not be saved: {error}"))
+            .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned())
+    };
+    let mut details = bash_output_truncation_details(
+        &truncation,
+        full_output_path.as_deref(),
+        &unavailable_reason,
+    );
+
+    match snapshot.status {
+        ToolCommandSessionStatus::Running => {
+            if combined.is_empty() {
+                combined.push_str("(no output yet)");
+            }
+            combined.push_str(&format!(
+                "\n\nCommand still running as process session `{session_id}`. Use the process tool with sessionId `{session_id}` to read more output, write stdin, or terminate it."
+            ));
+            let structured_output = json!({
+                "output": raw_display_output,
+                "truncated": truncation.truncated,
+                "session_id": session_id,
+                "wall_time_seconds": (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            });
+            let details = details.get_or_insert_with(|| json!({}));
+            details["sessionId"] = structured_output["session_id"].clone();
+            details["status"] = json!("running");
+            Ok(ToolResult {
+                content: combined,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details: Some(details.clone()),
+                usage: None,
+                ordered_content: None,
+                codemode_value: Some(structured_output),
+            })
+        }
+        ToolCommandSessionStatus::Exited { exit_code } => {
+            if snapshot.timed_out {
+                if combined.is_empty() {
+                    combined.push_str("(no output)");
+                }
+                append_bash_status(&mut combined, &bash_timeout_status(timeout));
+                return Ok(tool_error_result(combined, details));
+            }
+            let structured_output = exit_code.map(|exit_code| {
+                build_bash_structured_output(
+                    raw_display_output,
+                    full_output_path.as_deref(),
+                    truncation.truncated,
+                    exit_code,
+                    started_at.elapsed(),
+                )
+            });
+            if exit_code != Some(0) {
+                let status = exit_code.map_or_else(
+                    || "Command terminated without an exit code".to_owned(),
+                    |code| format!("Command exited with code {code}"),
+                );
+                if combined.is_empty() {
+                    combined.push_str("(no output)");
+                }
+                append_bash_status(&mut combined, &status);
+                return Ok(match structured_output {
+                    Some(value) => tool_error_result_with_codemode(combined, details, value),
+                    None => tool_error_result(combined, details),
+                });
+            }
+            if combined.is_empty() {
+                combined.push_str("(no output)");
+            }
+            Ok(ToolResult {
+                content: combined,
+                is_error: false,
+                content_blocks: Vec::new(),
+                details,
+                usage: None,
+                ordered_content: None,
+                codemode_value: structured_output,
+            })
+        }
+    }
+}
+
+/// Feed one drained session snapshot into the bounded bash accumulator and the
+/// running-output event stream. Snapshots only contain output produced since
+/// the previous read, so every byte reaches the model exactly once.
+fn push_session_output(
+    snapshot: &mut ToolCommandSessionSnapshot,
+    decoder: &mut LossyUtf8Stream,
+    output: &mut BashOutputAccumulator,
+    output_events: &mut ToolOutputEventEmitter,
+    discarded_bytes: &mut usize,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<()> {
+    *discarded_bytes = discarded_bytes
+        .saturating_add(snapshot.stdout_truncated_bytes)
+        .saturating_add(snapshot.stderr_truncated_bytes);
+    snapshot.stdout_truncated_bytes = 0;
+    snapshot.stderr_truncated_bytes = 0;
+    if let Some(decoded) = snapshot.combined_output_text.take() {
+        output.push(&decoded);
+        return output_events.push(&decoded, emit_event);
+    }
+    let bytes = snapshot.combined_output.take().unwrap_or_else(|| {
+        let mut bytes = std::mem::take(&mut snapshot.stdout);
+        bytes.append(&mut snapshot.stderr);
+        bytes
+    });
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let decoded = decoder.push(&bytes);
+    output.push(&decoded);
+    output_events.push(&decoded, emit_event)
+}
+
+fn bash_yield(input: &Value) -> Result<Duration> {
+    match input.get("yieldMs") {
+        None => Ok(BASH_YIELD_DEFAULT),
+        Some(value) => {
+            let milliseconds = value
+                .as_u64()
+                .context("bash field `yieldMs` must be an integer from 0 to 30000")?;
+            if milliseconds > BASH_YIELD_MAX_MS {
+                bail!("bash field `yieldMs` must be from 0 to {BASH_YIELD_MAX_MS}");
+            }
+            Ok(Duration::from_millis(milliseconds))
+        }
+    }
+}
+
+fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
+    ToolResult {
+        content,
+        is_error: true,
+        content_blocks: Vec::new(),
+        details,
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    }
+}
+
+fn tool_error_result_with_codemode(
+    content: String,
+    details: Option<Value>,
+    codemode_value: Value,
+) -> ToolResult {
+    ToolResult {
+        content,
+        is_error: true,
+        content_blocks: Vec::new(),
+        details,
+        usage: None,
+        ordered_content: None,
+        codemode_value: Some(codemode_value),
+    }
+}
+
+fn append_bash_status(output: &mut String, status: &str) {
+    if output.is_empty() {
+        output.push_str(status);
+    } else {
+        output.push_str("\n\n");
+        output.push_str(status);
+    }
+}
+
+pub(super) fn bash_timeout_status(timeout: Option<Duration>) -> String {
+    match timeout {
+        Some(timeout) => format!(
+            "Command timed out after {} seconds",
+            format_timeout_seconds(timeout)
+        ),
+        None => "Command timed out".to_owned(),
+    }
+}
+
+fn format_timeout_seconds(timeout: Duration) -> String {
+    let seconds = timeout.as_secs_f64();
+    if seconds.fract() == 0.0 {
+        format!("{}", seconds as u64)
+    } else {
+        format!("{seconds}")
+    }
+}
+
+const STRUCTURED_BASH_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+
+fn build_bash_structured_output(
+    display_output: String,
+    full_output_path: Option<&str>,
+    display_truncated: bool,
+    exit_code: i32,
+    wall_time: Duration,
+) -> Value {
+    let (output, truncated) = match full_output_path {
+        Some(path) if display_truncated => {
+            read_structured_output(path, STRUCTURED_BASH_OUTPUT_MAX_BYTES)
+                .unwrap_or((display_output, false))
+        }
+        _ => (display_output, false),
+    };
+    let mut value = json!({
+        "output": output,
+        "truncated": truncated,
+        "exit_code": exit_code,
+        "wall_time_seconds": (wall_time.as_secs_f64() * 10.0).round() / 10.0,
+    });
+    if truncated && let Some(path) = full_output_path {
+        value["full_output_path"] = json!(path);
+    }
+    value
+}
+
+fn read_structured_output(path: &str, max_bytes: usize) -> std::io::Result<(String, bool)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() <= max_bytes {
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), false));
+    }
+    let head_bytes = max_bytes / 2;
+    let tail_bytes = max_bytes - head_bytes;
+    let head = String::from_utf8_lossy(&bytes[..head_bytes]);
+    let tail = &bytes[bytes.len() - tail_bytes..];
+    let mut tail_start = 0;
+    while tail_start < tail.len() && (tail[tail_start] & 0xc0) == 0x80 {
+        tail_start += 1;
+    }
+    let tail = String::from_utf8_lossy(&tail[tail_start..]);
+    let omitted = bytes.len() - head_bytes - tail_bytes;
+    Ok((
+        format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+        true,
+    ))
+}
+
+fn bash_output_truncation_details(
+    truncation: &BashTruncation,
+    full_output_path: Option<&str>,
+    reason: &str,
+) -> Option<Value> {
+    let mut details = truncation_details(
+        usize::try_from(truncation.total_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(truncation.output_bytes),
+        Some(
+            truncation
+                .total_lines
+                .saturating_sub(truncation.output_lines),
+        ),
+        reason,
+    )?;
+    if let Some(path) = full_output_path {
+        details["truncation"]["fullOutput"] = json!({"available": true, "path": path});
+    }
+    Some(details)
+}
+
+/// Run a user-requested RPC bash command, streaming every observed output
+/// chunk to the client while retaining a Pi-sized tail in session context.
+pub(crate) async fn run_rpc_bash<F>(
+    command: &str,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+    cancellation: &CancellationToken,
+    on_output: &mut F,
+) -> Result<BashExecutionResult>
+where
+    F: FnMut(&str) -> Result<()> + Send,
+{
+    let working_directory = executor.working_directory(root).await?;
+    let mut output = BashOutputAccumulator::default();
+    let mut decoder = LossyUtf8Stream::default();
+    let execution = {
+        let mut stream_output = |bytes: &[u8]| -> Result<()> {
+            let decoded = decoder.push(bytes);
+            output.push(&decoded);
+            if !decoded.is_empty() {
+                on_output(&decoded)?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = executor.execute_combined_stream(
+                ToolCommandRequest {
+                    command: command.to_owned(),
+                    working_directory,
+                    timeout: None,
+                    sandbox_permissions: SandboxPermissions::UseDefault,
+                },
+                &mut stream_output as &mut ToolCommandOutputCallback<'_>,
+            ) => Some(result),
+        }
+    };
+    let final_chunk = decoder.finish();
+    output.push(&final_chunk);
+    if !final_chunk.is_empty() {
+        on_output(&final_chunk)?;
+    }
+
+    let (exit_code, cancelled) = match execution {
+        None => (None, true),
+        Some(Ok(exit_code)) => (exit_code, false),
+        Some(Err(error)) => return Err(error),
+    };
+    let (output, truncation, full_output_path, _) = output.finish(true);
+    Ok(BashExecutionResult {
+        output,
+        exit_code,
+        cancelled,
+        truncated: truncation.truncated,
+        full_output_path,
+    })
+}
+
+#[derive(Default)]
+struct BashOutputAccumulator {
+    tail: String,
+    full_output_prefix: String,
+    full_output_file: Option<NamedTempFile>,
+    full_output_error: Option<String>,
+    total_bytes: u64,
+    newlines: u64,
+    ends_with_newline: bool,
+    tail_starts_mid_line: bool,
+    current_line_bytes: u64,
+    last_completed_line_bytes: u64,
+}
+
+impl BashOutputAccumulator {
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(text.len() as u64);
+        self.newlines = self
+            .newlines
+            .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64);
+        if let Some(last_newline) = text.rfind('\n') {
+            let previous_newline = text[..last_newline].rfind('\n');
+            let bytes_before_last_newline = previous_newline.map_or_else(
+                || self.current_line_bytes.saturating_add(last_newline as u64),
+                |previous| (last_newline - previous - 1) as u64,
+            );
+            self.last_completed_line_bytes = bytes_before_last_newline;
+            self.current_line_bytes = (text.len() - last_newline - 1) as u64;
+        } else {
+            self.current_line_bytes = self.current_line_bytes.saturating_add(text.len() as u64);
+        }
+        self.ends_with_newline = text.ends_with('\n');
+        self.append_full_output(text);
+        self.tail.push_str(text);
+        if self.tail.len() > MAX_BASH_OUTPUT_BYTES {
+            let mut remove = self.tail.len() - MAX_BASH_OUTPUT_BYTES;
+            while !self.tail.is_char_boundary(remove) {
+                remove += 1;
+            }
+            self.tail_starts_mid_line = !self.tail[..remove].ends_with('\n');
+            self.tail.drain(..remove);
+        }
+    }
+
+    fn total_lines(&self) -> u64 {
+        if self.total_bytes == 0 {
+            0
+        } else if self.ends_with_newline {
+            self.newlines
+        } else {
+            self.newlines.saturating_add(1)
+        }
+    }
+
+    fn append_full_output(&mut self, text: &str) {
+        if self.full_output_error.is_some() {
+            return;
+        }
+        if self.full_output_file.is_some() {
+            let result = self
+                .full_output_file
+                .as_mut()
+                .expect("full-output file was checked")
+                .as_file_mut()
+                .write_all(text.as_bytes());
+            if let Err(error) = result {
+                self.full_output_file = None;
+                self.full_output_error = Some(error.to_string());
+            }
+            return;
+        }
+
+        if self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
+            || self.total_lines() > MAX_BASH_OUTPUT_LINES as u64
+        {
+            let mut file = match TempFileBuilder::new()
+                .prefix("vanora-bash-")
+                .suffix(".log")
+                .tempfile()
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    self.full_output_prefix.clear();
+                    self.full_output_error = Some(error.to_string());
+                    return;
+                }
+            };
+            let write_result = file
+                .as_file_mut()
+                .write_all(self.full_output_prefix.as_bytes());
+            let write_result =
+                write_result.and_then(|()| file.as_file_mut().write_all(text.as_bytes()));
+            self.full_output_prefix.clear();
+            match write_result {
+                Ok(()) => self.full_output_file = Some(file),
+                Err(error) => self.full_output_error = Some(error.to_string()),
+            }
+        } else {
+            self.full_output_prefix.push_str(text);
+        }
+    }
+
+    fn keep_full_output_file(&mut self) -> Option<String> {
+        let mut file = self.full_output_file.take()?;
+        if let Err(error) = file.as_file_mut().flush() {
+            self.full_output_error = Some(error.to_string());
+            return None;
+        }
+        match file.keep() {
+            Ok((file, path)) => {
+                drop(file);
+                Some(path.to_string_lossy().into_owned())
+            }
+            Err(error) => {
+                self.full_output_error = Some(error.error.to_string());
+                None
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        keep_full_output: bool,
+    ) -> (String, BashTruncation, Option<String>, Option<String>) {
+        let total_lines = self.total_lines();
+        let full_output_path = if keep_full_output {
+            self.keep_full_output_file()
+        } else {
+            None
+        };
+        let full_output_error = if keep_full_output {
+            self.full_output_error.clone()
+        } else {
+            None
+        };
+        let was_truncated = self.total_bytes > MAX_BASH_OUTPUT_BYTES as u64
+            || total_lines > MAX_BASH_OUTPUT_LINES as u64;
+        let mut tail = self.tail;
+        let mut last_line_partial = false;
+        if self.tail_starts_mid_line {
+            let newline_count = tail.bytes().filter(|byte| *byte == b'\n').count();
+            if newline_count == 0 || (newline_count == 1 && tail.ends_with('\n')) {
+                // The buffer contains only the suffix of an oversized final line.
+                if tail.ends_with('\n') {
+                    tail.pop();
+                }
+                last_line_partial = true;
+            } else if let Some(first_newline) = tail.find('\n') {
+                // The initial fragment is from a line whose beginning fell out
+                // of the rolling buffer. Keep only complete lines after it.
+                tail.drain(..=first_newline);
+            }
+        }
+
+        let (mut output, mut truncation) = truncate_bash_tail(&tail);
+        truncation.total_bytes = self.total_bytes;
+        if was_truncated && !last_line_partial && output.ends_with('\n') {
+            output.pop();
+        }
+        let output_lines = bash_line_count(&output);
+        let output_bytes = output.len();
+        let truncated = was_truncated || truncation.truncated || last_line_partial;
+        let truncated_by_lines = if last_line_partial {
+            false
+        } else if truncation.truncated {
+            truncation.truncated_by_lines
+        } else {
+            total_lines > output_lines as u64 && output_lines >= MAX_BASH_OUTPUT_LINES
+        };
+        let last_line_bytes = if self.ends_with_newline {
+            self.last_completed_line_bytes
+        } else {
+            self.current_line_bytes
+        };
+        truncation.truncated = truncated;
+        truncation.truncated_by_lines = truncated_by_lines;
+        truncation.total_lines = total_lines.min(usize::MAX as u64) as usize;
+        truncation.output_lines = output_lines;
+        truncation.output_bytes = output_bytes;
+        truncation.last_line_partial = last_line_partial;
+        truncation.last_line_bytes = last_line_bytes.min(usize::MAX as u64) as usize;
+        (output, truncation, full_output_path, full_output_error)
+    }
+}
+
+fn bash_line_count(output: &str) -> usize {
+    if output.is_empty() {
+        0
+    } else if output.ends_with('\n') {
+        output.bytes().filter(|byte| *byte == b'\n').count()
+    } else {
+        output.bytes().filter(|byte| *byte == b'\n').count() + 1
+    }
+}
+
+#[derive(Default)]
+struct LossyUtf8Stream {
+    pending: Vec<u8>,
+}
+
+impl LossyUtf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut output = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    output.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        output.push_str(
+                            std::str::from_utf8(&self.pending[..valid])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    if let Some(invalid_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        self.pending.drain(..valid + invalid_len);
+                    } else {
+                        self.pending.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn finish(&mut self) -> String {
+        let output = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        output
+    }
+}
