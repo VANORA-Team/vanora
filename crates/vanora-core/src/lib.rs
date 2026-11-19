@@ -494,6 +494,15 @@ struct QueueController {
     updates: watch::Sender<AgentQueueSnapshot>,
     prompt_resources: Mutex<PromptResources>,
     plugins: Mutex<Option<Arc<plugins::PluginManager>>>,
+    plugin_context: Mutex<Option<PluginCommandContext>>,
+}
+
+#[derive(Clone)]
+struct PluginCommandContext {
+    plugins: Arc<plugins::PluginManager>,
+    cwd: PathBuf,
+    session_id: String,
+    actions: Option<Arc<plugins::PluginActions>>,
 }
 
 #[derive(Clone, Default)]
@@ -513,6 +522,10 @@ enum QueuedInput {
         text: String,
         images: Vec<RawImageContent>,
     },
+    PluginCommand {
+        name: String,
+        args: String,
+    },
 }
 
 impl QueuedInput {
@@ -528,6 +541,7 @@ impl QueuedInput {
         match self {
             Self::Prepared(input) => &input.text,
             Self::Raw { text, .. } => text,
+            Self::PluginCommand { name, .. } => name,
         }
     }
 
@@ -536,6 +550,9 @@ impl QueuedInput {
             Self::Prepared(input) => input.clone(),
             Self::Raw { text, images } => {
                 model::prepare_queued_input(text.clone(), images, image_resize)
+            }
+            Self::PluginCommand { name, args } => {
+                model::UserInput::text(format!("/{name} {args}").trim_end().to_owned())
             }
         }
     }
@@ -606,6 +623,7 @@ impl AgentQueueHandle {
             updates,
             prompt_resources: Mutex::default(),
             plugins: Mutex::default(),
+            plugin_context: Mutex::default(),
         }))
     }
 
@@ -628,6 +646,71 @@ impl AgentQueueHandle {
             .plugins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plugins);
+    }
+
+    fn set_plugin_context(
+        &self,
+        plugins: Arc<plugins::PluginManager>,
+        cwd: PathBuf,
+        session_id: String,
+        actions: Option<Arc<plugins::PluginActions>>,
+    ) {
+        *self
+            .0
+            .plugin_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PluginCommandContext {
+            plugins,
+            cwd,
+            session_id,
+            actions,
+        });
+    }
+
+    fn plugin_context(&self) -> Option<PluginCommandContext> {
+        self.0
+            .plugin_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn plugin_command(&self, text: &str) -> Option<(String, String)> {
+        let trimmed = text.trim_start();
+        let rest = trimmed.strip_prefix('/')?;
+        let mut parts = rest.splitn(2, |character: char| character.is_whitespace());
+        let name = parts.next().unwrap_or_default().trim();
+        if name.is_empty() {
+            return None;
+        }
+        let args = parts.next().unwrap_or_default().trim().to_owned();
+        let plugins = self
+            .0
+            .plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        plugins
+            .commands()
+            .any(|command| command.name == name)
+            .then(|| (name.to_owned(), args))
+    }
+
+    fn queued_text(&self, text: String, images: Vec<ImageContent>) -> Result<QueuedInput> {
+        if let Some((name, args)) = self.plugin_command(&text) {
+            return Ok(QueuedInput::PluginCommand { name, args });
+        }
+        Ok(QueuedInput::Prepared(model::UserInput {
+            text: self.expand_prompt(text)?,
+            images,
+        }))
+    }
+
+    fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {
+        if let Some((name, args)) = self.plugin_command(&text) {
+            return Ok(QueuedInput::PluginCommand { name, args });
+        }
+        Ok(QueuedInput::raw(self.expand_prompt(text)?, images))
     }
 
     /// Describe templates, skills, and plugin commands available to a prompt.
@@ -728,13 +811,7 @@ impl AgentQueueHandle {
         images: Vec<ImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        self.enqueue_prompt(
-            QueuedInput::Prepared(model::UserInput {
-                text: self.expand_prompt(prompt.into())?,
-                images,
-            }),
-            streaming_behavior,
-        )
+        self.enqueue_prompt(self.queued_text(prompt.into(), images)?, streaming_behavior)
     }
 
     fn enqueue_prompt(
@@ -761,10 +838,7 @@ impl AgentQueueHandle {
         images: Vec<RawImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        self.enqueue_prompt(
-            QueuedInput::raw(self.expand_prompt(prompt.into())?, images),
-            streaming_behavior,
-        )
+        self.enqueue_prompt(self.queued_raw(prompt.into(), images)?, streaming_behavior)
     }
 
     /// Queue steering input, delivered after the current assistant/tool turn
@@ -779,13 +853,13 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        self.enqueue(
-            PromptBehavior::Steer,
-            QueuedInput::Prepared(model::UserInput {
-                text: message.into(),
-                images,
-            }),
-        )
+        match self.queued_text(message.into(), images) {
+            Ok(input) => self.enqueue(PromptBehavior::Steer, input),
+            Err(error) => {
+                eprintln!("vanora: could not queue steering input: {error:#}");
+                QueuedInputDisposition::Queued
+            }
+        }
     }
 
     /// Expand a user command and queue steering with attachments normalized at delivery.
@@ -796,7 +870,7 @@ impl AgentQueueHandle {
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::Steer,
-            QueuedInput::raw(self.expand_prompt(message.into())?, images),
+            self.queued_raw(message.into(), images)?,
         ))
     }
 
@@ -811,13 +885,13 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        self.enqueue(
-            PromptBehavior::FollowUp,
-            QueuedInput::Prepared(model::UserInput {
-                text: message.into(),
-                images,
-            }),
-        )
+        match self.queued_text(message.into(), images) {
+            Ok(input) => self.enqueue(PromptBehavior::FollowUp, input),
+            Err(error) => {
+                eprintln!("vanora: could not queue follow-up input: {error:#}");
+                QueuedInputDisposition::Queued
+            }
+        }
     }
 
     /// Expand a user command and queue follow-up with attachments normalized at delivery.
@@ -828,7 +902,7 @@ impl AgentQueueHandle {
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::FollowUp,
-            QueuedInput::raw(self.expand_prompt(message.into())?, images),
+            self.queued_raw(message.into(), images)?,
         ))
     }
 
@@ -959,11 +1033,47 @@ impl AgentQueueHandle {
                 return Ok(Vec::new());
             }
 
-            let prepared = if selected
+            let mut command_prompts: Vec<model::UserInput> = Vec::new();
+            let mut message_inputs: Vec<Arc<QueuedInput>> = Vec::new();
+            for input in &selected {
+                match &**input {
+                    QueuedInput::PluginCommand { name, args } => {
+                        let Some(context) = self.plugin_context() else {
+                            eprintln!(
+                                "vanora: plugin command /{name} was dropped because no plugin context is active"
+                            );
+                            continue;
+                        };
+                        match context
+                            .plugins
+                            .execute_command_with_actions(
+                                name,
+                                args,
+                                &context.cwd,
+                                &context.session_id,
+                                context.actions.clone(),
+                            )
+                            .await
+                        {
+                            Ok(outcome) => {
+                                if let Some(prompt) = outcome.prompt {
+                                    command_prompts.push(model::UserInput::text(prompt));
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("vanora: plugin command /{name} failed: {error:#}");
+                            }
+                        }
+                    }
+                    _ => message_inputs.push(input.clone()),
+                }
+            }
+
+            let mut prepared: Vec<model::UserInput> = if message_inputs
                 .iter()
                 .any(|input| matches!(**input, QueuedInput::Raw { .. }))
             {
-                let inputs = selected.clone();
+                let inputs = message_inputs.clone();
                 let image_resize = image_resize.cloned();
                 let mut task = tokio::task::spawn_blocking(move || {
                     inputs
@@ -991,11 +1101,12 @@ impl AgentQueueHandle {
                     }
                 }
             } else {
-                selected
+                message_inputs
                     .iter()
                     .map(|input| input.prepare(image_resize))
                     .collect()
             };
+            prepared.extend(command_prompts);
 
             let mut state = queue_lock(&self.0.state);
             if cancellation.is_cancelled() {
@@ -6305,6 +6416,12 @@ impl AgentSession {
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
         let queue = self.queue.clone();
         let plugin_actions = self.plugin_actions(cancellation);
+        self.queue.set_plugin_context(
+            Arc::clone(&self.plugins),
+            self.tool_dir.clone(),
+            session_id.clone(),
+            Some(Arc::clone(&plugin_actions)),
+        );
         if !self.plugins_started && !self.plugins.is_empty() {
             self.plugins
                 .bus_with_actions(Some(Arc::clone(&plugin_actions)))
@@ -6940,6 +7057,58 @@ mod session_tree_tests {
 mod queue_tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn queued_plugin_command_executes_at_turn_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerCommand("greet", {
+    description: "Greet",
+    handler(args) { return { prompt: "Handled " + args }; }
+  });
+};
+"#,
+        )
+        .unwrap();
+        let manifest: plugins::PluginManifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1,
+            "name": "queue-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+        }))
+        .unwrap();
+        let mut manager = plugins::PluginManager::empty();
+        manager
+            .load_plugin(manifest, directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let plugins = Arc::new(manager);
+
+        let queue = AgentQueueHandle::new(SessionDefaults::default());
+        queue.set_plugins(Arc::clone(&plugins));
+        let cancellation = CancellationToken::new();
+        let _run = queue
+            .start(QueueRunState::Prompt, cancellation.clone())
+            .unwrap();
+        queue.set_plugin_context(
+            plugins,
+            directory.path().to_path_buf(),
+            "s1".to_owned(),
+            None,
+        );
+        queue
+            .prompt("/greet Ada", Some(PromptBehavior::Steer))
+            .unwrap();
+        let ready = queue
+            .take_inputs_for_turn(true, None, &cancellation)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].text, "Handled Ada");
+    }
 
     #[test]
     fn closing_an_empty_run_keeps_it_active_through_settlement() {
