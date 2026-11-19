@@ -47,6 +47,13 @@ pub(crate) struct ProcessHost {
 
 impl ProcessHost {
     pub(crate) async fn spawn(manifest: &PluginManifest, root: &Path) -> PluginResult<Self> {
+        if manifest.api_version != 1 {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                format!("unsupported apiVersion {}", manifest.api_version),
+            ));
+        }
         let command = match &manifest.runtime {
             Some(PluginRuntime::Process { command }) if !command.is_empty() => command,
             _ => {
