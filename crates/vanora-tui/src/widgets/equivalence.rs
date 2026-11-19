@@ -307,7 +307,76 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 21);
+        assert_eq!(cases, 27);
+    }
+
+    #[test]
+    fn idle_and_running_status_rows_carry_no_resident_key_hints() {
+        init_test_theme();
+        let tabs = vec![idle_tab(1)];
+        let row = |app: &App| status::status_line(app, &tabs, 0, 200).to_string();
+
+        let mut editing = test_app();
+        editing.status = "Press Enter".to_owned();
+        let editing_row = row(&editing);
+
+        let mut running = test_app();
+        running.state = RunState::Running;
+        running.status = "Working…".to_owned();
+        let running_row = row(&running);
+
+        for hint in [
+            "Ctrl+C clear",
+            "Ctrl+D exit",
+            " thinking",
+            " models",
+            " paste",
+            "history",
+            "Shift+Enter newline",
+            "/steer",
+            "/follow-up",
+            "Esc interrupt",
+        ] {
+            assert!(
+                !editing_row.contains(hint),
+                "the idle row still carries {hint:?}: {editing_row:?}"
+            );
+            assert!(
+                !running_row.contains(hint),
+                "the running row still carries {hint:?}: {running_row:?}"
+            );
+        }
+        assert!(
+            editing_row.starts_with(" Press Enter"),
+            "the status text leads the idle row: {editing_row:?}"
+        );
+        assert!(
+            running_row.starts_with(" Working…"),
+            "the status text leads the running row: {running_row:?}"
+        );
+    }
+
+    #[test]
+    fn panel_and_picker_hints_stay_in_the_status_row() {
+        init_test_theme();
+        let tabs = vec![idle_tab(1)];
+        let row = |app: &App| status::status_line(app, &tabs, 0, 200).to_string();
+
+        let mut compacting = test_app();
+        compacting.manual_compaction_pending = true;
+        let compacting_row = row(&compacting);
+        assert!(
+            compacting_row.contains("Esc/Ctrl+C interrupt compaction"),
+            "manual compaction keeps its hint: {compacting_row:?}"
+        );
+
+        let mut tool_focus = test_app();
+        tool_focus.tool_detail_focus = Some(0);
+        let tool_focus_row = row(&tool_focus);
+        assert!(
+            tool_focus_row.contains("Enter show/hide"),
+            "the tool detail focus keeps its hint: {tool_focus_row:?}"
+        );
     }
 
     #[test]
@@ -702,6 +771,12 @@ mod tests {
         let mut remote = test_app();
         remote.provider_label = "Remote server".to_owned();
         remote.status = "Attached".to_owned();
+        let mut running = test_app();
+        running.state = RunState::Running;
+        running.status = "Starting agent…".to_owned();
+        let mut compacting = test_app();
+        compacting.manual_compaction_pending = true;
+        compacting.status = "Compacting context…".to_owned();
 
         vec![
             ("success".to_owned(), success, vec![idle_tab(1)], 0),
@@ -709,6 +784,13 @@ mod tests {
             ("error".to_owned(), error, vec![idle_tab(1)], 0),
             ("text".to_owned(), plain, vec![idle_tab(1)], 0),
             ("remote".to_owned(), remote, vec![idle_tab(1)], 0),
+            ("running".to_owned(), running, vec![idle_tab(1)], 0),
+            (
+                "manual compaction".to_owned(),
+                compacting,
+                vec![idle_tab(1)],
+                0,
+            ),
             (
                 "reply needed".to_owned(),
                 test_app(),
@@ -1153,24 +1235,6 @@ mod tests {
                 .to_owned()
         } else if app.manual_compaction_pending {
             " · Esc/Ctrl+C interrupt compaction".to_owned()
-        } else if app.state == RunState::Editing {
-            format!(
-                " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline",
-                keymap.display_keys(keymap::THINKING_CYCLE),
-                keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-                keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-                keymap.display_keys(keymap::MODEL_SELECT),
-                keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-            )
-        } else if app.state == RunState::Running {
-            format!(
-                " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · while running: /steer or /follow-up · Esc interrupt",
-                keymap.display_keys(keymap::THINKING_CYCLE),
-                keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-                keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-                keymap.display_keys(keymap::MODEL_SELECT),
-                keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-            )
         } else {
             String::new()
         };

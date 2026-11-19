@@ -66,25 +66,9 @@ pub(crate) fn status_line(
             .to_owned()
     } else if app.manual_compaction_pending {
         " · Esc/Ctrl+C interrupt compaction".to_owned()
-    } else if app.state == crate::RunState::Editing {
-        format!(
-            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · ↑/↓ history · Alt+←/→ word · Ctrl+W delete word · Ctrl+- undo · Ctrl+Shift+Z redo · Shift+Enter newline",
-            keymap.display_keys(keymap::THINKING_CYCLE),
-            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-            keymap.display_keys(keymap::MODEL_SELECT),
-            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        )
-    } else if app.state == crate::RunState::Running {
-        format!(
-            " · Ctrl+C clear · Ctrl+D exit · {} thinking · {} model · {} back · {} models · {} paste · while running: /steer or /follow-up · Esc interrupt",
-            keymap.display_keys(keymap::THINKING_CYCLE),
-            keymap.display_keys(keymap::MODEL_CYCLE_FORWARD),
-            keymap.display_keys(keymap::MODEL_CYCLE_BACKWARD),
-            keymap.display_keys(keymap::MODEL_SELECT),
-            keymap.display_keys(keymap::CLIPBOARD_PASTE_IMAGE),
-        )
     } else {
+        // Idle and running keep the row free of resident key hints; the composer
+        // and the panels carry them while they matter.
         String::new()
     };
     let tool_detail_hint = if app.login.is_some()
