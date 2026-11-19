@@ -4239,6 +4239,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-channel-discord"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "vanora-channel",
+]
+
+[[package]]
 name = "vanora-channel-telegram"
 version = "0.1.0"
 dependencies = [
