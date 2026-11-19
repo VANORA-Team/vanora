@@ -57,7 +57,19 @@ impl PluginActions {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                Ok(json!({ "messages": messages, "total": messages.len() }))
+                let total = messages.len();
+                let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .min(1000) as usize;
+                let page = messages
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .collect::<Vec<_>>();
+                Ok(json!({ "messages": page, "total": total }))
             }
             "session.entries" => {
                 self.require_session_read(permissions)?;
