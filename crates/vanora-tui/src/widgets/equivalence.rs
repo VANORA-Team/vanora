@@ -175,8 +175,8 @@ mod tests {
     use crate::{
         App, BranchPicker, BranchPickerKind, InteractionKind, PromptAutocompleteMenu, RunState,
         SessionId, SessionPicker, SessionScope, SessionSort, SessionUsageTotals, Tab, TabHit,
-        ThinkingLevel, ThinkingSelection, TodoStatus, UiInteractionRequest, display_width,
-        format_token_count, goal_panel_lines,
+        ThinkingLevel, ThinkingSelection, TodoStatus, TranscriptSearch, UiInteractionRequest,
+        display_width, format_token_count, goal_panel_lines,
         image_protocol::ImageProtocol,
         keymap, plan_step_line, sanitize_single_line, theme, thinking_selection_label,
         truncate_to_width,
@@ -308,7 +308,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 45);
+        assert_eq!(cases, 51);
     }
 
     #[test]
@@ -990,6 +990,20 @@ mod tests {
         let mut scrolled = test_app();
         scrolled.status = "Press Enter".to_owned();
         scrolled.scroll_from_bottom = 7;
+        let mut searching = test_app();
+        searching.status = "Press Enter".to_owned();
+        searching.scroll_from_bottom = 7;
+        searching.search = Some(TranscriptSearch {
+            query: "alpha".to_owned(),
+            matches: vec![0, 2],
+            current: 1,
+        });
+        let mut searching_none = test_app();
+        searching_none.search = Some(TranscriptSearch {
+            query: "zzz".to_owned(),
+            matches: Vec::new(),
+            current: 0,
+        });
 
         vec![
             ("success".to_owned(), success, vec![idle_tab(1)], 0),
@@ -1045,6 +1059,13 @@ mod tests {
                 0,
             ),
             ("scrolled".to_owned(), scrolled, vec![idle_tab(1)], 0),
+            ("search".to_owned(), searching, vec![idle_tab(1)], 0),
+            (
+                "search without matches".to_owned(),
+                searching_none,
+                vec![idle_tab(1)],
+                0,
+            ),
         ]
     }
 
@@ -1445,6 +1466,20 @@ mod tests {
 
     fn legacy_status_line(app: &App, tabs: &[Tab], active_tab: usize, width: usize) -> String {
         let safe_width = width;
+        if let Some(search) = &app.search {
+            let row = if search.matches.is_empty() {
+                format!(" Search: {} · no matches", search.query)
+            } else {
+                format!(
+                    " Search: {} · {}/{} · Enter next · Shift+Enter prev · Esc close",
+                    search.query,
+                    search.current + 1,
+                    search.matches.len()
+                )
+            };
+            let padding = safe_width.saturating_sub(display_width(&row));
+            return theme::foreground("text", &format!("{row}{}", " ".repeat(padding)));
+        }
         let keymap = app.keymap.current();
         let pending_other_tabs = tabs
             .iter()

@@ -17,6 +17,17 @@ pub(crate) fn status_line(
     active_tab: usize,
     width: usize,
 ) -> Line<'static> {
+    // An open transcript search takes over the row while it owns the keys: the query and the
+    // match counter are what the row reports, and the keys that walk the matches follow them.
+    if let Some(search) = &app.search {
+        return text::pad(
+            text::line(vec![text::span(
+                theme::fg("text"),
+                format!(" {}", search.status_text()),
+            )]),
+            u16::try_from(width).unwrap_or(u16::MAX),
+        );
+    }
     let keymap = app.keymap.current();
     let pending_other_tabs = tabs
         .iter()

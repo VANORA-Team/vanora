@@ -52,7 +52,7 @@ use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use serde_json::{Value, json};
@@ -7169,6 +7169,11 @@ struct App {
     transcript_rows: usize,
     /// The transcript drag selection, in screen cells of the last painted frame.
     transcript_selection: Option<TranscriptSelection>,
+    /// The open transcript search, `None` while the prompt editor owns the keys.
+    search: Option<TranscriptSearch>,
+    /// The plain text of every transcript document row the last painted frame drew from, which is
+    /// what an open search matches against.
+    last_transcript_text: Vec<String>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -7844,6 +7849,8 @@ impl App {
             scroll_from_bottom: 0,
             transcript_rows: 10,
             transcript_selection: None,
+            search: None,
+            last_transcript_text: Vec::new(),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -13483,6 +13490,9 @@ pub async fn run() -> Result<()> {
                         .saturating_sub(last_rows.painted_rows);
                     app.transcript_rows = last_rows.painted_rows.max(1);
                     app.scroll_from_bottom = app.scroll_from_bottom.min(top);
+                    // Replacing the rows truncates them when the document got shorter, so a
+                    // search never matches a row the last frame no longer drew.
+                    app.last_transcript_text = std::mem::take(&mut last_rows.transcript_text);
                 }
                 clock.mark(Instant::now());
                 dirty = false;
@@ -18106,6 +18116,7 @@ fn prompt_word_cursor_right(graphemes: &[&str], cursor: usize, line_end: usize) 
 
 fn prompt_editor_active(app: &App) -> bool {
     if app.is_view_only()
+        || app.search.is_some()
         || app.access_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.login.is_some()
@@ -18138,10 +18149,136 @@ fn transcript_scroll_active(app: &App) -> bool {
     prompt_editor_active(app) && !app.show_todos && !app.show_goal
 }
 
+/// The open transcript search: the query, the document rows its query matches in row order, and
+/// the index of the current match in `matches`.
+struct TranscriptSearch {
+    query: String,
+    matches: Vec<usize>,
+    current: usize,
+}
+
+impl TranscriptSearch {
+    /// The status row while the search is open: the query, the match counter, and the keys that
+    /// walk the matches.
+    fn status_text(&self) -> String {
+        if self.matches.is_empty() {
+            format!("Search: {} · no matches", self.query)
+        } else {
+            format!(
+                "Search: {} · {}/{} · Enter next · Shift+Enter prev · Esc close",
+                self.query,
+                self.current + 1,
+                self.matches.len()
+            )
+        }
+    }
+}
+
+/// The document rows whose text contains `query`, ignoring case, in row order.
+///
+/// An empty query matches nothing, so a freshly opened search reports no matches instead of every
+/// row.
+fn transcript_search_matches(query: &str, lines: &[String]) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains(&query))
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// Recomputes the open search's matches from the last painted transcript rows and moves the
+/// transcript to the first of them.
+fn refresh_transcript_search(app: &mut App) {
+    let Some(search) = app.search.as_mut() else {
+        return;
+    };
+    search.matches = transcript_search_matches(&search.query, &app.last_transcript_text);
+    search.current = 0;
+    scroll_to_transcript_search_match(app);
+}
+
+/// Scrolls the transcript so the current match sits in the middle of the window.
+fn scroll_to_transcript_search_match(app: &mut App) {
+    let offset = {
+        let Some(search) = app.search.as_ref() else {
+            return;
+        };
+        let Some(&row) = search.matches.get(search.current) else {
+            return;
+        };
+        let total = app.last_transcript_text.len();
+        let rows = app.transcript_rows.max(1);
+        total
+            .saturating_sub(1 + row + rows / 2)
+            .min(total.saturating_sub(1))
+    };
+    app.scroll_from_bottom = offset;
+}
+
+/// Moves the open search to the next match, wrapping at the ends.
+fn step_transcript_search(app: &mut App, forward: bool) {
+    if let Some(search) = app.search.as_mut() {
+        let count = search.matches.len();
+        if count == 0 {
+            return;
+        }
+        search.current = if forward {
+            (search.current + 1) % count
+        } else {
+            (search.current + count - 1) % count
+        };
+    }
+    scroll_to_transcript_search_match(app);
+}
+
+/// Handles one key while the transcript search is open.
+///
+/// The search owns every key: it edits the query and walks the matches, and nothing types into the
+/// prompt editor. The prompt keeps its draft for when the search closes.
+fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &KeyEvent) -> Action {
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_CLOSE) || key.code == KeyCode::Esc {
+        app.search = None;
+        return Action::None;
+    }
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_PREVIOUS) {
+        step_transcript_search(app, false);
+        return Action::None;
+    }
+    if keymap.matches(key, keymap::ALT_SCREEN_SEARCH_NEXT) {
+        step_transcript_search(app, true);
+        return Action::None;
+    }
+    if key.code == KeyCode::Backspace {
+        if let Some(search) = app.search.as_mut() {
+            search.query.pop();
+        }
+        refresh_transcript_search(app);
+        return Action::None;
+    }
+    if let KeyCode::Char(character) = key.code
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        if let Some(search) = app.search.as_mut() {
+            search.query.push(character);
+        }
+        refresh_transcript_search(app);
+        return Action::None;
+    }
+    Action::None
+}
+
 /// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
 ///
-/// The page steps use the transcript rows of the last painted frame. Prompt jumps and search are
-/// listed in the keymap for remapping but have no behaviour yet, so they report no scroll.
+/// The page steps use the transcript rows of the last painted frame. Prompt jumps are listed in
+/// the keymap for remapping but have no behaviour yet, so they report no scroll; the search keys
+/// run their own handler, which scrolls to the selected match.
 fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
     let rows = app.transcript_rows.max(1);
     let scroll = app.scroll_from_bottom;
@@ -19252,6 +19389,11 @@ fn submit_prompt_action(app: &mut App) -> Action {
 
 fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
+    // An open transcript search owns every key: it edits its query and walks its matches, so
+    // nothing reaches the prompt editor or a panel until it closes.
+    if app.search.is_some() {
+        return handle_transcript_search_key(app, &keymap, &key);
+    }
     if app.show_todos {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -20274,6 +20416,14 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     // Tab and global shortcuts only apply to the base prompt editor. Panels,
     // pickers, login, and interactions handle their own keys below.
     if prompt_editor_active(app) {
+        if transcript_scroll_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
+            app.search = Some(TranscriptSearch {
+                query: String::new(),
+                matches: Vec::new(),
+                current: 0,
+            });
+            return Action::None;
+        }
         if let Some(scrolled) = alt_screen_scroll(app, &keymap, &key) {
             app.scroll_from_bottom = scrolled;
             return Action::None;
@@ -21469,6 +21619,8 @@ struct DrawnRows {
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
     document_rows: usize,
+    /// The plain text of every transcript document row the frame drew from.
+    transcript_text: Vec<String>,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -21485,6 +21637,8 @@ struct TranscriptHitRows {
     transcript: TranscriptRows,
     /// The document rows the painted window was cut from.
     document_rows: usize,
+    /// The plain text of every document row the paint covered, indexed by document row.
+    document_text: Vec<String>,
     /// A selection that a frame had to drop because its window or overlay changed.
     selection_expired: bool,
 }
@@ -21722,6 +21876,25 @@ fn highlight_selection_columns(line: Line<'static>, start: usize, end: usize) ->
             spans.push(text::span(style, run));
         }
     }
+    Line::from(spans).style(line.style)
+}
+
+/// Restyles a transcript row the open search matched: every span keeps its text and takes the
+/// `searchMatchText` foreground on the `searchMatchBg` background, and the current match adds
+/// bold and underline so it stands out from the other matches.
+///
+/// The spans are patched whole rather than split, so a span that embeds a terminal escape
+/// sequence (an OSC 8 hyperlink) stays intact.
+fn highlight_search_match_row(line: Line<'static>, current: bool) -> Line<'static> {
+    let mut style = theme::style(Some("searchMatchText"), Some("searchMatchBg"));
+    if current {
+        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    let spans = line
+        .spans
+        .into_iter()
+        .map(|span| text::span(span.style.patch(style), span.content))
+        .collect();
     Line::from(spans).style(line.style)
 }
 
@@ -22049,6 +22222,21 @@ fn draw_transcript_lines(
         .filter(|selection| selectable && selection.window_start == start);
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
+    hits.document_text = (0..total)
+        .map(|index| line_text(lines.line(index)))
+        .collect();
+    // The open search highlights the document rows it matched, with the current match strongest.
+    // The rows are restyled on the way to the screen only; the cached lines keep their spans.
+    let search_matches = app
+        .search
+        .as_ref()
+        .filter(|search| !search.matches.is_empty())
+        .map(|search| {
+            (
+                search.matches.as_slice(),
+                search.matches.get(search.current).copied(),
+            )
+        });
     if selectable {
         hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
         hits.transcript.first_line = start;
@@ -22123,6 +22311,11 @@ fn draw_transcript_lines(
             )
         {
             line = highlight_selection_columns(line, start_column, end_column);
+        }
+        if let Some((matches, current)) = search_matches
+            && matches.binary_search(&document_line).is_ok()
+        {
+            line = highlight_search_match_row(line, current == Some(document_line));
         }
         if selectable {
             hits.transcript.rows.push(line_text(&line));
@@ -22422,6 +22615,7 @@ fn draw(
     let thinking_run_rows = hits.thinking_runs;
     let images = hits.images;
     let transcript_rows = hits.transcript;
+    let transcript_text = hits.document_text;
     let selection_expired = hits.selection_expired;
     if chat_bottom_row > transcript_start {
         paint_line(frame, chat_bottom_row, rule_row(safe_width));
@@ -22519,6 +22713,7 @@ fn draw(
         transcript: transcript_rows,
         painted_rows: output_rows,
         document_rows: hits.document_rows,
+        transcript_text,
         selection_expired,
     }
 }
@@ -29344,6 +29539,262 @@ mod tests {
             ImageProtocol::Off,
         );
         assert!(scrolled.selection_expired);
+    }
+
+    #[test]
+    fn ctrl_shift_f_opens_a_search_that_owns_every_key() {
+        let mut app = test_app();
+        app.set_prompt("draft".to_owned());
+        app.last_transcript_text = vec!["alpha".to_owned(), "beta".to_owned()];
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        let opened = handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('F'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            80,
+        );
+        assert!(matches!(opened, Action::None));
+        let search = app.search.as_ref().expect("ctrl+shift+f opens the search");
+        assert!(search.query.is_empty());
+        assert!(search.matches.is_empty());
+        assert_eq!(search.current, 0);
+
+        handle_key(&mut app, key(KeyCode::Char('b'), KeyModifiers::NONE), 80);
+        assert_eq!(app.prompt, "draft", "the query never types into the prompt");
+        assert_eq!(app.search.as_ref().unwrap().query, "b");
+        assert_eq!(app.search.as_ref().unwrap().matches, [1]);
+        assert!(
+            !prompt_editor_active(&app),
+            "the search takes the editor's keys"
+        );
+
+        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::NONE), 80);
+        assert_eq!(app.search.as_ref().unwrap().query, "");
+        assert!(app.search.as_ref().unwrap().matches.is_empty());
+
+        handle_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE), 80);
+        assert!(app.search.is_none(), "Esc closes the search");
+        assert_eq!(app.prompt, "draft", "the draft survives the search");
+        assert!(prompt_editor_active(&app));
+    }
+
+    #[test]
+    fn the_search_opens_only_while_the_editor_owns_the_transcript() {
+        fn show_todos(app: &mut App) {
+            app.show_todos = true;
+        }
+        fn show_goal(app: &mut App) {
+            app.show_goal = true;
+        }
+        fn focus_tool_detail(app: &mut App) {
+            app.tool_detail_focus = Some(0);
+        }
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        for prepare in [show_todos as fn(&mut App), show_goal, focus_tool_detail] {
+            let mut app = test_app();
+            prepare(&mut app);
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::Char('F'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                80,
+            );
+            assert!(
+                app.search.is_none(),
+                "a panel or picker keeps the search key"
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_matches_rows_ignoring_case_and_wraps_through_them() {
+        let mut app = test_app();
+        // Four rows in a three-row window put the last row above the window, so a match scrolls
+        // the transcript to its middle.
+        app.last_transcript_text = vec![
+            "Alpha".to_owned(),
+            "beta".to_owned(),
+            "alphabet".to_owned(),
+            "gamma".to_owned(),
+        ];
+        app.transcript_rows = 3;
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        handle_key(
+            &mut app,
+            key(
+                KeyCode::Char('F'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            80,
+        );
+        for character in ['A', 'L', 'P'] {
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::SHIFT),
+                80,
+            );
+        }
+
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.query, "ALP");
+        assert_eq!(search.matches, [0, 2], "matches keep document row order");
+        assert_eq!(search.current, 0);
+        assert_eq!(
+            app.scroll_from_bottom, 2,
+            "the first match moves to the middle"
+        );
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert_eq!(app.search.as_ref().unwrap().current, 1);
+        assert_eq!(app.scroll_from_bottom, 0);
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert_eq!(app.search.as_ref().unwrap().current, 0, "next wraps");
+        assert_eq!(app.scroll_from_bottom, 2);
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyModifiers::SHIFT), 80);
+        assert_eq!(
+            app.search.as_ref().unwrap().current,
+            1,
+            "previous wraps backwards"
+        );
+        assert_eq!(app.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn a_query_without_matches_reports_none_and_keeps_the_window() {
+        let mut app = test_app();
+        app.last_transcript_text = vec!["alpha".to_owned(), "beta".to_owned()];
+        app.transcript_rows = 2;
+        app.scroll_from_bottom = 1;
+        app.search = Some(TranscriptSearch {
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+        });
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        handle_key(&mut app, key(KeyCode::Char('z'), KeyModifiers::NONE), 80);
+        assert!(app.search.as_ref().unwrap().matches.is_empty());
+        assert_eq!(
+            app.scroll_from_bottom, 1,
+            "a query without a match leaves the window where it was"
+        );
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.search.as_ref().unwrap().current,
+            0,
+            "Enter with no matches keeps the current match"
+        );
+    }
+
+    #[test]
+    fn the_status_row_reports_the_open_search() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.search = Some(TranscriptSearch {
+            query: "a".to_owned(),
+            matches: vec![0, 1],
+            current: 0,
+        });
+        let row = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
+        assert!(
+            row.contains("Search: a · 1/2 · Enter next · Shift+Enter prev · Esc close"),
+            "the row reports the query and the current match: {row:?}"
+        );
+
+        app.search = Some(TranscriptSearch {
+            query: "zzz".to_owned(),
+            matches: Vec::new(),
+            current: 0,
+        });
+        let row = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
+        assert!(
+            row.contains("Search: zzz · no matches"),
+            "a query without a match says so: {row:?}"
+        );
+        assert!(!row.contains("Enter next"), "{row:?}");
+    }
+
+    #[test]
+    fn the_open_search_highlights_matched_rows_and_the_current_match_stronger() {
+        init_test_theme();
+        let mut app = test_app();
+        app.last_transcript_text =
+            vec!["alpha".to_owned(), "beta".to_owned(), "alphabet".to_owned()];
+        app.search = Some(TranscriptSearch {
+            query: "alp".to_owned(),
+            matches: vec![0, 2],
+            current: 1,
+        });
+        let (buffer, hits) = draw_transcript_window_with(
+            &app,
+            &text::raw_rows("alpha\nbeta\nalphabet"),
+            20,
+            6,
+            6,
+            1,
+            false,
+            ImageProtocol::Off,
+        );
+
+        assert_eq!(hits.document_text, ["alpha", "beta", "alphabet"]);
+        let match_bg = theme::bg("searchMatchBg")
+            .bg
+            .expect("the searchMatchBg token has a background");
+        assert_eq!(buffer[(1, 0)].bg, match_bg, "a matched row is highlighted");
+        assert_eq!(
+            buffer[(1, 2)].bg,
+            match_bg,
+            "the current match row is highlighted"
+        );
+        assert_ne!(
+            buffer[(1, 1)].bg,
+            match_bg,
+            "an unmatched row keeps its own style"
+        );
+        assert!(
+            buffer[(1, 2)]
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED),
+            "the current match is bold and underlined"
+        );
+        assert!(
+            !buffer[(1, 0)].modifier.contains(Modifier::BOLD),
+            "the other matches keep the plain match style"
+        );
+
+        app.search = Some(TranscriptSearch {
+            query: "zzz".to_owned(),
+            matches: Vec::new(),
+            current: 0,
+        });
+        let (plain, _) = draw_transcript_window_with(
+            &app,
+            &text::raw_rows("alpha\nbeta\nalphabet"),
+            20,
+            6,
+            6,
+            1,
+            false,
+            ImageProtocol::Off,
+        );
+        assert_ne!(
+            plain[(1, 0)].bg,
+            match_bg,
+            "a search without matches highlights nothing"
+        );
     }
 
     fn column_symbols(buffer: &ratatui::buffer::Buffer, column: u16) -> String {
