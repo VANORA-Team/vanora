@@ -717,6 +717,25 @@ mod tests {
     }
 
     #[test]
+    fn process_runtime_manifest_parses() {
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "name": "external",
+                "version": "0.1.0",
+                "runtime": { "kind": "process", "command": ["python3", "plugin.py"] }
+            }"#,
+        )
+        .expect("process manifest should parse");
+        match manifest.runtime {
+            Some(PluginRuntime::Process { command }) => {
+                assert_eq!(command, vec!["python3", "plugin.py"]);
+            }
+            other => panic!("unexpected runtime: {other:?}"),
+        }
+    }
+
+    #[test]
     fn unknown_runtime_kind_is_rejected() {
         let error = serde_json::from_str::<PluginManifest>(
             r#"{
