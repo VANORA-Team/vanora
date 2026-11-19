@@ -20,8 +20,8 @@ mod mcp;
 mod model;
 pub mod model_catalog;
 mod model_config;
-mod model_selection;
 mod model_scope;
+mod model_selection;
 pub mod notification;
 pub mod permissions;
 pub mod pi_events;
@@ -102,12 +102,12 @@ pub use model_config::{
     MODEL_CATALOG_REFRESH_TIMEOUT_MS, ModelConfig, refresh_provider_model_catalog,
     refresh_provider_model_catalog_with_timeout, strip_json_comments,
 };
-pub(crate) use model_selection::apply_thinking_selection;
-pub use model_selection::{PersistedModelSelection, persisted_model_selection};
 pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
     resolve_model_scope,
 };
+pub(crate) use model_selection::apply_thinking_selection;
+pub use model_selection::{PersistedModelSelection, persisted_model_selection};
 pub use notification::{
     TaskCompletionNotification, TaskCompletionNotificationMode, TaskCompletionOutcome,
     notify_task_completion, task_completion_notification,
@@ -138,11 +138,11 @@ pub use provider::{
 };
 pub use queue::AgentQueueHandle;
 pub use session_history::{SessionHistoryPage, session_history_page};
+pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
     SessionNameHandle, SessionReadHandle, SessionReadSnapshot, SessionStatsSnapshot,
     SessionStatsTokens, SessionTreeOrder,
 };
-pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use settings::{
     CompactionModelOverride, ProviderRetrySettings, VanoraSettings, clear_enabled_models,
     clear_enabled_models_at, persist_enabled_models, persist_enabled_models_at, user_settings_path,
@@ -463,7 +463,6 @@ pub struct ClearedQueue {
     pub steering: Vec<String>,
     pub follow_up: Vec<String>,
 }
-
 
 /// Cloneable control for cancelling only an automatic retry delay. This does
 /// not cancel the surrounding prompt or an in-flight provider request.
@@ -1028,7 +1027,6 @@ struct RuntimeProviderOverrides {
     google_cloud_project: Option<String>,
     google_cloud_location: Option<String>,
 }
-
 
 /// Provider and discovery settings inherited by native child agents.
 #[derive(Clone)]
@@ -2039,7 +2037,6 @@ fn decode_persisted_session(
     ))
 }
 
-
 /// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
 /// Pi's SessionEntry timestamp representation. Values outside the JavaScript
 /// Date range return `None`.
@@ -2081,7 +2078,6 @@ pub fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
         "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
     ))
 }
-
 
 pub(crate) fn legacy_permission_policy(mode: PermissionMode) -> PermissionPolicy {
     match mode {
@@ -6342,7 +6338,9 @@ module.exports = function (vanora) {
 #[cfg(test)]
 mod model_cycle_tests {
     use super::*;
-    use crate::model_selection::{clamp_thinking_level, model_cycle_index, scoped_model_cycle_index};
+    use crate::model_selection::{
+        clamp_thinking_level, model_cycle_index, scoped_model_cycle_index,
+    };
 
     #[test]
     fn backward_cycle_returns_the_previous_model_and_wraps() {

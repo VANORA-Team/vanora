@@ -2,7 +2,11 @@
 
 use super::*;
 
-pub(super) fn highlight_code_line(line: &str, language: &str, in_block_comment: &mut bool) -> Styled {
+pub(super) fn highlight_code_line(
+    line: &str,
+    language: &str,
+    in_block_comment: &mut bool,
+) -> Styled {
     let supported = matches!(
         language,
         "rust"
@@ -308,7 +312,11 @@ fn fence_closer_index(
     (start..lines.len()).find(|&index| is_closing_fence(lines[index], fence_char, minimum_len))
 }
 
-pub(super) fn is_partial_closing_fence_prefix(line: &str, fence_char: char, minimum_len: usize) -> bool {
+pub(super) fn is_partial_closing_fence_prefix(
+    line: &str,
+    fence_char: char,
+    minimum_len: usize,
+) -> bool {
     let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
     if indentation > 3 {
         return false;

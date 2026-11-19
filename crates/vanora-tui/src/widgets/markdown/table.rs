@@ -2,8 +2,8 @@
 
 use super::code::parse_markdown_fence;
 use super::render::{
-    is_markdown_rule, markdown_heading, parse_markdown_list_marker,
-    parse_markdown_quote_line, render_inline,
+    is_markdown_rule, markdown_heading, parse_markdown_list_marker, parse_markdown_quote_line,
+    render_inline,
 };
 use super::*;
 

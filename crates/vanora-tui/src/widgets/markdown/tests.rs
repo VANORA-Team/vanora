@@ -1,8 +1,8 @@
 //! Frozen-oracle and rendering tests for the markdown module.
 
-use super::*;
 use super::latex::render_latex;
 use super::render::render_inline;
+use super::*;
 
 use crate::widgets::{
     equivalence::{assert_same_lines, assert_same_rows},

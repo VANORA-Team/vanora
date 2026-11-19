@@ -14,7 +14,7 @@ use crate::prompt_templates::PromptTemplates;
 use crate::skills::SkillCatalog;
 use crate::{
     AgentQueueSnapshot, AgentQueueStatus, CancellationToken, ClearedQueue, ModelImageResizeOptions,
-    PromptBehavior, PromptDisposition, QueuedInputDisposition, QueueMode, SessionDefaults,
+    PromptBehavior, PromptDisposition, QueueMode, QueuedInputDisposition, SessionDefaults,
 };
 
 #[derive(Default)]
@@ -578,7 +578,11 @@ impl AgentQueueHandle {
         }
     }
 
-    pub(crate) fn start(&self, run: QueueRunState, cancellation: CancellationToken) -> Result<QueueRunGuard> {
+    pub(crate) fn start(
+        &self,
+        run: QueueRunState,
+        cancellation: CancellationToken,
+    ) -> Result<QueueRunGuard> {
         let mut state = queue_lock(&self.0.state);
         if state.run != QueueRunState::Idle {
             anyhow::bail!("agent is already processing");

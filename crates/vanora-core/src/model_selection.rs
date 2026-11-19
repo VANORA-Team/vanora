@@ -12,8 +12,8 @@ use crate::provider;
 use crate::{
     AgentEvent, ConfiguredProviderModels, EntryId, ModelConfig, ModelCycleDirection,
     PendingSwitchHandle, Persistence, ProviderApi, ProviderKind, ProviderRequestOptions,
-    ResolvedProviderAuth, RuntimeProviderOverrides, ScopedModel, SessionDefaults,
-    SubagentConfig, ThinkingLevel, ThinkingSelection, all_providers, append_session_entry,
+    ResolvedProviderAuth, RuntimeProviderOverrides, ScopedModel, SessionDefaults, SubagentConfig,
+    ThinkingLevel, ThinkingSelection, all_providers, append_session_entry,
     apply_configured_model_auth, configured_chat_models_with_config,
 };
 
@@ -335,7 +335,10 @@ pub(crate) fn normalized_thinking_selection(
     thinking_selection_from_name(level)
 }
 
-pub(crate) fn model_record_for_identity(provider_id: &str, model_id: &str) -> Result<Option<ModelRecord>> {
+pub(crate) fn model_record_for_identity(
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<ModelRecord>> {
     let model_config = ModelConfig::load_default()?;
     if let Some(model) = model_config
         .chat_models(provider_id)?
@@ -347,7 +350,10 @@ pub(crate) fn model_record_for_identity(provider_id: &str, model_id: &str) -> Re
     Ok(model_catalog::find_model(provider_id, model_id))
 }
 
-pub(crate) fn provider_env_value(options: &ProviderRequestOptions, names: &[&str]) -> Option<String> {
+pub(crate) fn provider_env_value(
+    options: &ProviderRequestOptions,
+    names: &[&str],
+) -> Option<String> {
     options
         .env
         .as_ref()

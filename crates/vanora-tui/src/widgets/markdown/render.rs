@@ -1,8 +1,8 @@
 //! Block and line rendering for markdown segments.
 
 use super::code::{
-    highlight_code_line, is_closing_fence, is_partial_closing_fence_prefix,
-    parse_markdown_fence, render_mermaid_fence,
+    highlight_code_line, is_closing_fence, is_partial_closing_fence_prefix, parse_markdown_fence,
+    render_mermaid_fence,
 };
 use super::latex::{LatexSpan, parse_latex_block, parse_latex_span, render_latex};
 use super::links::{
@@ -14,7 +14,12 @@ use super::links::{
 use super::table::{parse_markdown_table, render_markdown_table};
 use super::*;
 
-pub(super) fn append_layout(rows: &mut Rows, text: &str, layout: &mut MarkdownLayout, width: usize) {
+pub(super) fn append_layout(
+    rows: &mut Rows,
+    text: &str,
+    layout: &mut MarkdownLayout,
+    width: usize,
+) {
     layout.width = width.max(1);
     let normalized = text.replace('\t', "   ");
     let lines = normalized.split('\n').collect::<Vec<_>>();

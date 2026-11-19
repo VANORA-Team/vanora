@@ -46,7 +46,10 @@ pub(super) fn normalize_reference_label(label: &str) -> String {
         .to_lowercase()
 }
 
-pub(super) fn collect_markdown_references(lines: &[&str], layout: &mut MarkdownLayout) -> Vec<bool> {
+pub(super) fn collect_markdown_references(
+    lines: &[&str],
+    layout: &mut MarkdownLayout,
+) -> Vec<bool> {
     let mut definitions = vec![false; lines.len()];
     let mut fence: Option<(char, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
@@ -126,7 +129,10 @@ fn is_email_address(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
 }
 
-pub(super) fn parse_markdown_bare_autolink(text: &str, start: usize) -> Option<(usize, &str, String)> {
+pub(super) fn parse_markdown_bare_autolink(
+    text: &str,
+    start: usize,
+) -> Option<(usize, &str, String)> {
     if start > 0 {
         let previous = text[..start].chars().next_back()?;
         if !previous.is_whitespace()
@@ -371,7 +377,10 @@ pub(super) fn is_markdown_image_start(text: &str, bracket_start: usize) -> bool 
         && !is_escaped_markdown_position(text, bracket_start - 1)
 }
 
-pub(super) fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, usize, usize, String)> {
+pub(super) fn parse_markdown_link(
+    text: &str,
+    start: usize,
+) -> Option<(usize, usize, usize, String)> {
     let mut cursor = start + 1;
     let mut bracket_depth = 1usize;
     let mut label_end = None;

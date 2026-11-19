@@ -382,7 +382,6 @@ fn split_trailing_sequences(text: &str) -> (&str, &str) {
     (&text[..end], &text[end..])
 }
 
-
 mod code;
 mod latex;
 mod links;
@@ -853,7 +852,6 @@ fn wrap_styled(spans: Vec<Span<'static>>, width: usize) -> Vec<WrappedRow> {
     }
     rows
 }
-
 
 #[cfg(test)]
 mod tests;
