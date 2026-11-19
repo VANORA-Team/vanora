@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn header_paints_the_same_cells_as_the_ansi_rows() {
         init_test_theme();
-        let app = test_app();
+        let mut app = test_app();
 
         let mut cases = 0;
         for width in [20u16, 40, 120] {
@@ -198,7 +198,28 @@ mod tests {
             );
             cases += 1;
         }
-        assert_eq!(cases, 3);
+        app.startup_resources = vec![
+            ("Context".to_owned(), vec!["AGENTS.md".to_owned()]),
+            (
+                "Skills".to_owned(),
+                (0..10).map(|index| format!("skill-{index}")).collect(),
+            ),
+            ("Prompts".to_owned(), Vec::new()),
+            (
+                "Themes".to_owned(),
+                vec!["dark".to_owned(), "light".to_owned()],
+            ),
+        ];
+        for width in [20u16, 40, 120] {
+            assert_same_rows(
+                &format!("header with resources width {width}"),
+                &header::header(&app),
+                &legacy_header(&app),
+                width,
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 6);
     }
 
     #[test]
@@ -1099,7 +1120,7 @@ mod tests {
             "Press {} to show full startup help.",
             keymap.display_keys(keymap::TOOLS_EXPAND)
         );
-        vec![
+        let mut rows = vec![
             format!(
                 " {}  {}",
                 theme::foreground("accent", "Vanora"),
@@ -1115,7 +1136,20 @@ mod tests {
                     "Vanora can explain its own features and look up its docs. Ask it how to use or extend Vanora."
                 )
             ),
-        ]
+        ];
+        for (label, names) in &app.startup_resources {
+            if names.is_empty() {
+                continue;
+            }
+            rows.push(format!(
+                " {}",
+                theme::foreground(
+                    "dim",
+                    &format!("[{label}] {}", header::startup_resource_text(names))
+                )
+            ));
+        }
+        rows
     }
 
     fn legacy_render_tab_label(

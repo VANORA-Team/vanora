@@ -1363,6 +1363,11 @@ enum SettingsRow {
     DoubleEscape,
     TreeFilter,
     SkillCommands,
+    ShowImages,
+    ImageWidth,
+    AutoResizeImages,
+    BlockImages,
+    HardwareCursor,
 }
 
 impl SettingsRow {
@@ -1384,6 +1389,11 @@ impl SettingsRow {
             Self::DoubleEscape => "Double-Escape action",
             Self::TreeFilter => "Tree filter",
             Self::SkillCommands => "Skill commands",
+            Self::ShowImages => "Show images",
+            Self::ImageWidth => "Image width",
+            Self::AutoResizeImages => "Auto-resize images",
+            Self::BlockImages => "Block images",
+            Self::HardwareCursor => "Hardware cursor",
         }
     }
 
@@ -1419,11 +1429,15 @@ impl SettingsRow {
                 "Initial session tree filter: default, no-tools, user-only, labeled-only, or all"
             }
             Self::SkillCommands => "List /skill:* commands in prompt autocomplete",
+            Self::ShowImages => "Render image previews in tool output and messages",
+            Self::ImageWidth => "Thumbnail width for image previews in terminal cells (1-200)",
+            Self::AutoResizeImages => "Resize images to the model's limits before sending them",
+            Self::BlockImages => "Reject clipboard images and hide image previews",
+            Self::HardwareCursor => "Keep the terminal cursor visible while the TUI runs",
         }
     }
 }
 
-#[derive(Default)]
 struct Transcript {
     text: String,
     tool_details: BTreeMap<u64, ToolCallDetails>,
@@ -1432,6 +1446,10 @@ struct Transcript {
     image_preview_count: usize,
     /// The rendered inline image previews, indexed by the marker that places them in `text`.
     inline_previews: Vec<Vec<Line<'static>>>,
+    /// Whether new tool-result and message images become previews.
+    image_previews_enabled: bool,
+    /// The thumbnail width in terminal cells for new image previews.
+    image_width_cells: u32,
     /// Tool detail ids in marker order; appended on `record_tool_start` and rebuilt when history is
     /// spliced into the transcript.
     tool_order: Vec<u64>,
@@ -1440,6 +1458,25 @@ struct Transcript {
     /// Monotonic counter for text mutations so an unchanged transcript reuses the render cache.
     text_revision: u64,
     cache: RefCell<Option<RenderCache>>,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            tool_details: BTreeMap::new(),
+            call_detail_ids: HashMap::new(),
+            next_detail_id: 0,
+            image_preview_count: 0,
+            inline_previews: Vec::new(),
+            image_previews_enabled: true,
+            image_width_cells: TOOL_IMAGE_THUMBNAIL_WIDTH,
+            tool_order: Vec::new(),
+            detail_revisions: BTreeMap::new(),
+            text_revision: 0,
+            cache: RefCell::new(None),
+        }
+    }
 }
 
 const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
@@ -1665,6 +1702,9 @@ impl Transcript {
     }
 
     fn record_tool_result_images(&mut self, call_id: &str, content: &[Value]) {
+        if !self.image_previews_enabled {
+            return;
+        }
         let available_previews =
             MAX_TRANSCRIPT_IMAGE_PREVIEWS.saturating_sub(self.image_preview_count);
         if available_previews == 0 {
@@ -1685,14 +1725,18 @@ impl Transcript {
         let Some(first_image) = images.next() else {
             return;
         };
+        let image_width_cells = self.image_width_cells;
         detail.image_previews.clear();
-        detail
-            .image_previews
-            .push(render_image_preview(first_image));
+        detail.image_previews.push(render_image_preview_with_width(
+            first_image,
+            image_width_cells,
+        ));
         let mut rendered_previews = 1usize;
         let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
         for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
-            detail.image_previews.push(render_image_preview(image));
+            detail
+                .image_previews
+                .push(render_image_preview_with_width(image, image_width_cells));
             rendered_previews = rendered_previews.saturating_add(1);
         }
         if images.next().is_some() {
@@ -1749,6 +1793,9 @@ impl Transcript {
     }
 
     fn record_inline_image_blocks<'a>(&mut self, images: impl Iterator<Item = &'a Value>) {
+        if !self.image_previews_enabled {
+            return;
+        }
         let mut images = images.peekable();
         if images.peek().is_none() {
             return;
@@ -1761,10 +1808,12 @@ impl Transcript {
         if !self.text.is_empty() && !self.text.ends_with('\n') {
             self.push_escaped_str("\n");
         }
+        let image_width_cells = self.image_width_cells;
         let mut preview_count = 0usize;
         for image in images.by_ref().take(allowed) {
             let index = self.inline_previews.len();
-            self.inline_previews.push(render_image_preview(image));
+            self.inline_previews
+                .push(render_image_preview_with_width(image, image_width_cells));
             self.push_escaped_str(&transcript_image_marker(index));
             self.push_escaped_str("\n");
             preview_count = preview_count.saturating_add(1);
@@ -2074,15 +2123,47 @@ impl Transcript {
         (content, tools)
     }
 
+    /// Drop every preview already recorded, so a settings change that disables images also
+    /// clears the rows a resumed history brought in.
+    fn clear_image_previews(&mut self) {
+        if self.inline_previews.is_empty()
+            && self.image_preview_count == 0
+            && self
+                .tool_details
+                .values()
+                .all(|detail| detail.image_previews.is_empty())
+        {
+            return;
+        }
+        for index in 0..self.inline_previews.len() {
+            let marker = transcript_image_marker(index);
+            self.text = self.text.replace(&marker, "");
+        }
+        self.inline_previews.clear();
+        for detail in self.tool_details.values_mut() {
+            detail.image_previews.clear();
+        }
+        self.image_preview_count = 0;
+        self.note_text_change();
+        self.cache.borrow_mut().take();
+    }
+
     /// Replace the conversation after the session-id header, keeping the header row.
-    fn replace_history_after_header(&mut self, history: Transcript) {
+    fn replace_history_after_header(&mut self, mut history: Transcript) {
         let header_end = self
             .text
             .strip_prefix("[session id: ")
             .and_then(|rest| rest.find("\n\n"))
             .map(|index| index + "[session id: ".len() + 2);
         let header = header_end.map(|end| self.text[..end].to_owned());
+        let image_previews_enabled = self.image_previews_enabled;
+        let image_width_cells = self.image_width_cells;
+        if !image_previews_enabled {
+            history.clear_image_previews();
+        }
         *self = history;
+        self.image_previews_enabled = image_previews_enabled;
+        self.image_width_cells = image_width_cells;
         if let Some(header) = header {
             self.text.insert_str(0, &header);
             self.note_text_change();
@@ -2091,7 +2172,10 @@ impl Transcript {
         self.rebuild_tool_order();
     }
 
-    fn merge_history_after_header(&mut self, history: Transcript) {
+    fn merge_history_after_header(&mut self, mut history: Transcript) {
+        if !self.image_previews_enabled {
+            history.clear_image_previews();
+        }
         let insert_at = self
             .text
             .find("\n\n")
@@ -2132,8 +2216,15 @@ impl Transcript {
     }
 
     fn replace_history(&mut self, header: String, mut history: Transcript) {
+        let image_previews_enabled = self.image_previews_enabled;
+        let image_width_cells = self.image_width_cells;
+        if !image_previews_enabled {
+            history.clear_image_previews();
+        }
         history.text.insert_str(0, &header);
         *self = history;
+        self.image_previews_enabled = image_previews_enabled;
+        self.image_width_cells = image_width_cells;
         self.note_text_change();
         self.cache.borrow_mut().take();
         self.rebuild_tool_order();
@@ -3037,7 +3128,12 @@ fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image
 
 /// The thumbnail rows of an image tool result: a header row and one row of half-block cells per
 /// two pixel rows, each cell carrying the colours of the pixels it covers on its own span.
+#[cfg_attr(not(test), allow(dead_code))] // Read by the frozen image-preview oracle.
 fn render_image_preview(image: &Value) -> Vec<Line<'static>> {
+    render_image_preview_with_width(image, TOOL_IMAGE_THUMBNAIL_WIDTH)
+}
+
+fn render_image_preview_with_width(image: &Value, width_cells: u32) -> Vec<Line<'static>> {
     let Some(mime_type) = image
         .get("mimeType")
         .or_else(|| image.get("mime_type"))
@@ -3078,7 +3174,7 @@ fn render_image_preview(image: &Value) -> Vec<Line<'static>> {
         ));
     };
     let (source_width, source_height) = decoded.dimensions();
-    let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
+    let thumbnail = decoded.thumbnail(width_cells.max(1), TOOL_IMAGE_THUMBNAIL_HEIGHT);
     let mut lines = vec![plain_row(format!(
         "Image preview · {safe_mime_type} · {source_width}×{source_height}"
     ))];
@@ -4541,6 +4637,10 @@ fn apply_clipboard_paste(
 ) -> bool {
     match payload {
         ClipboardPayload::Image(png) => {
+            if app.block_images {
+                app.status = "Clipboard images are disabled by the blockImages setting".to_owned();
+                return false;
+            }
             if target == ClipboardPasteTarget::Interaction {
                 app.status = "Clipboard images can only be attached to a prompt".to_owned();
                 return false;
@@ -5025,6 +5125,11 @@ fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::DoubleEscape,
         SettingsRow::TreeFilter,
         SettingsRow::SkillCommands,
+        SettingsRow::ShowImages,
+        SettingsRow::ImageWidth,
+        SettingsRow::AutoResizeImages,
+        SettingsRow::BlockImages,
+        SettingsRow::HardwareCursor,
     ]
 }
 
@@ -5043,6 +5148,11 @@ fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         double_escape_action: app.double_escape_action,
         tree_filter_mode: app.tree_filter_mode,
         enable_skill_commands: app.enable_skill_commands,
+        show_images: app.show_images,
+        image_width_cells: app.image_width_cells,
+        auto_resize_images: app.auto_resize_images,
+        block_images: app.block_images,
+        show_hardware_cursor: app.show_hardware_cursor,
     }
 }
 
@@ -5081,6 +5191,11 @@ fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::DoubleEscape => app.double_escape_action.as_str().to_owned(),
         SettingsRow::TreeFilter => app.tree_filter_mode.label().to_owned(),
         SettingsRow::SkillCommands => on_off(app.enable_skill_commands).to_owned(),
+        SettingsRow::ShowImages => on_off(app.show_images).to_owned(),
+        SettingsRow::ImageWidth => app.image_width_cells.to_string(),
+        SettingsRow::AutoResizeImages => on_off(app.auto_resize_images).to_owned(),
+        SettingsRow::BlockImages => on_off(app.block_images).to_owned(),
+        SettingsRow::HardwareCursor => on_off(app.show_hardware_cursor).to_owned(),
     }
 }
 
@@ -5695,6 +5810,38 @@ fn discover_prompt_resources(
     )
 }
 
+/// The resource groups the startup header lists. Each name list is sorted and deduplicated;
+/// callers cap what one line shows.
+fn startup_resources(
+    tool_dir: &Path,
+    templates: &PromptTemplates,
+    skills: &SkillCatalog,
+) -> Vec<(String, Vec<String>)> {
+    let context: Vec<String> = ["AGENTS.md", "CLAUDE.md"]
+        .into_iter()
+        .filter(|name| tool_dir.join(name).is_file())
+        .map(str::to_owned)
+        .collect();
+    let skill_names: Vec<String> = skills.iter().map(|skill| skill.name.clone()).collect();
+    let prompt_names: Vec<String> = templates
+        .commands()
+        .map(|command| command.name.clone())
+        .collect();
+    [
+        ("Context".to_owned(), context),
+        ("Skills".to_owned(), skill_names),
+        ("Prompts".to_owned(), prompt_names),
+        ("Themes".to_owned(), theme::available_settings()),
+    ]
+    .into_iter()
+    .map(|(label, mut names)| {
+        names.sort();
+        names.dedup();
+        (label, names)
+    })
+    .collect()
+}
+
 fn reload_block_reason(app: &App) -> Option<&'static str> {
     if app.manual_compaction_pending {
         Some("Reload is unavailable while compaction is active")
@@ -5775,6 +5922,11 @@ fn handle_tui_reload_command(tab: &mut Tab, mode: &mut SessionMode, prompt: &str
             app.prompt_resource_items = autocomplete_items;
             local.settings.prompt_templates = Arc::clone(&templates);
             local.settings.skills = Arc::clone(&skills);
+            app.startup_resources = startup_resources(
+                &local.settings.tool_dir,
+                &local.settings.prompt_templates,
+                &local.settings.skills,
+            );
             let theme_result = theme::reload_custom_themes();
             let session_updated = tab
                 .setting_tx
@@ -7126,6 +7278,13 @@ struct App {
     double_escape_action: preferences::DoubleEscapeAction,
     tree_filter_mode: SessionTreeFilter,
     enable_skill_commands: bool,
+    show_images: bool,
+    image_width_cells: usize,
+    auto_resize_images: bool,
+    block_images: bool,
+    show_hardware_cursor: bool,
+    /// The resource groups the startup header lists, in Context/Skills/Prompts/Themes order.
+    startup_resources: Vec<(String, Vec<String>)>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
     toggled_thinking_runs: HashSet<usize>,
     cursor: usize,
@@ -7337,6 +7496,11 @@ impl Tab {
             &model,
             String::new(),
             session_id,
+        );
+        app.startup_resources = startup_resources(
+            &settings.tool_dir,
+            &settings.prompt_templates,
+            &settings.skills,
         );
         app.keymap = keymap;
         if !app.keymap.current().diagnostics().is_empty() {
@@ -7777,6 +7941,9 @@ impl App {
         }
         let keymap = keymap::KeymapCell::default();
         let tui_preferences = preferences::current();
+        transcript.image_previews_enabled =
+            tui_preferences.show_images && !tui_preferences.block_images;
+        transcript.image_width_cells = tui_preferences.image_width_cells as u32;
         Self {
             provider_label: sanitize_single_line(provider_label.as_ref()),
             api_label,
@@ -7816,6 +7983,12 @@ impl App {
             double_escape_action: tui_preferences.double_escape_action,
             tree_filter_mode: tui_preferences.tree_filter_mode,
             enable_skill_commands: tui_preferences.enable_skill_commands,
+            show_images: tui_preferences.show_images,
+            image_width_cells: tui_preferences.image_width_cells,
+            auto_resize_images: tui_preferences.auto_resize_images,
+            block_images: tui_preferences.block_images,
+            show_hardware_cursor: tui_preferences.show_hardware_cursor,
+            startup_resources: Vec::new(),
             toggled_thinking_runs: HashSet::new(),
             cursor: prompt.graphemes(true).count(),
             prompt_vertical_column: None,
@@ -7919,6 +8092,15 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    fn sync_image_preview_settings(&mut self) {
+        let enabled = self.show_images && !self.block_images;
+        if !enabled && self.transcript.image_previews_enabled {
+            self.transcript.clear_image_previews();
+        }
+        self.transcript.image_previews_enabled = enabled;
+        self.transcript.image_width_cells = self.image_width_cells as u32;
     }
 
     /// Whether a modal overlay owns the transcript rows, so mouse drag selection stays off.
@@ -11117,14 +11299,26 @@ impl TerminalSession {
         // Crossterm only emits Event::Paste after bracketed paste mode is enabled.
         // Without it, a multi-line clipboard paste can arrive as ordinary keys,
         // where Enter would submit the prompt one line at a time.
-        if let Err(error) = execute!(
-            stdout,
-            EnterAlternateScreen,
-            Hide,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            Print("\x1b[?1004h")
-        ) {
+        let show_hardware_cursor = preferences::current().show_hardware_cursor;
+        let enter_result = if show_hardware_cursor {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture,
+                Print("\x1b[?1004h")
+            )
+        } else {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                Hide,
+                EnableBracketedPaste,
+                EnableMouseCapture,
+                Print("\x1b[?1004h")
+            )
+        };
+        if let Err(error) = enter_result {
             restore_terminal(keyboard_enhancement_pushed, modify_other_keys_active, &[]);
             return Err(error).context("enter alternate screen");
         }
@@ -13069,6 +13263,83 @@ pub async fn run() -> Result<()> {
                                         }
                                         Err(error) => format!(
                                             "Skill commands: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::ShowImages => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_show_images();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.show_images = value;
+                                    app.sync_image_preview_settings();
+                                    app.status = match preferences::set_show_images(value) {
+                                        Ok(()) => format!("Show images: {}", on_off(value)),
+                                        Err(error) => format!(
+                                            "Show images: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::ImageWidth => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_image_width_cells();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.image_width_cells = value;
+                                    app.sync_image_preview_settings();
+                                    app.status = match preferences::set_image_width_cells(value) {
+                                        Ok(()) => format!("Image width: {value}"),
+                                        Err(error) => format!(
+                                            "Image width: {value} · could not save: {}",
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::AutoResizeImages => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_auto_resize_images();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.auto_resize_images = value;
+                                    app.status = match preferences::set_auto_resize_images(value) {
+                                        Ok(()) => {
+                                            format!("Auto-resize images: {}", on_off(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Auto-resize images: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::BlockImages => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_block_images();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.block_images = value;
+                                    app.sync_image_preview_settings();
+                                    app.status = match preferences::set_block_images(value) {
+                                        Ok(()) => format!("Block images: {}", on_off(value)),
+                                        Err(error) => format!(
+                                            "Block images: {} · could not save: {}",
+                                            on_off(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::HardwareCursor => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_show_hardware_cursor();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.show_hardware_cursor = value;
+                                    app.status = match preferences::set_show_hardware_cursor(value)
+                                    {
+                                        Ok(()) => {
+                                            format!("Hardware cursor: {}", on_off(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Hardware cursor: {} · could not save: {}",
                                             on_off(value),
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
@@ -26412,6 +26683,16 @@ mod tests {
         assert!(app.pending_images.is_empty());
 
         let mut app = test_app();
+        app.block_images = true;
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::Prompt,
+            ClipboardPayload::Image(vec![1])
+        ));
+        assert!(app.status.contains("blockImages"));
+        assert!(app.pending_images.is_empty());
+
+        let mut app = test_app();
         assert!(!apply_clipboard_paste(
             &mut app,
             ClipboardPasteTarget::Prompt,
@@ -26806,6 +27087,30 @@ mod tests {
 
     fn test_app() -> App {
         App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    #[test]
+    fn image_preview_settings_reach_the_transcript() {
+        let mut app = test_app();
+        assert_eq!(app.transcript.image_width_cells, 60);
+        assert!(app.transcript.image_previews_enabled);
+
+        app.image_width_cells = 80;
+        app.sync_image_preview_settings();
+        assert_eq!(app.transcript.image_width_cells, 80);
+
+        app.show_images = false;
+        app.sync_image_preview_settings();
+        assert!(!app.transcript.image_previews_enabled);
+
+        app.show_images = true;
+        app.block_images = true;
+        app.sync_image_preview_settings();
+        assert!(!app.transcript.image_previews_enabled);
+
+        app.block_images = false;
+        app.sync_image_preview_settings();
+        assert!(app.transcript.image_previews_enabled);
     }
 
     #[test]
@@ -27281,9 +27586,14 @@ mod tests {
                 SettingsRow::DoubleEscape,
                 SettingsRow::TreeFilter,
                 SettingsRow::SkillCommands,
+                SettingsRow::ShowImages,
+                SettingsRow::ImageWidth,
+                SettingsRow::AutoResizeImages,
+                SettingsRow::BlockImages,
+                SettingsRow::HardwareCursor,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 16);
+        assert_eq!(available_settings_rows(&app).len(), 21);
         assert_eq!(settings_row_value(&app, SettingsRow::AutoCompaction), "on");
         app.auto_retry_enabled = false;
         assert_eq!(settings_row_value(&app, SettingsRow::AutoRetry), "off");
@@ -27309,11 +27619,24 @@ mod tests {
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
         assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
         assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::ImageWidth), "60");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::AutoResizeImages),
+            "on"
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "off");
         app.show_thinking_blocks = false;
         app.quiet_startup = true;
         app.double_escape_action = preferences::DoubleEscapeAction::Fork;
         app.tree_filter_mode = SessionTreeFilter::NoTools;
         app.enable_skill_commands = false;
+        app.show_images = false;
+        app.image_width_cells = 80;
+        app.auto_resize_images = false;
+        app.block_images = true;
+        app.show_hardware_cursor = true;
         assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "on");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
@@ -27322,6 +27645,14 @@ mod tests {
             "no-tools"
         );
         assert_eq!(settings_row_value(&app, SettingsRow::SkillCommands), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::ShowImages), "off");
+        assert_eq!(settings_row_value(&app, SettingsRow::ImageWidth), "80");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::AutoResizeImages),
+            "off"
+        );
+        assert_eq!(settings_row_value(&app, SettingsRow::BlockImages), "on");
+        assert_eq!(settings_row_value(&app, SettingsRow::HardwareCursor), "on");
         assert_eq!(next_queue_mode(QueueMode::All), QueueMode::OneAtATime);
         assert_eq!(next_queue_mode(QueueMode::OneAtATime), QueueMode::All);
         assert_eq!(queue_mode_label(QueueMode::All), "all");
@@ -27669,6 +28000,44 @@ mod tests {
         assert_eq!(text, "[model: provider/model]");
         let (text, _) = session_tree_entry_text("todo_state", &json!({}), &tools);
         assert_eq!(text, "[todos]");
+    }
+
+    #[test]
+    fn startup_resources_list_context_skills_prompts_and_themes() {
+        init_test_theme();
+        let base =
+            std::env::temp_dir().join(format!("vanora-startup-resources-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("project");
+        let agent_user_dir = base.join("vanora/agents");
+        std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
+        std::fs::create_dir_all(workspace.join(".vanora/skills/review")).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "instructions\n").unwrap();
+        std::fs::write(workspace.join("CLAUDE.md"), "instructions\n").unwrap();
+        std::fs::write(
+            workspace.join(".vanora/prompts/plan.md"),
+            "---\ndescription: Plan work\n---\nPlan the change.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".vanora/skills/review/SKILL.md"),
+            "---\nname: review\ndescription: Review a diff\n---\nReview.\n",
+        )
+        .unwrap();
+
+        let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
+        let resources = startup_resources(&workspace, &templates, &catalog);
+        let labels = resources
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Context", "Skills", "Prompts", "Themes"]);
+        assert_eq!(resources[0].1, ["AGENTS.md", "CLAUDE.md"]);
+        assert_eq!(resources[1].1, ["review"]);
+        assert_eq!(resources[2].1, ["plan"]);
+        assert!(resources[3].1.iter().any(|name| name == "dark"));
+        assert!(resources[3].1.iter().any(|name| name == "light"));
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -30425,6 +30794,36 @@ mod tests {
                 .all(|row| row.column == 0 && row.cells.len() == 36),
             "the inline preview paints 36 half-block cells from the first column"
         );
+    }
+
+    #[test]
+    fn disabled_image_previews_are_not_recorded() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.record_tool_start("call".to_owned(), "read".to_owned(), json!({}));
+        transcript.image_previews_enabled = false;
+        transcript.record_tool_result_images(
+            "call",
+            &[json!({
+                "type": "image",
+                "mimeType": "image/png",
+                "data": test_png_base64(),
+            })],
+        );
+        let detail_id = transcript.call_detail_ids["call"];
+        assert!(
+            transcript.tool_details[&detail_id]
+                .image_previews
+                .is_empty()
+        );
+
+        transcript.record_inline_image_blocks(std::iter::once(&json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": test_png_base64(),
+        })));
+        assert!(transcript.inline_previews.is_empty());
+        assert!(!transcript.text.contains("vanora-image"));
     }
 
     #[test]

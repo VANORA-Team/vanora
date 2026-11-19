@@ -28,6 +28,13 @@ const QUIET_STARTUP: &str = "quietStartup";
 const DOUBLE_ESCAPE_ACTION: &str = "doubleEscapeAction";
 const TREE_FILTER_MODE: &str = "treeFilterMode";
 const ENABLE_SKILL_COMMANDS: &str = "enableSkillCommands";
+const TERMINAL: &str = "terminal";
+const SHOW_IMAGES: &str = "showImages";
+const IMAGE_WIDTH_CELLS: &str = "imageWidthCells";
+const IMAGES: &str = "images";
+const AUTO_RESIZE: &str = "autoResize";
+const BLOCK_IMAGES: &str = "blockImages";
+const SHOW_HARDWARE_CURSOR: &str = "showHardwareCursor";
 
 /// What pressing Escape twice in an empty editor opens. Pi stores this as
 /// `doubleEscapeAction` with the values `none`, `tree`, and `fork`.
@@ -78,6 +85,11 @@ pub(crate) struct TuiPreferences {
     pub(crate) double_escape_action: DoubleEscapeAction,
     pub(crate) tree_filter_mode: SessionTreeFilter,
     pub(crate) enable_skill_commands: bool,
+    pub(crate) show_images: bool,
+    pub(crate) image_width_cells: usize,
+    pub(crate) auto_resize_images: bool,
+    pub(crate) block_images: bool,
+    pub(crate) show_hardware_cursor: bool,
 }
 
 impl Default for TuiPreferences {
@@ -92,6 +104,11 @@ impl Default for TuiPreferences {
             double_escape_action: DoubleEscapeAction::Tree,
             tree_filter_mode: SessionTreeFilter::Default,
             enable_skill_commands: true,
+            show_images: true,
+            image_width_cells: 60,
+            auto_resize_images: true,
+            block_images: false,
+            show_hardware_cursor: false,
         }
     }
 }
@@ -135,6 +152,29 @@ impl TuiPreferences {
             value.get(ENABLE_SKILL_COMMANDS),
             defaults.enable_skill_commands,
         );
+        let terminal = value.get(TERMINAL).and_then(Value::as_object);
+        let images = value.get(IMAGES).and_then(Value::as_object);
+        let show_images = bool_setting(
+            terminal.and_then(|section| section.get(SHOW_IMAGES)),
+            defaults.show_images,
+        );
+        let image_width_cells = numeric_setting(
+            terminal.and_then(|section| section.get(IMAGE_WIDTH_CELLS)),
+            defaults.image_width_cells,
+        )
+        .clamp(1, 200);
+        let auto_resize_images = bool_setting(
+            images.and_then(|section| section.get(AUTO_RESIZE)),
+            defaults.auto_resize_images,
+        );
+        let block_images = bool_setting(
+            images.and_then(|section| section.get(BLOCK_IMAGES)),
+            defaults.block_images,
+        );
+        let show_hardware_cursor = bool_setting(
+            value.get(SHOW_HARDWARE_CURSOR),
+            defaults.show_hardware_cursor,
+        );
         Self {
             editor_padding_x,
             output_pad,
@@ -145,6 +185,11 @@ impl TuiPreferences {
             double_escape_action,
             tree_filter_mode,
             enable_skill_commands,
+            show_images,
+            image_width_cells,
+            auto_resize_images,
+            block_images,
+            show_hardware_cursor,
         }
     }
 
@@ -218,6 +263,31 @@ impl TuiPreferences {
     pub(crate) fn next_enable_skill_commands(self) -> bool {
         !self.enable_skill_commands
     }
+
+    pub(crate) fn next_show_images(self) -> bool {
+        !self.show_images
+    }
+
+    pub(crate) fn next_image_width_cells(self) -> usize {
+        const VALUES: [usize; 4] = [20, 40, 60, 80];
+        const FIRST: usize = 20;
+        VALUES
+            .into_iter()
+            .find(|value| *value > self.image_width_cells)
+            .unwrap_or(FIRST)
+    }
+
+    pub(crate) fn next_auto_resize_images(self) -> bool {
+        !self.auto_resize_images
+    }
+
+    pub(crate) fn next_block_images(self) -> bool {
+        !self.block_images
+    }
+
+    pub(crate) fn next_show_hardware_cursor(self) -> bool {
+        !self.show_hardware_cursor
+    }
 }
 
 fn bool_setting(value: Option<&Value>, fallback: bool) -> bool {
@@ -263,6 +333,24 @@ fn persist(key: &str, value: Value, update: impl FnOnce(&mut TuiPreferences)) ->
     }
     if let Some(path) = SETTINGS_PATH.get() {
         persist_value(path, key, value)?;
+    }
+    Ok(())
+}
+
+fn persist_nested(
+    keys: &[&str],
+    value: Value,
+    update: impl FnOnce(&mut TuiPreferences),
+) -> Result<()> {
+    if let Some(preferences) = CURRENT.get() {
+        update(
+            &mut preferences
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+    if let Some(path) = SETTINGS_PATH.get() {
+        persist_nested_value(path, keys, value)?;
     }
     Ok(())
 }
@@ -372,6 +460,41 @@ pub(crate) fn set_enable_skill_commands(value: bool) -> Result<()> {
     })
 }
 
+pub(crate) fn set_show_images(value: bool) -> Result<()> {
+    persist_nested(&[TERMINAL, SHOW_IMAGES], json!(value), |preferences| {
+        preferences.show_images = value;
+    })
+}
+
+pub(crate) fn set_image_width_cells(value: usize) -> Result<()> {
+    let value = value.clamp(1, 200);
+    persist_nested(
+        &[TERMINAL, IMAGE_WIDTH_CELLS],
+        json!(value),
+        |preferences| {
+            preferences.image_width_cells = value;
+        },
+    )
+}
+
+pub(crate) fn set_auto_resize_images(value: bool) -> Result<()> {
+    persist_nested(&[IMAGES, AUTO_RESIZE], json!(value), |preferences| {
+        preferences.auto_resize_images = value;
+    })
+}
+
+pub(crate) fn set_block_images(value: bool) -> Result<()> {
+    persist_nested(&[IMAGES, BLOCK_IMAGES], json!(value), |preferences| {
+        preferences.block_images = value;
+    })
+}
+
+pub(crate) fn set_show_hardware_cursor(value: bool) -> Result<()> {
+    persist(SHOW_HARDWARE_CURSOR, json!(value), |preferences| {
+        preferences.show_hardware_cursor = value;
+    })
+}
+
 pub(crate) fn set_task_completion_notification_mode(
     value: TaskCompletionNotificationMode,
 ) -> Result<()> {
@@ -427,6 +550,11 @@ mod tests {
         assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
         assert_eq!(defaults.tree_filter_mode, SessionTreeFilter::Default);
         assert!(defaults.enable_skill_commands);
+        assert!(defaults.show_images);
+        assert_eq!(defaults.image_width_cells, 60);
+        assert!(defaults.auto_resize_images);
+        assert!(!defaults.block_images);
+        assert!(!defaults.show_hardware_cursor);
 
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
@@ -437,7 +565,10 @@ mod tests {
             "quietStartup": true,
             "doubleEscapeAction": "fork",
             "treeFilterMode": "user-only",
-            "enableSkillCommands": false
+            "enableSkillCommands": false,
+            "terminal": {"showImages": false, "imageWidthCells": 500},
+            "images": {"autoResize": false, "blockImages": true},
+            "showHardwareCursor": true
         }));
         assert_eq!(clamped.editor_padding_x, 3);
         assert_eq!(clamped.output_pad, 1);
@@ -451,28 +582,43 @@ mod tests {
         assert_eq!(clamped.double_escape_action, DoubleEscapeAction::Fork);
         assert_eq!(clamped.tree_filter_mode, SessionTreeFilter::UserOnly);
         assert!(!clamped.enable_skill_commands);
+        assert!(!clamped.show_images);
+        assert_eq!(clamped.image_width_cells, 200);
+        assert!(!clamped.auto_resize_images);
+        assert!(clamped.block_images);
+        assert!(clamped.show_hardware_cursor);
 
         let invalid = TuiPreferences::from_json(&json!({
             "hideThinkingBlock": "yes",
             "quietStartup": 1,
             "doubleEscapeAction": "explode",
             "treeFilterMode": "everything",
-            "enableSkillCommands": "no"
+            "enableSkillCommands": "no",
+            "terminal": {"showImages": "no", "imageWidthCells": "wide"},
+            "images": {"autoResize": 1, "blockImages": null},
+            "showHardwareCursor": "always"
         }));
         assert!(!invalid.hide_thinking_block);
         assert!(!invalid.quiet_startup);
         assert_eq!(invalid.double_escape_action, DoubleEscapeAction::Tree);
         assert_eq!(invalid.tree_filter_mode, SessionTreeFilter::Default);
         assert!(invalid.enable_skill_commands);
+        assert!(invalid.show_images);
+        assert_eq!(invalid.image_width_cells, 60);
+        assert!(invalid.auto_resize_images);
+        assert!(!invalid.block_images);
+        assert!(!invalid.show_hardware_cursor);
 
         let low = TuiPreferences::from_json(&json!({
             "editorPaddingX": 0.0 - 4.0,
             "outputPad": 0,
-            "autocompleteMaxVisible": 1
+            "autocompleteMaxVisible": 1,
+            "terminal": {"imageWidthCells": 0}
         }));
         assert_eq!(low.editor_padding_x, 0);
         assert_eq!(low.output_pad, 0);
         assert_eq!(low.autocomplete_max_visible, 3);
+        assert_eq!(low.image_width_cells, 1);
     }
 
     #[test]
@@ -513,12 +659,29 @@ mod tests {
         persist_nested_value(&path, &["compaction", "reserveTokens"], json!(4096)).unwrap();
         persist_nested_value(&path, &["retry", "enabled"], json!(true)).unwrap();
         persist_nested_value(&path, &["defaultThinkingLevel"], json!("high")).unwrap();
+        persist_nested_value(&path, &["terminal", "showImages"], json!(false)).unwrap();
+        persist_nested_value(&path, &["terminal", "imageWidthCells"], json!(80)).unwrap();
+        persist_nested_value(&path, &["images", "autoResize"], json!(false)).unwrap();
+        persist_nested_value(&path, &["images", "blockImages"], json!(true)).unwrap();
+        persist_value(&path, SHOW_HARDWARE_CURSOR, json!(true)).unwrap();
 
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["compaction"]["enabled"], false);
         assert_eq!(value["compaction"]["reserveTokens"], 4096);
         assert_eq!(value["retry"]["enabled"], true);
         assert_eq!(value["defaultThinkingLevel"], "high");
+        assert_eq!(value["terminal"]["showImages"], false);
+        assert_eq!(value["terminal"]["imageWidthCells"], 80);
+        assert_eq!(value["images"]["autoResize"], false);
+        assert_eq!(value["images"]["blockImages"], true);
+        assert_eq!(value["showHardwareCursor"], true);
+
+        let loaded = TuiPreferences::load_from(&path);
+        assert!(!loaded.show_images);
+        assert_eq!(loaded.image_width_cells, 80);
+        assert!(!loaded.auto_resize_images);
+        assert!(loaded.block_images);
+        assert!(loaded.show_hardware_cursor);
 
         fs::write(
             &path,
@@ -577,6 +740,20 @@ mod tests {
         assert!(preferences.next_hide_thinking_block());
         assert!(preferences.next_quiet_startup());
         assert!(!preferences.next_enable_skill_commands());
+
+        assert!(preferences.next_show_images());
+        assert!(!preferences.next_auto_resize_images());
+        assert!(preferences.next_block_images());
+        assert!(preferences.next_show_hardware_cursor());
+        preferences.image_width_cells = 60;
+        for expected in [80, 20, 40, 60] {
+            preferences.image_width_cells = preferences.next_image_width_cells();
+            assert_eq!(preferences.image_width_cells, expected);
+        }
+        preferences.image_width_cells = 30;
+        assert_eq!(preferences.next_image_width_cells(), 40);
+        preferences.image_width_cells = 200;
+        assert_eq!(preferences.next_image_width_cells(), 20);
 
         for expected in [
             DoubleEscapeAction::Fork,
