@@ -696,14 +696,21 @@ impl AgentQueueHandle {
             .then(|| (name.to_owned(), args))
     }
 
-    fn queued_text(&self, text: String, images: Vec<ImageContent>) -> Result<QueuedInput> {
+    fn queued_text(
+        &self,
+        text: String,
+        images: Vec<ImageContent>,
+        expand: bool,
+    ) -> Result<QueuedInput> {
         if let Some((name, args)) = self.plugin_command(&text) {
             return Ok(QueuedInput::PluginCommand { name, args });
         }
-        Ok(QueuedInput::Prepared(model::UserInput {
-            text: self.expand_prompt(text)?,
-            images,
-        }))
+        let text = if expand {
+            self.expand_prompt(text)?
+        } else {
+            text
+        };
+        Ok(QueuedInput::Prepared(model::UserInput { text, images }))
     }
 
     fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {
@@ -811,7 +818,10 @@ impl AgentQueueHandle {
         images: Vec<ImageContent>,
         streaming_behavior: Option<PromptBehavior>,
     ) -> Result<PromptDisposition> {
-        self.enqueue_prompt(self.queued_text(prompt.into(), images)?, streaming_behavior)
+        self.enqueue_prompt(
+            self.queued_text(prompt.into(), images, true)?,
+            streaming_behavior,
+        )
     }
 
     fn enqueue_prompt(
@@ -853,7 +863,7 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        match self.queued_text(message.into(), images) {
+        match self.queued_text(message.into(), images, false) {
             Ok(input) => self.enqueue(PromptBehavior::Steer, input),
             Err(error) => {
                 eprintln!("vanora: could not queue steering input: {error:#}");
@@ -885,7 +895,7 @@ impl AgentQueueHandle {
         message: impl Into<String>,
         images: Vec<ImageContent>,
     ) -> QueuedInputDisposition {
-        match self.queued_text(message.into(), images) {
+        match self.queued_text(message.into(), images, false) {
             Ok(input) => self.enqueue(PromptBehavior::FollowUp, input),
             Err(error) => {
                 eprintln!("vanora: could not queue follow-up input: {error:#}");
