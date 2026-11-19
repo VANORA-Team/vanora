@@ -16,6 +16,7 @@ mod preferences;
 mod program_status;
 mod terminal_colors;
 mod theme;
+mod trust_prompt;
 mod widgets;
 
 use std::{
@@ -8346,6 +8347,35 @@ pub async fn run() -> Result<()> {
                 }
             }
             restore_session_model_selection(&mut args, &store, id)?;
+        }
+        // Ask about project plugins before any tab loads them. This runs while
+        // the terminal is still on the normal screen, so the question can use
+        // plain stdout and temporary raw mode.
+        if !args.trust_project && !args.no_plugins {
+            match trust_prompt::untrusted_project_plugins(
+                &tool_dir,
+                &vanora_settings.trusted_plugins,
+            ) {
+                Ok(entries) if entries.is_empty() => {}
+                Ok(entries) => match trust_prompt::prompt(&entries) {
+                    Ok(trust_prompt::TrustPromptChoice::Trust) => {
+                        if let Err(error) = preferences::merge_trusted_plugins(
+                            theme::settings_path().as_path(),
+                            &entries,
+                        ) {
+                            eprintln!("vanora-tui: could not save project plugin trust: {error:#}");
+                        }
+                        args.trust_project = true;
+                    }
+                    Ok(trust_prompt::TrustPromptChoice::Skip) => {}
+                    Err(error) => {
+                        eprintln!("vanora-tui: project plugin trust prompt: {error}");
+                    }
+                },
+                Err(error) => {
+                    eprintln!("vanora-tui: could not hash project plugins: {error:#}");
+                }
+            }
         }
         // The saved default only applies to the automatic selection; an explicit --provider,
         // --model, VANORA_PROVIDER, or a resumed session's model wins over it.
