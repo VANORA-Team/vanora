@@ -1307,6 +1307,11 @@ const MARKDOWN_END_MARKER: &str = "\u{e000}vanora-md:end\u{e001}";
 const TRANSCRIPT_MARKER_LEAD: char = '\u{e000}';
 const TRANSCRIPT_THEME_STYLE_MARKER_PREFIX: &str = "\u{e000}vanora-theme-style:";
 const TRANSCRIPT_THEME_STYLE_END_MARKER: &str = "\u{e000}vanora-theme-style:end\u{e001}";
+/// OSC 133 prompt zones, prefixed to the first and last painted row of a user message.
+const OSC133_ZONE_START: &str = "\x1b]133;A\x07";
+const OSC133_ZONE_END: &str = "\x1b]133;B\x07";
+const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
+
 /// Theme background token that paints a user message as a full-width band.
 const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
@@ -2380,6 +2385,24 @@ impl RenderedTranscript<'_> {
             .lines
             .get(index.saturating_sub(self.line_starts[block_index]))
             .unwrap_or(&widgets::text::EMPTY_LINE)
+    }
+
+    /// Whether the cached line at `index` belongs to a user message band.
+    pub(crate) fn line_is_band(&self, index: usize) -> bool {
+        if self.line_starts.last().copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        let index = index.min(self.line_count() - 1);
+        let block_index = match self.line_starts.binary_search(&index) {
+            Ok(block_index) => block_index.min(self.blocks.len() - 1),
+            Err(insert_at) => insert_at.saturating_sub(1),
+        };
+        self.blocks[block_index]
+            .content
+            .band
+            .get(index.saturating_sub(self.line_starts[block_index]))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Transcript line where each visible tool block starts, in transcript order.
@@ -21285,6 +21308,31 @@ fn draw_transcript_lines(
                 .push(pad.min(usize::from(u16::MAX)) as u16);
         }
         paint_line(frame, screen_row, line);
+        if let Some(rendered) = rendered
+            && let Some(cached_line) = document_line.checked_sub(lines.prefix.len())
+            && cached_line < rendered.line_count()
+            && rendered.line_is_band(cached_line)
+        {
+            let first = cached_line == 0 || !rendered.line_is_band(cached_line - 1);
+            let last =
+                cached_line + 1 >= rendered.line_count() || !rendered.line_is_band(cached_line + 1);
+            let mut markers = String::new();
+            if first {
+                markers.push_str(OSC133_ZONE_START);
+            }
+            if last {
+                markers.push_str(OSC133_ZONE_END);
+                markers.push_str(OSC133_ZONE_FINAL);
+            }
+            if !markers.is_empty() {
+                paint::prepend_cell_prefix(
+                    frame.buffer_mut(),
+                    screen_row.min(usize::from(u16::MAX)) as u16,
+                    0,
+                    &markers,
+                );
+            }
+        }
         row += 1;
     }
     if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {

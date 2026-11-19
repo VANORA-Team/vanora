@@ -103,6 +103,46 @@ pub(crate) fn paint_cell(buffer: &mut Buffer, row: u16, column: u16, symbol: &st
     }
 }
 
+/// Prepends a zero-width terminal prefix to the symbol of the cell at `row`/`column`.
+///
+/// The prefix writes no column: the cell keeps the width of the text it already carries, forced so
+/// the buffer diff advances by the same columns as it did without the prefix. Two frames whose
+/// cells carry the same prefix therefore hold equal cells and emit nothing, while a prefix that
+/// appears, disappears, or changes is exactly one updated cell.
+pub(crate) fn prepend_cell_prefix(buffer: &mut Buffer, row: u16, column: u16, prefix: &str) {
+    let Some(cell) = cell_mut(buffer, row, column) else {
+        return;
+    };
+    // A cell with no visible width has no column for the diff to advance over, so a prefix on it
+    // would leave the row short by the cell the diff still counts; the transcript never paints one.
+    let Some(width) = NonZeroU16::new(cell_visible_width(cell)) else {
+        return;
+    };
+    let symbol = format!("{prefix}{}", cell.symbol());
+    cell.set_symbol(&symbol);
+    cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+}
+
+/// The columns the symbol of `cell` occupies on the terminal, dropping the terminal sequences it
+/// carries and reading a link's label instead of its sequence bytes.
+fn cell_visible_width(cell: &Cell) -> u16 {
+    let mut width = 0usize;
+    let mut rest = cell.symbol();
+    while !rest.is_empty() {
+        if let Some(len) = terminal_escape_sequence_len(rest) {
+            rest = &rest[len..];
+            continue;
+        }
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("a non-empty string has a grapheme");
+        rest = &rest[grapheme.len()..];
+        width += grapheme_width(grapheme);
+    }
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
 fn blank_row(buffer: &mut Buffer, row: u16) {
     for column in 0..buffer.area.width {
         if let Some(cell) = cell_mut(buffer, row, column) {
@@ -231,6 +271,100 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    const ZONE_START: &str = "\x1b]133;A\x07";
+    const ZONE_END: &str = "\x1b]133;B\x07\x1b]133;C\x07";
+
+    fn cell_width(buffer: &Buffer, row: u16, column: u16) -> u16 {
+        use ratatui::buffer::CellWidth;
+        buffer[(column, row)].cell_width()
+    }
+
+    fn plain_hello() -> Buffer {
+        let mut buffer = empty_buffer(8, 1);
+        paint_text_line(&mut buffer, 0, &Line::from("hello"));
+        buffer
+    }
+
+    #[test]
+    fn a_zone_prefix_rides_on_the_first_cell_without_moving_the_row() {
+        let plain = plain_hello();
+        let mut marked = plain_hello();
+
+        prepend_cell_prefix(&mut marked, 0, 0, ZONE_START);
+
+        assert_eq!(marked[(0, 0)].symbol(), format!("{ZONE_START}h"));
+        assert_eq!(cell_width(&marked, 0, 0), 1, "the prefix writes no column");
+        assert_eq!(
+            row_symbols(&plain, 0),
+            ["h", "e", "l", "l", "o", " ", " ", " "]
+        );
+        assert_eq!(row_symbols(&marked, 0)[1..], row_symbols(&plain, 0)[1..]);
+        let diff = plain.diff(&marked);
+        assert_eq!(diff.len(), 1, "only the prefixed cell is a repaint");
+        assert_eq!((diff[0].0, diff[0].1), (0, 0));
+    }
+
+    #[test]
+    fn a_zone_prefix_keeps_a_wide_grapheme_two_columns_wide() {
+        let mut buffer = empty_buffer(4, 1);
+        paint_text_line(&mut buffer, 0, &Line::from("日x"));
+
+        prepend_cell_prefix(&mut buffer, 0, 0, ZONE_START);
+
+        assert_eq!(buffer[(0, 0)].symbol(), format!("{ZONE_START}日"));
+        assert_eq!(
+            cell_width(&buffer, 0, 0),
+            2,
+            "the wide grapheme keeps both columns"
+        );
+        assert_eq!(buffer[(1, 0)].symbol(), " ");
+        assert_eq!(buffer[(2, 0)].symbol(), "x");
+    }
+
+    #[test]
+    fn a_zone_prefix_keeps_a_link_cell_and_its_label_width() {
+        let mut buffer = empty_buffer(8, 1);
+        let link = "\x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\";
+        paint_row(&mut buffer, 0, &format!("{link}!"));
+
+        prepend_cell_prefix(&mut buffer, 0, 0, ZONE_START);
+
+        assert_eq!(buffer[(0, 0)].symbol(), format!("{ZONE_START}{link}"));
+        assert_eq!(cell_width(&buffer, 0, 0), 5, "the label keeps its columns");
+        assert_eq!(buffer[(5, 0)].symbol(), "!");
+    }
+
+    #[test]
+    fn the_same_zone_prefix_does_not_diff_and_a_changed_one_repaints_its_cell() {
+        let marked = |prefix: Option<&str>| {
+            let mut buffer = plain_hello();
+            if let Some(prefix) = prefix {
+                prepend_cell_prefix(&mut buffer, 0, 0, prefix);
+            }
+            buffer
+        };
+
+        let first = marked(Some(ZONE_START));
+        let second = marked(Some(ZONE_START));
+        assert!(
+            first.diff(&second).is_empty(),
+            "a steady frame repaints nothing"
+        );
+
+        let without = marked(None);
+        let other = marked(Some(ZONE_END));
+        assert_eq!(
+            without.diff(&first).len(),
+            1,
+            "a new marker repaints one cell"
+        );
+        assert_eq!(
+            other.diff(&first).len(),
+            1,
+            "a changed marker repaints one cell"
+        );
     }
 
     #[test]

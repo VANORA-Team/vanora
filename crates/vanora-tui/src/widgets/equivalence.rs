@@ -372,6 +372,59 @@ mod tests {
     }
 
     #[test]
+    fn user_message_rows_carry_the_osc133_zones() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        init_test_theme();
+        let mut app = test_app();
+        app.transcript = crate::Transcript::default();
+        crate::append_user_transcript_message(&mut app.transcript, "first question", "");
+        app.transcript.push_str("assistant answer\n");
+        crate::append_user_transcript_message(&mut app.transcript, "one liner", "");
+        let tabs = vec![idle_tab(1)];
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                crate::draw(&app, &tabs, 0, frame, ImageProtocol::Off);
+            })
+            .expect("draw frame");
+        let buffer = terminal.backend().buffer();
+        let text_row = |needle: &str| {
+            (0..20u16).find(|row| {
+                let text: String = (0..60u16)
+                    .map(|column| buffer[(column, *row)].symbol().to_owned())
+                    .collect();
+                text.contains(needle)
+            })
+        };
+        let question = text_row("first question").expect("the first message is painted");
+        let answer = text_row("assistant answer").expect("the answer is painted");
+        text_row("one liner").expect("the second message is painted");
+        let zone_start = "\u{1b}]133;A\u{7}";
+        let zone_end = "\u{1b}]133;B\u{7}\u{1b}]133;C\u{7}";
+        let symbol = |row: u16| buffer[(0u16, row)].symbol().to_owned();
+        assert!(
+            symbol(question).starts_with(zone_start),
+            "the first row opens the zone: {:?}",
+            symbol(question)
+        );
+        let mut starts = 0usize;
+        let mut ends = 0usize;
+        for row in 0..20u16 {
+            let cell = symbol(row);
+            starts += usize::from(cell.contains(zone_start));
+            ends += usize::from(cell.contains(zone_end));
+        }
+        assert_eq!(starts, 2, "one zone start per user message");
+        assert_eq!(ends, 2, "one zone end+final per user message");
+        assert!(
+            !symbol(answer).contains("]133;"),
+            "assistant rows carry no zones: {:?}",
+            symbol(answer)
+        );
+    }
+
+    #[test]
     fn the_chrome_rows_reach_the_frame_through_paint_line() {
         use ratatui::{Terminal, backend::TestBackend};
 
