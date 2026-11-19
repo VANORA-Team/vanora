@@ -22366,7 +22366,7 @@ fn highlight_search_match_row(line: Line<'static>, current: bool) -> Line<'stati
     if current {
         style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     }
-    let spans = line
+    let spans: Vec<Span<'static>> = line
         .spans
         .into_iter()
         .map(|span| text::span(span.style.patch(style), span.content))
