@@ -1,0 +1,784 @@
+//! Read-only projections of a persisted or in-memory session.
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::agent;
+use crate::codemode;
+use crate::export_html;
+use crate::model;
+use crate::model_selection::{
+    model_info_value, persisted_session_settings, persisted_thinking_selection,
+};
+use crate::session_history;
+use crate::{
+    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND, EntryId, GoalState,
+    PlanState, SessionEntryLabel, SessionId, SessionStore, ThinkingSelection, TodoState,
+    persisted_model_selection, pi_iso_timestamp,
+};
+
+/// A cloneable reader for a session's latest saved or in-memory state.
+///
+/// It can be used while another task mutably owns the corresponding
+/// [`crate::AgentSession`], which lets RPC frontends answer read-only history queries
+/// during a model run without borrowing the agent or blocking its command loop.
+#[derive(Clone)]
+pub struct SessionReadHandle {
+    pub(crate) source: SessionReadSource,
+    pub(crate) working_directory: PathBuf,
+    pub(crate) compaction_active: Arc<AtomicBool>,
+}
+
+pub(crate) struct CompactionActivityGuard<'a> {
+    active: &'a AtomicBool,
+    previous: bool,
+}
+
+impl<'a> CompactionActivityGuard<'a> {
+    pub(crate) fn enter(active: &'a AtomicBool) -> Self {
+        let previous = active.swap(true, Ordering::AcqRel);
+        Self { active, previous }
+    }
+}
+
+impl Drop for CompactionActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.active.store(self.previous, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum SessionReadSource {
+    Persistent { store: SessionStore, id: SessionId },
+    Memory(Arc<Mutex<vanora_session::SessionSnapshot>>),
+}
+
+/// Cloneable control for reading and changing one session's display name.
+#[derive(Clone)]
+pub struct SessionNameHandle {
+    pub(crate) state: Arc<Mutex<SessionNameState>>,
+    pub(crate) read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionNameState {
+    pub(crate) name: Option<String>,
+    pub(crate) persistence: Option<(SessionStore, SessionId)>,
+}
+
+impl SessionNameHandle {
+    /// Return the current display name, if one is set.
+    pub fn get(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
+            .clone()
+    }
+
+    /// Set the display name. Empty or whitespace-only names are rejected,
+    /// matching Pi's RPC behavior.
+    pub fn set(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("Session name cannot be empty");
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((store, id)) = &state.persistence {
+            store.set_display_name(*id, name.to_owned())?;
+        }
+        let mut snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(metadata) = snapshot.metadata.0.as_object_mut() {
+            metadata.insert("name".to_owned(), Value::String(name.to_owned()));
+        }
+        state.name = Some(name.to_owned());
+        Ok(())
+    }
+}
+
+/// A consistent view of the active conversation and its recorded entries.
+#[derive(Clone, Debug)]
+pub struct SessionReadSnapshot {
+    pub session_id: Option<SessionId>,
+    pub session_name: Option<String>,
+    pub message_count: usize,
+    pub stats: SessionStatsSnapshot,
+    /// Pi-shaped model information selected on the active branch.
+    pub model: Option<Value>,
+    /// Explicit thinking choice on the active branch, if one was persisted.
+    pub thinking_selection: ThinkingSelection,
+    /// Whether automatic context compaction is enabled on the active branch.
+    pub auto_compaction_enabled: bool,
+    /// Whether automatic transient-error retries are enabled on the active branch.
+    pub auto_retry_enabled: bool,
+    pub goal: Value,
+    pub todos: Value,
+    pub plan: Value,
+    pub messages: Vec<Value>,
+    pub fork_messages: Vec<Value>,
+    pub entries: Vec<Value>,
+    /// Current labels by target entry ID, matching Pi's `labelsById` map.
+    pub labels: HashMap<String, SessionEntryLabel>,
+    /// Nested projection of the entries. Empty when loaded with
+    /// [`SessionReadHandle::load_flat`].
+    pub tree: Vec<Value>,
+    pub active_leaf: Option<String>,
+    pub last_assistant_text: Option<String>,
+}
+
+/// Ordering of siblings in the nested history projection. Roots retain append order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionTreeOrder {
+    Append,
+    Timestamp,
+}
+
+/// Statistics that can be verified from message entries across the
+/// session tree. Local and Codex compaction usage is counted from persisted
+/// checkpoint records when the provider reports it. `session_file` is `None`
+/// because Vanora stores sessions in its own managed store. `context_usage` is
+/// filled by [`crate::AgentSession::session_stats`]; a snapshot read without the live
+/// agent leaves it `None`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatsSnapshot {
+    pub session_file: Option<String>,
+    pub session_id: Option<String>,
+    pub user_messages: usize,
+    pub assistant_messages: usize,
+    pub tool_calls: usize,
+    pub tool_results: usize,
+    pub total_messages: usize,
+    pub tokens: SessionStatsTokens,
+    pub cost: f64,
+    pub context_usage: Option<Value>,
+}
+
+/// Token totals included in [`SessionStatsSnapshot`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatsTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+pub(crate) fn compute_session_stats(
+    snapshot: &vanora_session::SessionSnapshot,
+    session_id: Option<SessionId>,
+) -> SessionStatsSnapshot {
+    let mut stats = SessionStatsSnapshot {
+        session_id: session_id.map(|id| id.to_string()),
+        ..SessionStatsSnapshot::default()
+    };
+    for entry in &snapshot.entries {
+        if entry.kind == BRANCH_SUMMARY_ENTRY_KIND {
+            if let Some(summary) = BranchSummaryData::from_entry(entry)
+                && let Some(usage) = summary.usage.as_ref()
+            {
+                add_session_usage(&mut stats, usage);
+            }
+            continue;
+        }
+        if entry.kind == COMPACTION_ENTRY_KIND {
+            // The summary request was billed, but a compaction record is not a
+            // conversation message. Read usage only from the Pi-shaped field so
+            // the copy embedded in `details` cannot be counted twice.
+            if let Some(usage) = entry.data.get("usage").filter(|usage| usage.is_object()) {
+                add_session_usage(&mut stats, usage);
+            }
+            continue;
+        }
+        if entry.kind != "message" {
+            continue;
+        }
+        let payload = entry.data.get("payload");
+        let message_type = entry.data.get("type").and_then(Value::as_str);
+        if let Some(user) = model::user_entry_content(&entry.data) {
+            stats.total_messages = stats.total_messages.saturating_add(1);
+            // Pi records RPC bash output as a bashExecution message rather than
+            // user input, so it contributes to the total but not user_messages.
+            if !user.rpc_bash {
+                stats.user_messages = stats.user_messages.saturating_add(1);
+            }
+            continue;
+        }
+        if message_type == Some("assistant") && is_compaction_checkpoint_payload(payload) {
+            // Checkpoint envelopes are internal storage records, not assistant
+            // responses, but their summary request usage was still billed.
+            if let Some(payload) = payload {
+                let usage = payload
+                    .get("usage")
+                    .filter(|usage| usage.is_object())
+                    .cloned()
+                    .or_else(|| compaction_checkpoint_usage(Some(payload)));
+                if let Some(usage) = usage {
+                    add_session_usage(&mut stats, &usage);
+                }
+            }
+            continue;
+        }
+        stats.total_messages = stats.total_messages.saturating_add(1);
+        match message_type {
+            Some("assistant") => {
+                stats.assistant_messages = stats.assistant_messages.saturating_add(1);
+                let tool_call_count = payload
+                    .and_then(|payload| payload.get("replay"))
+                    .and_then(|replay| replay.get("content"))
+                    .and_then(Value::as_array)
+                    .map(|content| {
+                        content
+                            .iter()
+                            .filter(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("toolCall")
+                            })
+                            .count()
+                    })
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("tool_calls"))
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                    })
+                    .unwrap_or_default();
+                stats.tool_calls = stats.tool_calls.saturating_add(tool_call_count);
+                let usage = payload
+                    .and_then(|payload| payload.get("usage"))
+                    .filter(|usage| usage.is_object())
+                    .or_else(|| {
+                        payload
+                            .and_then(|payload| payload.get("replay"))
+                            .and_then(|replay| replay.get("usage"))
+                    });
+                if let Some(usage) = usage {
+                    add_session_usage(&mut stats, usage);
+                }
+            }
+            Some("tool_result") => {
+                stats.tool_results = stats.tool_results.saturating_add(1);
+                if let Some(usage) = payload
+                    .and_then(|payload| payload.get("replay"))
+                    .and_then(|replay| replay.get("usage"))
+                {
+                    add_session_usage(&mut stats, usage);
+                }
+            }
+            _ => {}
+        }
+    }
+    stats.tokens.total = stats
+        .tokens
+        .input
+        .saturating_add(stats.tokens.output)
+        .saturating_add(stats.tokens.cache_read)
+        .saturating_add(stats.tokens.cache_write);
+    stats
+}
+
+fn is_compaction_checkpoint_payload(payload: Option<&Value>) -> bool {
+    payload
+        .and_then(|payload| payload.get("stop_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|stop_reason| {
+            stop_reason == crate::model::COMPACTION_CHECKPOINT_STOP_REASON
+                || stop_reason == crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+        })
+}
+
+fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
+    let payload = payload?;
+    let stop_reason = payload.get("stop_reason").and_then(Value::as_str)?;
+    if stop_reason != crate::model::COMPACTION_CHECKPOINT_STOP_REASON
+        && stop_reason != crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+    {
+        return None;
+    }
+
+    let response_id = payload.get("response_id").and_then(Value::as_str)?;
+    serde_json::from_str::<Value>(response_id)
+        .ok()?
+        .get("usage")
+        .filter(|usage| usage.is_object())
+        .cloned()
+}
+
+fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value) {
+    let bucket = |snake_case: &str, camel_case: &str| {
+        usage
+            .get(snake_case)
+            .or_else(|| usage.get(camel_case))
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    stats.tokens.input = stats
+        .tokens
+        .input
+        .saturating_add(bucket("input_tokens", "input"));
+    stats.tokens.output = stats
+        .tokens
+        .output
+        .saturating_add(bucket("output_tokens", "output"));
+    stats.tokens.cache_read = stats
+        .tokens
+        .cache_read
+        .saturating_add(bucket("cache_read_tokens", "cacheRead"));
+    stats.tokens.cache_write = stats
+        .tokens
+        .cache_write
+        .saturating_add(bucket("cache_write_tokens", "cacheWrite"));
+    if let Some(cost) = usage
+        .get("cost")
+        .and_then(|cost| cost.get("total"))
+        .and_then(Value::as_f64)
+    {
+        stats.cost += cost;
+    }
+}
+
+impl SessionReadSnapshot {
+    /// Project flat entries into a nested tree for callers that need it.
+    /// The depth budget includes the outer tree array and all encoded values.
+    pub fn nested_tree(
+        &self,
+        order: SessionTreeOrder,
+        max_json_depth: usize,
+        encode_entry: impl FnMut(&Value) -> Value,
+    ) -> Result<Vec<Value>> {
+        let mut tree = build_session_tree(&self.entries, order, max_json_depth, encode_entry)?;
+        attach_session_tree_labels(&mut tree, &self.labels);
+        Ok(tree)
+    }
+
+    /// Return every session entry after `since`, in append order. The cursor
+    /// must identify an entry in this session; omitting it returns all entries.
+    pub fn entries_since(&self, since: Option<&str>) -> Result<Vec<Value>> {
+        let start = match since {
+            Some(raw_id) => {
+                let id = raw_id
+                    .parse::<vanora_session::EntryId>()
+                    .with_context(|| format!("invalid session entry cursor {raw_id:?}"))?;
+                let id = id.to_string();
+                let position = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("session entry cursor {raw_id:?} was not found")
+                    })?;
+                position + 1
+            }
+            None => 0,
+        };
+        Ok(self.entries.iter().skip(start).cloned().collect())
+    }
+}
+
+impl SessionReadHandle {
+    /// Whether the agent is currently running manual or automatic compaction.
+    pub fn is_compacting(&self) -> bool {
+        self.compaction_active.load(Ordering::Acquire)
+    }
+
+    fn load_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
+        match &self.source {
+            SessionReadSource::Persistent { store, id } => Ok(store.load(*id)?),
+            SessionReadSource::Memory(snapshot) => Ok(snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+        }
+    }
+
+    /// Absolute JSONL path for a persistent session, or `None` for an
+    /// in-memory session that has no file identity.
+    pub fn session_file(&self) -> Option<PathBuf> {
+        match &self.source {
+            SessionReadSource::Persistent { store, id } => {
+                let sessions_dir = store
+                    .sessions_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| store.sessions_dir().to_path_buf());
+                Some(sessions_dir.join(format!("{id}.jsonl")))
+            }
+            SessionReadSource::Memory(_) => None,
+        }
+    }
+
+    /// Write the complete session tree as a standalone HTML file.
+    /// A relative output path is resolved from the session working directory.
+    pub fn export_html(&self, output_path: Option<&str>) -> Result<PathBuf> {
+        let snapshot = self.load_session_snapshot()?;
+        export_html::export_session_html(
+            &snapshot,
+            &self.working_directory,
+            output_path.map(Path::new),
+        )
+    }
+
+    /// Load a consistent snapshot, including the nested entry tree.
+    pub fn load(&self) -> Result<SessionReadSnapshot> {
+        let mut snapshot = self.load_flat()?;
+        snapshot.tree = snapshot.nested_tree(SessionTreeOrder::Append, usize::MAX, Value::clone)?;
+        Ok(snapshot)
+    }
+
+    /// Load a consistent snapshot with entries in append order and their parent IDs.
+    /// The `tree` field is empty. Use [`Self::load`] for the nested projection.
+    pub fn load_flat(&self) -> Result<SessionReadSnapshot> {
+        self.load_projected(None).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Load the latest entries of the selected branch in ancestor-to-leaf order.
+    ///
+    /// The snapshot's entries, messages, fork messages and last assistant text
+    /// cover just the page. Session state and the message count describe the
+    /// full active branch, and statistics describe the whole session tree.
+    /// When older ancestors exist, the second return value identifies the
+    /// first entry as an exclusive anchor for [`crate::session_history_page`].
+    /// The byte target measures compact JSON entries and admits one whole
+    /// entry even when it exceeds that target.
+    pub fn load_recent_active(
+        &self,
+        max_entries: NonZeroUsize,
+        max_entry_bytes: usize,
+    ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
+        self.load_projected(Some((max_entries, max_entry_bytes)))
+    }
+
+    fn load_projected(
+        &self,
+        recent: Option<(NonZeroUsize, usize)>,
+    ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
+        let snapshot = self.load_session_snapshot()?;
+        let session_id = match &self.source {
+            SessionReadSource::Persistent { id, .. } => Some(*id),
+            SessionReadSource::Memory(_) => None,
+        };
+        let stats = compute_session_stats(&snapshot, session_id);
+        let thinking_selection = persisted_thinking_selection(&snapshot)?;
+        let agent_settings = persisted_session_settings(&snapshot)?;
+        let model = persisted_model_selection(&snapshot)?
+            .as_ref()
+            .map(|selection| {
+                model_info_value(
+                    &selection.provider,
+                    &selection.model_id,
+                    selection.api.as_deref(),
+                    None,
+                )
+            })
+            .transpose()?;
+        let branch = snapshot.active_branch()?;
+        let page = recent
+            .map(|(max_entries, max_entry_bytes)| {
+                session_history::project_history_page(&branch, max_entries, max_entry_bytes)
+            })
+            .transpose()?;
+        let projected_start = page
+            .as_ref()
+            .map_or(0, |page| branch.len() - page.entries.len());
+        let mut message_count = 0;
+        let mut messages = Vec::new();
+        let mut goal = GoalState::default();
+        let mut todos = TodoState::default();
+        let mut plan = PlanState::default();
+        let mut assistant_candidates = Vec::new();
+        let mut excluded_entry_ids = std::collections::HashSet::new();
+
+        for (index, entry) in branch.iter().enumerate() {
+            match entry.kind.as_str() {
+                "branch_summary" => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
+                    let summary = BranchSummaryData::from_entry(entry).with_context(|| {
+                        format!("decode persisted branch summary entry {}", entry.id)
+                    })?;
+                    if summary.summary.trim().is_empty() {
+                        continue;
+                    }
+                    messages.push(serde_json::json!({
+                        "type": "branch_summary",
+                        "payload": serde_json::to_value(summary)?,
+                    }));
+                }
+                COMPACTION_ENTRY_KIND => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
+                    let message =
+                        agent::compaction_entry_message(&entry.data).with_context(|| {
+                            format!("decode persisted compaction entry {}", entry.id)
+                        })?;
+                    messages.push(serde_json::to_value(message)?);
+                }
+                "message" => {
+                    message_count += 1;
+                    if index < projected_start {
+                        continue;
+                    }
+                    let message: model::Message = serde_json::from_value(entry.data.clone())
+                        .with_context(|| {
+                            format!("decode persisted conversation entry {}", entry.id)
+                        })?;
+                    if let model::Message::Assistant {
+                        text, stop_reason, ..
+                    } = &message
+                    {
+                        let trimmed = text.trim();
+                        if stop_reason.as_deref() == Some("stop") || !trimmed.is_empty() {
+                            assistant_candidates.push((
+                                entry.id,
+                                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                            ));
+                        }
+                    }
+                    messages.push(serde_json::to_value(message)?);
+                }
+                "context_edit" => {
+                    if let Some(entry_ids) =
+                        entry.data.get("excludeEntryIds").and_then(Value::as_array)
+                    {
+                        for value in entry_ids {
+                            let value = value.as_str().with_context(|| {
+                                format!(
+                                    "context edit entry {} has a non-string target ID",
+                                    entry.id
+                                )
+                            })?;
+                            excluded_entry_ids.insert(value.parse::<EntryId>().with_context(
+                                || {
+                                    format!(
+                                        "context edit entry {} has an invalid target ID",
+                                        entry.id
+                                    )
+                                },
+                            )?);
+                        }
+                    }
+                }
+                "goal_state" => {
+                    goal = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted goal state entry {}", entry.id)
+                    })?;
+                }
+                "todo_state" => {
+                    todos = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted TODO state entry {}", entry.id)
+                    })?;
+                }
+                "plan_state" => {
+                    plan = serde_json::from_value(entry.data.clone()).with_context(|| {
+                        format!("decode persisted plan state entry {}", entry.id)
+                    })?;
+                }
+                "codemode_store" => {
+                    let _: codemode::StoreWrites = serde_json::from_value(entry.data.clone())
+                        .with_context(|| {
+                            format!("decode persisted CodeMode store entry {}", entry.id)
+                        })?;
+                }
+                "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
+                // Unknown entry kinds are retained on disk but ignored when
+                // projecting a transcript, matching Pi's replay behavior.
+                _ => {}
+            }
+        }
+        let last_assistant_text = assistant_candidates
+            .into_iter()
+            .rev()
+            .find(|(entry_id, _)| !excluded_entry_ids.contains(entry_id))
+            .and_then(|(_, text)| text);
+        let (entries, fork_messages, older_before) = match page {
+            Some(page) => (
+                page.entries,
+                session_fork_messages(branch[projected_start..].iter().copied()),
+                page.older_before,
+            ),
+            None => (
+                snapshot
+                    .entries
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                session_fork_messages(&snapshot.entries),
+                None,
+            ),
+        };
+        let labels = snapshot
+            .labels()
+            .into_iter()
+            .map(|(target, label)| (target.to_string(), label))
+            .collect();
+        let view = SessionReadSnapshot {
+            session_id,
+            session_name: snapshot.display_name().map(str::to_owned),
+            message_count,
+            stats,
+            model,
+            thinking_selection,
+            auto_compaction_enabled: agent_settings.auto_compaction_enabled,
+            auto_retry_enabled: agent_settings.auto_retry_enabled,
+            goal: serde_json::to_value(goal)?,
+            todos: serde_json::to_value(todos)?,
+            plan: serde_json::to_value(plan)?,
+            messages,
+            fork_messages,
+            entries,
+            labels,
+            tree: Vec::new(),
+            active_leaf: snapshot.active_leaf.map(|leaf| leaf.to_string()),
+            last_assistant_text,
+        };
+        Ok((view, older_before))
+    }
+}
+
+pub(crate) fn session_fork_messages<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+) -> Vec<Value> {
+    let mut fork_messages = Vec::new();
+    for entry in entries {
+        if entry.kind != "message" {
+            continue;
+        }
+        let Some(user) = model::user_entry_content(&entry.data) else {
+            continue;
+        };
+        if user.rpc_bash {
+            continue;
+        }
+        if user.text.is_some_and(|text| !text.is_empty()) || !user.images.is_empty() {
+            fork_messages.push(serde_json::json!({
+                "entryId": entry.id.to_string(),
+                "text": user.text.unwrap_or_default(),
+                "images": user.images,
+            }));
+        }
+    }
+    fork_messages
+}
+
+pub(crate) fn build_session_tree(
+    entries: &[Value],
+    order: SessionTreeOrder,
+    max_json_depth: usize,
+    mut encode_entry: impl FnMut(&Value) -> Value,
+) -> Result<Vec<Value>> {
+    let mut entry_indices = HashMap::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            entry_indices.insert(id, index);
+        }
+    }
+    let mut parents = Vec::with_capacity(entries.len());
+    let mut depths = Vec::with_capacity(entries.len());
+    let mut encoded = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let parent_id = entry.get("parent_id").and_then(Value::as_str);
+        let entry_id = entry.get("id").and_then(Value::as_str);
+        let parent = parent_id
+            .filter(|parent| Some(*parent) != entry_id)
+            .and_then(|parent| entry_indices.get(parent).copied())
+            .filter(|parent| *parent < index);
+        // Each node contributes an object and a children array. A root node
+        // already sits inside the outer tree array.
+        let depth = parent.map_or(2, |parent| depths[parent] + 2);
+        let entry = encode_entry(entry);
+        if max_json_depth != usize::MAX
+            && (depth >= max_json_depth || !json_fits_depth(&entry, max_json_depth - depth))
+        {
+            anyhow::bail!(
+                "session tree exceeds the nested JSON depth limit. Use get_entries for flat history."
+            );
+        }
+        parents.push(parent);
+        depths.push(depth);
+        encoded.push(entry);
+    }
+
+    // Move each already-built subtree into its parent in one pass. Recursive
+    // construction would reserialize the child at every ancestor.
+    let mut children = vec![Vec::<(usize, Value)>::new(); entries.len()];
+    let mut roots = Vec::new();
+    for (index, entry) in encoded.into_iter().enumerate().rev() {
+        let mut branch = std::mem::take(&mut children[index]);
+        branch.reverse();
+        if order == SessionTreeOrder::Timestamp {
+            branch.sort_by_key(|(index, _)| {
+                entries[*index]["created_at_ms"]
+                    .as_u64()
+                    .unwrap_or_default()
+            });
+        }
+        let node = Value::Object(serde_json::Map::from_iter([
+            ("entry".to_owned(), entry),
+            (
+                "children".to_owned(),
+                Value::Array(branch.into_iter().map(|(_, node)| node).collect()),
+            ),
+        ]));
+        match parents[index] {
+            Some(parent) => children[parent].push((index, node)),
+            None => roots.push(node),
+        }
+    }
+    roots.reverse();
+    Ok(roots)
+}
+
+fn attach_session_tree_labels(nodes: &mut [Value], labels: &HashMap<String, SessionEntryLabel>) {
+    if labels.is_empty() {
+        return;
+    }
+    let mut stack = nodes.iter_mut().collect::<Vec<_>>();
+    while let Some(node) = stack.pop() {
+        let label = node
+            .get("entry")
+            .and_then(|entry| entry.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|id| labels.get(id))
+            .cloned();
+        if let Some(label) = label
+            && let Some(object) = node.as_object_mut()
+        {
+            object.insert("label".to_owned(), Value::String(label.label));
+            if let Some(timestamp) = pi_iso_timestamp(label.timestamp_ms) {
+                object.insert("labelTimestamp".to_owned(), Value::String(timestamp));
+            }
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            stack.extend(children.iter_mut());
+        }
+    }
+}
+
+fn json_fits_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(values) => remaining
+            .checked_sub(1)
+            .is_some_and(|remaining| values.iter().all(|value| json_fits_depth(value, remaining))),
+        Value::Object(object) => remaining.checked_sub(1).is_some_and(|remaining| {
+            object
+                .values()
+                .all(|value| json_fits_depth(value, remaining))
+        }),
+        _ => true,
+    }
+}
