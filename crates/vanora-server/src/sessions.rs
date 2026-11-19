@@ -1,0 +1,1642 @@
+//! Session workers, supervisors, event hubs, and client attachments.
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    collections::HashMap, collections::HashSet, collections::VecDeque, num::NonZeroUsize,
+    path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock, sync::atomic::AtomicBool,
+    sync::atomic::Ordering,
+};
+use tokio::{sync::Mutex as AsyncMutex, sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
+use uuid::Uuid;
+use vanora_core::{
+    AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle, EntryId,
+    ImageContent, InteractionRequest, ModelConfig, ModelRecord, PromptTemplates, RunConfig,
+    SessionDefaults, SessionError, SessionForkPosition, SessionId, SessionReadHandle,
+    SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
+    VanoraSettings, configured_chat_models_with_config,
+};
+use vanora_protocol::{
+    InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    SessionActiveBash, SessionActiveCompaction, SessionActiveRun, SessionBashSummary,
+    SessionCompactionSummary, SessionListItem, SessionRunSummary, SessionSettingChange,
+    SessionSnapshotResponse, SessionStateChange,
+};
+
+use crate::active_run::ActiveRun;
+use crate::compaction_activity::CompactionUpdate;
+use crate::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
+use crate::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
+use crate::session_worker::{capture_session_snapshot, session_is_busy};
+use crate::sync::{mutex_lock, read_lock, write_lock};
+
+use crate::active_bash;
+use crate::session_worker::run_worker;
+
+use anyhow::Context;
+use std::time::Duration;
+
+const EVENT_CAPACITY: usize = 256;
+const EVENT_JOURNAL_CAPACITY: usize = 256;
+const EVENT_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
+const COMMAND_CAPACITY: usize = 128;
+const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+pub(crate) type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
+pub(crate) type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
+pub(crate) type AbortResponses = Vec<(
+    Option<String>,
+    oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+)>;
+
+#[derive(Default)]
+pub(crate) struct PendingInteractionState {
+    pub(crate) closed: bool,
+    pub(crate) requests: HashMap<u64, PendingInteraction>,
+}
+
+pub(crate) struct PendingInteraction {
+    pub(crate) request: InteractionRequest,
+    pub(crate) record: InteractionRequestMessage,
+}
+
+fn ordered_pending_interaction_records(
+    pending: &PendingInteractionState,
+) -> Vec<InteractionRequestMessage> {
+    let mut requests = pending
+        .requests
+        .values()
+        .map(|pending| pending.record.clone())
+        .collect::<Vec<_>>();
+    requests.sort_by_key(|request| request.id);
+    requests
+}
+
+pub(crate) struct SessionWorker {
+    commands: mpsc::Sender<WorkerRequest>,
+    events: SessionEventHub,
+    pending: PendingInteractionRouter,
+    rpc_requests: RpcRequestLedger,
+    queue: AgentQueueHandle,
+    session_reader: SessionReadHandle,
+    bash_control: BashControlHandle,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SessionWorker {
+    fn request_shutdown(&self) {
+        self.shutdown.send_replace(true);
+        self.queue.clear_queue();
+        self.queue.abort();
+        self.bash_control.abort_bash();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionEventHub {
+    pub(crate) events: broadcast::Sender<PublishedSessionEvent>,
+    pub(crate) journal: Arc<Mutex<EventJournal>>,
+    pub(crate) persistence: Option<SessionRuntimeStore>,
+}
+
+/// One session event with an optional replay cursor.
+#[derive(Clone)]
+pub(crate) struct PublishedSessionEvent {
+    /// Session-local cursor for replayable agent events. Interaction records
+    /// use `None` because their active state is replayed from the pending set.
+    pub(crate) cursor: Option<u64>,
+    pub(crate) replayed: bool,
+    /// The protocol record delivered to the subscriber.
+    pub(crate) record: RpcOutputRecord,
+}
+
+#[derive(Default)]
+pub(crate) struct EventJournal {
+    cursor: u64,
+    bytes: usize,
+    events: VecDeque<JournaledEvent>,
+    active_run: Option<ActiveRun>,
+    last_run: Option<SessionRunSummary>,
+    active_bash: Option<SessionActiveBash>,
+    last_bash: Option<SessionBashSummary>,
+    active_compaction: Option<SessionActiveCompaction>,
+    last_compaction: Option<SessionCompactionSummary>,
+    pending_counts: (usize, usize),
+}
+
+pub(crate) enum ActivityUpdate<'a> {
+    Unchanged,
+    PromptEvent(&'a AgentEvent),
+    PromptSettled(SessionRunSummary),
+    BashStarted(SessionActiveBash),
+    BashOutput(&'a str),
+    BashSettled(SessionBashSummary),
+    Compaction(CompactionUpdate),
+    QueueChanged(usize, usize),
+}
+
+pub(crate) struct SessionActivitySnapshot {
+    pub(crate) cursor: u64,
+    pub(crate) active_run: Option<SessionActiveRun>,
+    pub(crate) last_run: Option<SessionRunSummary>,
+    pub(crate) active_bash: Option<SessionActiveBash>,
+    pub(crate) last_bash: Option<SessionBashSummary>,
+    pub(crate) active_compaction: Option<SessionActiveCompaction>,
+    pub(crate) last_compaction: Option<SessionCompactionSummary>,
+}
+
+struct JournaledEvent {
+    cursor: u64,
+    bytes: usize,
+    record: RpcOutputRecord,
+}
+
+pub(crate) struct EventJournalSnapshot {
+    receiver: broadcast::Receiver<PublishedSessionEvent>,
+    events: VecDeque<PublishedSessionEvent>,
+    cursor: u64,
+    gap: bool,
+}
+
+pub(crate) enum WorkerRequest {
+    Rpc(WorkerRpcRequest),
+    Snapshot {
+        recent_limit: Option<NonZeroUsize>,
+        reply: oneshot::Sender<Result<SessionSnapshotResponse>>,
+    },
+}
+
+pub(crate) struct WorkerRpcRequest {
+    pub(crate) record: RpcInputRecord,
+    pub(crate) response: oneshot::Sender<WorkerReply>,
+}
+
+impl WorkerRequest {
+    /// Handle a snapshot in the worker's command order, or return the RPC
+    /// for the current operation to dispatch.
+    pub(crate) fn handle_snapshot(
+        self,
+        reader: Option<&SessionReadHandle>,
+        queue: &AgentQueueHandle,
+        events: &SessionEventHub,
+    ) -> Option<WorkerRpcRequest> {
+        match self {
+            Self::Rpc(request) => Some(request),
+            Self::Snapshot {
+                recent_limit,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(capture_session_snapshot(
+                        reader,
+                        queue,
+                        events,
+                        recent_limit,
+                    ));
+                }
+                None
+            }
+        }
+    }
+}
+
+pub(crate) type WorkerReply = Result<Option<RpcOutputRecord>, String>;
+
+pub(crate) fn enqueue_worker_request(
+    permit: mpsc::Permit<'_, WorkerRequest>,
+    record: RpcInputRecord,
+) -> oneshot::Receiver<WorkerReply> {
+    let (response, reply) = oneshot::channel();
+    permit.send(WorkerRequest::Rpc(WorkerRpcRequest { record, response }));
+    reply
+}
+
+pub(crate) async fn receive_worker_reply(reply: oneshot::Receiver<WorkerReply>) -> WorkerReply {
+    reply
+        .await
+        .unwrap_or_else(|_| Err("session worker dropped a request response".to_owned()))
+}
+
+/// Registry of independent per-session workers.
+///
+/// The supervisor does not construct sessions or decide who may access them.
+/// The application supplies a persisted [`AgentSession`], and its authenticated
+/// transport must authorize a principal before forwarding any request.
+#[derive(Clone, Default)]
+pub struct SessionSupervisor {
+    pub(crate) sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
+    operation_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
+    attach_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
+    finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    shutting_down: Arc<AtomicBool>,
+    rpc_request_store: Option<RpcRequestStoreFactory>,
+}
+
+impl SessionSupervisor {
+    fn with_rpc_request_store(database_path: PathBuf) -> Self {
+        Self {
+            rpc_request_store: Some(RpcRequestStoreFactory::new(database_path)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn ensure_rpc_request_store(&self) -> Result<()> {
+        if let Some(factory) = &self.rpc_request_store {
+            factory.open()?;
+        }
+        Ok(())
+    }
+
+    fn operation_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
+        let mut operation_gates = mutex_lock(&self.operation_gates);
+        Arc::clone(
+            operation_gates
+                .entry(session_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Serialize opening a persisted session so concurrent clients cannot
+    /// construct competing workers for it. This is separate from the
+    /// operation gate, which a running worker may hold for a whole turn.
+    pub(crate) fn attach_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
+        let mut attach_gates = mutex_lock(&self.attach_gates);
+        Arc::clone(
+            attach_gates
+                .entry(session_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn retire_finished_worker(
+        &self,
+        sessions: &mut HashMap<SessionId, SessionWorker>,
+        session_id: SessionId,
+    ) {
+        // A shutdown notification is not enough to retire a worker: it may
+        // still be persisting the cancellation boundary. Only reap after the
+        // JoinHandle confirms that the task has actually terminated.
+        let finished = sessions
+            .get(&session_id)
+            .is_some_and(|worker| worker.task.is_finished());
+        if !finished {
+            return;
+        }
+        if let Some(worker) = sessions.remove(&session_id) {
+            // Keep the completed task handle so shutdown can still observe a
+            // worker panic after the session has been reopened.
+            mutex_lock(&self.finished_tasks).push(worker.task);
+        }
+    }
+
+    /// Register a persisted session and start its dedicated worker task.
+    pub fn register(&self, agent: AgentSession) -> Result<SessionHandle> {
+        let session_id = agent
+            .session_id()
+            .context("server sessions must be persisted")?;
+        let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let persistence = self
+            .rpc_request_store
+            .as_ref()
+            .map(|factory| {
+                Ok::<_, anyhow::Error>(SessionRuntimeStore {
+                    session_id,
+                    store: factory.open()?,
+                })
+            })
+            .transpose()?;
+        let pending = Arc::new(RwLock::new(Arc::new(Mutex::new(
+            PendingInteractionState::default(),
+        ))));
+        let rpc_requests = RpcRequestLedger {
+            persistent: persistence.clone(),
+            ..RpcRequestLedger::default()
+        };
+        let queue = agent.queue_handle();
+        let session_reader = agent
+            .session_read_handle()
+            .context("server sessions must be persisted")?;
+        let operation_gate = self.operation_gate(session_id);
+        let runtime = tokio::runtime::Handle::try_current()
+            .context("session workers must be registered inside a Tokio runtime")?;
+        let mut sessions = write_lock(&self.sessions);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            bail!("server session supervisor is shutting down");
+        }
+        self.retire_finished_worker(&mut sessions, session_id);
+        if sessions.contains_key(&session_id) {
+            bail!("session {session_id} already has a server worker");
+        }
+        // Recover only after excluding an existing live worker. Reopening
+        // must never settle an active marker owned by another caller.
+        let event_tx = SessionEventHub::new(persistence)?;
+        let (shutdown, shutdown_receiver) = watch::channel(false);
+        let handle = SessionHandle {
+            session_id,
+            commands: command_tx.clone(),
+            events: event_tx.clone(),
+            pending: Arc::clone(&pending),
+            rpc_requests: rpc_requests.clone(),
+            queue: queue.clone(),
+            session_reader: session_reader.clone(),
+            shutdown: shutdown_receiver.clone(),
+        };
+        let bash_control = agent.bash_control_handle();
+        let task = runtime.spawn(run_worker(
+            agent,
+            command_rx,
+            event_tx,
+            pending.clone(),
+            shutdown_receiver,
+            Arc::clone(&operation_gate),
+        ));
+        sessions.insert(
+            session_id,
+            SessionWorker {
+                commands: command_tx,
+                events: handle.events.clone(),
+                pending,
+                rpc_requests,
+                queue,
+                session_reader,
+                bash_control,
+                shutdown,
+                task,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Attach to a session already managed by this server process.
+    pub fn get(&self, session_id: SessionId) -> Option<SessionHandle> {
+        let mut sessions = write_lock(&self.sessions);
+        self.retire_finished_worker(&mut sessions, session_id);
+        sessions.get(&session_id).map(|worker| SessionHandle {
+            session_id,
+            commands: worker.commands.clone(),
+            events: worker.events.clone(),
+            pending: Arc::clone(&worker.pending),
+            rpc_requests: worker.rpc_requests.clone(),
+            queue: worker.queue.clone(),
+            session_reader: worker.session_reader.clone(),
+            shutdown: worker.shutdown.subscribe(),
+        })
+    }
+
+    /// Return IDs of sessions that currently have an in-process worker.
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        let mut sessions = write_lock(&self.sessions);
+        let finished = sessions
+            .iter()
+            .filter_map(|(session_id, worker)| worker.task.is_finished().then_some(*session_id))
+            .collect::<Vec<_>>();
+        for session_id in finished {
+            self.retire_finished_worker(&mut sessions, session_id);
+        }
+        sessions.keys().copied().collect()
+    }
+
+    /// Stop one worker while its caller holds the session's attachment gate.
+    async fn stop_session(&self, session_id: SessionId) {
+        let worker = write_lock(&self.sessions).remove(&session_id);
+        let Some(mut worker) = worker else {
+            return;
+        };
+        worker.request_shutdown();
+        match tokio::time::timeout(SESSION_WORKER_SHUTDOWN_GRACE, &mut worker.task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("vanora: join archived session {session_id}: {error}"),
+            Err(_) => {
+                worker.task.abort();
+                let _ = worker.task.await;
+                eprintln!("vanora: archived session {session_id} exceeded its shutdown deadline");
+            }
+        }
+    }
+
+    /// Cancel session work and wait for each worker to persist its cancellation
+    /// boundary before the server process exits.
+    pub async fn shutdown(&self) -> Result<()> {
+        let workers = {
+            let mut sessions = write_lock(&self.sessions);
+            self.shutting_down.store(true, Ordering::SeqCst);
+            sessions
+                .drain()
+                .map(|(_, worker)| worker)
+                .collect::<Vec<_>>()
+        };
+
+        for worker in &workers {
+            worker.request_shutdown();
+        }
+
+        let mut tasks = workers
+            .into_iter()
+            .map(|worker| {
+                drop(worker.commands);
+                worker.task
+            })
+            .collect::<Vec<_>>();
+        tasks.extend(std::mem::take(&mut *mutex_lock(&self.finished_tasks)));
+        let deadline = tokio::time::Instant::now() + SESSION_WORKER_SHUTDOWN_GRACE;
+        let mut timed_out = false;
+        let mut join_error = None;
+        for mut task in tasks {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                task.abort();
+                let _ = task.await;
+                timed_out = true;
+                continue;
+            }
+            match tokio::time::timeout(remaining, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    join_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    timed_out = true;
+                }
+            }
+        }
+        if let Some(error) = join_error {
+            return Err(error).context("join Vanora session worker during shutdown");
+        }
+        if timed_out {
+            bail!("Vanora session workers did not stop within {SESSION_WORKER_SHUTDOWN_GRACE:?}");
+        }
+        Ok(())
+    }
+}
+
+impl SessionEventHub {
+    fn new(persistence: Option<SessionRuntimeStore>) -> Result<Self> {
+        let last_run = match &persistence {
+            Some(persistence) => persistence
+                .store
+                .recover_session_run(persistence.session_id)?,
+            None => None,
+        };
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Ok(Self {
+            events,
+            journal: Arc::new(Mutex::new(EventJournal {
+                cursor: Uuid::new_v4().as_u128() as u64 & ((1_u64 << 52) - 1),
+                last_run,
+                ..EventJournal::default()
+            })),
+            persistence,
+        })
+    }
+
+    pub(crate) fn publish(&self, record: RpcOutputRecord) -> Result<()> {
+        self.publish_with_activity(record, ActivityUpdate::Unchanged)
+    }
+
+    pub(crate) fn publish_with_activity(
+        &self,
+        record: RpcOutputRecord,
+        update: ActivityUpdate<'_>,
+    ) -> Result<()> {
+        if let RpcOutputRecord::Event(event) = &record {
+            let record_bytes = serde_json::to_vec(event).context("serialize server event")?;
+            let mut journal = mutex_lock(&self.journal);
+            journal.cursor = journal
+                .cursor
+                .checked_add(1)
+                .context("server event cursor exhausted")?;
+            let cursor = journal.cursor;
+            match update {
+                ActivityUpdate::Unchanged => {}
+                ActivityUpdate::PromptEvent(runtime_event) => {
+                    if let Some(run) = journal.active_run.as_mut() {
+                        run.observe(runtime_event, event, record_bytes.len());
+                    }
+                }
+                ActivityUpdate::PromptSettled(run) => {
+                    journal.active_run = None;
+                    journal.active_compaction = None;
+                    journal.last_run = Some(run);
+                }
+                ActivityUpdate::BashStarted(active) => journal.active_bash = Some(active),
+                ActivityUpdate::BashOutput(delta) => {
+                    if let Some(active) = journal.active_bash.as_mut() {
+                        active_bash::append_output(active, delta);
+                    }
+                }
+                ActivityUpdate::BashSettled(summary) => {
+                    journal.active_bash = None;
+                    journal.last_bash = Some(summary);
+                }
+                ActivityUpdate::Compaction(CompactionUpdate::Started(active)) => {
+                    journal.active_compaction = Some(active);
+                }
+                ActivityUpdate::Compaction(CompactionUpdate::Finished(summary)) => {
+                    journal.active_compaction = None;
+                    journal.last_compaction = Some(summary);
+                }
+                ActivityUpdate::QueueChanged(steering, follow_up) => {
+                    journal.pending_counts = (steering, follow_up);
+                }
+            }
+            if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+                while journal.events.len() >= EVENT_JOURNAL_CAPACITY
+                    || journal.bytes + record_bytes.len() > EVENT_JOURNAL_MAX_BYTES
+                {
+                    let Some(expired) = journal.events.pop_front() else {
+                        break;
+                    };
+                    journal.bytes = journal.bytes.saturating_sub(expired.bytes);
+                }
+                journal.bytes += record_bytes.len();
+                journal.events.push_back(JournaledEvent {
+                    cursor,
+                    bytes: record_bytes.len(),
+                    record: record.clone(),
+                });
+            }
+            let published_record = if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+                record
+            } else {
+                RpcOutputRecord::Event(json!({ "type": "server_resync_required" }))
+            };
+            let _ = self.events.send(PublishedSessionEvent {
+                cursor: Some(cursor),
+                replayed: false,
+                record: published_record,
+            });
+            return Ok(());
+        }
+
+        let _ = self.events.send(PublishedSessionEvent {
+            cursor: None,
+            replayed: false,
+            record,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) -> Result<()> {
+        if let Some(persistence) = &self.persistence {
+            persistence
+                .store
+                .begin_session_run(persistence.session_id, run_id)?;
+        }
+        mutex_lock(&self.journal).active_run = Some(ActiveRun::new(run_id, prompt_id));
+        Ok(())
+    }
+
+    pub(crate) fn settle_run(
+        &self,
+        summary: SessionRunSummary,
+        prompt_id: Option<String>,
+        success: bool,
+        error: Option<String>,
+    ) -> Result<()> {
+        if let Some(persistence) = &self.persistence
+            && let Err(error) = persistence.store.complete_session_run(
+                persistence.session_id,
+                &summary.run_id,
+                summary.outcome,
+            )
+        {
+            // The live worker still knows its outcome. A later recovery
+            // sees the unfinished marker if this write did not commit.
+            eprintln!(
+                "vanora: save outcome of prompt run {}: {error:#}",
+                summary.run_id
+            );
+        }
+        self.publish_with_activity(
+            RpcOutputRecord::Event(json!({
+                "type": "session_settled",
+                "promptId": prompt_id,
+                "runId": summary.run_id,
+                "outcome": summary.outcome,
+                "success": success,
+                "error": error,
+            })),
+            ActivityUpdate::PromptSettled(summary),
+        )
+    }
+
+    pub(crate) fn begin_bash(&self, active: SessionActiveBash) -> Result<()> {
+        let mut event = serde_json::to_value(&active).context("serialize Bash start")?;
+        event["type"] = json!("bash_execution_start");
+        self.publish_with_activity(
+            RpcOutputRecord::Event(event),
+            ActivityUpdate::BashStarted(active),
+        )
+    }
+
+    pub(crate) fn settle_bash(&self, summary: SessionBashSummary) -> Result<()> {
+        let mut event = serde_json::to_value(&summary).context("serialize Bash summary")?;
+        event["type"] = json!("bash_execution_end");
+        self.publish_with_activity(
+            RpcOutputRecord::Event(event),
+            ActivityUpdate::BashSettled(summary),
+        )
+    }
+
+    pub(crate) fn is_bash_running(&self) -> bool {
+        mutex_lock(&self.journal).active_bash.is_some()
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        mutex_lock(&self.journal).active_compaction.is_some()
+    }
+
+    pub(crate) fn publish_setting(&self, change: SessionSettingChange) {
+        self.publish_state_change(
+            SessionStateChange::Settings { change },
+            ActivityUpdate::Unchanged,
+        );
+    }
+
+    pub(crate) fn publish_queue_state(&self, queue: AgentQueueStatus) {
+        let (steering, follow_up) = (queue.steering_count, queue.follow_up_count);
+        let is_busy = {
+            let journal = mutex_lock(&self.journal);
+            if journal.pending_counts == (steering, follow_up) {
+                return;
+            }
+            session_is_busy(
+                queue,
+                journal.active_bash.is_some(),
+                journal.active_compaction.is_some(),
+            )
+        };
+        // The worker serializes queue observations. Record the counts beside
+        // the event cursor so each subsequent snapshot can fence the update.
+        self.publish_state_change(
+            SessionStateChange::Queue {
+                steering_count: steering,
+                follow_up_count: follow_up,
+                is_busy,
+            },
+            ActivityUpdate::QueueChanged(steering, follow_up),
+        );
+    }
+
+    fn publish_state_change(&self, change: SessionStateChange, activity: ActivityUpdate<'_>) {
+        let result = serde_json::to_value(change)
+            .context("serialize session state change")
+            .and_then(|event| self.publish_with_activity(RpcOutputRecord::Event(event), activity));
+        if let Err(error) = result {
+            eprintln!("vanora: publish session state change: {error:#}");
+        }
+    }
+
+    pub(crate) fn snapshot_activity(&self) -> SessionActivitySnapshot {
+        let journal = mutex_lock(&self.journal);
+        SessionActivitySnapshot {
+            cursor: journal.cursor,
+            active_run: journal.active_run.as_ref().map(ActiveRun::snapshot),
+            last_run: journal.last_run.clone(),
+            active_bash: journal.active_bash.clone(),
+            last_bash: journal.last_bash.clone(),
+            active_compaction: journal.active_compaction.clone(),
+            last_compaction: journal.last_compaction.clone(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, after: Option<u64>) -> EventJournalSnapshot {
+        let journal = mutex_lock(&self.journal);
+        // The sender serializes journal append and broadcast while holding the
+        // same lock. Subscribing before releasing it makes the replay/live
+        // boundary gap-free.
+        let receiver = self.events.subscribe();
+        let cursor = journal.cursor;
+        let after = after.unwrap_or(cursor);
+        let mut gap = after > cursor;
+        let mut expected = after.checked_add(1);
+        let mut events = VecDeque::new();
+        if !gap && after < cursor {
+            for event in journal.events.iter().filter(|event| event.cursor > after) {
+                if expected != Some(event.cursor) {
+                    gap = true;
+                    break;
+                }
+                events.push_back(PublishedSessionEvent {
+                    cursor: Some(event.cursor),
+                    replayed: true,
+                    record: event.record.clone(),
+                });
+                expected = event.cursor.checked_add(1);
+            }
+            if expected != cursor.checked_add(1) {
+                gap = true;
+            }
+        }
+        if gap {
+            events.clear();
+        }
+        EventJournalSnapshot {
+            receiver,
+            events,
+            cursor,
+            gap,
+        }
+    }
+}
+
+fn cursor_control_event(cursor: u64, event_type: &'static str) -> PublishedSessionEvent {
+    PublishedSessionEvent {
+        cursor: Some(cursor),
+        replayed: false,
+        record: RpcOutputRecord::Event(json!({ "type": event_type })),
+    }
+}
+
+/// Persistence-aware manager for all sessions available to one server.
+///
+/// Workers are opened lazily when a client attaches. Every worker resumes the
+/// selected branch from the same project store; newly created sessions inherit
+/// the server's startup provider and tool configuration.
+#[derive(Clone)]
+pub struct SessionManager {
+    pub(crate) supervisor: SessionSupervisor,
+    pub(crate) store: SessionStore,
+    config: Arc<RunConfig>,
+    prompt_templates: Arc<PromptTemplates>,
+    skills: Arc<SkillCatalog>,
+    session_defaults: SessionDefaults,
+    settings: Arc<VanoraSettings>,
+}
+
+fn user_data_directory() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".vanora")
+}
+
+impl SessionManager {
+    /// Create a manager over one persistent session store and runtime config.
+    pub fn new(store: SessionStore, config: RunConfig) -> Self {
+        let prompt_templates = Arc::new(PromptTemplates::discover(
+            Some(config.tool_dir.as_path()),
+            None,
+            &[],
+        ));
+        Self::with_prompt_templates(store, config, prompt_templates)
+    }
+
+    /// Start workers with the same server-selected template catalog.
+    pub fn with_prompt_templates(
+        store: SessionStore,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+    ) -> Self {
+        let skills = Arc::new(SkillCatalog::discover(
+            Some(config.tool_dir.as_path()),
+            &[],
+            &[],
+        ));
+        Self::with_prompt_resources(store, config, prompt_templates, skills)
+    }
+
+    /// Start workers with the same server-selected templates and skills.
+    pub fn with_prompt_resources(
+        store: SessionStore,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    ) -> Self {
+        let database_directory = store
+            .sessions_dir()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(user_data_directory);
+        Self::with_prompt_resources_at(store, database_directory, config, prompt_templates, skills)
+    }
+
+    /// Start workers with the same resources and an explicit runtime database directory.
+    pub fn with_prompt_resources_at(
+        store: SessionStore,
+        database_directory: PathBuf,
+        config: RunConfig,
+        prompt_templates: Arc<PromptTemplates>,
+        skills: Arc<SkillCatalog>,
+    ) -> Self {
+        let settings = Arc::new(VanoraSettings::load(
+            &config.tool_dir,
+            &user_data_directory(),
+        ));
+        Self {
+            supervisor: SessionSupervisor::with_rpc_request_store(
+                database_directory.join("rpc-requests.sqlite"),
+            ),
+            store,
+            config: Arc::new(config),
+            prompt_templates,
+            skills,
+            session_defaults: SessionDefaults::default(),
+            settings,
+        }
+    }
+
+    /// Set the initial runtime options captured when this server creates a session.
+    pub fn with_session_defaults(mut self, defaults: SessionDefaults) -> Self {
+        self.session_defaults = defaults;
+        self
+    }
+
+    pub(crate) fn start_config(&self) -> SessionStartConfig {
+        self.config
+            .as_ref()
+            .clone()
+            .with_session_defaults(self.session_defaults)
+    }
+
+    pub(crate) fn register(&self, mut agent: AgentSession) -> Result<SessionHandle> {
+        agent.set_settings(Arc::clone(&self.settings));
+        agent.set_prompt_templates(Arc::clone(&self.prompt_templates));
+        agent.set_skill_catalog(Arc::clone(&self.skills));
+        self.supervisor.register(agent)
+    }
+
+    /// Stop all in-process session workers before shutting down the server.
+    pub async fn shutdown_workers(&self) -> Result<()> {
+        self.supervisor.shutdown().await
+    }
+
+    /// Create a new persistent session and start its worker.
+    pub fn create_session(&self) -> Result<SessionHandle> {
+        self.supervisor.ensure_rpc_request_store()?;
+        let agent = AgentSession::create(self.start_config(), self.store.clone())?;
+        self.register(agent)
+    }
+
+    /// Create a new persistent session, optionally recording its parent.
+    pub(crate) fn create_session_with_parent(
+        &self,
+        parent_session: Option<&str>,
+    ) -> Result<SessionHandle> {
+        self.supervisor.ensure_rpc_request_store()?;
+        let agent = AgentSession::create_with_parent(
+            self.start_config(),
+            self.store.clone(),
+            parent_session,
+        )?;
+        self.register(agent)
+    }
+
+    /// Create a new session containing a branch from an existing session.
+    /// `position` defaults to `before` when an entry is supplied. With no
+    /// entry, the active leaf is cloned at `at` position.
+    pub async fn fork_session(
+        &self,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<SessionForkPosition>,
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
+        self.fork_session_with_target(source_id, entry_id, position, None)
+            .await
+    }
+
+    pub(crate) async fn fork_session_with_target(
+        &self,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<SessionForkPosition>,
+        target_session_id: Option<SessionId>,
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
+        let attach_gate = self.supervisor.attach_gate(source_id);
+        let _attach = attach_gate.lock().await;
+        if self
+            .archived_at(source_id)
+            .map_err(ForkSessionError::Failed)?
+            .is_some()
+        {
+            return Err(ForkSessionError::Archived);
+        }
+        let source_operation_gate = self.supervisor.operation_gate(source_id);
+        let _source_operation = Arc::clone(&source_operation_gate)
+            .try_lock_owned()
+            .map_err(|_| ForkSessionError::Busy)?;
+        let source_worker = self.supervisor.get(source_id);
+        if source_worker
+            .as_ref()
+            .is_some_and(|session| session.is_busy())
+        {
+            return Err(ForkSessionError::Busy);
+        }
+        let source = self.store.load(source_id).map_err(|error| match error {
+            SessionError::SessionNotFound(_) => ForkSessionError::NotFound,
+            error => ForkSessionError::Failed(error.into()),
+        })?;
+        let SessionForkTarget {
+            entry: fork_at,
+            selected_text,
+            selected_images,
+        } = select_fork_target(&source, entry_id, position)?;
+        // Validate the model selected at the requested fork point before
+        // writing a new session file. Otherwise a missing provider credential
+        // could leave a persisted branch with no attached worker.
+        let (config, branch) = match target_session_id {
+            Some(id) => {
+                let (config, initial_entry) =
+                    vanora_core::prepare_session_fork(self.config.as_ref(), &source, fork_at)
+                        .await
+                        .map_err(ForkSessionError::Failed)?;
+                let branch =
+                    self.store
+                        .create_branch_with_id(source_id, fork_at, id, initial_entry);
+                (config, branch)
+            }
+            None => {
+                let config =
+                    vanora_core::restore_fork_run_config(self.config.as_ref(), &source, fork_at)
+                        .await
+                        .map_err(ForkSessionError::Failed)?;
+                (config, self.store.create_branch(source_id, fork_at))
+            }
+        };
+        let branch = branch.map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let agent = AgentSession::resume(config, self.store.clone(), branch.id)
+            .map_err(ForkSessionError::Failed)?;
+        let session = self.register(agent).map_err(ForkSessionError::Failed)?;
+        Ok((session, selected_text, selected_images))
+    }
+
+    /// Resume a known persistent session and start its worker if it is not
+    /// already attached to this server process.
+    pub async fn resume_session(&self, session_id: SessionId) -> Result<SessionHandle> {
+        self.attach_session(session_id)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// Resume a known session using the caller's explicit run configuration.
+    /// This is used when a CLI invocation explicitly selects a provider/model;
+    /// ordinary server attachments continue restoring the branch selection.
+    pub async fn resume_session_with_config(
+        &self,
+        session_id: SessionId,
+        config: RunConfig,
+    ) -> Result<SessionHandle> {
+        self.attach_session_with_config(session_id, Some(config))
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// Return persisted session IDs, including sessions whose workers have not
+    /// been opened in this process yet.
+    pub fn session_ids(&self) -> Result<Vec<SessionId>> {
+        Ok(self.store.list_session_ids()?)
+    }
+
+    /// Return active session metadata in newest-first order.
+    pub fn session_summaries(&self) -> Result<Vec<SessionListItem>> {
+        self.session_summaries_for(false)
+    }
+
+    pub(crate) fn session_summaries_for(
+        &self,
+        archived_only: bool,
+    ) -> Result<Vec<SessionListItem>> {
+        let archived = self.runtime_store()?.archived_sessions()?;
+        let mut summaries = Vec::new();
+        for session_id in self.store.list_session_ids()? {
+            let snapshot = match self.store.load(session_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!(
+                        "vanora: skip unreadable session {session_id} in session list: {error:#}"
+                    );
+                    continue;
+                }
+            };
+            let archived_at_ms = archived.get(&session_id).copied();
+            if archived_only != archived_at_ms.is_some() {
+                continue;
+            }
+            summaries.push(SessionListItem {
+                session_id: session_id.to_string(),
+                created_at_ms: snapshot.created_at_ms,
+                session_name: snapshot.display_name().map(str::to_owned),
+                entry_count: snapshot.entries.len(),
+                active_leaf: snapshot.active_leaf.map(|entry_id| entry_id.to_string()),
+                archived_at_ms,
+            });
+        }
+        summaries.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        Ok(summaries)
+    }
+
+    /// Return metadata for one persisted session without listing other sessions.
+    pub fn session_summary(&self, session_id: SessionId) -> Result<SessionListItem> {
+        let session = self.store.load(session_id)?;
+        Ok(SessionListItem {
+            session_id: session.id.to_string(),
+            created_at_ms: session.created_at_ms,
+            session_name: session.display_name().map(str::to_owned),
+            entry_count: session.entries.len(),
+            active_leaf: session.active_leaf.map(|entry_id| entry_id.to_string()),
+            archived_at_ms: self.archived_at(session_id)?,
+        })
+    }
+
+    pub(crate) fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
+        self.supervisor
+            .rpc_request_store
+            .as_ref()
+            .context("server session manager requires a runtime database")?
+            .open()
+    }
+
+    pub(crate) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
+        self.runtime_store()?.archived_at(session_id)
+    }
+
+    pub(crate) async fn set_archived(
+        &self,
+        session_id: SessionId,
+        archived: bool,
+    ) -> std::result::Result<Option<u64>, SessionAccessError> {
+        let sessions = self.clone();
+        // Keep the transition under the attachment gate through worker exit,
+        // even if the HTTP request that started it is cancelled.
+        tokio::spawn(async move {
+            let attach_gate = sessions.supervisor.attach_gate(session_id);
+            let _attach = attach_gate.lock().await;
+            sessions.store.load(session_id)?;
+            let store = sessions
+                .runtime_store()
+                .map_err(SessionAccessError::Failed)?;
+            if archived {
+                let archived_at = store
+                    .archive_session(session_id)
+                    .map_err(SessionAccessError::Failed)?;
+                sessions.supervisor.stop_session(session_id).await;
+                Ok(Some(archived_at))
+            } else {
+                store
+                    .restore_session(session_id)
+                    .map_err(SessionAccessError::Failed)?;
+                Ok(None)
+            }
+        })
+        .await
+        .context("join session archive transition")
+        .map_err(SessionAccessError::Failed)?
+    }
+
+    /// Return the models this server can select using its current provider
+    /// credentials and model configuration.
+    pub(crate) async fn available_models(&self) -> Result<Vec<ServerModelInfo>> {
+        let model_config = ModelConfig::load_default()?;
+        let mut providers =
+            configured_chat_models_with_config(None, None, None, None, Some(&model_config)).await?;
+
+        // A server may have received a provider key or endpoint explicitly on
+        // its command line. Global discovery intentionally does not treat the
+        // generic VANORA_API_KEY as belonging to every provider, so include
+        // the server's selected provider with its explicit runtime overrides.
+        if self.config.api_key_override.is_some()
+            || self.config.base_url_override.is_some()
+            || std::env::var_os("VANORA_API_KEY").is_some()
+        {
+            providers.extend(
+                configured_chat_models_with_config(
+                    Some(self.config.provider.clone()),
+                    None,
+                    self.config.api_key_override.clone(),
+                    self.config.base_url_override.as_deref(),
+                    Some(&model_config),
+                )
+                .await?,
+            );
+        }
+
+        let mut seen = HashSet::new();
+        Ok(providers
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .filter(|model| {
+                seen.insert((model.provider.clone(), model.id.clone(), model.api.clone()))
+            })
+            .map(ServerModelInfo::from)
+            .collect())
+    }
+
+    pub(crate) async fn attach_session(
+        &self,
+        session_id: SessionId,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        self.attach_session_with_config(session_id, None).await
+    }
+
+    async fn attach_session_with_config(
+        &self,
+        session_id: SessionId,
+        config_override: Option<RunConfig>,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        // Archive, restore, and opening an existing worker share this gate.
+        let attach_gate = self.supervisor.attach_gate(session_id);
+        let _attach = attach_gate.lock().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+
+        let snapshot = self.store.load(session_id)?;
+
+        let config = match config_override {
+            Some(config) => config,
+            None => {
+                // Startup thinking selection configures new sessions. An
+                // existing branch restores its persisted selection instead of
+                // appending an override entry when a client reopens it.
+                let mut base = self.config.as_ref().clone();
+                base.thinking_selection = ThinkingSelection::Unspecified;
+                vanora_core::restore_session_run_config(&base, &snapshot)
+                    .await
+                    .map_err(SessionAccessError::Failed)?
+            }
+        };
+        let agent = AgentSession::resume(config, self.store.clone(), session_id)
+            .map_err(SessionAccessError::Failed)?;
+        match self.register(agent) {
+            Ok(session) => Ok(session),
+            Err(error) => self
+                .supervisor
+                .get(session_id)
+                .ok_or(SessionAccessError::Failed(error)),
+        }
+    }
+}
+
+/// The public, credential-free subset of a Pi-compatible model record.
+///
+/// Server clients need these fields to display and select models. Endpoint
+/// configuration, headers, compatibility hooks, and provider credentials stay
+/// on the server.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerModelInfo {
+    provider: String,
+    id: String,
+    name: String,
+    api: String,
+    reasoning: bool,
+    input: Vec<String>,
+    context_window: u64,
+    #[serde(rename = "maxTokens")]
+    max_tokens: u64,
+}
+
+impl From<ModelRecord> for ServerModelInfo {
+    fn from(model: ModelRecord) -> Self {
+        Self {
+            provider: model.provider,
+            id: model.id,
+            name: model.name,
+            api: model.api,
+            reasoning: model.capabilities.reasoning,
+            input: model.capabilities.input_modalities,
+            context_window: model.context_window,
+            max_tokens: model.max_output_tokens,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SessionAccessError {
+    NotFound(SessionId),
+    Archived(SessionId),
+    Failed(anyhow::Error),
+}
+
+impl From<SessionError> for SessionAccessError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::SessionNotFound(session_id) => Self::NotFound(session_id),
+            other => Self::Failed(other.into()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ForkSessionError {
+    NotFound,
+    Archived,
+    InvalidTarget,
+    Busy,
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for ForkSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("session or entry was not found"),
+            Self::Archived => formatter.write_str("the source session is archived"),
+            Self::InvalidTarget => formatter.write_str("fork position is invalid for this entry"),
+            Self::Busy => formatter.write_str("fork requires an idle agent session"),
+            Self::Failed(error) => write!(formatter, "could not create forked session: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ForkSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed(error) => Some(error.as_ref()),
+            Self::NotFound | Self::Archived | Self::InvalidTarget | Self::Busy => None,
+        }
+    }
+}
+
+pub(crate) struct SessionForkTarget {
+    pub(crate) entry: Option<EntryId>,
+    pub(crate) selected_text: Option<String>,
+    pub(crate) selected_images: Vec<ImageContent>,
+}
+
+pub(crate) fn select_fork_target(
+    source: &SessionSnapshot,
+    entry_id: Option<EntryId>,
+    position: Option<SessionForkPosition>,
+) -> std::result::Result<SessionForkTarget, ForkSessionError> {
+    let (entry, selected_text, selected_images) = match entry_id {
+        Some(entry_id) => {
+            let entry = source.entry(entry_id).ok_or(ForkSessionError::NotFound)?;
+            match position.unwrap_or(SessionForkPosition::Before) {
+                SessionForkPosition::At => (Some(entry_id), None, Vec::new()),
+                SessionForkPosition::Before => {
+                    if entry.kind != "message" {
+                        return Err(ForkSessionError::InvalidTarget);
+                    }
+                    let message_type = entry.data.get("type").and_then(serde_json::Value::as_str);
+                    let payload = entry.data.get("payload");
+                    match message_type {
+                        Some("user") => (
+                            entry.parent_id,
+                            payload
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            Vec::new(),
+                        ),
+                        Some("user_with_images") => {
+                            let payload = payload.ok_or(ForkSessionError::InvalidTarget)?;
+                            let text = payload
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            let images = payload
+                                .get("images")
+                                .and_then(serde_json::Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            let images = images
+                                .iter()
+                                .cloned()
+                                .map(serde_json::from_value::<ImageContent>)
+                                .collect::<std::result::Result<Vec<_>, _>>()
+                                .map_err(|error| ForkSessionError::Failed(error.into()))?;
+                            (entry.parent_id, text, images)
+                        }
+                        _ => return Err(ForkSessionError::InvalidTarget),
+                    }
+                }
+            }
+        }
+        None => {
+            if position == Some(SessionForkPosition::Before) {
+                return Err(ForkSessionError::InvalidTarget);
+            }
+            (
+                Some(source.active_leaf.ok_or(ForkSessionError::InvalidTarget)?),
+                None,
+                Vec::new(),
+            )
+        }
+    };
+    Ok(SessionForkTarget {
+        entry,
+        selected_text,
+        selected_images,
+    })
+}
+
+pub(crate) fn fork_session_error_text(error: ForkSessionError) -> String {
+    match error {
+        ForkSessionError::NotFound => "session or entry was not found".into(),
+        ForkSessionError::Archived => "the source session is archived".into(),
+        ForkSessionError::InvalidTarget => "fork position is invalid for this entry".into(),
+        ForkSessionError::Busy => "fork requires an idle agent session".into(),
+        ForkSessionError::Failed(error) => format!("{error:#}"),
+    }
+}
+
+pub(crate) fn fork_rpc_response(
+    id: Option<String>,
+    command: impl Into<String>,
+    session_id: SessionId,
+    selected_text: Option<String>,
+    selected_images: Vec<ImageContent>,
+    include_text: bool,
+) -> RpcResponse {
+    let mut data = json!({
+        "cancelled": false,
+        "sessionId": session_id.to_string(),
+    });
+    if include_text {
+        if let Some(selected_text) = selected_text {
+            data["text"] = json!(selected_text);
+        }
+        if !selected_images.is_empty() {
+            data["selectedImages"] = json!(selected_images);
+        }
+    }
+    RpcResponse::success(id, command, Some(data))
+}
+
+impl std::fmt::Display for SessionAccessError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(session_id) => write!(formatter, "session {session_id} does not exist"),
+            Self::Archived(session_id) => write!(formatter, "session {session_id} is archived"),
+            Self::Failed(error) => write!(formatter, "could not attach to session: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionAccessError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::Archived(_) => None,
+            Self::Failed(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+/// A client attachment to one server-owned session worker.
+#[derive(Clone)]
+pub struct SessionHandle {
+    pub(crate) session_id: SessionId,
+    pub(crate) commands: mpsc::Sender<WorkerRequest>,
+    pub(crate) events: SessionEventHub,
+    pending: PendingInteractionRouter,
+    pub(crate) rpc_requests: RpcRequestLedger,
+    queue: AgentQueueHandle,
+    session_reader: SessionReadHandle,
+    pub(crate) shutdown: watch::Receiver<bool>,
+}
+
+/// Ordered event subscription with pending interactions and an initial replay.
+/// After a resync control, the current interaction set precedes live delivery.
+pub struct SessionSubscription {
+    pending: VecDeque<PublishedSessionEvent>,
+    receiver: broadcast::Receiver<PublishedSessionEvent>,
+    pub(crate) base_cursor: u64,
+    pending_router: PendingInteractionRouter,
+    pending_interaction_snapshot_ids: HashSet<u64>,
+}
+
+impl SessionSubscription {
+    /// Receive the next replayed or live session event.
+    pub async fn recv(
+        &mut self,
+    ) -> std::result::Result<RpcOutputRecord, broadcast::error::RecvError> {
+        self.recv_published().await.map(|event| event.record)
+    }
+
+    pub(crate) async fn recv_published(
+        &mut self,
+    ) -> std::result::Result<PublishedSessionEvent, broadcast::error::RecvError> {
+        loop {
+            let (event, from_receiver) = if let Some(event) = self.pending.pop_front() {
+                (event, false)
+            } else {
+                (self.receiver.recv().await?, true)
+            };
+            if let Some(event) = self.process_received_event(event, from_receiver) {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub(crate) fn try_recv_published(
+        &mut self,
+    ) -> std::result::Result<PublishedSessionEvent, broadcast::error::TryRecvError> {
+        loop {
+            let (event, from_receiver) = if let Some(event) = self.pending.pop_front() {
+                (event, false)
+            } else {
+                (self.receiver.try_recv()?, true)
+            };
+            if let Some(event) = self.process_received_event(event, from_receiver) {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn process_received_event(
+        &mut self,
+        event: PublishedSessionEvent,
+        from_receiver: bool,
+    ) -> Option<PublishedSessionEvent> {
+        match &event.record {
+            RpcOutputRecord::Event(value)
+                if value.get("type").and_then(serde_json::Value::as_str)
+                    == Some("server_resync_required") =>
+            {
+                self.queue_resync_interactions();
+            }
+            RpcOutputRecord::InteractionRequest(request)
+                if from_receiver && self.pending_interaction_snapshot_ids.contains(&request.id) =>
+            {
+                return None;
+            }
+            RpcOutputRecord::InteractionResolved(resolved) => {
+                self.pending_interaction_snapshot_ids.remove(&resolved.id);
+            }
+            _ => {}
+        }
+        Some(event)
+    }
+
+    fn queue_resync_interactions(&mut self) {
+        // Subscription-local records drain before the live receiver. This
+        // makes the set below a replacement snapshot between the resync
+        // control and later interaction changes, including oversized-event
+        // controls that are not created by cursor replay.
+        let requests = {
+            let router = read_lock(&self.pending_router);
+            let pending = mutex_lock(&router);
+            ordered_pending_interaction_records(&pending)
+        };
+        self.pending_interaction_snapshot_ids = requests.iter().map(|request| request.id).collect();
+        self.pending
+            .extend(requests.into_iter().map(|record| PublishedSessionEvent {
+                cursor: None,
+                replayed: false,
+                record: RpcOutputRecord::InteractionRequest(record),
+            }));
+    }
+}
+
+impl SessionHandle {
+    /// Return the persistent ID of the attached session.
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.queue.status().running
+            || self.session_reader.is_compacting()
+            || self.events.is_bash_running()
+    }
+
+    /// Set the persistent session name through its worker command queue.
+    pub async fn set_session_name(&self, name: &str) -> Result<()> {
+        let response = self
+            .request(RpcInputRecord::Command(RpcCommand::SetSessionName {
+                id: None,
+                name: name.to_owned(),
+            }))
+            .await?;
+        match response {
+            Some(RpcOutputRecord::Response(response)) if response.success => Ok(()),
+            Some(RpcOutputRecord::Response(response)) => {
+                bail!(
+                    "set session name failed: {}",
+                    response.error.unwrap_or_default()
+                )
+            }
+            _ => bail!("set session name returned no command response"),
+        }
+    }
+
+    /// Subscribe to live agent and interaction events for this session.
+    pub fn subscribe(&self) -> SessionSubscription {
+        self.subscribe_with_cursor(None, false, false)
+    }
+
+    /// Subscribe at a session-local cursor, replaying retained events before
+    /// live delivery and emitting a resync control when the cursor has a gap.
+    pub(crate) fn subscribe_from(&self, after: Option<u64>) -> SessionSubscription {
+        self.subscribe_with_cursor(after, true, false)
+    }
+
+    pub(crate) fn subscribe_after_lag(&self, after: Option<u64>) -> SessionSubscription {
+        self.subscribe_with_cursor(after, true, true)
+    }
+
+    fn subscribe_with_cursor(
+        &self,
+        after: Option<u64>,
+        include_cursor_controls: bool,
+        force_resync: bool,
+    ) -> SessionSubscription {
+        // Interaction creation sends its event while holding this same lock.
+        // Taking the receiver before releasing it makes replay and live delivery
+        // gap-free without delivering the same pending request twice.
+        let _router_guard = read_lock(&self.pending);
+        let pending_state = Arc::clone(&_router_guard);
+        let pending = mutex_lock(&pending_state);
+        let mut replay = self.events.snapshot(after);
+        if force_resync {
+            // Broadcast lag can drop cursorless interaction resolution records
+            // even when the cursor journal itself can replay every event.
+            replay.gap = true;
+            replay.events.clear();
+        }
+        let pending_records = if include_cursor_controls && replay.gap {
+            Vec::new()
+        } else {
+            ordered_pending_interaction_records(&pending)
+                .into_iter()
+                .map(|request| PublishedSessionEvent {
+                    cursor: None,
+                    replayed: false,
+                    record: RpcOutputRecord::InteractionRequest(request),
+                })
+                .collect()
+        };
+        let mut records = VecDeque::new();
+        if include_cursor_controls && replay.gap {
+            // The resync control must precede the authoritative interaction
+            // snapshot so clients clear stale requests before rebuilding it.
+            records.push_back(cursor_control_event(
+                replay.cursor,
+                "server_resync_required",
+            ));
+        } else {
+            records.extend(pending_records);
+        }
+        if include_cursor_controls && !replay.gap {
+            records.append(&mut replay.events);
+            records.push_back(cursor_control_event(
+                replay.cursor,
+                "server_event_stream_ready",
+            ));
+        }
+        SessionSubscription {
+            pending: records,
+            receiver: replay.receiver,
+            base_cursor: replay.cursor,
+            pending_router: Arc::clone(&self.pending),
+            pending_interaction_snapshot_ids: HashSet::new(),
+        }
+    }
+
+    /// Submit one RPC input record to the session worker.
+    ///
+    /// Commands are processed in the order they enter the worker queue. A
+    /// prompt response acknowledges acceptance; completion arrives separately
+    /// through the event subscription. Interaction responses do not produce a
+    /// command response record.
+    pub async fn request(&self, record: RpcInputRecord) -> Result<Option<RpcOutputRecord>> {
+        let permit = self
+            .commands
+            .reserve()
+            .await
+            .context("session worker is no longer available")?;
+        receive_worker_reply(enqueue_worker_request(permit, record))
+            .await
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Capture state, history, and the event cursor at one point in the worker.
+    pub async fn snapshot(&self) -> Result<SessionSnapshotResponse> {
+        self.snapshot_with_history_limit(None).await
+    }
+
+    pub(crate) async fn snapshot_with_history_limit(
+        &self,
+        recent_limit: Option<NonZeroUsize>,
+    ) -> Result<SessionSnapshotResponse> {
+        let (reply, snapshot) = oneshot::channel();
+        self.commands
+            .send(WorkerRequest::Snapshot {
+                recent_limit,
+                reply,
+            })
+            .await
+            .context("session worker is no longer available")?;
+        snapshot
+            .await
+            .context("session worker dropped the snapshot request")?
+    }
+}

@@ -17,16 +17,30 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use axum::{
+    Json,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use vanora_core::RunConfig;
 use vanora_durable::{
     ConversationId, DurableTaskId, DurableToolExecutor, EntryDraft, EntryHead, EntryRecord,
     GenerationEngine, GenerationTask, Harness, ROOT_CONVERSATION_ID, SignalDelivery, SignalKey,
-    SignalState, SubmissionCreate, SubmissionKind, SubmissionRecord, TaskDefinition, TaskFuture,
-    TaskOutcome, TaskRecord, TaskRegistry, TaskState, ToolTask,
+    SignalState, SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord, TaskDefinition,
+    TaskFuture, TaskOutcome, TaskRecord, TaskRegistry, TaskRequestConflict, TaskState, ToolTask,
 };
+use vanora_protocol::PROTOCOL_VERSION;
+
+use crate::ServerState;
+use crate::access::authorize;
+use crate::http::session_http_error_response;
+
+const DEFAULT_DURABLE_ENTRIES_PAGE_LIMIT: usize = 50;
+const MAX_DURABLE_ENTRIES_PAGE_LIMIT: usize = 200;
 
 pub const WAIT_FOR_SIGNAL_TASK_KIND: &str = "server.wait_for_signal";
 /// Durable task kind that runs one ordinary agent prompt.
@@ -434,7 +448,7 @@ struct WaitForSignalInput {
 }
 
 impl WaitForSignalInput {
-    fn parse(input: &Value) -> Result<Self> {
+    pub(crate) fn parse(input: &Value) -> Result<Self> {
         let parsed: Self = serde_json::from_value(input.clone())
             .context("wait_for_signal input must contain signal and key strings")?;
         validate_signal_key(&parsed.signal, &parsed.key)?;
@@ -526,4 +540,360 @@ fn validate_signal_key(signal: &str, key: &str) -> Result<()> {
         bail!("signal must be non-empty and contain no slash, and key must be non-empty");
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubmitDurableTaskRequest {
+    kind: String,
+    input: serde_json::Value,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    abandon_on_restart: bool,
+}
+
+pub(crate) async fn durable_task_kinds(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let task_kinds = state
+        .durable()?
+        .task_kinds()
+        .iter()
+        .map(|kind| json!({ "kind": kind.kind, "version": kind.version }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskKinds": task_kinds,
+    })))
+}
+
+pub(crate) async fn submit_durable_task(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<SubmitDurableTaskRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let durable = state.durable()?;
+    if let Some(request_id) = request.request_id.as_deref() {
+        match durable.replay(
+            request_id,
+            &request.kind,
+            &request.input,
+            request.background,
+            request.abandon_on_restart,
+        ) {
+            Ok(Some(submitted)) => return Ok(Json(durable_submission_value(submitted))),
+            Ok(None) => {}
+            Err(error) if error.downcast_ref::<TaskRequestConflict>().is_some() => {
+                return Err(StatusCode::CONFLICT);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+    durable
+        .validate_submission(&request.kind, &request.input, request.background)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let submitted = durable
+        .submit_with_request_id(
+            request.request_id,
+            &request.kind,
+            request.input,
+            request.background,
+            request.abandon_on_restart,
+        )
+        .map_err(|error| {
+            if error.downcast_ref::<TaskRequestConflict>().is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    Ok(Json(durable_submission_value(submitted)))
+}
+
+fn durable_submission_value(submitted: DurableSubmission) -> serde_json::Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "task": submitted.task,
+        "submission": submitted.submission,
+        "entry": submitted.entry,
+    })
+}
+
+pub(crate) async fn list_durable_tasks(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let tasks = state
+        .durable()?
+        .tasks()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "tasks": tasks,
+    })))
+}
+
+pub(crate) async fn get_durable_task(
+    State(state): State<ServerState>,
+    AxumPath(raw_task_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    let task = state
+        .durable()?
+        .task(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "task": task,
+    })))
+}
+
+pub(crate) async fn get_durable_submission(
+    State(state): State<ServerState>,
+    AxumPath(raw_submission_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let submission_id = parse_durable_submission_id(&raw_submission_id)?;
+    let submission = state
+        .durable()?
+        .submission(submission_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "submission": submission,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeliverDurableSignalRequest {
+    signal: String,
+    key: String,
+    version: u32,
+    value: serde_json::Value,
+}
+
+pub(crate) async fn deliver_durable_signal(
+    State(state): State<ServerState>,
+    AxumPath(raw_task_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<DeliverDurableSignalRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if request.signal.trim().is_empty()
+        || request.signal.contains('/')
+        || request.key.trim().is_empty()
+        || request.version == 0
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    let delivery = state
+        .durable()?
+        .deliver_signal(
+            task_id,
+            &request.signal,
+            &request.key,
+            request.version,
+            request.value,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match delivery {
+        SignalDelivery::Invalid => return Err(StatusCode::BAD_REQUEST),
+        SignalDelivery::NotFound => return Err(StatusCode::NOT_FOUND),
+        _ => {}
+    }
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskId": task_id,
+        "delivery": delivery,
+    })))
+}
+
+pub(crate) async fn abort_durable_task(
+    State(state): State<ServerState>,
+    AxumPath(raw_task_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let task_id = parse_durable_task_id(&raw_task_id)?;
+    if state
+        .durable()?
+        .task(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let affected = state
+        .durable()?
+        .request_abort(task_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "taskId": task_id,
+        "affected": affected,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DurableEntriesQuery {
+    after: Option<String>,
+    limit: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DurableEntriesResponse {
+    protocol_version: u32,
+    conversation_id: ConversationId,
+    entries: Vec<EntryRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_after: Option<i64>,
+}
+
+pub(crate) enum DurableEntriesHttpError {
+    Status(StatusCode),
+    InvalidLimit,
+    InvalidAfter,
+    UnknownAfter(i64),
+}
+
+impl From<StatusCode> for DurableEntriesHttpError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for DurableEntriesHttpError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::InvalidLimit => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_invalid_limit",
+                &format!("limit must be an integer between 1 and {MAX_DURABLE_ENTRIES_PAGE_LIMIT}"),
+                false,
+            ),
+            Self::InvalidAfter => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_invalid_after",
+                "after must be a positive Durable entry ID",
+                false,
+            ),
+            Self::UnknownAfter(anchor) => session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "durable_entries_unknown_after",
+                &format!("after anchor {anchor} is not an entry in this conversation"),
+                false,
+            ),
+        }
+    }
+}
+
+pub(crate) async fn get_durable_entries(
+    State(state): State<ServerState>,
+    AxumPath(raw_conversation_id): AxumPath<String>,
+    Query(query): Query<DurableEntriesQuery>,
+    headers: HeaderMap,
+) -> Result<Json<DurableEntriesResponse>, DurableEntriesHttpError> {
+    authorize(&headers, &state.owner_token)?;
+    let conversation_id = parse_durable_conversation_id(&raw_conversation_id)?;
+    if !state
+        .durable()?
+        .has_conversation(conversation_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+    let entries = state
+        .durable()?
+        .entries(conversation_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Without a cursor or limit this route keeps its original full-read shape.
+    if query.after.is_none() && query.limit.is_none() {
+        return Ok(Json(DurableEntriesResponse {
+            protocol_version: PROTOCOL_VERSION,
+            conversation_id,
+            entries,
+            next_after: None,
+        }));
+    }
+
+    let limit = match query.limit.as_deref() {
+        Some(raw_limit) => raw_limit
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=MAX_DURABLE_ENTRIES_PAGE_LIMIT).contains(limit))
+            .ok_or(DurableEntriesHttpError::InvalidLimit)?,
+        None => DEFAULT_DURABLE_ENTRIES_PAGE_LIMIT,
+    };
+    let after = match query.after.as_deref() {
+        Some(raw_after) => Some(
+            raw_after
+                .parse::<i64>()
+                .ok()
+                .filter(|after| *after > 0)
+                .ok_or(DurableEntriesHttpError::InvalidAfter)?,
+        ),
+        None => None,
+    };
+    let start = match after {
+        Some(anchor) => entries
+            .iter()
+            .position(|entry| entry.id.get() == anchor)
+            .map(|position| position + 1)
+            .ok_or(DurableEntriesHttpError::UnknownAfter(anchor))?,
+        None => 0,
+    };
+    let mut page: Vec<EntryRecord> = entries.into_iter().skip(start).take(limit + 1).collect();
+    let next_after = if page.len() > limit {
+        page.truncate(limit);
+        page.last().map(|entry| entry.id.get())
+    } else {
+        None
+    };
+    Ok(Json(DurableEntriesResponse {
+        protocol_version: PROTOCOL_VERSION,
+        conversation_id,
+        entries: page,
+        next_after,
+    }))
+}
+
+fn parse_durable_task_id(raw_id: &str) -> Result<DurableTaskId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn parse_durable_submission_id(raw_id: &str) -> Result<SubmissionId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
+}
+
+fn parse_durable_conversation_id(raw_id: &str) -> Result<ConversationId, StatusCode> {
+    let id = raw_id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
+    if id <= 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    serde_json::from_value(json!(id)).map_err(|_| StatusCode::NOT_FOUND)
 }

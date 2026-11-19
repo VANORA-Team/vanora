@@ -1,0 +1,984 @@
+//! Authenticated WebSocket transport for one attached session.
+
+use anyhow::{Result, bail};
+use axum::{
+    extract::Path, extract::Query, extract::State, extract::ws::Message, extract::ws::WebSocket,
+    extract::ws::WebSocketUpgrade, http::HeaderMap, http::StatusCode, http::header,
+    response::Response,
+};
+use futures_util::stream::FuturesUnordered;
+use serde::Deserialize;
+use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
+use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch};
+use vanora_core::{EntryId, SessionForkPosition, SessionId};
+use vanora_protocol::{
+    COMMAND_ABORT, COMMAND_ABORT_BASH, COMMAND_ABORT_RETRY, COMMAND_BASH, COMMAND_CLEAR_QUEUE,
+    COMMAND_CLONE, COMMAND_COMPACT, COMMAND_CYCLE_MODEL, COMMAND_CYCLE_THINKING_LEVEL,
+    COMMAND_EXPORT_HTML, COMMAND_FOLLOW_UP, COMMAND_FORK, COMMAND_GET_AVAILABLE_MODELS,
+    COMMAND_GET_AVAILABLE_THINKING_LEVELS, COMMAND_GET_COMMANDS, COMMAND_GET_ENTRIES,
+    COMMAND_GET_FORK_MESSAGES, COMMAND_GET_LAST_ASSISTANT_TEXT, COMMAND_GET_MESSAGES,
+    COMMAND_GET_SESSION_STATS, COMMAND_GET_STATE, COMMAND_GET_TREE, COMMAND_NEW_SESSION,
+    COMMAND_PROMPT, COMMAND_REPLY_INTERACTION, COMMAND_SET_AUTO_COMPACTION, COMMAND_SET_AUTO_RETRY,
+    COMMAND_SET_FOLLOW_UP_MODE, COMMAND_SET_MODEL, COMMAND_SET_SESSION_NAME,
+    COMMAND_SET_STEERING_MODE, COMMAND_SET_THINKING_LEVEL, COMMAND_STEER, COMMAND_SWITCH_SESSION,
+    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcWebSocketInput,
+    SessionEventEnvelope, SessionEventType, serialized_json_size,
+};
+
+use crate::access::{
+    AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
+    grant_recheck_delay,
+};
+use crate::grants::{SessionGrantId, SessionGrantStore};
+use crate::sessions::{
+    PublishedSessionEvent, SessionHandle, SessionManager, SessionSubscription, fork_rpc_response,
+    fork_session_error_text,
+};
+use crate::{ServerState, SessionHttpError, authenticate};
+
+use crate::http::attach_http_session;
+use crate::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
+use crate::session_worker::wait_for_worker_shutdown;
+
+use futures_util::{SinkExt, StreamExt};
+
+const SOCKET_OUTBOUND_CAPACITY: usize = 128;
+const SOCKET_INBOUND_CAPACITY: usize = 64;
+const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+pub(crate) const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
+pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct SocketRpcRequest {
+    record: RpcInputRecord,
+    request_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct SessionWebSocketQuery {
+    #[serde(default)]
+    after: Option<u64>,
+}
+
+pub(crate) async fn session_websocket(
+    State(state): State<ServerState>,
+    Path(raw_session_id): Path<String>,
+    Query(resume): Query<SessionWebSocketQuery>,
+    headers: HeaderMap,
+    websocket: WebSocketUpgrade,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate(&headers, &state)?;
+    let revocations = state.grant_revocations.subscribe();
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let requested_protocols = headers
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !requested_protocols
+        .split(',')
+        .map(str::trim)
+        .any(|protocol| protocol == WEBSOCKET_SUBPROTOCOL)
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+
+    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let sessions = state.sessions.clone();
+    let grants = Arc::clone(&state.grants);
+    Ok(websocket
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES)
+        .protocols([WEBSOCKET_SUBPROTOCOL])
+        .on_upgrade(move |socket| {
+            websocket_connection(
+                socket,
+                session,
+                sessions,
+                grants,
+                principal,
+                revocations,
+                resume.after,
+            )
+        }))
+}
+
+pub(crate) fn parse_websocket_input(
+    text: &str,
+) -> std::result::Result<RpcWebSocketInput, Box<RpcResponse>> {
+    // Parse the JSON value first so a well-formed request with an unknown
+    // command type can receive a correlated failure instead of a generic
+    // parse error. Malformed JSON keeps the uncorrelated "parse" response.
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| Box::new(RpcResponse::failure(None, "parse", error.to_string())))?;
+    match serde_json::from_value::<RpcWebSocketInput>(value.clone()) {
+        Ok(input) => Ok(input),
+        Err(error) => {
+            if let Some((id, command)) = unknown_command_correlation(&value) {
+                return Err(Box::new(RpcResponse::failure(
+                    id,
+                    command.clone(),
+                    format!("unknown command: {command}"),
+                )));
+            }
+            Err(Box::new(RpcResponse::failure(
+                None,
+                "parse",
+                error.to_string(),
+            )))
+        }
+    }
+}
+
+/// Recover the correlation ID and command name from an unknown command
+/// object. Known commands that fail to decode keep the generic parse error.
+fn unknown_command_correlation(value: &serde_json::Value) -> Option<(Option<String>, String)> {
+    let object = value.as_object()?;
+    let command = object.get("type")?.as_str()?;
+    if known_websocket_record_type(command) {
+        return None;
+    }
+    let id = object
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some((id, command.to_owned()))
+}
+
+fn known_websocket_record_type(command: &str) -> bool {
+    matches!(
+        command,
+        COMMAND_PROMPT
+            | COMMAND_STEER
+            | COMMAND_FOLLOW_UP
+            | COMMAND_ABORT
+            | COMMAND_CLEAR_QUEUE
+            | COMMAND_SET_STEERING_MODE
+            | COMMAND_SET_FOLLOW_UP_MODE
+            | COMMAND_SET_THINKING_LEVEL
+            | COMMAND_SET_MODEL
+            | COMMAND_CYCLE_MODEL
+            | COMMAND_GET_AVAILABLE_MODELS
+            | COMMAND_CYCLE_THINKING_LEVEL
+            | COMMAND_GET_AVAILABLE_THINKING_LEVELS
+            | COMMAND_SET_AUTO_COMPACTION
+            | COMMAND_SET_AUTO_RETRY
+            | COMMAND_ABORT_RETRY
+            | COMMAND_REPLY_INTERACTION
+            | COMMAND_BASH
+            | COMMAND_ABORT_BASH
+            | COMMAND_EXPORT_HTML
+            | COMMAND_SET_SESSION_NAME
+            | COMMAND_COMPACT
+            | COMMAND_NEW_SESSION
+            | COMMAND_FORK
+            | COMMAND_CLONE
+            | COMMAND_SWITCH_SESSION
+            | COMMAND_GET_STATE
+            | COMMAND_GET_MESSAGES
+            | COMMAND_GET_FORK_MESSAGES
+            | COMMAND_GET_ENTRIES
+            | COMMAND_GET_TREE
+            | COMMAND_GET_LAST_ASSISTANT_TEXT
+            | COMMAND_GET_SESSION_STATS
+            | COMMAND_GET_COMMANDS
+            | "rpc_request"
+            | "interaction_response"
+    )
+}
+
+fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
+    match record {
+        RpcInputRecord::Command(command) => (
+            command.id().map(str::to_owned),
+            command.command_name().to_owned(),
+        ),
+        RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
+    }
+}
+
+pub(crate) enum SocketOutput {
+    Record(RpcOutputRecord),
+    SessionEvent {
+        session_id: SessionId,
+        record: RpcOutputRecord,
+    },
+    SetSession {
+        session_id: SessionId,
+        acknowledged: oneshot::Sender<()>,
+    },
+    Ping,
+    Flush,
+    Close,
+}
+
+enum SubscriptionSwitch {
+    Prepare {
+        session: SessionHandle,
+        acknowledged: oneshot::Sender<()>,
+    },
+    Activate {
+        acknowledged: oneshot::Sender<()>,
+    },
+}
+
+enum DrainSubscriptionResult {
+    CaughtUp,
+    Lagged,
+    Closed,
+}
+
+async fn send_published_event(
+    sender: &mpsc::Sender<SocketOutput>,
+    session_id: SessionId,
+    event: PublishedSessionEvent,
+    last_cursor: &mut Option<u64>,
+) -> bool {
+    let record = match (event.cursor, event.replayed, event.record) {
+        (Some(cursor), replayed, RpcOutputRecord::Event(event)) => {
+            *last_cursor = Some(cursor);
+            RpcOutputRecord::SessionEvent(SessionEventEnvelope {
+                event_type: SessionEventType::Event,
+                session_id: session_id.to_string(),
+                cursor,
+                replayed,
+                event,
+            })
+        }
+        (cursor, _, record) => {
+            if let Some(cursor) = cursor {
+                *last_cursor = Some(cursor);
+            }
+            record
+        }
+    };
+    sender
+        .send(SocketOutput::SessionEvent { session_id, record })
+        .await
+        .is_ok()
+}
+
+async fn drain_subscription_pending(
+    sender: &mpsc::Sender<SocketOutput>,
+    session_id: SessionId,
+    subscription: &mut SessionSubscription,
+    last_cursor: &mut Option<u64>,
+) -> DrainSubscriptionResult {
+    loop {
+        match subscription.try_recv_published() {
+            Ok(event) => {
+                if !send_published_event(sender, session_id, event, last_cursor).await {
+                    return DrainSubscriptionResult::Closed;
+                }
+            }
+            Err(broadcast::error::TryRecvError::Empty) => {
+                return DrainSubscriptionResult::CaughtUp;
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                return DrainSubscriptionResult::Lagged;
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                return DrainSubscriptionResult::Closed;
+            }
+        }
+    }
+}
+
+async fn recover_event_subscription(
+    sender: &mpsc::Sender<SocketOutput>,
+    session: &SessionHandle,
+    subscription: &mut SessionSubscription,
+    last_cursor: &mut Option<u64>,
+) -> bool {
+    loop {
+        *subscription = session.subscribe_after_lag(*last_cursor);
+        match drain_subscription_pending(sender, session.session_id(), subscription, last_cursor)
+            .await
+        {
+            DrainSubscriptionResult::CaughtUp => return true,
+            DrainSubscriptionResult::Lagged => continue,
+            DrainSubscriptionResult::Closed => return false,
+        }
+    }
+}
+
+fn websocket_output_message(record: &RpcOutputRecord) -> Option<Message> {
+    let size = serialized_json_size(record).ok()?;
+    let json = if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+        let RpcOutputRecord::Response(response) = record else {
+            return None;
+        };
+        let id = response.id.as_ref().filter(|id| id.len() <= 1024).cloned();
+        let replacement = RpcResponse::failure(
+            id,
+            response.command.clone(),
+            format!(
+                "response is {size} bytes; the WebSocket limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+            ),
+        );
+        if serialized_json_size(&replacement).ok()? > MAX_WEBSOCKET_MESSAGE_BYTES {
+            return None;
+        }
+        serde_json::to_string(&replacement).ok()?
+    } else {
+        serde_json::to_string(record).ok()?
+    };
+    Some(Message::Text(json.into()))
+}
+
+pub(crate) async fn wait_for_websocket_idle(
+    mut activity: watch::Receiver<tokio::time::Instant>,
+    outbound: &mpsc::Sender<SocketOutput>,
+) {
+    let mut last_frame = *activity.borrow_and_update();
+    let mut ping_sent = false;
+    loop {
+        tokio::select! {
+            biased;
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                last_frame = *activity.borrow_and_update();
+                ping_sent = false;
+            }
+            () = tokio::time::sleep_until(last_frame + WEBSOCKET_IDLE_TIMEOUT) => return,
+            sent = async {
+                tokio::time::sleep_until(last_frame + WEBSOCKET_PING_AFTER).await;
+                outbound.send(SocketOutput::Ping).await
+            }, if !ping_sent => {
+                if sent.is_err() {
+                    return;
+                }
+                ping_sent = true;
+            }
+        }
+    }
+}
+
+async fn websocket_connection(
+    socket: WebSocket,
+    session: SessionHandle,
+    sessions: SessionManager,
+    grants: Arc<SessionGrantStore>,
+    principal: AuthenticatedPrincipal,
+    mut revocations: broadcast::Receiver<SessionGrantId>,
+    resume_after: Option<u64>,
+) {
+    let attached_session_id = session.session_id();
+    let grant_id = match &principal {
+        AuthenticatedPrincipal::Grant { grant, .. } => Some(grant.id),
+        AuthenticatedPrincipal::Owner => None,
+    };
+    let connection_revoked = Arc::new(AtomicBool::new(false));
+    let (session_shutdown_updates, mut session_shutdown) = watch::channel(session.shutdown.clone());
+    let mut subscription = session.subscribe_from(resume_after);
+    let initial_cursor = subscription.base_cursor;
+    let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
+    let (subscription_switches, mut subscription_switch_receiver) = mpsc::channel(1);
+    let event_sender = outbound.clone();
+    let mut event_session_id = session.session_id();
+    let mut event_session = session.clone();
+    let event_task = tokio::spawn(async move {
+        let mut prepared_session = None;
+        let mut paused = false;
+        let mut last_event_cursor = Some(resume_after.unwrap_or(initial_cursor));
+        loop {
+            tokio::select! {
+                biased;
+                switch = subscription_switch_receiver.recv() => {
+                    let Some(switch) = switch else {
+                        break;
+                    };
+                    match switch {
+                        SubscriptionSwitch::Prepare { session, acknowledged } => {
+                            loop {
+                                match drain_subscription_pending(
+                                    &event_sender,
+                                    event_session_id,
+                                    &mut subscription,
+                                    &mut last_event_cursor,
+                                ).await {
+                                    DrainSubscriptionResult::CaughtUp => break,
+                                    DrainSubscriptionResult::Lagged => {
+                                        if !recover_event_subscription(
+                                            &event_sender,
+                                            &event_session,
+                                            &mut subscription,
+                                            &mut last_event_cursor,
+                                        ).await {
+                                            return;
+                                        }
+                                    }
+                                    DrainSubscriptionResult::Closed => return,
+                                }
+                            }
+                            prepared_session = Some(session);
+                            paused = true;
+                            let _ = acknowledged.send(());
+                        }
+                        SubscriptionSwitch::Activate { acknowledged } => {
+                            if let Some(session) = prepared_session.take() {
+                                event_session_id = session.session_id();
+                                event_session = session;
+                                session_shutdown_updates.send_replace(event_session.shutdown.clone());
+                                subscription = event_session.subscribe_from(None);
+                                last_event_cursor = Some(subscription.base_cursor);
+                            }
+                            paused = false;
+                            let _ = acknowledged.send(());
+                        }
+                    }
+                }
+                event = subscription.recv_published(), if !paused => {
+                    match event {
+                        Ok(event) => {
+                            if !send_published_event(
+                                &event_sender,
+                                event_session_id,
+                                event,
+                                &mut last_event_cursor,
+                            ).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !recover_event_subscription(
+                                &event_sender,
+                                &event_session,
+                                &mut subscription,
+                                &mut last_event_cursor,
+                            ).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let (mut socket_sender, mut socket_receiver) = socket.split();
+    let writer_revoked = Arc::clone(&connection_revoked);
+    let mut writer_session_id = session.session_id();
+    let mut writer_task = tokio::spawn(async move {
+        while let Some(output) = outbound_receiver.recv().await {
+            if writer_revoked.load(Ordering::SeqCst) {
+                let _ = socket_sender.send(Message::Close(None)).await;
+                break;
+            }
+            let message = match output {
+                SocketOutput::Record(record) => {
+                    let Some(message) = websocket_output_message(&record) else {
+                        break;
+                    };
+                    message
+                }
+                SocketOutput::SessionEvent { session_id, record } => {
+                    if session_id != writer_session_id {
+                        continue;
+                    }
+                    let Some(message) = websocket_output_message(&record) else {
+                        break;
+                    };
+                    message
+                }
+                SocketOutput::SetSession {
+                    session_id,
+                    acknowledged,
+                } => {
+                    writer_session_id = session_id;
+                    let _ = acknowledged.send(());
+                    continue;
+                }
+                SocketOutput::Ping => Message::Ping(Default::default()),
+                SocketOutput::Flush => {
+                    if socket_sender.flush().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                SocketOutput::Close => {
+                    let _ = socket_sender.send(Message::Close(None)).await;
+                    break;
+                }
+            };
+            if socket_sender.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (requests, request_receiver) = mpsc::channel::<SocketRpcRequest>(SOCKET_INBOUND_CAPACITY);
+    let dispatch_task = tokio::spawn(dispatch_requests(
+        request_receiver,
+        session,
+        outbound.clone(),
+        sessions,
+        subscription_switches,
+    ));
+    let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
+    let mut grant_recheck =
+        tokio::time::interval_at(grant_recheck_at, std::time::Duration::from_secs(1));
+    grant_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let (received_frame, frame_activity) = watch::channel(tokio::time::Instant::now());
+    let read_socket = async {
+        loop {
+            tokio::select! {
+                revocation = revocations.recv(), if grant_id.is_some() => {
+                    match revocation {
+                        Ok(revoked_id) if Some(revoked_id) == grant_id => {
+                            connection_revoked.store(true, Ordering::SeqCst);
+                            let _ = outbound.try_send(SocketOutput::Close);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            match active_grant_for_connection(&principal, attached_session_id, &grants) {
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => {
+                                    connection_revoked.store(true, Ordering::SeqCst);
+                                    let _ = outbound.try_send(SocketOutput::Close);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            connection_revoked.store(true, Ordering::SeqCst);
+                            let _ = outbound.try_send(SocketOutput::Close);
+                            break;
+                        }
+                    }
+                }
+                _ = grant_recheck.tick() => {
+                    if matches!(&principal, AuthenticatedPrincipal::Grant { .. }) {
+                        match active_grant_for_connection(&principal, attached_session_id, &grants) {
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => {
+                                connection_revoked.store(true, Ordering::SeqCst);
+                                let _ = outbound.try_send(SocketOutput::Close);
+                                break;
+                            }
+                        }
+                    }
+                }
+                result = socket_receiver.next() => {
+                    let Some(Ok(message)) = result else {
+                        break;
+                    };
+                    received_frame.send_replace(tokio::time::Instant::now());
+                    match message {
+                        Message::Text(text) => match parse_websocket_input(text.as_str()) {
+                            Ok(input) => {
+                                let (record, request_id) = match input {
+                                    RpcWebSocketInput::Request(envelope) => (
+                                        RpcInputRecord::Command(envelope.command),
+                                        Some(envelope.request_id),
+                                    ),
+                                    RpcWebSocketInput::Record(record) => (record, None),
+                                };
+                                if request_id.as_deref().is_some_and(|request_id| {
+                                    request_id.trim().is_empty()
+                                        || request_id.len() > MAX_RPC_REQUEST_ID_BYTES
+                                }) {
+                                    let (id, command) = rpc_correlation(&record);
+                                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                        id,
+                                        command,
+                                        format!(
+                                            "requestId must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes"
+                                        ),
+                                    ));
+                                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
+                                    Ok(RpcAccess::Allowed) => {
+                                        if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(RpcAccess::Forbidden) => {
+                                        let (id, command) = rpc_correlation(&record);
+                                        let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                            id,
+                                            command,
+                                            "permission denied: grant does not allow this RPC",
+                                        ));
+                                        if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(RpcAccess::Revoked) | Err(_) => {
+                                        connection_revoked.store(true, Ordering::SeqCst);
+                                        let _ = outbound.try_send(SocketOutput::Close);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(response) => {
+                                let record = RpcOutputRecord::Response(*response);
+                                if outbound.send(SocketOutput::Record(record)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        },
+                        Message::Binary(_) => {
+                            let record = RpcOutputRecord::Response(RpcResponse::failure(
+                                None,
+                                "parse",
+                                "binary WebSocket messages are not accepted; send a JSON text record",
+                            ));
+                            if outbound.send(SocketOutput::Record(record)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Ping(_) => {
+                            if outbound.send(SocketOutput::Flush).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Pong(_) => {}
+                        Message::Close(_) => break,
+                    }
+                }
+                _ = &mut writer_task => break,
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_attached_worker_stop(&mut session_shutdown) => {
+            connection_revoked.store(true, Ordering::SeqCst);
+            let _ = outbound.try_send(SocketOutput::Close);
+        }
+        () = read_socket => {}
+        // This deadline also cancels reads stalled on an output or command queue.
+        () = wait_for_websocket_idle(frame_activity, &outbound) => {}
+    }
+
+    let revoked = connection_revoked.load(Ordering::SeqCst);
+    drop(requests);
+    dispatch_task.abort();
+    event_task.abort();
+    if revoked {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
+    } else {
+        writer_task.abort();
+    }
+}
+
+/// Wait for the currently attached worker, following owner session switches.
+async fn wait_for_attached_worker_stop(
+    shutdown_updates: &mut watch::Receiver<watch::Receiver<bool>>,
+) {
+    loop {
+        let mut worker_shutdown = shutdown_updates.borrow_and_update().clone();
+        tokio::select! {
+            biased;
+            changed = shutdown_updates.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = wait_for_worker_shutdown(&mut worker_shutdown) => return,
+        }
+    }
+}
+
+async fn switch_websocket_session(
+    current_session: &mut SessionHandle,
+    new_session: SessionHandle,
+    outbound: &mpsc::Sender<SocketOutput>,
+    subscription_switches: &mpsc::Sender<SubscriptionSwitch>,
+) -> bool {
+    let (prepare_acknowledged, prepare_response) = oneshot::channel();
+    if subscription_switches
+        .send(SubscriptionSwitch::Prepare {
+            session: new_session.clone(),
+            acknowledged: prepare_acknowledged,
+        })
+        .await
+        .is_err()
+        || prepare_response.await.is_err()
+    {
+        return false;
+    }
+
+    let (session_acknowledged, session_response) = oneshot::channel();
+    if outbound
+        .send(SocketOutput::SetSession {
+            session_id: new_session.session_id(),
+            acknowledged: session_acknowledged,
+        })
+        .await
+        .is_err()
+        || session_response.await.is_err()
+    {
+        return false;
+    }
+
+    let (activate_acknowledged, activate_response) = oneshot::channel();
+    if subscription_switches
+        .send(SubscriptionSwitch::Activate {
+            acknowledged: activate_acknowledged,
+        })
+        .await
+        .is_err()
+        || activate_response.await.is_err()
+    {
+        return false;
+    }
+
+    *current_session = new_session;
+    true
+}
+
+async fn dispatch_requests(
+    mut requests: mpsc::Receiver<SocketRpcRequest>,
+    mut session: SessionHandle,
+    outbound: mpsc::Sender<SocketOutput>,
+    sessions: SessionManager,
+    subscription_switches: mpsc::Sender<SubscriptionSwitch>,
+) {
+    let mut replies = FuturesUnordered::new();
+    loop {
+        let input = tokio::select! {
+            biased;
+            Some(reply) = replies.next() => {
+                if !send_socket_reply(&outbound, reply).await {
+                    return;
+                }
+                continue;
+            }
+            input = requests.recv(), if replies.len() < SOCKET_INBOUND_CAPACITY => input,
+        };
+        let Some(input) = input else {
+            return;
+        };
+        let SocketRpcRequest { record, request_id } = input;
+        let switches_session = matches!(
+            &record,
+            RpcInputRecord::Command(
+                RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
+            )
+        );
+        if switches_session && request_id.is_some() {
+            let (id, command) = rpc_correlation(&record);
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command,
+                "requestId is not supported for new_session, fork, or clone; use the raw command form",
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        if switches_session {
+            // These commands change what subsequent frames refer to. Send
+            // replies from the old session before rebinding the connection.
+            while let Some(reply) = replies.next().await {
+                if !send_socket_reply(&outbound, reply).await {
+                    return;
+                }
+            }
+        }
+        if let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record {
+            let id = id.clone();
+            let parent_session = parent_session.clone();
+            let prepare_result =
+                request_session_command(&session, RpcCommand::Abort { id: None }).await;
+            if let Err(error) = prepare_result {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    "new_session",
+                    format!("could not settle the current session: {error:#}"),
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let clear_result =
+                request_session_command(&session, RpcCommand::ClearQueue { id: None }).await;
+            if let Err(error) = clear_result {
+                let response = RpcOutputRecord::Response(RpcResponse::failure(
+                    id,
+                    "new_session",
+                    format!("could not clear the current session queue: {error:#}"),
+                ));
+                if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let new_session = match sessions.create_session_with_parent(parent_session.as_deref()) {
+                Ok(session) => session,
+                Err(error) => {
+                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                        id,
+                        "new_session",
+                        format!("could not create a new session: {error:#}"),
+                    ));
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            if !switch_websocket_session(
+                &mut session,
+                new_session,
+                &outbound,
+                &subscription_switches,
+            )
+            .await
+            {
+                break;
+            }
+            let response = RpcOutputRecord::Response(RpcResponse::success(
+                id.clone(),
+                "new_session",
+                Some(
+                    serde_json::to_value(vanora_protocol::NewSessionResult {
+                        cancelled: false,
+                        session_id: Some(session.session_id().to_string()),
+                    })
+                    .expect("new session result is serializable"),
+                ),
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let (id, command) = match &record {
+            RpcInputRecord::Command(command) => (
+                command.id().map(str::to_owned),
+                command.command_name().to_owned(),
+            ),
+            RpcInputRecord::InteractionResponse(_) => (None, "interaction_response".to_owned()),
+        };
+        if session.is_busy()
+            && matches!(
+                &record,
+                RpcInputRecord::Command(RpcCommand::Fork { .. } | RpcCommand::Clone { .. })
+            )
+        {
+            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                id,
+                command.clone(),
+                format!("{command} requires an idle agent session"),
+            ));
+            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        let fork_result = match &record {
+            RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
+                let result = match entry_id.parse::<EntryId>() {
+                    Ok(entry_id) => sessions
+                        .fork_session(
+                            session.session_id(),
+                            Some(entry_id),
+                            Some(SessionForkPosition::Before),
+                        )
+                        .await
+                        .map_err(fork_session_error_text),
+                    Err(error) => Err(error.to_string()),
+                };
+                Some((result, true))
+            }
+            RpcInputRecord::Command(RpcCommand::Clone { .. }) => {
+                let result = sessions
+                    .fork_session(session.session_id(), None, Some(SessionForkPosition::At))
+                    .await
+                    .map_err(fork_session_error_text);
+                Some((result, false))
+            }
+            _ => None,
+        };
+        if let Some((result, include_text)) = fork_result {
+            match result {
+                Ok((new_session, selected_text, selected_images)) => {
+                    let response = RpcOutputRecord::Response(fork_rpc_response(
+                        id,
+                        command,
+                        new_session.session_id(),
+                        selected_text,
+                        selected_images,
+                        include_text,
+                    ));
+                    if !switch_websocket_session(
+                        &mut session,
+                        new_session,
+                        &outbound,
+                        &subscription_switches,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let response =
+                        RpcOutputRecord::Response(RpcResponse::failure(id, command, error));
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Enqueue in socket order so an immediate abort cannot overtake the
+        // work it cancels. Await replies independently so a long request
+        // cannot prevent the worker from receiving that abort or a read.
+        let reply = enqueue_socket_request(&session, request_id, record).await;
+        replies.push(resolve_socket_reply(reply, id, command));
+    }
+}
+
+async fn send_socket_reply(
+    outbound: &mpsc::Sender<SocketOutput>,
+    reply: Option<RpcOutputRecord>,
+) -> bool {
+    match reply {
+        Some(reply) => outbound.send(SocketOutput::Record(reply)).await.is_ok(),
+        None => true,
+    }
+}
+
+async fn request_session_command(session: &SessionHandle, command: RpcCommand) -> Result<()> {
+    if let Some(RpcOutputRecord::Response(response)) =
+        session.request(RpcInputRecord::Command(command)).await?
+        && !response.success
+    {
+        bail!(
+            "{}",
+            response
+                .error
+                .unwrap_or_else(|| "the session rejected the command".to_owned())
+        );
+    }
+    Ok(())
+}
