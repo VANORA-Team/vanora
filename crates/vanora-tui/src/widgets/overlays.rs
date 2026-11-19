@@ -119,6 +119,28 @@ fn select_row(label: &str, description: &str, selected: bool, width: u16) -> Lin
     }
 }
 
+/// One branch-picker row: `→ label` when selected, `  label` otherwise.
+///
+/// pi prints every tree entry as one text row, so the label keeps the indentation the tree
+/// builder put in front of it and there is no label or description column. The row is clipped to
+/// `width`, so an entry always paints one row; the selected row is padded to `width` because the
+/// ANSI builder padded inside the styled segment.
+fn branch_row(label: &str, selected: bool, width: u16) -> Line<'static> {
+    let prefix = if selected { "→ " } else { "  " };
+    let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
+    let style = if selected {
+        theme::style(Some("text"), Some("selectedBg"))
+    } else {
+        theme::fg("muted")
+    };
+    let line = text::line(vec![text::span(style, content)]);
+    if selected {
+        text::pad(line, width.max(1))
+    } else {
+        line
+    }
+}
+
 /// `content` as one row per newline, each row carrying `style`; a span never carries a line break.
 fn styled_rows(style: ratatui::style::Style, content: &str) -> Vec<Line<'static>> {
     content
@@ -391,17 +413,18 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let description = if item.has_children {
-            if item.folded { "folded" } else { "expanded" }
-        } else {
-            ""
-        };
-        rows.push(select_row(
-            &item.label,
-            description,
-            index == picker.selected,
-            width,
-        ));
+        let selected = index == picker.selected;
+        rows.push(match picker.kind {
+            BranchPickerKind::Tree => branch_row(&item.label, selected, width),
+            BranchPickerKind::Fork => {
+                let description = if item.has_children {
+                    if item.folded { "folded" } else { "expanded" }
+                } else {
+                    ""
+                };
+                select_row(&item.label, description, selected, width)
+            }
+        });
     }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
@@ -1258,11 +1281,74 @@ mod tests {
         assert_eq!(row_text(&narrow), "→ dark    ");
     }
 
+    #[test]
+    fn tree_rows_render_the_whole_indented_label_without_a_description_column() {
+        init_test_theme();
+        let deep = format!("{}deep entry", "│   ".repeat(12));
+        let mut items = branch_items(2);
+        items[0].label = deep.clone();
+        items[1].label = "second entry".to_owned();
+        let app = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Tree,
+                items,
+                selected: 0,
+                tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
+            });
+        });
+
+        let rows = branch_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[1]).trim_end(),
+            format!("→ {deep}"),
+            "the deep indentation keeps the entry text instead of filling a fixed label column"
+        );
+        assert_eq!(
+            text::line_width(&rows[1]),
+            80,
+            "the selected row is padded to the full width"
+        );
+        assert_eq!(
+            row_text(&rows[2]),
+            "  second entry",
+            "an unselected row keeps the same marker column"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                let content = row_text(row);
+                !content.contains("expanded") && !content.contains("folded")
+            }),
+            "the tree has no description column"
+        );
+        assert_eq!(
+            text::line_width(&branch_picker(&app, 40)[1]),
+            40,
+            "an entry deeper than the terminal clips to one row"
+        );
+    }
+
     fn row_text(line: &Line<'_>) -> String {
         line.spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    /// The ANSI form of one branch-picker row, built from the content the line builder paints.
+    fn legacy_branch_row(label: &str, selected: bool, width: u16) -> String {
+        let prefix = if selected { "→ " } else { "  " };
+        let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
+        if selected {
+            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
+            theme::styled(
+                Some("text"),
+                Some("selectedBg"),
+                &format!("{content}{}", " ".repeat(padding)),
+            )
+        } else {
+            theme::foreground("muted", &content)
+        }
     }
 
     /// The ANSI form of one select-list row, built from the content the line builder paints.
@@ -1540,17 +1626,19 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let description = if item.has_children {
-                    if item.folded { "folded" } else { "expanded" }
-                } else {
-                    ""
+                let selected = index == picker.selected;
+                let row = match picker.kind {
+                    BranchPickerKind::Tree => legacy_branch_row(&item.label, selected, width),
+                    BranchPickerKind::Fork => {
+                        let description = if item.has_children {
+                            if item.folded { "folded" } else { "expanded" }
+                        } else {
+                            ""
+                        };
+                        legacy_select_row(&item.label, description, selected, width)
+                    }
                 };
-                overlay.push_str(&legacy_select_row(
-                    &item.label,
-                    description,
-                    index == picker.selected,
-                    width,
-                ));
+                overlay.push_str(&row);
                 overlay.push('\n');
             }
             if picker.items.len() > VISIBLE_PICKER_ITEMS {
