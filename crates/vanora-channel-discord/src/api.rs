@@ -813,8 +813,22 @@ mod tests {
             .expect("multipart content type");
         let body = String::from_utf8_lossy(&request.body).into_owned();
         assert!(body.contains(&format!("--{boundary}\r\n")));
-        assert!(body.contains("name=\"payload_json\""));
-        assert!(body.contains("\"attachments\":[{\"filename\":\"chart.png\",\"id\":\"0\"}]"));
+        let marker_at = body
+            .find("name=\"payload_json\"")
+            .expect("payload_json part");
+        let json_start = body[marker_at..]
+            .find("\r\n\r\n")
+            .expect("payload part headers")
+            + marker_at
+            + 4;
+        let json_end = body[json_start..]
+            .find("\r\n")
+            .expect("payload part terminator")
+            + json_start;
+        let payload: serde_json::Value =
+            serde_json::from_str(&body[json_start..json_end]).expect("payload_json JSON");
+        assert_eq!(payload["attachments"][0]["filename"], "chart.png");
+        assert_eq!(payload["attachments"][0]["id"], "0");
         assert!(body.contains("name=\"files[0]\"; filename=\"chart.png\""));
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
         std::fs::remove_file(&path).expect("remove the fixture image");
