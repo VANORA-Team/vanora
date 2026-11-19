@@ -6084,7 +6084,7 @@ fn open_thinking_picker(app: &mut App) {
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = format!(
-        "Thinking level · current: {} · ↑/↓ select · Enter apply · Esc cancel",
+        "Thinking level · current: {}",
         thinking_selection_label(app.thinking_selection)
     );
 }
@@ -8896,7 +8896,7 @@ impl App {
                                     selected,
                                     tree: Some(tree),
                                 });
-                                self.status = "Session tree (remote, read-only) · ↑/↓ move · PgUp/PgDn page · Shift+T label time · type to search · Ctrl+T/U/A filter · Esc cancel".to_owned();
+                                self.status = "Session tree (remote, read-only)".to_owned();
                             }
                         }
                         Err(error) => {
@@ -19158,9 +19158,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     panel.detail = None;
                     app.scroll_from_bottom = 0;
-                    app.status =
-                        "Durable tasks · ↑/↓ select · Enter details · r refresh · Esc close · read-only"
-                            .to_owned();
+                    app.status = "Durable tasks · read-only".to_owned();
                 }
                 KeyCode::Char('r') if plain => {
                     let task_id = panel.detail.as_ref().map(|detail| detail.task.id);
@@ -19573,7 +19571,7 @@ fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
                     cursor: current_name.graphemes(true).count(),
                     name: current_name,
                 });
-                app.status = "Rename session · Enter save · Esc cancel · Ctrl+U clear".to_owned();
+                app.status = "Rename session".to_owned();
             } else {
                 app.status = "No session selected to rename".to_owned();
             }
