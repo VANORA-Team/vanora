@@ -10,11 +10,21 @@ path = "src/bin/vanora-channel-echo.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
+uuid.workspace = true
 vanora-channel = { path = "../vanora-channel" }
+vanora-client = { path = "../vanora-client" }
+vanora-protocol = { path = "../vanora-protocol" }
 
 [dev-dependencies]
+axum.workspace = true
+futures-util.workspace = true
 tempfile = "=3.27.0"
+vanora-core = { path = "../vanora-core" }
+vanora-server = { path = "../vanora-server" }

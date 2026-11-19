@@ -1,0 +1,604 @@
+//! Chat rendering and reply mapping for pending core interactions.
+
+use std::collections::HashMap;
+
+use vanora_channel::{
+    Button, ButtonStyle, ButtonsCapability, Capabilities, Document, measure_text,
+};
+use vanora_protocol::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision};
+
+use crate::render::chunk_document;
+
+/// Largest permission payload shown in a chat message.
+const INPUT_PREVIEW_CHARS: usize = 600;
+
+/// One reply a platform button or numbered command can produce.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingReply {
+    pub interaction_id: u64,
+    pub response: InteractionResponse,
+}
+
+/// Short opaque button values mapped back to their interaction reply.
+///
+/// The map lives in memory: a resolved or expired token simply stops resolving.
+#[derive(Debug, Default)]
+pub struct TokenRegistry {
+    next: u64,
+    by_value: HashMap<String, PendingReply>,
+    by_interaction: HashMap<u64, Vec<String>>,
+}
+
+impl TokenRegistry {
+    pub fn new() -> Self {
+        Self {
+            next: 1,
+            by_value: HashMap::new(),
+            by_interaction: HashMap::new(),
+        }
+    }
+
+    /// Assign one token per choice and return the button rows.
+    ///
+    /// Returns `None` when the platform cannot carry the rows or a token does
+    /// not fit its callback payload limit, so the caller can fall back to a
+    /// numbered list.
+    pub fn register(
+        &mut self,
+        interaction_id: u64,
+        rows: Vec<Vec<(String, InteractionResponse)>>,
+        limits: &ButtonsCapability,
+    ) -> Option<Vec<Vec<Button>>> {
+        let total: usize = rows.iter().map(Vec::len).sum();
+        if !limits.supported
+            || rows.is_empty()
+            || total == 0
+            || rows.len() > limits.max_rows
+            || rows.iter().any(|row| row.len() > limits.max_per_row)
+            || total > limits.max_rows * limits.max_per_row
+        {
+            return None;
+        }
+
+        // Nothing is committed until every token fits the platform limit, so a
+        // rejected registration leaves the counter and map untouched.
+        let mut counter = self.next;
+        let mut encoded: Vec<Vec<(Button, InteractionResponse)>> = Vec::new();
+        for row in rows {
+            let mut built = Vec::new();
+            for (text, response) in row {
+                let value = encode_token(counter);
+                counter += 1;
+                if value.len() > limits.callback_data_max_bytes || text.trim().is_empty() {
+                    return None;
+                }
+                built.push((
+                    Button {
+                        text,
+                        value,
+                        style: match response {
+                            InteractionResponse::Permission(PermissionDecision::Deny)
+                            | InteractionResponse::Plan(PlanDecision::Deny) => ButtonStyle::Danger,
+                            _ => ButtonStyle::Default,
+                        },
+                    },
+                    response,
+                ));
+            }
+            encoded.push(built);
+        }
+        self.next = counter;
+        let mut buttons = Vec::new();
+        for row in &encoded {
+            let mut out = Vec::new();
+            for (button, response) in row {
+                self.by_value.insert(
+                    button.value.clone(),
+                    PendingReply {
+                        interaction_id,
+                        response: response.clone(),
+                    },
+                );
+                self.by_interaction
+                    .entry(interaction_id)
+                    .or_default()
+                    .push(button.value.clone());
+                out.push(button.clone());
+            }
+            buttons.push(out);
+        }
+        Some(buttons)
+    }
+
+    /// The reply registered for one button value.
+    pub fn resolve(&self, value: &str) -> Option<&PendingReply> {
+        self.by_value.get(value)
+    }
+
+    /// Drop every token of one interaction.
+    pub fn forget_interaction(&mut self, interaction_id: u64) {
+        for value in self
+            .by_interaction
+            .remove(&interaction_id)
+            .unwrap_or_default()
+        {
+            self.by_value.remove(&value);
+        }
+    }
+
+    /// Number of values currently resolving.
+    pub fn len(&self) -> usize {
+        self.by_value.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_value.is_empty()
+    }
+}
+
+fn encode_token(counter: u64) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut counter = counter;
+    let mut digits = Vec::new();
+    loop {
+        digits.push(ALPHABET[(counter % ALPHABET.len() as u64) as usize]);
+        counter /= ALPHABET.len() as u64;
+        if counter == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    String::from_utf8(digits).unwrap_or_default()
+}
+
+/// What one pending interaction asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingKind {
+    Question,
+    Permission,
+    Plan,
+}
+
+impl PendingKind {
+    fn of(kind: &InteractionKind) -> Self {
+        match kind {
+            InteractionKind::Question { .. } => Self::Question,
+            InteractionKind::Permission { .. } => Self::Permission,
+            InteractionKind::PlanApproval { .. } => Self::Plan,
+        }
+    }
+}
+
+/// A pending interaction addressable by its 1-based position in one chat.
+#[derive(Clone, Debug)]
+pub struct PendingEntry {
+    pub interaction_id: u64,
+    pub kind: PendingKind,
+    pub choices: Vec<String>,
+}
+
+/// Interactions this chat still has to answer, in arrival order.
+#[derive(Debug, Default)]
+pub struct PendingInteractions {
+    entries: Vec<PendingEntry>,
+}
+
+impl PendingInteractions {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Remember a pending interaction and return its 1-based chat position.
+    pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> usize {
+        self.remove(interaction_id);
+        let choices = match kind {
+            InteractionKind::Question { choices, .. } => choices.clone(),
+            InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. } => Vec::new(),
+        };
+        self.entries.push(PendingEntry {
+            interaction_id,
+            kind: PendingKind::of(kind),
+            choices,
+        });
+        self.entries.len()
+    }
+
+    /// Forget one interaction. Returns whether it was pending.
+    pub fn remove(&mut self, interaction_id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.interaction_id != interaction_id);
+        self.entries.len() != before
+    }
+
+    /// The interaction at a 1-based chat position.
+    pub fn get(&self, index: usize) -> Option<&PendingEntry> {
+        index
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// A numbered reply command for one pending interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InteractionCommand {
+    Allow { index: usize, session: bool },
+    Deny { index: usize },
+    Answer { index: usize, text: String },
+}
+
+/// Map a numbered command to the interaction reply it produces.
+pub fn resolve_command(
+    pending: &PendingInteractions,
+    command: &InteractionCommand,
+) -> Result<(u64, InteractionResponse), String> {
+    let index = match command {
+        InteractionCommand::Allow { index, .. }
+        | InteractionCommand::Deny { index }
+        | InteractionCommand::Answer { index, .. } => *index,
+    };
+    let Some(entry) = pending.get(index) else {
+        return Err(format!(
+            "request {index} is not pending; {} request(s) waiting",
+            pending.len()
+        ));
+    };
+    match (command, entry.kind) {
+        (InteractionCommand::Allow { session, .. }, PendingKind::Permission) => Ok((
+            entry.interaction_id,
+            InteractionResponse::Permission(if *session {
+                PermissionDecision::AllowSession
+            } else {
+                PermissionDecision::AllowOnce
+            }),
+        )),
+        (InteractionCommand::Allow { .. }, PendingKind::Plan) => Ok((
+            entry.interaction_id,
+            InteractionResponse::Plan(PlanDecision::Execute),
+        )),
+        (InteractionCommand::Deny { .. }, PendingKind::Permission) => Ok((
+            entry.interaction_id,
+            InteractionResponse::Permission(PermissionDecision::Deny),
+        )),
+        (InteractionCommand::Deny { .. }, PendingKind::Plan) => Ok((
+            entry.interaction_id,
+            InteractionResponse::Plan(PlanDecision::Deny),
+        )),
+        (InteractionCommand::Answer { text, .. }, PendingKind::Question) => {
+            let answer = match_choice(&entry.choices, text).unwrap_or_else(|| text.clone());
+            Ok((entry.interaction_id, InteractionResponse::Answer(answer)))
+        }
+        (InteractionCommand::Allow { .. }, PendingKind::Question) => {
+            Err("use `/answer <request> <text>` for a question".to_owned())
+        }
+        (InteractionCommand::Deny { .. }, PendingKind::Question) => {
+            Err("use `/answer <request> <text>` for a question".to_owned())
+        }
+        (InteractionCommand::Answer { .. }, PendingKind::Permission)
+        | (InteractionCommand::Answer { .. }, PendingKind::Plan) => {
+            Err("use `/allow <request>` or `/deny <request>` for this request".to_owned())
+        }
+    }
+}
+
+fn match_choice(choices: &[String], text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if let Ok(number) = trimmed.parse::<usize>()
+        && let Some(choice) = number.checked_sub(1).and_then(|index| choices.get(index))
+    {
+        return Some(choice.clone());
+    }
+    choices
+        .iter()
+        .find(|choice| choice.eq_ignore_ascii_case(trimmed))
+        .cloned()
+}
+
+/// Render one pending interaction into chat documents.
+///
+/// The documents carry buttons when the platform can, and a numbered fallback
+/// list otherwise. The returned documents are already chunked, so buttons are
+/// only on the last one.
+pub fn request_documents(
+    interaction_id: u64,
+    kind: &InteractionKind,
+    capabilities: &Capabilities,
+    tokens: &mut TokenRegistry,
+    pending: &mut PendingInteractions,
+) -> Vec<Document> {
+    let body = describe(kind);
+    let rows = button_rows(kind);
+    if let Some(buttons) = tokens.register(interaction_id, rows, &capabilities.buttons) {
+        pending.remove(interaction_id);
+        return chunk_document(&body, capabilities, buttons);
+    }
+    let index = pending.push(interaction_id, kind);
+    let mut body = body;
+    body.push('\n');
+    body.push('\n');
+    body.push_str(&numbered_fallback(index, kind));
+    chunk_document(&body, capabilities, Vec::new())
+}
+
+/// The message body that describes one interaction, without reply hints.
+pub fn describe(kind: &InteractionKind) -> String {
+    match kind {
+        InteractionKind::Question { question, choices } => {
+            let mut body = format!("**Question**\n\n{question}");
+            if !choices.is_empty() {
+                body.push_str("\n\n");
+                for (index, choice) in choices.iter().enumerate() {
+                    if index > 0 {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!("{}. {choice}", index + 1));
+                }
+            }
+            body
+        }
+        InteractionKind::Permission { tool_name, input } => {
+            let mut preview = serde_json::to_string_pretty(input).unwrap_or_default();
+            if measure_text(&preview, vanora_channel::LengthUnit::Chars) > INPUT_PREVIEW_CHARS {
+                preview = preview.chars().take(INPUT_PREVIEW_CHARS).collect();
+                preview.push('…');
+            }
+            format!("**Permission required: {tool_name}**\n\n```json\n{preview}\n```")
+        }
+        InteractionKind::PlanApproval { plan } => format!("**Plan approval**\n\n{plan}"),
+    }
+}
+
+/// The numbered commands that answer one interaction.
+pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
+    match kind {
+        InteractionKind::Question { choices, .. } if !choices.is_empty() => format!(
+            "Request {index}. Reply `/answer {index} <text>`, either an option number or your own answer."
+        ),
+        InteractionKind::Question { .. } => {
+            format!("Request {index}. Reply `/answer {index} <text>`.")
+        }
+        InteractionKind::Permission { .. } => format!(
+            "Request {index}. Reply `/allow {index}`, `/allow {index} session`, or `/deny {index}`."
+        ),
+        InteractionKind::PlanApproval { .. } => format!(
+            "Request {index}. Reply `/allow {index}` to run the plan or `/deny {index}` to keep planning."
+        ),
+    }
+}
+
+fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>> {
+    match kind {
+        InteractionKind::Question { choices, .. } if !choices.is_empty() => choices
+            .iter()
+            .map(|choice| vec![(choice.clone(), InteractionResponse::Answer(choice.clone()))])
+            .collect(),
+        InteractionKind::Question { .. } => Vec::new(),
+        InteractionKind::Permission { .. } => vec![
+            vec![
+                (
+                    "Allow once".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowOnce),
+                ),
+                (
+                    "Allow session".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowSession),
+                ),
+            ],
+            vec![(
+                "Deny".to_owned(),
+                InteractionResponse::Permission(PermissionDecision::Deny),
+            )],
+        ],
+        InteractionKind::PlanApproval { .. } => vec![
+            vec![
+                (
+                    "Run plan".to_owned(),
+                    InteractionResponse::Plan(PlanDecision::Execute),
+                ),
+                (
+                    "Accept edits".to_owned(),
+                    InteractionResponse::Plan(PlanDecision::AcceptEdits),
+                ),
+            ],
+            vec![
+                (
+                    "Keep planning".to_owned(),
+                    InteractionResponse::Plan(PlanDecision::KeepPlanning),
+                ),
+                (
+                    "Deny".to_owned(),
+                    InteractionResponse::Plan(PlanDecision::Deny),
+                ),
+            ],
+        ],
+    }
+}
+
+/// The body shown after an interaction is no longer pending.
+pub fn resolved_body(body: &str, note: &str) -> String {
+    format!("{body}\n\n_{note}_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(buttons: Option<(usize, usize, usize)>) -> Capabilities {
+        let mut capabilities = Capabilities::minimal(4096);
+        if let Some((max_rows, max_per_row, max_bytes)) = buttons {
+            capabilities.buttons = ButtonsCapability {
+                supported: true,
+                max_rows,
+                max_per_row,
+                callback_data_max_bytes: max_bytes,
+            };
+        }
+        capabilities
+    }
+
+    fn permission() -> InteractionKind {
+        InteractionKind::Permission {
+            tool_name: "write".to_owned(),
+            input: serde_json::json!({"path": "a.txt"}),
+        }
+    }
+
+    #[test]
+    fn button_tokens_fit_the_callback_limit() {
+        let mut tokens = TokenRegistry::new();
+        let rows = button_rows(&permission());
+        let buttons = tokens
+            .register(7, rows, &caps(Some((4, 2, 3))).buttons)
+            .expect("buttons");
+        assert_eq!(buttons.len(), 2);
+        for button in buttons.iter().flatten() {
+            assert!(button.value.len() <= 3, "{}", button.value);
+        }
+        assert_eq!(tokens.len(), 3);
+        let resolved = tokens
+            .resolve(&buttons[0][0].value)
+            .expect("first button resolves");
+        assert_eq!(resolved.interaction_id, 7);
+        assert_eq!(
+            resolved.response,
+            InteractionResponse::Permission(PermissionDecision::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn a_limit_too_small_for_tokens_falls_back_to_numbered_text() {
+        let capabilities = caps(Some((4, 2, 0)));
+        let mut capabilities = capabilities;
+        capabilities.buttons.callback_data_max_bytes = 0;
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents =
+            request_documents(1, &permission(), &capabilities, &mut tokens, &mut pending);
+        assert!(tokens.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(documents.len(), 1);
+        assert!(documents[0].buttons.is_empty());
+        assert!(documents[0].markdown.contains("`/allow 1`"));
+    }
+
+    #[test]
+    fn a_question_with_too_many_choices_uses_the_numbered_fallback() {
+        let kind = InteractionKind::Question {
+            question: "Which model?".to_owned(),
+            choices: (0..5).map(|index| format!("choice {index}")).collect(),
+        };
+        let capabilities = caps(Some((2, 2, 64)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents = request_documents(2, &kind, &capabilities, &mut tokens, &mut pending);
+        assert!(documents[0].buttons.is_empty());
+        assert!(documents[0].markdown.contains("`/answer 1 <text>`"));
+        assert!(documents[0].markdown.contains("2. choice 1"));
+    }
+
+    #[test]
+    fn numbered_commands_map_to_interaction_replies() {
+        let mut pending = PendingInteractions::new();
+        assert_eq!(pending.push(11, &permission()), 1);
+        let question = InteractionKind::Question {
+            question: "Where?".to_owned(),
+            choices: vec!["spring".to_owned(), "autumn".to_owned()],
+        };
+        assert_eq!(pending.push(12, &question), 2);
+
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 1,
+                    session: true
+                }
+            ),
+            Ok((
+                11,
+                InteractionResponse::Permission(PermissionDecision::AllowSession)
+            ))
+        );
+        assert_eq!(
+            resolve_command(&pending, &InteractionCommand::Deny { index: 1 }),
+            Ok((
+                11,
+                InteractionResponse::Permission(PermissionDecision::Deny)
+            ))
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Answer {
+                    index: 2,
+                    text: "2".to_owned()
+                }
+            ),
+            Ok((12, InteractionResponse::Answer("autumn".to_owned())))
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Answer {
+                    index: 2,
+                    text: "free text".to_owned()
+                }
+            ),
+            Ok((12, InteractionResponse::Answer("free text".to_owned())))
+        );
+        assert!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 3,
+                    session: false
+                }
+            )
+            .is_err()
+        );
+        assert!(resolve_command(&pending, &InteractionCommand::Deny { index: 2 }).is_err());
+    }
+
+    #[test]
+    fn button_interactions_are_not_numbered() {
+        let kind = InteractionKind::Question {
+            question: "Which?".to_owned(),
+            choices: vec!["a".to_owned(), "b".to_owned()],
+        };
+        let capabilities = caps(Some((3, 2, 64)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents = request_documents(3, &kind, &capabilities, &mut tokens, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(documents.last().expect("documents").buttons.len(), 2);
+        assert!(!documents[0].markdown.contains("Request 1."));
+    }
+
+    #[test]
+    fn forgetting_an_interaction_invalidates_its_tokens() {
+        let mut tokens = TokenRegistry::new();
+        let rows = button_rows(&permission());
+        let buttons = tokens
+            .register(9, rows, &caps(Some((4, 2, 64))).buttons)
+            .expect("buttons");
+        let value = buttons[1][0].value.clone();
+        assert!(tokens.resolve(&value).is_some());
+        tokens.forget_interaction(9);
+        assert!(tokens.resolve(&value).is_none());
+        assert!(tokens.is_empty());
+    }
+}

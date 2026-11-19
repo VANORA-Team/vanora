@@ -1,0 +1,811 @@
+//! Platform-neutral rendering of one agent run and text chunking.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use vanora_channel::{Button, Capabilities, Document, LengthUnit, measure_text};
+
+/// Shown as soon as a run starts on a platform that cannot edit messages.
+pub const PLACEHOLDER: &str = "…";
+
+/// Streaming edits are paced at least this slowly even when a platform allows more.
+pub const MIN_EDIT_INTERVAL_MS: u64 = 800;
+
+/// Number of tool status lines a rendered message keeps.
+pub const MAX_TOOL_LINES: usize = 3;
+
+/// The interval between two streaming edits of the same run.
+pub fn edit_interval(capabilities: &Capabilities) -> Duration {
+    Duration::from_millis(capabilities.edit.min_interval_ms.max(MIN_EDIT_INTERVAL_MS))
+}
+
+/// Split markdown into documents that respect the adapter's text limit.
+///
+/// Buttons are attached to the last chunk only, because earlier chunks are
+/// edited while the run streams.
+pub fn chunk_document(
+    markdown: &str,
+    capabilities: &Capabilities,
+    buttons: Vec<Vec<Button>>,
+) -> Vec<Document> {
+    let chunks = chunk_markdown(
+        markdown,
+        capabilities.text.length_unit,
+        capabilities.text.max_len,
+    );
+    let mut documents: Vec<Document> = if chunks.is_empty() {
+        vec![Document {
+            markdown: PLACEHOLDER.to_owned(),
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        }]
+    } else {
+        chunks
+            .into_iter()
+            .map(|markdown| Document {
+                markdown,
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            })
+            .collect()
+    };
+    let rows = bounded_button_rows(capabilities, buttons);
+    if !rows.is_empty()
+        && let Some(last) = documents.last_mut()
+    {
+        last.buttons = rows;
+    }
+    documents
+}
+
+/// Drop button rows the adapter cannot carry.
+pub fn bounded_button_rows(
+    capabilities: &Capabilities,
+    rows: Vec<Vec<Button>>,
+) -> Vec<Vec<Button>> {
+    if !capabilities.buttons.supported {
+        return Vec::new();
+    }
+    let max_rows = capabilities.buttons.max_rows;
+    let max_per_row = capabilities.buttons.max_per_row;
+    let max_bytes = capabilities.buttons.callback_data_max_bytes;
+    rows.into_iter()
+        .take(max_rows)
+        .map(|row| row.into_iter().take(max_per_row).collect::<Vec<_>>())
+        .filter(|row| {
+            !row.is_empty()
+                && row
+                    .iter()
+                    .all(|button| button.value.len() <= max_bytes && !button.text.trim().is_empty())
+        })
+        .collect()
+}
+
+/// One block of markdown: a paragraph, or a fenced code block without markers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Block {
+    lines: Vec<String>,
+    /// Opening fence line such as ```` ```rust ```` for fenced blocks.
+    fence: Option<String>,
+}
+
+/// Chunk markdown at paragraph and code-fence boundaries within a text limit.
+///
+/// Chunks never split a UTF-8 scalar. A fenced block is never split without
+/// repeating its fence markers, so each chunk renders on its own.
+pub fn chunk_markdown(markdown: &str, unit: LengthUnit, max_len: usize) -> Vec<String> {
+    if markdown.is_empty() {
+        return Vec::new();
+    }
+    if max_len == 0 || measure_text(markdown, unit) <= max_len {
+        return vec![markdown.to_owned()];
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for block in parse_blocks(markdown) {
+        let text = render_block(&block);
+        if measure_text(&text, unit) <= max_len {
+            let candidate = if current.is_empty() {
+                text.clone()
+            } else {
+                format!("{current}\n\n{text}")
+            };
+            if measure_text(&candidate, unit) <= max_len {
+                current = candidate;
+            } else {
+                chunks.push(std::mem::take(&mut current));
+                current = text;
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        chunks.extend(split_block(&block, unit, max_len));
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        vec![markdown.to_owned()]
+    } else {
+        chunks
+    }
+}
+
+fn parse_blocks(markdown: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut paragraph: Vec<String> = Vec::new();
+    let mut fence: Option<String> = None;
+    let mut fenced: Vec<String> = Vec::new();
+    for line in markdown.lines() {
+        if let Some(open) = fence.as_deref() {
+            if is_closing_fence(line, open) {
+                blocks.push(Block {
+                    lines: std::mem::take(&mut fenced),
+                    fence: fence.take(),
+                });
+            } else {
+                fenced.push(line.to_owned());
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            if !paragraph.is_empty() {
+                blocks.push(Block {
+                    lines: std::mem::take(&mut paragraph),
+                    fence: None,
+                });
+            }
+            fence = Some(open);
+            continue;
+        }
+        if line.trim().is_empty() {
+            if !paragraph.is_empty() {
+                blocks.push(Block {
+                    lines: std::mem::take(&mut paragraph),
+                    fence: None,
+                });
+            }
+            continue;
+        }
+        paragraph.push(line.to_owned());
+    }
+    if let Some(open) = fence {
+        blocks.push(Block {
+            lines: fenced,
+            fence: Some(open),
+        });
+    } else if !paragraph.is_empty() {
+        blocks.push(Block {
+            lines: paragraph,
+            fence: None,
+        });
+    }
+    blocks
+}
+
+fn render_block(block: &Block) -> String {
+    match block.fence.as_deref() {
+        // An unterminated block is closed here so every chunk stands alone.
+        Some(open) => {
+            let close = closing_fence(open);
+            let mut text = String::from(open);
+            for line in &block.lines {
+                text.push('\n');
+                text.push_str(line);
+            }
+            text.push('\n');
+            text.push_str(close);
+            text
+        }
+        None => block.lines.join("\n"),
+    }
+}
+
+/// Split one oversized block into chunks, repeating fence markers on each.
+fn split_block(block: &Block, unit: LengthUnit, max_len: usize) -> Vec<String> {
+    let (open, close) = match block.fence.as_deref() {
+        Some(open) => (Some(open.to_owned()), Some(closing_fence(open).to_owned())),
+        None => (None, None),
+    };
+    let overhead = open.as_ref().map_or(0, |line| measure_text(line, unit) + 1)
+        + close
+            .as_ref()
+            .map_or(0, |line| measure_text(line, unit) + 1);
+    let budget = max_len.saturating_sub(overhead).max(1);
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for line in &block.lines {
+        for piece in split_line(line, unit, budget) {
+            let candidate = if lines.is_empty() {
+                measure_text(&piece, unit)
+            } else {
+                measure_text(&lines.join("\n"), unit) + 1 + measure_text(&piece, unit)
+            };
+            if candidate > budget && !lines.is_empty() {
+                chunks.push(lines.join("\n"));
+                lines.clear();
+            }
+            lines.push(piece);
+        }
+    }
+    if !lines.is_empty() {
+        chunks.push(lines.join("\n"));
+    }
+    chunks
+        .into_iter()
+        .map(|body| match (&open, &close) {
+            (Some(open), Some(close)) => format!("{open}\n{body}\n{close}"),
+            _ => body,
+        })
+        .collect()
+}
+
+/// Split one line at character boundaries so no piece exceeds `budget` units.
+fn split_line(line: &str, unit: LengthUnit, budget: usize) -> Vec<String> {
+    if measure_text(line, unit) <= budget {
+        return vec![line.to_owned()];
+    }
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut width = 0;
+    for character in line.chars() {
+        let character_width = measure_char(character, unit);
+        if width + character_width > budget && !current.is_empty() {
+            pieces.push(std::mem::take(&mut current));
+            width = 0;
+        }
+        current.push(character);
+        width += character_width;
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
+fn measure_char(character: char, unit: LengthUnit) -> usize {
+    match unit {
+        LengthUnit::Chars => 1,
+        LengthUnit::Utf16 => character.len_utf16(),
+        LengthUnit::Bytes => character.len_utf8(),
+    }
+}
+
+fn fence_marker(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let marker: String = trimmed
+        .chars()
+        .take_while(|character| *character == '`')
+        .collect();
+    let marker = if marker.len() < 3 {
+        trimmed
+            .chars()
+            .take_while(|character| *character == '~')
+            .collect::<String>()
+    } else {
+        marker
+    };
+    (marker.len() >= 3).then_some(trimmed.to_owned())
+}
+
+fn is_closing_fence(line: &str, open: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let marker = if open.trim_start().starts_with("~~~") {
+        '~'
+    } else {
+        '`'
+    };
+    trimmed.chars().all(|character| character == marker) && trimmed.chars().count() >= 3
+}
+
+fn closing_fence(open: &str) -> &'static str {
+    if open.trim_start().starts_with("~~~") {
+        "~~~"
+    } else {
+        "```"
+    }
+}
+
+/// One tool invocation shown under the assistant text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolStatus {
+    id: String,
+    name: String,
+    state: ToolState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+impl ToolState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Reduces the runtime events of one prompt run into a chat message body.
+#[derive(Clone, Debug)]
+pub struct Renderer {
+    unit: LengthUnit,
+    max_len: usize,
+    text: String,
+    thinking: String,
+    tools: Vec<ToolStatus>,
+    notice: Option<String>,
+    finished: bool,
+}
+
+impl Renderer {
+    /// Create a renderer for the limits of the chat's capabilities.
+    pub fn new(capabilities: &Capabilities) -> Self {
+        Self {
+            unit: capabilities.text.length_unit,
+            max_len: capabilities.text.max_len,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            notice: None,
+            finished: false,
+        }
+    }
+
+    /// Whether the run's terminal event has been rendered.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Apply one runtime event record.
+    pub fn apply(&mut self, event: &Value) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if message_role(event.get("message")) == Some("assistant") {
+                    self.text.clear();
+                    self.thinking.clear();
+                    self.tools.clear();
+                    self.notice = None;
+                }
+            }
+            Some("message_update") => {
+                let Some(inner) = event.get("assistantMessageEvent") else {
+                    return;
+                };
+                match inner.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(delta) = inner.get("delta").and_then(Value::as_str) {
+                            if !self.thinking.is_empty() {
+                                self.thinking.clear();
+                            }
+                            self.text.push_str(delta);
+                            self.notice = None;
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(delta) = inner.get("delta").and_then(Value::as_str) {
+                            self.thinking.push_str(delta);
+                        }
+                    }
+                    // Text, thinking, and tool-call boundaries change no chat content.
+                    Some(
+                        "text_start" | "text_end" | "thinking_start" | "thinking_end"
+                        | "toolcall_start" | "toolcall_delta" | "toolcall_end",
+                    ) => {}
+                    _ => {}
+                }
+            }
+            Some("message_end") => {
+                if message_role(event.get("message")) == Some("assistant") {
+                    if let Some(text) = assistant_text(event.get("message"))
+                        && !text.trim().is_empty()
+                    {
+                        self.text = text;
+                    }
+                    self.thinking.clear();
+                }
+            }
+            Some("tool_execution_start") => {
+                let id = string_field(event, "toolCallId").unwrap_or_default();
+                let name = string_field(event, "toolName").unwrap_or_else(|| "tool".to_owned());
+                self.tools.retain(|tool| tool.id != id);
+                self.tools.push(ToolStatus {
+                    id,
+                    name,
+                    state: ToolState::Running,
+                });
+                while self.tools.len() > MAX_TOOL_LINES {
+                    self.tools.remove(0);
+                }
+            }
+            Some("tool_execution_update") => {}
+            Some("tool_execution_end") => {
+                let id = string_field(event, "toolCallId").unwrap_or_default();
+                let failed = event
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.tools.iter_mut().find(|tool| tool.id == id) {
+                    Some(tool) => {
+                        tool.state = if failed {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Done
+                        };
+                    }
+                    None => {
+                        let name =
+                            string_field(event, "toolName").unwrap_or_else(|| "tool".to_owned());
+                        self.tools.push(ToolStatus {
+                            id,
+                            name,
+                            state: if failed {
+                                ToolState::Failed
+                            } else {
+                                ToolState::Done
+                            },
+                        });
+                        while self.tools.len() > MAX_TOOL_LINES {
+                            self.tools.remove(0);
+                        }
+                    }
+                }
+            }
+            Some("auto_retry_start") => {
+                let attempt = event
+                    .get("attempt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let max = event
+                    .get("maxAttempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                self.notice = Some(format!("retrying (attempt {attempt}/{max})…"));
+            }
+            Some("auto_retry_end") => {
+                let success = event
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.notice = (!success).then(|| "retry failed".to_owned());
+            }
+            Some("compaction_start") => self.notice = Some("compacting context…".to_owned()),
+            Some("compaction_end") => {
+                let aborted = event
+                    .get("aborted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let outcome = event
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.notice = Some(match outcome {
+                    "failed" => "compaction failed".to_owned(),
+                    _ if aborted => "compaction aborted".to_owned(),
+                    _ => "context compacted".to_owned(),
+                });
+            }
+            Some("session_settled") => {
+                self.finished = true;
+                let outcome = event
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                if outcome != "completed" {
+                    let error = event.get("error").and_then(Value::as_str);
+                    self.notice = Some(match error {
+                        Some(error) => format!("run {outcome}: {error}"),
+                        None => format!("run {outcome}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The assembled message body without chunking.
+    pub fn body(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let text = self.text.trim_end();
+        if !text.is_empty() {
+            parts.push(text.to_owned());
+        } else if !self.thinking.is_empty() {
+            parts.push("_thinking…_".to_owned());
+        }
+        if !self.tools.is_empty() {
+            let mut lines = String::new();
+            for tool in &self.tools {
+                if !lines.is_empty() {
+                    lines.push('\n');
+                }
+                lines.push_str(&format!("- {} · {}", tool.name, tool.state.label()));
+            }
+            parts.push(lines);
+        }
+        if let Some(notice) = &self.notice {
+            parts.push(format!("_{notice}_"));
+        }
+        parts.join("\n\n")
+    }
+
+    /// The message documents for the current state.
+    pub fn documents(&self) -> Vec<Document> {
+        let body = self.body();
+        let chunks = chunk_markdown(&body, self.unit, self.max_len);
+        if chunks.is_empty() {
+            return vec![Document {
+                markdown: PLACEHOLDER.to_owned(),
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            }];
+        }
+        chunks
+            .into_iter()
+            .map(|markdown| Document {
+                markdown,
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            })
+            .collect()
+    }
+}
+
+fn message_role(message: Option<&Value>) -> Option<&str> {
+    message?.get("role")?.as_str()
+}
+
+fn string_field(event: &Value, key: &str) -> Option<String> {
+    event.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The text blocks of one Pi assistant message.
+fn assistant_text(message: Option<&Value>) -> Option<String> {
+    let message = message?;
+    match message.get("content") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(blocks)) => {
+            let mut text = String::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let Some(part) = block.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn choice_button(text: impl Into<String>, value: impl Into<String>) -> Button {
+        Button {
+            text: text.into(),
+            value: value.into(),
+            style: vanora_channel::ButtonStyle::Default,
+        }
+    }
+
+    fn caps(max_len: usize, unit: LengthUnit) -> Capabilities {
+        let mut capabilities = Capabilities::minimal(max_len);
+        capabilities.text.length_unit = unit;
+        capabilities
+    }
+
+    #[test]
+    fn text_deltas_and_tool_executions_build_one_body() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        renderer.apply(&json!({"type": "message_start", "message": {"role": "assistant"}}));
+        renderer.apply(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello"},
+        }));
+        renderer.apply(&json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call-1",
+            "toolName": "read",
+            "args": {},
+        }));
+        renderer.apply(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": " world"},
+        }));
+        renderer.apply(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call-1",
+            "toolName": "read",
+            "isError": false,
+            "result": {"content": []},
+        }));
+        assert_eq!(renderer.body(), "Hello world\n\n- read · done");
+    }
+
+    #[test]
+    fn the_final_message_text_replaces_streamed_text() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        renderer.apply(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "part"},
+        }));
+        renderer.apply(&json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "complete answer"}]},
+        }));
+        assert_eq!(renderer.body(), "complete answer");
+    }
+
+    #[test]
+    fn at_most_three_tool_lines_are_kept() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        for index in 0..5 {
+            renderer.apply(&json!({
+                "type": "tool_execution_start",
+                "toolCallId": format!("call-{index}"),
+                "toolName": format!("tool{index}"),
+            }));
+        }
+        let body = renderer.body();
+        assert_eq!(body.lines().count(), MAX_TOOL_LINES);
+        assert!(body.contains("tool4"));
+        assert!(!body.contains("tool1"));
+    }
+
+    #[test]
+    fn a_settled_run_keeps_a_short_notice() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        renderer.apply(&json!({
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 3,
+            "delayMs": 2000,
+            "errorMessage": "overloaded",
+        }));
+        assert_eq!(renderer.body(), "_retrying (attempt 1/3)…_");
+        renderer.apply(&json!({"type": "auto_retry_end", "success": true, "attempt": 1}));
+        assert_eq!(renderer.body(), "");
+        renderer.apply(&json!({
+            "type": "session_settled",
+            "promptId": "p",
+            "outcome": "failed",
+            "success": false,
+            "error": "boom",
+        }));
+        assert!(renderer.finished());
+        assert_eq!(renderer.body(), "_run failed: boom_");
+    }
+
+    #[test]
+    fn thinking_is_visible_only_before_the_answer_starts() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        renderer.apply(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_delta", "delta": "hmm"},
+        }));
+        assert_eq!(renderer.body(), "_thinking…_");
+        renderer.apply(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "answer"},
+        }));
+        assert_eq!(renderer.body(), "answer");
+    }
+
+    #[test]
+    fn chunking_never_splits_a_utf16_surrogate_pair() {
+        let text = "😀".repeat(10);
+        let chunks = chunk_markdown(&text, LengthUnit::Utf16, 8);
+        assert_eq!(chunks.len(), 3);
+        let widths: Vec<usize> = chunks
+            .iter()
+            .map(|chunk| measure_text(chunk, LengthUnit::Utf16))
+            .collect();
+        assert_eq!(widths, vec![8, 8, 4]);
+        for chunk in &chunks {
+            assert!(chunk.chars().all(|character| character == '😀'));
+        }
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunking_never_splits_a_utf8_scalar() {
+        let text = "a😀b".repeat(4);
+        let chunks = chunk_markdown(&text, LengthUnit::Bytes, 5);
+        for chunk in &chunks {
+            assert!(measure_text(chunk, LengthUnit::Bytes) <= 5);
+        }
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunking_prefers_paragraph_boundaries() {
+        let markdown = "first paragraph\n\nsecond paragraph\n\nthird paragraph";
+        let chunks = chunk_markdown(markdown, LengthUnit::Chars, 20);
+        assert_eq!(
+            chunks,
+            vec![
+                "first paragraph".to_owned(),
+                "second paragraph".to_owned(),
+                "third paragraph".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn every_chunk_of_a_long_code_block_keeps_its_fence() {
+        let markdown = "```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```";
+        let chunks = chunk_markdown(markdown, LengthUnit::Chars, 24);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("```rust"), "{chunk}");
+            assert!(chunk.ends_with("```"), "{chunk}");
+            assert!(measure_text(chunk, LengthUnit::Chars) <= 24, "{chunk}");
+        }
+    }
+
+    #[test]
+    fn an_unclosed_fence_is_closed_in_every_chunk() {
+        let markdown = "```\nline one\nline two\nline three\nline four";
+        let chunks = chunk_markdown(markdown, LengthUnit::Chars, 20);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("```\n"), "{chunk}");
+            assert!(chunk.ends_with("\n```"), "{chunk}");
+        }
+    }
+
+    #[test]
+    fn a_document_without_content_renders_a_placeholder() {
+        let documents = chunk_document("", &caps(100, LengthUnit::Chars), Vec::new());
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].markdown, PLACEHOLDER);
+    }
+
+    #[test]
+    fn buttons_are_attached_to_the_last_chunk_only() {
+        let markdown = "first paragraph\n\nsecond paragraph";
+        let mut capabilities = caps(18, LengthUnit::Chars);
+        capabilities.buttons = vanora_channel::ButtonsCapability {
+            supported: true,
+            max_rows: 2,
+            max_per_row: 2,
+            callback_data_max_bytes: 64,
+        };
+        let documents = chunk_document(
+            markdown,
+            &capabilities,
+            vec![vec![choice_button("Yes", "t1")]],
+        );
+        assert_eq!(documents.len(), 2);
+        assert!(documents[0].buttons.is_empty());
+        assert_eq!(documents[1].buttons[0][0].value, "t1");
+    }
+
+    #[test]
+    fn the_edit_interval_has_a_platform_floor() {
+        let mut capabilities = caps(100, LengthUnit::Chars);
+        assert_eq!(edit_interval(&capabilities), Duration::from_millis(800));
+        capabilities.edit.min_interval_ms = 1200;
+        assert_eq!(edit_interval(&capabilities), Duration::from_millis(1200));
+    }
+}

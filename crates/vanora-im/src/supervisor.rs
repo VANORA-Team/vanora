@@ -44,6 +44,8 @@ pub struct Channel {
     pub name: String,
     pub instance: String,
     pub capabilities: Capabilities,
+    /// Directory the adapter writes downloaded attachments below.
+    pub spool_dir: PathBuf,
     outbound: mpsc::Sender<Outbound>,
 }
 
@@ -107,7 +109,7 @@ pub async fn spawn_channels(
         let (ready, ready_rx) = oneshot::channel();
         let runtime = ChannelRuntime {
             config: channel.clone(),
-            spool_dir,
+            spool_dir: spool_dir.clone(),
             locale: config.locale.clone(),
         };
         tokio::spawn(channel_task(
@@ -122,6 +124,7 @@ pub async fn spawn_channels(
                 name: channel.name.clone(),
                 instance,
                 capabilities,
+                spool_dir: spool_dir.clone(),
                 outbound,
             }),
             Ok(Ok(Err(error))) => {

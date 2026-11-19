@@ -4330,12 +4330,22 @@ name = "vanora-im"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "url",
+ "uuid",
  "vanora-channel",
+ "vanora-client",
+ "vanora-core",
+ "vanora-protocol",
+ "vanora-server",
 ]
 
 [[package]]

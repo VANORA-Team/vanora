@@ -1,14 +1,20 @@
 //! Chat IM bridge: drives Vanora sessions from platform-neutral channel adapters.
 
+pub mod binding;
+pub mod bridge;
+pub mod commands;
 pub mod config;
+pub mod interactions;
+pub mod render;
+pub mod state;
 pub mod supervisor;
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
-use vanora_channel::{AdapterRecord, ChatKind, ChatRef};
 
+pub use bridge::{Bridge, forward_inbound};
 pub use config::{ChannelConfig, ImConfig, ServerConfig};
 pub use supervisor::{Channel, InboundRecord, spawn_channels};
 
@@ -21,7 +27,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let spool_root = state_dir.join("spool");
     crate::supervisor::create_private_dir(&spool_root)?;
 
-    let (inbound, mut inbound_rx) = mpsc::channel(256);
+    let (inbound, inbound_rx) = mpsc::channel(256);
     let (shutdown, _) = watch::channel(false);
     let channels = spawn_channels(&config, inbound, &shutdown, &spool_root).await?;
     for channel in &channels {
@@ -34,46 +40,12 @@ pub async fn run(config_path: &Path) -> Result<()> {
         );
     }
 
-    let logger = tokio::spawn(async move {
-        while let Some(record) = inbound_rx.recv().await {
-            log_inbound(&record);
-        }
-    });
-
-    let result = tokio::signal::ctrl_c().await;
+    let bridge = Bridge::start(config, channels).await?;
+    let forwarding = tokio::spawn(forward_inbound(bridge, inbound_rx));
+    let result = tokio::select! {
+        result = tokio::signal::ctrl_c() => result.context("listen for Ctrl-C"),
+        _ = forwarding => Ok(()),
+    };
     let _ = shutdown.send(true);
-    logger.abort();
-    result.context("listen for Ctrl-C")
-}
-
-fn log_inbound(record: &InboundRecord) {
-    match &record.record {
-        AdapterRecord::Message(message) => eprintln!(
-            "vanora im: [{}] message from {} in {} ({} chars, {} attachments)",
-            record.channel,
-            message.sender.id,
-            chat_label(&message.chat),
-            message.text.chars().count(),
-            message.attachments.len()
-        ),
-        AdapterRecord::Action(action) => eprintln!(
-            "vanora im: [{}] action {} from {} in {}",
-            record.channel,
-            action.value,
-            action.sender.id,
-            chat_label(&action.chat)
-        ),
-        AdapterRecord::Notice(notice) => eprintln!(
-            "vanora im: [{}] {:?}: {}",
-            record.channel, notice.level, notice.message
-        ),
-        AdapterRecord::Hello(_) | AdapterRecord::Reply(_) => {}
-    }
-}
-
-fn chat_label(chat: &ChatRef) -> String {
-    match chat.kind {
-        ChatKind::Unknown => chat.id.clone(),
-        kind => format!("{kind:?}:{}", chat.id),
-    }
+    result
 }

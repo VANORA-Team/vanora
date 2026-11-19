@@ -1,6 +1,13 @@
 //! A reference channel adapter used by the supervisor tests and manual smoke runs.
+//!
+//! Set `ECHO_LOG` to a file path to append every received bridge action
+//! to it as one JSON line. Integration tests use this to observe delivery.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::Result;
 use tokio::io::{BufReader, stdin, stdout};
@@ -36,7 +43,11 @@ async fn main() -> Result<()> {
         .await?;
 
     let mut counter = 0u64;
+    let log_path = std::env::var_os("ECHO_LOG");
     while let Some(action) = session.next_action().await? {
+        if let Some(path) = &log_path {
+            log_action(std::path::Path::new(path), &action);
+        }
         match action {
             BridgeRecord::Post(post) => {
                 if post.document.markdown == "__exit__" {
@@ -110,6 +121,16 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn log_action(path: &std::path::Path, action: &BridgeRecord) {
+    let Ok(line) = serde_json::to_string(action) else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
 }
 
 fn echo_capabilities() -> Capabilities {
