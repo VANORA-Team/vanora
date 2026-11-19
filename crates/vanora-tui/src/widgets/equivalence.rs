@@ -173,10 +173,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        App, BranchPicker, BranchPickerKind, InteractionKind, PromptAutocompleteMenu, RunState,
-        SessionId, SessionPicker, SessionScope, SessionSort, SessionUsageTotals, Tab, TabHit,
-        ThinkingLevel, ThinkingSelection, TodoStatus, TranscriptSearch, UiInteractionRequest,
-        display_width, format_token_count, goal_panel_lines,
+        App, BranchPicker, BranchPickerKind, InteractionKind, ModelPicker, PromptAutocompleteMenu,
+        RunState, ScopedModel, SessionId, SessionPicker, SessionScope, SessionSort,
+        SessionUsageTotals, Tab, TabHit, ThinkingLevel, ThinkingSelection, TodoStatus,
+        TranscriptSearch, UiInteractionRequest, display_width, format_token_count,
+        goal_panel_lines,
         image_protocol::ImageProtocol,
         keymap, plan_step_line, sanitize_single_line, theme, thinking_selection_label,
         truncate_to_width,
@@ -329,7 +330,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 51);
+        assert_eq!(cases, 57);
     }
 
     #[test]
@@ -528,6 +529,35 @@ mod tests {
         assert!(
             pending_row.contains("Delete session? Enter confirm · Esc/n cancel"),
             "the pending delete row asks for confirmation: {pending_row:?}"
+        );
+
+        let mut model_picker = test_app();
+        model_picker.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        let model_row = row(&model_picker);
+        assert!(
+            model_row.contains("type to filter") && !model_row.contains("Tab scope"),
+            "an unscoped model picker keeps the filter hint without the scope hint: {model_row:?}"
+        );
+
+        let mut scoped_model_picker = test_app();
+        scoped_model_picker.scoped_models = vec![ScopedModel {
+            provider: "test-provider".to_owned(),
+            model_id: "test-model".to_owned(),
+            thinking_level: None,
+        }];
+        scoped_model_picker.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        let scoped_model_row = row(&scoped_model_picker);
+        assert!(
+            scoped_model_row.contains("Tab scope (all/scoped)"),
+            "a scoped model picker advertises the Tab scope toggle: {scoped_model_row:?}"
         );
 
         let mut autocomplete = test_app();
@@ -1003,6 +1033,25 @@ mod tests {
             current_dir: None,
         });
         resume_picker.status = "Resume session".to_owned();
+        let mut model_picker = test_app();
+        model_picker.status = "Select a model".to_owned();
+        model_picker.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        let mut scoped_model_picker = test_app();
+        scoped_model_picker.status = "Select a model".to_owned();
+        scoped_model_picker.scoped_models = vec![ScopedModel {
+            provider: "test-provider".to_owned(),
+            model_id: "test-model".to_owned(),
+            thinking_level: None,
+        }];
+        scoped_model_picker.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
         let mut autocomplete = test_app();
         autocomplete.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
             items: Vec::new(),
@@ -1064,6 +1113,18 @@ mod tests {
             (
                 "resume picker".to_owned(),
                 resume_picker,
+                vec![idle_tab(1)],
+                0,
+            ),
+            (
+                "model picker".to_owned(),
+                model_picker,
+                vec![idle_tab(1)],
+                0,
+            ),
+            (
+                "scoped model picker".to_owned(),
+                scoped_model_picker,
                 vec![idle_tab(1)],
                 0,
             ),
@@ -1548,7 +1609,12 @@ mod tests {
         } else if app.durable_panel.is_some() {
             " · ↑/↓ select · Enter details · r refresh · Esc close · read-only".to_owned()
         } else if app.model_picker.is_some() {
-            " · type to filter · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel".to_owned()
+            if app.scoped_models.is_empty() {
+                " · type to filter · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel"
+                    .to_owned()
+            } else {
+                " · type to filter · Tab scope (all/scoped) · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel".to_owned()
+            }
         } else if app.theme_picker.is_some() {
             " · ↑/↓ preview · Enter save · Esc cancel".to_owned()
         } else if app.thinking_picker.is_some() {

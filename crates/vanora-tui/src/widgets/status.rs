@@ -62,7 +62,11 @@ pub(crate) fn status_line(
     } else if app.durable_panel.is_some() {
         " · ↑/↓ select · Enter details · r refresh · Esc close · read-only".to_owned()
     } else if app.model_picker.is_some() {
-        " · type to filter · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel".to_owned()
+        if app.scoped_models.is_empty() {
+            " · type to filter · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel".to_owned()
+        } else {
+            " · type to filter · Tab scope (all/scoped) · ↑/↓ select · Enter switch · Ctrl+S default · Esc cancel".to_owned()
+        }
     } else if app.theme_picker.is_some() {
         " · ↑/↓ preview · Enter save · Esc cancel".to_owned()
     } else if app.thinking_picker.is_some() {

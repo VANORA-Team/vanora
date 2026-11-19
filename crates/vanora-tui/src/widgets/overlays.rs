@@ -11,12 +11,12 @@
 
 use std::{borrow::Cow, iter};
 
-use ratatui::text::Line;
+use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPickerKind, InteractionKind, SessionPicker, ThinkingSelection, display_width,
-    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    App, BranchPickerKind, InteractionKind, ModelScope, SessionPicker, ThinkingSelection,
+    display_width, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
     scoped_selection_label, settings_row_value, streaming_arguments_preview, theme,
     thinking_selection_label, widgets::text,
@@ -525,28 +525,125 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-/// The model picker's description column, marked when the item is the saved default.
-fn model_picker_description(app: &App, item: &crate::PromptAutocompleteItem) -> String {
-    let mut description = sanitize_single_line(&item.description);
-    if app.default_model_value.as_deref() == Some(item.value.as_str()) {
-        if description.is_empty() {
-            description = "default".to_owned();
-        } else {
-            description.push_str(" · default");
-        }
+/// The scope toggle row, shown only when the session has a scoped model list.
+fn model_picker_scope_row(scope: ModelScope) -> Line<'static> {
+    let active = theme::fg("accent");
+    let inactive = theme::fg("muted");
+    text::line(vec![
+        text::span(theme::fg("muted"), "  Scope: "),
+        text::span(
+            if scope == ModelScope::All {
+                active
+            } else {
+                inactive
+            },
+            ModelScope::All.label(),
+        ),
+        text::span(theme::fg("muted"), " | "),
+        text::span(
+            if scope == ModelScope::Scoped {
+                active
+            } else {
+                inactive
+            },
+            ModelScope::Scoped.label(),
+        ),
+    ])
+}
+
+/// The visible prefix, query, and cursor flag of the model picker's search input.
+///
+/// The query is clipped so the reverse-video cursor space always fits inside `width`.
+fn model_picker_filter_parts(query: &str, width: u16) -> (String, String, bool) {
+    let width = usize::from(width.max(1));
+    let prefix = text::clip_text("  filter: ", width);
+    let remaining = width.saturating_sub(display_width(&prefix));
+    let show_cursor = remaining > 0;
+    let query = text::clip_text(
+        &sanitize_single_line(query),
+        remaining.saturating_sub(usize::from(show_cursor)),
+    );
+    (prefix, query, show_cursor)
+}
+
+fn model_picker_filter_row(query: &str, width: u16) -> Line<'static> {
+    let (prefix, query, show_cursor) = model_picker_filter_parts(query, width);
+    let style = theme::fg("muted");
+    let mut spans = vec![text::span(style, prefix), text::span(style, query)];
+    if show_cursor {
+        spans.push(text::span(style.add_modifier(Modifier::REVERSED), " "));
     }
-    description
+    text::line(spans)
+}
+
+/// The provider and model id of a picker value, split at its first `/`.
+fn model_picker_identity(value: &str) -> (&str, &str) {
+    value.split_once('/').unwrap_or(("", value))
+}
+
+/// One model row in pi's `{✓| } {model_id} ({name}) [{provider}]` format.
+fn model_picker_row_content(
+    app: &App,
+    item: &crate::PromptAutocompleteItem,
+    selected: bool,
+    width: u16,
+) -> String {
+    let (provider, model_id) = model_picker_identity(&item.value);
+    let cursor = if selected { "→ " } else { "  " };
+    let current = if app.current_model_value.as_deref() == Some(item.value.as_str()) {
+        "✓"
+    } else {
+        " "
+    };
+    let mut content = format!("{cursor}{current} {model_id}");
+    let name = sanitize_single_line(&item.description);
+    if !name.is_empty() && name != model_id {
+        content.push_str(&format!(" ({name})"));
+    }
+    if !provider.is_empty() {
+        content.push_str(&format!(" [{provider}]"));
+    }
+    if app.default_model_value.as_deref() == Some(item.value.as_str()) {
+        content.push_str(" · default");
+    }
+    text::clip_text(&content, usize::from(width.max(1)))
+}
+
+fn model_picker_row(
+    app: &App,
+    item: &crate::PromptAutocompleteItem,
+    selected: bool,
+    width: u16,
+) -> Line<'static> {
+    let content = model_picker_row_content(app, item, selected, width);
+    let style = if selected {
+        theme::style(Some("text"), Some("selectedBg"))
+    } else {
+        theme::fg("muted")
+    };
+    let line = text::line(vec![text::span(style, content)]);
+    if selected {
+        text::pad(line, width.max(1))
+    } else {
+        line
+    }
 }
 
 fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.model_picker else {
         return Vec::new();
     };
-    let mut rows = vec![
-        header_row("── Select model ──"),
-        muted_row(format!("  filter: {}", sanitize_single_line(&picker.query))),
-    ];
-    let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+    let mut rows = vec![header_row("── Select model ──")];
+    if !app.scoped_models.is_empty() {
+        rows.push(model_picker_scope_row(app.model_picker_scope));
+    }
+    rows.push(model_picker_filter_row(&picker.query, width));
+    let filtered = filtered_model_picker_items(
+        &picker.items,
+        &picker.query,
+        app.model_picker_scope,
+        &app.scoped_models,
+    );
     if filtered.is_empty() {
         rows.push(muted_row("  No matching models"));
     } else {
@@ -561,19 +658,7 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             .skip(start)
             .take(VISIBLE_PICKER_ITEMS)
         {
-            let current = if app.current_model_value.as_deref() == Some(&item.value) {
-                "✓"
-            } else {
-                " "
-            };
-            let label = format!("{current} {}", item.value);
-            let description = model_picker_description(app, item);
-            rows.push(select_row(
-                &label,
-                &description,
-                index == picker.selected,
-                width,
-            ));
+            rows.push(model_picker_row(app, item, index == picker.selected, width));
         }
         if filtered.len() > VISIBLE_PICKER_ITEMS {
             rows.push(muted_row(format!(
@@ -659,11 +744,11 @@ mod tests {
     use crate::widgets::{equivalence, init_test_theme, text};
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
-        ModelPicker, PromptAutocompleteItem, RunState, ScopedModelsEditor, ScopedModelsEditorItem,
-        SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor, SessionScope,
-        SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker, SettingsRow,
-        StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker, TreeLabelEditor,
-        UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
+        ModelPicker, ModelScope, PromptAutocompleteItem, RunState, ScopedModel, ScopedModelsEditor,
+        ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor,
+        SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
+        SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
+        TreeLabelEditor, UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -790,6 +875,22 @@ mod tests {
                     &format!("test-provider/model-{index}"),
                     &format!("Model {index}"),
                 )
+            })
+            .collect()
+    }
+
+    fn scoped_models(values: &[&str]) -> Vec<ScopedModel> {
+        values
+            .iter()
+            .map(|value| {
+                let (provider, model_id) = value
+                    .split_once('/')
+                    .expect("a scoped test value has a provider and model id");
+                ScopedModel {
+                    provider: provider.to_owned(),
+                    model_id: model_id.to_owned(),
+                    thinking_level: None,
+                }
             })
             .collect()
     }
@@ -1077,6 +1178,40 @@ mod tests {
                 });
             }),
         );
+        push(
+            "model picker scoped".to_owned(),
+            app_with(|app| {
+                app.scoped_models =
+                    scoped_models(&["test-provider/model-0", "test-provider/model-2"]);
+                app.model_picker_scope = ModelScope::Scoped;
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(4),
+                    query: String::new(),
+                    selected: 1,
+                });
+            }),
+        );
+        push(
+            "model picker all beside a scope".to_owned(),
+            app_with(|app| {
+                app.scoped_models = scoped_models(&["test-provider/model-1"]);
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(4),
+                    query: "model".to_owned(),
+                    selected: 2,
+                });
+            }),
+        );
+        push(
+            "model picker with a long filter".to_owned(),
+            app_with(|app| {
+                app.model_picker = Some(ModelPicker {
+                    items: model_items(3),
+                    query: "x".repeat(100),
+                    selected: 0,
+                });
+            }),
+        );
 
         for (label, selected) in SELECTIONS {
             push(
@@ -1271,7 +1406,7 @@ mod tests {
     #[test]
     fn overlay_rows_match_the_frozen_ansi_overlay() {
         let cases = overlay_cases();
-        assert_eq!(cases.len(), 46, "every overlay state stays covered");
+        assert_eq!(cases.len(), 49, "every overlay state stays covered");
         for (label, app) in cases {
             for width in WIDTHS {
                 let legacy = legacy_transcript_overlay(&app, frame_width(width));
@@ -1377,18 +1512,16 @@ mod tests {
         let rows = model_picker(&app, 80);
         let default_row = rows
             .iter()
-            .find(|row| row_text(row).contains("test-provider/model-1"))
+            .find(|row| row_text(row).contains("model-1 (Model 1) [test-provider]"))
             .expect("the default model row is visible");
         assert!(
-            row_text(default_row)
-                .trim_end()
-                .ends_with("Model 1 · default"),
-            "the default marker trails the description: {:?}",
+            row_text(default_row).trim_end().ends_with("· default"),
+            "the default marker trails the provider badge: {:?}",
             row_text(default_row)
         );
         let other_row = rows
             .iter()
-            .find(|row| row_text(row).contains("test-provider/model-0"))
+            .find(|row| row_text(row).contains("model-0 (Model 0) [test-provider]"))
             .expect("the other model row is visible");
         assert!(
             !row_text(other_row).contains("default"),
@@ -1409,6 +1542,117 @@ mod tests {
             row_text(&rows[2]).trim_end().ends_with("default"),
             "an empty description becomes the default marker: {:?}",
             row_text(&rows[2])
+        );
+        assert!(
+            !row_text(&rows[2]).contains('('),
+            "an empty name omits the parentheses: {:?}",
+            row_text(&rows[2])
+        );
+    }
+
+    #[test]
+    fn model_picker_rows_use_model_id_name_provider_and_default_marker() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.current_model_value = Some("test-provider/model-1".to_owned());
+            app.default_model_value = Some("test-provider/model-1".to_owned());
+            app.model_picker = Some(ModelPicker {
+                items: vec![
+                    model_item("test-provider/model-0", "Model 0"),
+                    model_item("test-provider/model-1", "Model 1"),
+                    model_item("test-provider/org/model-2", "Org Model 2"),
+                ],
+                query: String::new(),
+                selected: 1,
+            });
+        });
+        let rows = model_picker(&app, 80);
+
+        assert_eq!(
+            row_text(&rows[2]),
+            "    model-0 (Model 0) [test-provider]",
+            "a row keeps the model id, its parenthesised name, and the provider badge"
+        );
+        assert_eq!(
+            row_text(&rows[3]).trim_end(),
+            "→ ✓ model-1 (Model 1) [test-provider] · default",
+            "the selected row carries the default marker at the end"
+        );
+        assert_eq!(
+            row_text(&rows[4]),
+            "    org/model-2 (Org Model 2) [test-provider]",
+            "the model id is everything after the first slash"
+        );
+    }
+
+    #[test]
+    fn model_picker_filter_row_renders_a_block_cursor_and_clips_to_width() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(3),
+                query: "mod".to_owned(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        assert_eq!(row_text(&rows[1]), "  filter: mod ");
+        let cursor = rows[1].spans.last().expect("the cursor space is a span");
+        assert_eq!(cursor.content.as_ref(), " ");
+        assert!(
+            cursor.style.add_modifier.contains(Modifier::REVERSED),
+            "the cursor space is reverse video: {:?}",
+            cursor.style
+        );
+
+        let app = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(3),
+                query: "x".repeat(100),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 20);
+        assert_eq!(
+            text::line_width(&rows[1]),
+            20,
+            "the input stays on one row and clips to the width"
+        );
+        assert!(
+            rows[1]
+                .spans
+                .last()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "the clipped input still ends with the cursor"
+        );
+    }
+
+    #[test]
+    fn model_picker_scope_lists_only_scoped_models() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.scoped_models = scoped_models(&["test-provider/model-0", "test-provider/model-2"]);
+            app.model_picker_scope = ModelScope::Scoped;
+            app.model_picker = Some(ModelPicker {
+                items: model_items(4),
+                query: String::new(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        assert_eq!(row_text(&rows[1]), "  Scope: all | scoped");
+        assert_eq!(row_text(&rows[2]), "  filter:  ");
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert!(
+            body.iter().any(|row| row.contains("model-0 (Model 0)"))
+                && body.iter().any(|row| row.contains("model-2 (Model 2)")),
+            "the scoped models stay listed: {body:?}"
+        );
+        assert!(
+            !body
+                .iter()
+                .any(|row| row.contains("model-1") || row.contains("model-3")),
+            "models outside the scope are hidden: {body:?}"
         );
     }
 
@@ -1550,6 +1794,64 @@ mod tests {
     /// The ANSI form of one select-list row, built from the content the line builder paints.
     fn legacy_select_row(label: &str, description: &str, selected: bool, width: u16) -> String {
         let content = select_row_content(label, description, selected, width);
+        if selected {
+            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
+            theme::styled(
+                Some("text"),
+                Some("selectedBg"),
+                &format!("{content}{}", " ".repeat(padding)),
+            )
+        } else {
+            theme::foreground("muted", &content)
+        }
+    }
+
+    fn legacy_model_picker_scope_row(scope: ModelScope) -> String {
+        let active = |text: &str| theme::foreground("accent", text);
+        let inactive = |text: &str| theme::foreground("muted", text);
+        let all = if scope == ModelScope::All {
+            active("all")
+        } else {
+            inactive("all")
+        };
+        let scoped = if scope == ModelScope::Scoped {
+            active("scoped")
+        } else {
+            inactive("scoped")
+        };
+        format!(
+            "{}{}{}{}",
+            theme::foreground("muted", "  Scope: "),
+            all,
+            theme::foreground("muted", " | "),
+            scoped
+        )
+    }
+
+    fn legacy_model_picker_filter_row(query: &str, width: u16) -> String {
+        let (prefix, query, show_cursor) = model_picker_filter_parts(query, width);
+        let mut row = format!(
+            "{}{}",
+            theme::foreground("muted", &prefix),
+            theme::foreground("muted", &query)
+        );
+        if show_cursor {
+            let cursor = match crate::theme::foreground_parameters("muted") {
+                Some(params) => format!("\x1b[{params};7m \x1b[0m"),
+                None => "\x1b[7m \x1b[0m".to_owned(),
+            };
+            row.push_str(&cursor);
+        }
+        row
+    }
+
+    fn legacy_model_picker_row(
+        app: &App,
+        item: &crate::PromptAutocompleteItem,
+        selected: bool,
+        width: u16,
+    ) -> String {
+        let content = model_picker_row_content(app, item, selected, width);
         if selected {
             let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
             theme::styled(
@@ -1900,11 +2202,18 @@ mod tests {
         }
         if let Some(picker) = &app.model_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
-            overlay.push_str(&theme::foreground(
-                "muted",
-                &format!("  filter: {}\n", sanitize_single_line(&picker.query)),
-            ));
-            let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+            if !app.scoped_models.is_empty() {
+                overlay.push_str(&legacy_model_picker_scope_row(app.model_picker_scope));
+                overlay.push('\n');
+            }
+            overlay.push_str(&legacy_model_picker_filter_row(&picker.query, width));
+            overlay.push('\n');
+            let filtered = filtered_model_picker_items(
+                &picker.items,
+                &picker.query,
+                app.model_picker_scope,
+                &app.scoped_models,
+            );
             if filtered.is_empty() {
                 overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
             } else {
@@ -1919,16 +2228,9 @@ mod tests {
                     .skip(start)
                     .take(VISIBLE_PICKER_ITEMS)
                 {
-                    let current = if app.current_model_value.as_deref() == Some(&item.value) {
-                        "✓"
-                    } else {
-                        " "
-                    };
-                    let label = format!("{current} {}", item.value);
-                    let description = model_picker_description(app, item);
-                    overlay.push_str(&legacy_select_row(
-                        &label,
-                        &description,
+                    overlay.push_str(&legacy_model_picker_row(
+                        app,
+                        item,
                         index == picker.selected,
                         width,
                     ));

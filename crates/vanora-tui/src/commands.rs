@@ -3059,10 +3059,18 @@ pub(crate) fn parse_tui_model_command(
 pub(crate) fn filtered_model_picker_items<'a>(
     items: &'a [PromptAutocompleteItem],
     query: &str,
+    scope: ModelScope,
+    scoped_models: &[ScopedModel],
 ) -> Vec<&'a PromptAutocompleteItem> {
     let query = query.trim();
     let mut matches = items
         .iter()
+        .filter(|item| match scope {
+            ModelScope::All => true,
+            ModelScope::Scoped => scoped_models
+                .iter()
+                .any(|model| item.value == scoped_model_key(&model.provider, &model.model_id)),
+        })
         .filter_map(|item| {
             let searchable = if item.description.is_empty() {
                 item.value.clone()
@@ -3108,12 +3116,20 @@ pub(crate) fn open_model_picker(app: &mut App) {
         app.status = "No models are available for this session".to_owned();
         return;
     }
-    let selected = app
-        .current_model_value
-        .as_deref()
-        .and_then(|current| items.iter().position(|item| item.value == current))
-        .unwrap_or(0);
+    let scope = if app.scoped_models.is_empty() {
+        ModelScope::All
+    } else {
+        ModelScope::Scoped
+    };
+    let selected = {
+        let filtered = filtered_model_picker_items(&items, "", scope, &app.scoped_models);
+        app.current_model_value
+            .as_deref()
+            .and_then(|current| filtered.iter().position(|item| item.value == current))
+            .unwrap_or(0)
+    };
     app.default_model_value = preferences::default_model(&theme::settings_path());
+    app.model_picker_scope = scope;
     app.model_picker = Some(ModelPicker {
         items,
         query: String::new(),

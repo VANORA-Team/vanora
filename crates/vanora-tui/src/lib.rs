@@ -1113,6 +1113,30 @@ struct ModelPicker {
     selected: usize,
 }
 
+/// The model picker's list scope: every authenticated model, or only the session's scoped models.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ModelScope {
+    #[default]
+    All,
+    Scoped,
+}
+
+impl ModelScope {
+    fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::Scoped,
+            Self::Scoped => Self::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Scoped => "scoped",
+        }
+    }
+}
+
 struct ThemePicker {
     items: Vec<String>,
     selected: usize,
@@ -3724,6 +3748,7 @@ struct App {
     remote_access: Option<RemoteAccess>,
     access_panel: Option<AccessPanel>,
     model_picker: Option<ModelPicker>,
+    model_picker_scope: ModelScope,
     theme_picker: Option<ThemePicker>,
     thinking_picker: Option<ThinkingPicker>,
     login: Option<login::LoginUi>,
@@ -4422,6 +4447,7 @@ impl App {
             remote_access: None,
             access_panel: None,
             model_picker: None,
+            model_picker_scope: ModelScope::All,
             theme_picker: None,
             thinking_picker: None,
             login: None,
@@ -19797,20 +19823,63 @@ mod tests {
             prompt_model_autocomplete_item("google", "gemini-pro", Some("Gemini Pro")),
         ];
 
-        let filtered = filtered_model_picker_items(&items, "gpt");
+        let filtered = filtered_model_picker_items(&items, "gpt", ModelScope::All, &[]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "openai/gpt-5");
 
-        let filtered = filtered_model_picker_items(&items, "gemini");
+        let filtered = filtered_model_picker_items(&items, "gemini", ModelScope::All, &[]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "google/gemini-pro");
 
-        let filtered = filtered_model_picker_items(&items, "sonnet");
+        let filtered = filtered_model_picker_items(&items, "sonnet", ModelScope::All, &[]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "anthropic/claude-sonnet");
 
-        assert_eq!(filtered_model_picker_items(&items, "").len(), 3);
-        assert!(filtered_model_picker_items(&items, "no-such-model").is_empty());
+        assert_eq!(
+            filtered_model_picker_items(&items, "", ModelScope::All, &[]).len(),
+            3
+        );
+        assert!(
+            filtered_model_picker_items(&items, "no-such-model", ModelScope::All, &[]).is_empty()
+        );
+    }
+
+    #[test]
+    fn model_picker_scoped_filter_keeps_only_the_exact_scope_entries() {
+        let items = vec![
+            prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("google", "org/gemini-pro", Some("Gemini Pro")),
+        ];
+        let scoped = vec![
+            ScopedModel {
+                provider: "google".to_owned(),
+                model_id: "org/gemini-pro".to_owned(),
+                thinking_level: None,
+            },
+            ScopedModel {
+                provider: "openai".to_owned(),
+                model_id: "gpt-5".to_owned(),
+                thinking_level: None,
+            },
+        ];
+
+        let filtered = filtered_model_picker_items(&items, "", ModelScope::Scoped, &scoped);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["google/org/gemini-pro", "openai/gpt-5"],
+            "the scope keeps the exact provider/model keys, including model ids with a slash"
+        );
+        let filtered = filtered_model_picker_items(&items, "gemini", ModelScope::Scoped, &scoped);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, "google/org/gemini-pro");
+        assert!(
+            filtered_model_picker_items(&items, "", ModelScope::Scoped, &[]).is_empty(),
+            "a scoped picker with no scoped models lists nothing"
+        );
     }
 
     #[test]
@@ -22598,6 +22667,71 @@ mod tests {
         handle_key(&mut app, key(KeyCode::F(5)), 80);
         assert!(app.model_picker.is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn model_picker_tab_toggles_scope_when_scoped_models_exist() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let items = || {
+            vec![
+                prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+                prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+                prompt_model_autocomplete_item("google", "gemini", Some("Gemini")),
+            ]
+        };
+        let scoped = || {
+            vec![
+                ScopedModel {
+                    provider: "openai".to_owned(),
+                    model_id: "gpt-5".to_owned(),
+                    thinking_level: None,
+                },
+                ScopedModel {
+                    provider: "anthropic".to_owned(),
+                    model_id: "claude".to_owned(),
+                    thinking_level: None,
+                },
+            ]
+        };
+
+        // Without a scoped list the picker stays on All and Tab has no effect.
+        let mut app = test_app();
+        app.model_autocomplete_items = items();
+        open_model_picker(&mut app);
+        assert_eq!(app.model_picker_scope, ModelScope::All);
+        handle_key(&mut app, key(KeyCode::Tab), 80);
+        assert_eq!(app.model_picker_scope, ModelScope::All);
+        assert!(app.model_picker.is_some());
+
+        // A non-empty scoped list opens on Scoped and Tab switches between both lists.
+        let mut app = test_app();
+        app.current_model_value = Some("anthropic/claude".to_owned());
+        app.model_autocomplete_items = items();
+        app.scoped_models = scoped();
+        open_model_picker(&mut app);
+        assert_eq!(app.model_picker_scope, ModelScope::Scoped);
+        let selected = |app: &App| {
+            let picker = app.model_picker.as_ref().expect("picker stays open");
+            let filtered = filtered_model_picker_items(
+                &picker.items,
+                &picker.query,
+                app.model_picker_scope,
+                &app.scoped_models,
+            );
+            filtered[picker.selected].value.clone()
+        };
+        assert_eq!(selected(&app), "anthropic/claude");
+
+        handle_key(&mut app, key(KeyCode::Tab), 80);
+        assert_eq!(app.model_picker_scope, ModelScope::All);
+        assert_eq!(selected(&app), "anthropic/claude");
+
+        handle_key(&mut app, key(KeyCode::Tab), 80);
+        assert_eq!(app.model_picker_scope, ModelScope::Scoped);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), 80),
+            Action::SelectModel(value) if value == "anthropic/claude"
+        ));
     }
 
     #[test]

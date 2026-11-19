@@ -1673,7 +1673,32 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.status = "Model selection cancelled".to_owned();
             return Action::None;
         }
-        let filtered = filtered_model_picker_items(&picker.items, &picker.query);
+        if key.code == KeyCode::Tab {
+            if !app.scoped_models.is_empty() {
+                app.model_picker_scope = app.model_picker_scope.toggle();
+                let current = app.current_model_value.as_deref();
+                picker.selected = {
+                    let filtered = filtered_model_picker_items(
+                        &picker.items,
+                        &picker.query,
+                        app.model_picker_scope,
+                        &app.scoped_models,
+                    );
+                    filtered
+                        .iter()
+                        .position(|item| Some(item.value.as_str()) == current)
+                        .unwrap_or(0)
+                };
+            }
+            app.model_picker = Some(picker);
+            return Action::None;
+        }
+        let filtered = filtered_model_picker_items(
+            &picker.items,
+            &picker.query,
+            app.model_picker_scope,
+            &app.scoped_models,
+        );
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
             let value = filtered.get(picker.selected).map(|item| item.value.clone());
             drop(filtered);
