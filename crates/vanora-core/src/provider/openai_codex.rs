@@ -43,8 +43,9 @@ use crate::{
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
-        Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
-        ToolSpec, normalize_tool_call_arguments, parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
+        PiThinkingContent, ToolCall, ToolSpec, normalize_tool_call_arguments,
+        parse_tool_call_arguments,
     },
 };
 
@@ -2407,6 +2408,7 @@ struct CodexStreamAccumulator {
     raw_stop_reason: Option<String>,
     error_message: Option<String>,
     end_turn: Option<bool>,
+    diagnostics: Vec<PiAssistantMessageDiagnostic>,
     stream_started: bool,
 }
 
@@ -2828,6 +2830,10 @@ impl CodexStreamAccumulator {
                     &mut self.content_by_index,
                     response,
                 );
+                self.diagnostics
+                    .extend(super::openai::responses_input_transformation_diagnostics(
+                        response.get("input_transformations"),
+                    ));
                 self.saw_terminal_response = true;
             }
             Some("response.failed") | Some("error") => {
@@ -2902,6 +2908,7 @@ impl CodexStreamAccumulator {
                 raw_stop_reason: self.raw_stop_reason,
                 error_message: self.error_message,
                 end_turn: self.end_turn,
+                diagnostics: self.diagnostics,
                 ..Completion::default()
             },
             compaction_items: self.compaction_items,
@@ -4029,6 +4036,87 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn codex_records_withheld_reasoning_and_reports_the_configured_effort() {
+        let body = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "status": "completed",
+                    "model": "gpt-5-codex",
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    "input_transformations": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "action": "removed",
+                            "reason": "prefix_mismatch"
+                        },
+                        {
+                            "type": "reasoning",
+                            "id": "rs_2",
+                            "action": "removed",
+                            "reason": "turn_boundary"
+                        }
+                    ]
+                }
+            })
+        );
+        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport { body });
+        let mut record = model_record();
+        record.compat = Some(json!({
+            "supportsMidConvoSystemMessages": true,
+            "supportsAdditionalTools": true,
+            "supportsStrictMode": true,
+            "supportsMidConvoEffort": true
+        }));
+        let mut thinking_level_map = BTreeMap::new();
+        thinking_level_map.insert("high".to_owned(), Some("high".to_owned()));
+        let provider = OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: "gpt-5-codex".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: true,
+            thinking_level_map: Some(thinking_level_map),
+            model_record: Some(record),
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport),
+            transport: Some(super::super::PreferredTransport::Sse),
+            reasoning: Some(ThinkingLevel::High),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        let completion = provider
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("Codex completion");
+
+        assert_eq!(completion.provider_thinking_level.as_deref(), Some("high"));
+        assert_eq!(completion.diagnostics.len(), 1);
+        let diagnostic = &completion.diagnostics[0];
+        assert_eq!(diagnostic.r#type, "openai_input_transformations");
+        let removals = diagnostic
+            .details
+            .as_ref()
+            .and_then(|details| details.get("transformations"))
+            .and_then(Value::as_array)
+            .expect("transformations");
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0]["reason"], "prefix_mismatch");
     }
 
     #[tokio::test]

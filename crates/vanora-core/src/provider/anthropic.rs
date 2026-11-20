@@ -12,7 +12,7 @@ use reqwest::{
     Client, Response,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{AnthropicThinkingDisplay, estimate};
@@ -23,8 +23,9 @@ use crate::{
     ProviderResponse, ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets,
     ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiImageContent, PiInputContent, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolCallArgumentsStream, ToolSpec,
+        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiImageContent,
+        PiInputContent, PiTextContent, PiThinkingContent, PiToolCall, ToolCall,
+        ToolCallArgumentsStream, ToolSpec,
     },
 };
 
@@ -1276,6 +1277,7 @@ impl AnthropicProvider {
         let mut saw_message_start = false;
         let mut saw_message_stop = false;
         let mut saw_output_content = false;
+        let mut input_transformations: Option<Vec<Value>> = None;
         let is_openrouter = self.provider == "openrouter"
             || self.base_url.to_ascii_lowercase().contains("openrouter.ai");
         let stream_result = stream_anthropic_sse(
@@ -1302,6 +1304,11 @@ impl AnthropicProvider {
                     usage = Some(ProviderUsage::default());
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                        if let Some(transformations) =
+                            message.get("input_transformations").and_then(Value::as_array)
+                        {
+                            input_transformations = Some(transformations.clone());
+                        }
                         if let Some(response_model_value) =
                             message.get("model").and_then(Value::as_str)
                         {
@@ -1316,6 +1323,11 @@ impl AnthropicProvider {
                     }
                 }
                 "message_delta" => {
+                    if let Some(transformations) =
+                        payload.get("input_transformations").and_then(Value::as_array)
+                    {
+                        input_transformations = Some(transformations.clone());
+                    }
                     if let Some(raw_usage) = payload.get("usage") {
                         update_usage(&mut usage, raw_usage, is_openrouter);
                     }
@@ -1668,6 +1680,9 @@ impl AnthropicProvider {
             response_model,
             raw_stop_reason,
             error_message: stop_error_message,
+            diagnostics: anthropic_input_transformation_diagnostics(
+                input_transformations.as_deref(),
+            ),
             ..Completion::default()
         };
         if should_record_thread
@@ -1687,6 +1702,38 @@ impl AnthropicProvider {
         }
         Ok(completion)
     }
+}
+
+fn anthropic_input_transformation_diagnostics(
+    transformations: Option<&[Value]>,
+) -> Vec<PiAssistantMessageDiagnostic> {
+    let Some(transformations) =
+        transformations.filter(|transformations| !transformations.is_empty())
+    else {
+        return Vec::new();
+    };
+    let transformations = transformations
+        .iter()
+        .map(|transformation| {
+            let mut mapped = Map::new();
+            for key in ["type", "path", "reason"] {
+                if let Some(value) = transformation.get(key).filter(|value| !value.is_null()) {
+                    mapped.insert(key.to_owned(), value.clone());
+                }
+            }
+            Value::Object(mapped)
+        })
+        .collect::<Vec<_>>();
+    let mut details = Map::new();
+    details.insert("transformations".to_owned(), Value::Array(transformations));
+    vec![PiAssistantMessageDiagnostic {
+        r#type: "anthropic_input_transformations".to_owned(),
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64),
+        error: None,
+        details: Some(details),
+    }]
 }
 
 fn anthropic_messages(
@@ -3660,6 +3707,59 @@ mod tests {
             )
             .await?;
         Ok((completion, events))
+    }
+
+    #[tokio::test]
+    async fn input_transformations_are_recorded_as_diagnostics() {
+        let body = [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1",
+                        "usage": {"input_tokens": 1, "output_tokens": 0},
+                        "input_transformations": [{
+                            "type": "thinking_dropped",
+                            "path": "messages.0.content.1",
+                            "reason": "prefix_mismatch"
+                        }]
+                    }
+                }),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "input_transformations": [{
+                        "type": "thinking_dropped",
+                        "path": "messages.0.content.1",
+                        "reason": "prefix_mismatch"
+                    }],
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        let (completion, _) = complete(Arc::new(SseTransport { body }))
+            .await
+            .expect("Anthropic completion");
+
+        assert_eq!(completion.diagnostics.len(), 1);
+        let diagnostic = &completion.diagnostics[0];
+        assert_eq!(diagnostic.r#type, "anthropic_input_transformations");
+        let transformations = diagnostic
+            .details
+            .as_ref()
+            .and_then(|details| details.get("transformations"))
+            .and_then(Value::as_array)
+            .expect("transformations");
+        assert_eq!(transformations.len(), 1);
+        assert_eq!(transformations[0]["type"], "thinking_dropped");
+        assert_eq!(transformations[0]["path"], "messages.0.content.1");
+        assert_eq!(transformations[0]["reason"], "prefix_mismatch");
     }
 
     #[tokio::test]

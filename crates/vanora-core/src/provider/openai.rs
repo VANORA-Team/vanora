@@ -10,7 +10,7 @@ use reqwest::{
     Client, Response,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
@@ -23,9 +23,9 @@ use crate::{
     ProviderUsage, StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
     make_strict_json_schema,
     model::{
-        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
-        PiToolCall, PiToolResultMessage, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
+        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiInputContent,
+        PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
+        normalize_tool_call_arguments, parse_tool_call_arguments,
     },
 };
 
@@ -411,6 +411,7 @@ impl OpenAiProvider {
         let mut cost_multiplier = None;
         let mut error_message = None;
         let mut provider_hook_error = None;
+        let mut diagnostics = Vec::new();
 
         let mut event_stream = OpenAiResponsesSseReader::new(response);
         let stream_result = async {
@@ -789,6 +790,9 @@ impl OpenAiProvider {
                             stop_reason = Some("toolUse".to_owned());
                         }
                         backfill_response_reasoning_signatures(&mut content_by_index, response);
+                        diagnostics.extend(responses_input_transformation_diagnostics(
+                            response.get("input_transformations"),
+                        ));
                         terminal = true;
                     }
                     Some("error") => {
@@ -902,9 +906,52 @@ impl OpenAiProvider {
             // The public Responses adapter does not consume an explicit end_turn field.
             end_turn: None,
             provider_thinking_level: configuration_update_effort,
+            diagnostics,
             ..Completion::default()
         })
     }
+}
+
+/// Record the replayed reasoning items the API withheld from the model, with the reason for each.
+///
+/// `turn_boundary` removals are left out: models that use only current-turn
+/// reasoning report every earlier turn's reasoning item on every request.
+pub(super) fn responses_input_transformation_diagnostics(
+    transformations: Option<&Value>,
+) -> Vec<PiAssistantMessageDiagnostic> {
+    let Some(transformations) = transformations.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let removals = transformations
+        .iter()
+        .filter(|transformation| {
+            transformation.get("type").and_then(Value::as_str) == Some("reasoning")
+                && transformation.get("action").and_then(Value::as_str) == Some("removed")
+                && transformation.get("reason").and_then(Value::as_str) != Some("turn_boundary")
+        })
+        .map(|transformation| {
+            let mut removal = Map::new();
+            for key in ["type", "id", "action", "reason"] {
+                if let Some(value) = transformation.get(key) {
+                    removal.insert(key.to_owned(), value.clone());
+                }
+            }
+            Value::Object(removal)
+        })
+        .collect::<Vec<_>>();
+    if removals.is_empty() {
+        return Vec::new();
+    }
+    let mut details = Map::new();
+    details.insert("transformations".to_owned(), Value::Array(removals));
+    vec![PiAssistantMessageDiagnostic {
+        r#type: "openai_input_transformations".to_owned(),
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64),
+        error: None,
+        details: Some(details),
+    }]
 }
 
 fn openai_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
@@ -3268,4 +3315,59 @@ fn response_error(response: &Value) -> String {
     }
 
     "Unknown error (no error details in response)".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withheld_reasoning_is_recorded_without_turn_boundaries() {
+        let transformations = json!([
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "action": "removed",
+                "reason": "prefix_mismatch"
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_2",
+                "action": "removed",
+                "reason": "turn_boundary"
+            },
+            {
+                "type": "message",
+                "id": "msg_1",
+                "action": "removed",
+                "reason": "prefix_mismatch"
+            }
+        ]);
+        let diagnostics = responses_input_transformation_diagnostics(Some(&transformations));
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].r#type, "openai_input_transformations");
+        let removals = diagnostics[0]
+            .details
+            .as_ref()
+            .and_then(|details| details.get("transformations"))
+            .and_then(Value::as_array)
+            .expect("transformations");
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0]["type"], "reasoning");
+        assert_eq!(removals[0]["id"], "rs_1");
+        assert_eq!(removals[0]["action"], "removed");
+        assert_eq!(removals[0]["reason"], "prefix_mismatch");
+    }
+
+    #[test]
+    fn only_turn_boundary_removals_produce_no_diagnostic() {
+        let transformations = json!([{
+            "type": "reasoning",
+            "id": "rs_1",
+            "action": "removed",
+            "reason": "turn_boundary"
+        }]);
+        assert!(responses_input_transformation_diagnostics(Some(&transformations)).is_empty());
+        assert!(responses_input_transformation_diagnostics(None).is_empty());
+    }
 }
