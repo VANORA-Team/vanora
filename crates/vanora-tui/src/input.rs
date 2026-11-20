@@ -33,21 +33,38 @@ pub(crate) fn prompt_editor_active(app: &App) -> bool {
     }
 }
 
-/// The open transcript search: the query and its cursor, the document rows its query matches in
-/// row order, and the index of the current match in `matches`.
+/// The open transcript search: the query and its cursor, the query's occurrences in document
+/// order, and the index of the current occurrence in `matches`.
 #[derive(Default)]
 pub(crate) struct TranscriptSearch {
     pub(crate) query: String,
     /// The cursor as a grapheme index into `query`: 0 sits before the first grapheme and the
     /// grapheme count sits after the last.
     pub(crate) cursor: usize,
-    pub(crate) matches: Vec<usize>,
+    pub(crate) matches: Vec<TranscriptSearchMatch>,
     pub(crate) current: usize,
     /// The kind of the last query edit, so a run of kills merges into one ring entry and `Alt+Y`
     /// knows the yank it may replace.
     pub(crate) last_edit: SearchEdit,
     /// The byte range the last yank inserted into `query`.
     pub(crate) yank_range: Option<(usize, usize)>,
+}
+
+/// One occurrence of the search query in the transcript.
+///
+/// An occurrence that matches across a line break covers a segment on each row it touches, so the
+/// counter counts occurrences rather than rows and the painter can highlight every covered column.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptSearchMatch {
+    pub(crate) segments: Vec<SearchSegment>,
+}
+
+/// The display columns one row of a search occurrence covers: `start..end`, half-open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SearchSegment {
+    pub(crate) row: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// The kind of the last transcript-search query edit.
@@ -63,6 +80,14 @@ impl TranscriptSearch {
     /// An empty search with the cursor at the end of the query.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// The document row the current occurrence starts on, or `None` while nothing matches.
+    pub(crate) fn current_row(&self) -> Option<usize> {
+        self.matches
+            .get(self.current)
+            .and_then(|search_match| search_match.segments.first())
+            .map(|segment| segment.row)
     }
 
     fn graphemes(&self) -> Vec<&str> {
@@ -235,25 +260,201 @@ impl TranscriptSearch {
     }
 }
 
-/// The document rows whose text contains `query`, ignoring case, in row order.
+/// A run of one transcript row's non-whitespace text: the bytes `text_start..text_end` of the
+/// search corpus map to the display columns `start..end` of `row`.
+struct SearchSpan {
+    text_start: usize,
+    text_end: usize,
+    row: usize,
+    start: usize,
+    end: usize,
+    /// Whether one byte of the run is one display column, so a byte offset inside it maps to a
+    /// column; a wide grapheme would otherwise have to highlight its whole cell.
+    linear_columns: bool,
+}
+
+/// The searchable text of the transcript and where each byte of it came from.
+struct SearchCorpus {
+    text: String,
+    spans: Vec<SearchSpan>,
+}
+
+/// Every occurrence of `query` in `lines`, in document order, ignoring case.
 ///
-/// An empty query matches nothing, so a freshly opened search reports no matches instead of every
-/// row.
-fn transcript_search_matches(query: &str, lines: &[String]) -> Vec<usize> {
+/// The corpus collapses each run of whitespace to one space, including the line break between two
+/// rows, so a query with spaces matches text that wrapped or was laid out over several rows. An
+/// empty query matches nothing, so a freshly opened search reports no matches instead of every
+/// position.
+pub(crate) fn transcript_search_matches(
+    query: &str,
+    lines: &[String],
+) -> Vec<TranscriptSearchMatch> {
+    let query = normalize_search_query(query);
     if query.is_empty() {
         return Vec::new();
     }
-    let query = query.to_lowercase();
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.to_lowercase().contains(&query))
-        .map(|(row, _)| row)
-        .collect()
+    find_search_corpus_matches(&build_search_corpus(lines), &query)
+}
+
+/// The query with each run of whitespace collapsed to one space and the ends trimmed, matching
+/// the form the corpus normalises the transcript into.
+fn normalize_search_query(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The search corpus of `lines`, with the whitespace between words and rows collapsed to one
+/// space each.
+fn build_search_corpus(lines: &[String]) -> SearchCorpus {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut pending_separator = false;
+    for (row, line) in lines.iter().enumerate() {
+        let mut column = 0usize;
+        // A run of one-byte, one-column graphemes shares one span, which keeps the span count
+        // near the word count instead of the character count on a long transcript.
+        let mut run: Option<(usize, usize)> = None;
+        for grapheme in line.graphemes(true) {
+            let width = grapheme_width(grapheme);
+            if grapheme.chars().all(char::is_whitespace) {
+                close_search_run(&mut spans, &text, &mut run, row, column);
+                if !text.is_empty() {
+                    pending_separator = true;
+                }
+                column += width;
+                continue;
+            }
+            if pending_separator {
+                text.push(' ');
+                pending_separator = false;
+            }
+            if grapheme.len() == 1 && width == 1 {
+                if run.is_none() {
+                    run = Some((text.len(), column));
+                }
+                text.push_str(grapheme);
+            } else {
+                close_search_run(&mut spans, &text, &mut run, row, column);
+                let text_start = text.len();
+                text.push_str(grapheme);
+                spans.push(SearchSpan {
+                    text_start,
+                    text_end: text.len(),
+                    row,
+                    start: column,
+                    end: column + width,
+                    linear_columns: grapheme.len() == width,
+                });
+            }
+            column += width;
+        }
+        close_search_run(&mut spans, &text, &mut run, row, column);
+        if !text.is_empty() {
+            pending_separator = true;
+        }
+    }
+    SearchCorpus { text, spans }
+}
+
+/// Closes the current run of one-byte graphemes as one span that ends at display column `end`.
+fn close_search_run(
+    spans: &mut Vec<SearchSpan>,
+    text: &str,
+    run: &mut Option<(usize, usize)>,
+    row: usize,
+    end: usize,
+) {
+    let Some((text_start, start)) = run.take() else {
+        return;
+    };
+    spans.push(SearchSpan {
+        text_start,
+        text_end: text.len(),
+        row,
+        start,
+        end,
+        linear_columns: true,
+    });
+}
+
+/// The non-overlapping occurrences of the normalised `query` in `corpus`.
+fn find_search_corpus_matches(corpus: &SearchCorpus, query: &str) -> Vec<TranscriptSearchMatch> {
+    let mut matches = Vec::new();
+    let mut from = 0usize;
+    let mut span_index = 0usize;
+    while let Some((start, end)) = find_ignore_case(&corpus.text, query, from) {
+        while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= start {
+            span_index += 1;
+        }
+        let mut segments: Vec<SearchSegment> = Vec::new();
+        for span in &corpus.spans[span_index..] {
+            if span.text_start >= end {
+                break;
+            }
+            if span.text_end <= start {
+                continue;
+            }
+            let start_column = if span.linear_columns {
+                span.start + (start.max(span.text_start) - span.text_start)
+            } else {
+                span.start
+            };
+            let end_column = if span.linear_columns {
+                span.start + (end.min(span.text_end) - span.text_start)
+            } else {
+                span.end
+            };
+            if let Some(previous) = segments.last_mut()
+                && previous.row == span.row
+                && start_column <= previous.end
+            {
+                previous.end = previous.end.max(end_column);
+            } else {
+                segments.push(SearchSegment {
+                    row: span.row,
+                    start: start_column,
+                    end: end_column,
+                });
+            }
+        }
+        while span_index < corpus.spans.len() && corpus.spans[span_index].text_end <= end {
+            span_index += 1;
+        }
+        if !segments.is_empty() {
+            matches.push(TranscriptSearchMatch { segments });
+        }
+        from = end;
+    }
+    matches
+}
+
+/// The first occurrence of `needle` at or after byte `from` in `haystack`, ignoring case, as the
+/// half-open byte range it covers.
+fn find_ignore_case(haystack: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
+    for (offset, _) in haystack[from..].char_indices() {
+        let start = from + offset;
+        if let Some(end) = match_ignore_case_at(haystack, start, needle) {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// The byte offset just past `needle` when it matches `haystack` from byte `start`, ignoring case.
+fn match_ignore_case_at(haystack: &str, start: usize, needle: &str) -> Option<usize> {
+    let mut end = start;
+    let mut haystack = haystack[start..].chars();
+    for expected in needle.chars() {
+        let actual = haystack.next()?;
+        if actual != expected && !actual.to_lowercase().eq(expected.to_lowercase()) {
+            return None;
+        }
+        end += actual.len_utf8();
+    }
+    Some(end)
 }
 
 /// Recomputes the open search's matches from the last painted transcript rows and moves the
-/// transcript to the first of them.
+/// transcript to the first occurrence.
 fn refresh_transcript_search(app: &mut App) {
     let Some(search) = app.search.as_mut() else {
         return;
@@ -269,7 +470,7 @@ fn scroll_to_transcript_search_match(app: &mut App) {
         let Some(search) = app.search.as_ref() else {
             return;
         };
-        let Some(&row) = search.matches.get(search.current) else {
+        let Some(row) = search.current_row() else {
             return;
         };
         transcript_center_offset(app, row)
@@ -437,16 +638,17 @@ fn edit_transcript_search(
 
 /// Pi's alternate-screen transcript actions, translated to `App::scroll_from_bottom`.
 ///
-/// The page steps use the transcript rows of the last painted frame, and the prompt jumps the user
-/// prompt rows of that frame; the search keys run their own handler, which scrolls to the selected
-/// match.
+/// The page steps use the transcript rows of the last painted frame with the four-row overlap pi
+/// keeps, and the prompt jumps the user prompt rows of that frame; the search keys run their own
+/// handler, which scrolls to the selected occurrence.
 fn alt_screen_scroll(app: &App, keymap: &keymap::Keymap, key: &KeyEvent) -> Option<usize> {
     let rows = app.transcript_rows.max(1);
+    let page = rows.saturating_sub(4).max(1);
     let scroll = app.scroll_from_bottom;
     if keymap.matches(key, keymap::ALT_SCREEN_PAGE_UP) {
-        Some(scroll.saturating_add(rows))
+        Some(scroll.saturating_add(page))
     } else if keymap.matches(key, keymap::ALT_SCREEN_PAGE_DOWN) {
-        Some(scroll.saturating_sub(rows))
+        Some(scroll.saturating_sub(page))
     } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_UP) {
         Some(scroll.saturating_add((rows / 2).max(1)))
     } else if keymap.matches(key, keymap::ALT_SCREEN_HALF_PAGE_DOWN) {

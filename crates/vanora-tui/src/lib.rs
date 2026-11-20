@@ -17008,23 +17008,132 @@ fn highlight_selection_columns(line: Line<'static>, start: usize, end: usize) ->
     Line::from(spans).style(line.style)
 }
 
-/// Restyles a transcript row the open search matched: every span keeps its text and takes the
-/// `searchMatchText` foreground on the `searchMatchBg` background, and the current match adds
-/// bold and underline so it stands out from the other matches.
+/// One column range the open search highlights on one document row.
+#[derive(Clone, Copy)]
+struct SearchHighlight {
+    document_row: usize,
+    start: usize,
+    end: usize,
+    current: bool,
+}
+
+/// The column ranges the open search highlights in the visible document rows `start..end`.
 ///
-/// The spans are patched whole rather than split, so a span that embeds a terminal escape
-/// sequence (an OSC 8 hyperlink) stays intact.
-fn highlight_search_match_row(line: Line<'static>, current: bool) -> Line<'static> {
-    let mut style = theme::style(Some("searchMatchText"), Some("searchMatchBg"));
-    if current {
-        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+/// `matches` and their segments follow document order, so a binary search skips the occurrences
+/// that end above the window and the first one that starts below it ends the walk.
+fn visible_search_highlights(
+    search: &TranscriptSearch,
+    start: usize,
+    end: usize,
+) -> Vec<SearchHighlight> {
+    let first = search.matches.partition_point(|search_match| {
+        search_match
+            .segments
+            .last()
+            .is_none_or(|segment| segment.row < start)
+    });
+    let mut highlights = Vec::new();
+    for (index, search_match) in search.matches[first..].iter().enumerate() {
+        let Some(first_segment) = search_match.segments.first() else {
+            continue;
+        };
+        if first_segment.row >= end {
+            break;
+        }
+        let current = first + index == search.current;
+        for segment in &search_match.segments {
+            if segment.row >= start && segment.row < end {
+                highlights.push(SearchHighlight {
+                    document_row: segment.row,
+                    start: segment.start,
+                    end: segment.end,
+                    current,
+                });
+            }
+        }
     }
-    let spans: Vec<Span<'static>> = line
-        .spans
-        .into_iter()
-        .map(|span| text::span(span.style.patch(style), span.content))
-        .collect();
+    highlights
+}
+
+/// The style the open search paints on a match: the `searchMatchText` foreground on the
+/// `searchMatchBg` background, underlined like pi, and bold plus inverse for the current one.
+fn search_match_style(current: bool) -> Style {
+    let style = theme::style(Some("searchMatchText"), Some("searchMatchBg"));
+    if current {
+        style.add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        style.add_modifier(Modifier::UNDERLINED)
+    }
+}
+
+/// Restyles the cells of `line` in the half-open display-column `ranges`, leaving every other
+/// cell untouched.
+///
+/// A span that embeds a terminal escape sequence (an OSC 8 hyperlink) is split around the
+/// sequence rather than through it, so the sequence keeps its terminal state.
+fn highlight_search_match_columns(
+    line: Line<'static>,
+    highlights: &[SearchHighlight],
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut column = 0usize;
+    for span in line.spans {
+        let base = span.style;
+        let mut rest = span.content.as_ref();
+        let mut run = String::new();
+        let mut run_current: Option<bool> = None;
+        while !rest.is_empty() {
+            if let Some(len) = terminal_escape_sequence_len(rest) {
+                flush_search_run(&mut spans, &mut run, &mut run_current, base);
+                spans.push(text::span(base, rest[..len].to_owned()));
+                rest = &rest[len..];
+                continue;
+            }
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("a non-empty string has a grapheme");
+            let width = grapheme_width(grapheme);
+            // A zero-width grapheme belongs to the run before it, so it keeps that run's style
+            // instead of splitting the base character from its mark.
+            let current = if width == 0 {
+                run_current
+            } else {
+                highlights
+                    .iter()
+                    .find(|highlight| highlight.start < column + width && highlight.end > column)
+                    .map(|highlight| highlight.current)
+            };
+            if !run.is_empty() && current != run_current {
+                flush_search_run(&mut spans, &mut run, &mut run_current, base);
+            }
+            if run.is_empty() {
+                run_current = current;
+            }
+            run.push_str(grapheme);
+            column += width;
+            rest = &rest[grapheme.len()..];
+        }
+        flush_search_run(&mut spans, &mut run, &mut run_current, base);
+    }
     Line::from(spans).style(line.style)
+}
+
+/// Pushes the pending run of [`highlight_search_match_columns`] with its base style patched by the
+/// match style when the run lies in a highlight.
+fn flush_search_run(
+    spans: &mut Vec<Span<'static>>,
+    run: &mut String,
+    run_current: &mut Option<bool>,
+    base: Style,
+) {
+    if run.is_empty() {
+        return;
+    }
+    let style = run_current
+        .take()
+        .map_or(base, |current| base.patch(search_match_style(current)));
+    spans.push(text::span(style, std::mem::take(run)));
 }
 
 /// The display-column range a selection covers on one screen row, or `None` when the row lies
@@ -17447,18 +17556,15 @@ fn draw_transcript_lines(
                 .collect(),
         );
     }
-    // The open search highlights the document rows it matched, with the current match strongest.
-    // The rows are restyled on the way to the screen only; the cached lines keep their spans.
-    let search_matches = app
+    // The open search highlights the columns each occurrence covers, with the current one
+    // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
+    // spans.
+    let search_highlights = app
         .search
         .as_ref()
         .filter(|search| !search.matches.is_empty())
-        .map(|search| {
-            (
-                search.matches.as_slice(),
-                search.matches.get(search.current).copied(),
-            )
-        });
+        .map(|search| visible_search_highlights(search, start, end));
+    let mut search_highlight = 0usize;
     if selectable {
         hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
         hits.transcript.first_line = start;
@@ -17541,6 +17647,24 @@ fn draw_transcript_lines(
         let document_line = start + row;
         let pad = lines.row_pad(document_line, left_pad);
         let mut line = lines.line(document_line).clone();
+        if let Some(highlights) = &search_highlights {
+            // The highlights carry document columns, so they go on before the row's left pad.
+            while search_highlight < highlights.len()
+                && highlights[search_highlight].document_row < document_line
+            {
+                search_highlight += 1;
+            }
+            let first = search_highlight;
+            while search_highlight < highlights.len()
+                && highlights[search_highlight].document_row == document_line
+            {
+                search_highlight += 1;
+            }
+            let row_highlights = &highlights[first..search_highlight];
+            if !row_highlights.is_empty() {
+                line = highlight_search_match_columns(line, row_highlights);
+            }
+        }
         if pad > 0 {
             line.spans
                 .insert(0, text::span(Style::default(), " ".repeat(pad)));
@@ -17555,11 +17679,6 @@ fn draw_transcript_lines(
             )
         {
             line = highlight_selection_columns(line, start_column, end_column);
-        }
-        if let Some((matches, current)) = search_matches
-            && matches.binary_search(&document_line).is_ok()
-        {
-            line = highlight_search_match_row(line, current == Some(document_line));
         }
         if selectable {
             line_hyperlink_hits(
@@ -19715,8 +19834,8 @@ mod tests {
             Action::None
         ));
         assert_eq!(
-            app.scroll_from_bottom, 12,
-            "a page step scrolls one screenful"
+            app.scroll_from_bottom, 8,
+            "a page step scrolls a screenful but keeps four rows of overlap"
         );
         handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::NONE), 80);
         assert_eq!(app.scroll_from_bottom, 0);
@@ -27416,7 +27535,7 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Char('b'), KeyModifiers::NONE), 80);
         assert_eq!(app.prompt, "draft", "the query never types into the prompt");
         assert_eq!(app.search.as_ref().unwrap().query, "b");
-        assert_eq!(app.search.as_ref().unwrap().matches, [1]);
+        assert_eq!(match_rows(app.search.as_ref().unwrap()), [1]);
         assert!(
             !prompt_editor_active(&app),
             "the search takes the editor's keys"
@@ -27507,7 +27626,11 @@ mod tests {
 
         let search = app.search.as_ref().unwrap();
         assert_eq!(search.query, "ALP");
-        assert_eq!(search.matches, [0, 2], "matches keep document row order");
+        assert_eq!(
+            match_rows(search),
+            [0, 2],
+            "matches keep document row order"
+        );
         assert_eq!(search.current, 0);
         assert_eq!(
             app.scroll_from_bottom, 2,
@@ -27556,12 +27679,125 @@ mod tests {
     }
 
     #[test]
+    fn the_search_counts_occurrences_on_one_row_and_walks_them() {
+        init_test_theme();
+        let mut app = test_app();
+        app.last_transcript_text = vec!["aba".to_owned()];
+        app.transcript_rows = 2;
+        open_search(&mut app);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            80,
+        );
+
+        let opened = search(&app);
+        assert_eq!(opened.matches.len(), 2, "each occurrence is its own match");
+        assert_eq!(
+            opened.matches[0].segments,
+            [SearchSegment {
+                row: 0,
+                start: 0,
+                end: 1
+            }]
+        );
+        assert_eq!(
+            opened.matches[1].segments,
+            [SearchSegment {
+                row: 0,
+                start: 2,
+                end: 3
+            }]
+        );
+        assert!(
+            search_rows(opened, 80)[1].ends_with(" 1/2 │"),
+            "the counter counts occurrences, not rows: {:?}",
+            search_rows(opened, 80)
+        );
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80,
+        );
+        let current = search(&app);
+        assert_eq!(current.current, 1, "Enter walks to the second occurrence");
+        assert!(
+            search_rows(current, 80)[1].ends_with(" 2/2 │"),
+            "the counter follows the current occurrence: {:?}",
+            search_rows(current, 80)
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            80,
+        );
+        assert_eq!(
+            search(&app).current,
+            0,
+            "Shift+Enter walks back to the first occurrence"
+        );
+    }
+
+    #[test]
+    fn the_search_matches_across_rows_with_collapsed_whitespace() {
+        let lines = vec!["foo   bar".to_owned(), "baz qux".to_owned()];
+
+        let same_row = transcript_search_matches("foo bar", &lines);
+        assert_eq!(same_row.len(), 1, "the collapsed space still matches");
+        assert_eq!(
+            same_row[0].segments,
+            [
+                SearchSegment {
+                    row: 0,
+                    start: 0,
+                    end: 3
+                },
+                SearchSegment {
+                    row: 0,
+                    start: 6,
+                    end: 9
+                }
+            ],
+            "the run of spaces is skipped and the original columns are kept"
+        );
+
+        let across_rows = transcript_search_matches(" bar\nbaz ", &lines);
+        assert_eq!(across_rows.len(), 1, "a query with a line break matches");
+        assert_eq!(
+            across_rows[0].segments,
+            [
+                SearchSegment {
+                    row: 0,
+                    start: 6,
+                    end: 9
+                },
+                SearchSegment {
+                    row: 1,
+                    start: 0,
+                    end: 3
+                }
+            ],
+            "a match across the line break covers a segment on each row"
+        );
+
+        assert!(
+            transcript_search_matches("", &lines).is_empty(),
+            "an empty query matches nothing"
+        );
+        assert!(
+            transcript_search_matches("   ", &lines).is_empty(),
+            "a whitespace-only query normalises to an empty one"
+        );
+    }
+
+    #[test]
     fn the_search_box_frames_the_query_counter_and_the_keys() {
         init_test_theme();
         let searching = TranscriptSearch {
             query: "a".to_owned(),
             cursor: 1,
-            matches: vec![0, 1],
+            matches: vec![search_match_on_row(0), search_match_on_row(1)],
             current: 0,
             ..TranscriptSearch::default()
         };
@@ -27595,7 +27831,11 @@ mod tests {
         let later = TranscriptSearch {
             query: "a".to_owned(),
             cursor: 1,
-            matches: vec![0, 1, 2],
+            matches: vec![
+                search_match_on_row(0),
+                search_match_on_row(1),
+                search_match_on_row(2),
+            ],
             current: 1,
             ..TranscriptSearch::default()
         };
@@ -27625,7 +27865,7 @@ mod tests {
         let searching = TranscriptSearch {
             query: "alpha beta gamma".to_owned(),
             cursor: 16,
-            matches: vec![0, 2],
+            matches: vec![search_match_on_row(0), search_match_on_row(2)],
             current: 1,
             ..TranscriptSearch::default()
         };
@@ -27673,6 +27913,27 @@ mod tests {
     /// The open transcript search.
     fn search(app: &App) -> &TranscriptSearch {
         app.search.as_ref().expect("the search stays open")
+    }
+
+    /// One search occurrence covering columns `start..end` of `row`.
+    fn search_match(row: usize, start: usize, end: usize) -> TranscriptSearchMatch {
+        TranscriptSearchMatch {
+            segments: vec![SearchSegment { row, start, end }],
+        }
+    }
+
+    /// One search occurrence starting at column 0 of `row`.
+    fn search_match_on_row(row: usize) -> TranscriptSearchMatch {
+        search_match(row, 0, 1)
+    }
+
+    /// The document row every search occurrence starts on.
+    fn match_rows(search: &TranscriptSearch) -> Vec<usize> {
+        search
+            .matches
+            .iter()
+            .map(|search_match| search_match.segments[0].row)
+            .collect()
     }
 
     /// Opens the transcript search with its default key.
@@ -27910,7 +28171,7 @@ mod tests {
         let search = |cursor: usize| TranscriptSearch {
             query: query.clone(),
             cursor,
-            matches: vec![0],
+            matches: vec![search_match_on_row(0)],
             current: 0,
             ..TranscriptSearch::default()
         };
@@ -27986,7 +28247,7 @@ mod tests {
         app.search = Some(TranscriptSearch {
             query: "alpha".to_owned(),
             cursor: 5,
-            matches: vec![0],
+            matches: vec![search_match_on_row(0)],
             current: 0,
             ..TranscriptSearch::default()
         });
@@ -28203,7 +28464,7 @@ mod tests {
     }
 
     #[test]
-    fn the_open_search_highlights_matched_rows_and_the_current_match_stronger() {
+    fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stronger() {
         init_test_theme();
         let mut app = test_app();
         app.last_transcript_text =
@@ -28211,7 +28472,7 @@ mod tests {
         app.search = Some(TranscriptSearch {
             query: "alp".to_owned(),
             cursor: 3,
-            matches: vec![0, 2],
+            matches: vec![search_match(0, 0, 3), search_match(2, 0, 3)],
             current: 1,
             ..TranscriptSearch::default()
         });
@@ -28234,26 +28495,51 @@ mod tests {
         let match_bg = theme::bg("searchMatchBg")
             .bg
             .expect("the searchMatchBg token has a background");
-        assert_eq!(buffer[(1, 0)].bg, match_bg, "a matched row is highlighted");
+        assert_eq!(
+            buffer[(1, 0)].bg,
+            match_bg,
+            "the first matched column is highlighted"
+        );
+        assert_eq!(
+            buffer[(3, 0)].bg,
+            match_bg,
+            "the last matched column is highlighted"
+        );
+        assert!(
+            buffer[(1, 0)].modifier.contains(Modifier::UNDERLINED)
+                && !buffer[(1, 0)].modifier.contains(Modifier::BOLD),
+            "a non-current match is underlined but not bold"
+        );
+        assert_ne!(
+            buffer[(4, 0)].bg,
+            match_bg,
+            "a column past the match keeps its own style"
+        );
+        assert!(
+            !buffer[(4, 0)].modifier.contains(Modifier::UNDERLINED),
+            "a column past the match is not underlined"
+        );
+        assert_ne!(
+            buffer[(0, 0)].bg,
+            match_bg,
+            "the row's left pad is not part of the match"
+        );
         assert_eq!(
             buffer[(1, 2)].bg,
             match_bg,
-            "the current match row is highlighted"
+            "the current match is highlighted"
+        );
+        assert!(
+            buffer[(1, 2)]
+                .modifier
+                .contains(Modifier::BOLD | Modifier::REVERSED)
+                && !buffer[(1, 2)].modifier.contains(Modifier::UNDERLINED),
+            "the current match is bold and inverse"
         );
         assert_ne!(
             buffer[(1, 1)].bg,
             match_bg,
             "an unmatched row keeps its own style"
-        );
-        assert!(
-            buffer[(1, 2)]
-                .modifier
-                .contains(Modifier::BOLD | Modifier::UNDERLINED),
-            "the current match is bold and underlined"
-        );
-        assert!(
-            !buffer[(1, 0)].modifier.contains(Modifier::BOLD),
-            "the other matches keep the plain match style"
         );
 
         app.search = Some(TranscriptSearch {
