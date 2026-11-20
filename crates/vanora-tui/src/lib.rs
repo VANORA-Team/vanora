@@ -3157,13 +3157,14 @@ impl Transcript {
                                     .unwrap_or(0),
                                 line_offset: 0,
                             });
-                            atom.append(&crate::widgets::tool_card::render(
+                            atom.append(&crate::widgets::tool_card::render_with_inset(
                                 detail,
                                 key.is_expanded(detail_id),
                                 key.focused == Some(detail_id),
                                 width,
                                 key.workspace_root.as_deref(),
                                 &key.tool_details_key,
+                                crate::preferences::current().output_pad.min(1),
                             ));
                         } else {
                             atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
@@ -21282,13 +21283,14 @@ mod tests {
                                 focused_detail_offset = Some(rendered.len());
                             }
                             rendered.push_str(&crate::widgets::text::to_ansi(
-                                &crate::widgets::tool_card::render(
+                                &crate::widgets::tool_card::render_with_inset(
                                     detail,
                                     expanded_details.contains(&detail_id),
                                     focused_detail == Some(detail_id),
                                     width,
                                     workspace_root,
                                     tool_details_key,
+                                    crate::preferences::current().output_pad.min(1),
                                 ),
                             ));
                         } else {
