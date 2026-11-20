@@ -1615,7 +1615,7 @@ impl SettingsRow {
                 "Show the terminal's progress indicator while the agent works"
             }
             Self::Scrollbar => {
-                "Fullscreen transcript scrollbar: auto shows it only when rows overflow, always, or hidden"
+                "Fullscreen transcript scrollbar: auto shows it briefly after scrolling, always, or hidden"
             }
             Self::CopyOnSelect => "Copy a mouse selection to the clipboard when the drag ends",
             Self::WheelScroll => {
@@ -3881,6 +3881,10 @@ struct App {
     last_hyperlink_hits: Vec<HyperlinkHit>,
     /// Set while a left press that landed on the transcript scrollbar is dragging it.
     transcript_scrollbar_drag: bool,
+    /// Track rows between the pointer and the top of the thumb when the drag started.
+    transcript_scrollbar_grab: usize,
+    /// When the transcript last scrolled, which keeps the `Auto` scrollbar on screen briefly.
+    transcript_scroll_activity: Option<Instant>,
     /// The text the last transcript paint extracted from the document, reused while a frame paints
     /// the same lines.
     painted_transcript: RefCell<PaintedTranscript>,
@@ -4668,6 +4672,8 @@ impl App {
             last_user_prompt_rows: Vec::new(),
             last_hyperlink_hits: Vec::new(),
             transcript_scrollbar_drag: false,
+            transcript_scrollbar_grab: 0,
+            transcript_scroll_activity: None,
             painted_transcript: RefCell::new(PaintedTranscript::default()),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
@@ -7319,6 +7325,25 @@ impl App {
         self.scroll_from_bottom = 0;
     }
 
+    /// Keeps the `Auto` scrollbar on screen for [`widgets::scrollbar::AUTO_HIDE_DELAY`] after a
+    /// scroll.
+    fn mark_transcript_scroll(&mut self, now: Instant) {
+        self.transcript_scroll_activity = Some(now);
+    }
+
+    /// Drops an expired scroll activity and reports it, so the frame that hid the `Auto` scrollbar
+    /// is painted once the delay ran out.
+    fn expire_transcript_scroll_activity(&mut self, now: Instant) -> bool {
+        let Some(activity) = self.transcript_scroll_activity else {
+            return false;
+        };
+        if now.saturating_duration_since(activity) < widgets::scrollbar::AUTO_HIDE_DELAY {
+            return false;
+        }
+        self.transcript_scroll_activity = None;
+        true
+    }
+
     fn apply_context_usage(&mut self, stats: &vanora_core::SessionStatsSnapshot) {
         let Some(usage) = stats.context_usage.as_ref() else {
             return;
@@ -9270,6 +9295,13 @@ pub async fn run() -> Result<()> {
     let mut clock = FrameClock::new();
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
+    // The scroll offsets of the last iteration, so a scroll from any source keeps the `Auto`
+    // scrollbar on screen for a moment.
+    let mut painted_scroll = (
+        tabs[active_tab].app.scroll_from_bottom,
+        tabs[active_tab].app.todos_scroll_from_bottom,
+        tabs[active_tab].app.goal_scroll_from_bottom,
+    );
     let mut seen_generation = terminal_io.generation();
     // The environment does not change while the TUI runs, so the protocol is detected once and
     // the same value decides both how a frame is painted and which sequences follow it.
@@ -10924,6 +10956,7 @@ pub async fn run() -> Result<()> {
                         // new one, and a press without motion keeps today's click behaviour.
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
+                        tabs[active_tab].app.transcript_scrollbar_grab = 0;
                         // The tab strip is the pinned row above the transcript document.
                         if mouse.row == 0
                             && let Some((index, close)) = tab_hits
@@ -10965,9 +10998,17 @@ pub async fn run() -> Result<()> {
                         } else {
                             match transcript_press(transcript_rows, mouse) {
                                 TranscriptPress::Scrollbar => {
-                                    // The press grabbed the track: a drag scrolls the window, and
-                                    // no text selection starts from the scrollbar column.
-                                    tabs[active_tab].app.transcript_scrollbar_drag = true;
+                                    // The press grabbed the track: a drag scrolls the window from
+                                    // the grip it started with, and no text selection starts
+                                    // from the scrollbar column.
+                                    tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+                                    if begin_transcript_scrollbar_drag(
+                                        &mut tabs[active_tab].app,
+                                        transcript_rows,
+                                        mouse,
+                                    ) {
+                                        changed = true;
+                                    }
                                 }
                                 TranscriptPress::Selection(anchor) => {
                                     tabs[active_tab].app.transcript_selection =
@@ -10983,6 +11024,11 @@ pub async fn run() -> Result<()> {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        // A held track stays visible while the pointer holds it, even when the
+                        // drag repeats the row it already reached.
+                        if tabs[active_tab].app.transcript_scrollbar_drag {
+                            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+                        }
                         // The repeat check above keeps a drag that paints nothing from
                         // repainting; this marks the frame the drag does change.
                         if apply_transcript_mouse_drag(
@@ -10995,8 +11041,13 @@ pub async fn run() -> Result<()> {
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         // The release ends a scrollbar drag and leaves the selection to the copy
-                        // and click-to-toggle handling below.
+                        // and click-to-toggle handling below. The track lingers for the hide delay
+                        // after the drag, the way pi keeps it for a second after a scroll.
+                        if tabs[active_tab].app.transcript_scrollbar_drag {
+                            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+                        }
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
+                        tabs[active_tab].app.transcript_scrollbar_grab = 0;
                         if let Some(text) = apply_transcript_release(
                             &mut tabs[active_tab].app,
                             transcript_rows,
@@ -11056,6 +11107,22 @@ pub async fn run() -> Result<()> {
             }
         }
 
+        let scroll = (
+            tabs[active_tab].app.scroll_from_bottom,
+            tabs[active_tab].app.todos_scroll_from_bottom,
+            tabs[active_tab].app.goal_scroll_from_bottom,
+        );
+        if scroll != painted_scroll {
+            painted_scroll = scroll;
+            tabs[active_tab].app.mark_transcript_scroll(Instant::now());
+            changed = true;
+        }
+        if tabs[active_tab]
+            .app
+            .expire_transcript_scroll_activity(Instant::now())
+        {
+            changed = true;
+        }
         if changed {
             dirty = true;
         }
@@ -16525,6 +16592,10 @@ struct TranscriptScrollbar {
     first_row: u16,
     /// Track cells, one per row of the transcript window.
     rows: u16,
+    /// First track row covered by the thumb, relative to `first_row`.
+    thumb_start: u16,
+    /// Track rows covered by the thumb.
+    thumb_rows: u16,
     /// The furthest window start the track reaches: the document rows below the window.
     max_offset: usize,
     /// The scroll offset the painted window follows.
@@ -16537,28 +16608,43 @@ impl TranscriptScrollbar {
         row >= self.first_row && usize::from(row - self.first_row) < usize::from(self.rows)
     }
 
-    /// The window start the pointer on screen `row` drags the transcript to: the track's first row
-    /// scrolls to the top of the document and its last row to the bottom.
-    fn first_line_at(&self, row: u16) -> Option<usize> {
+    /// Whether a press on screen `row` lands on the thumb rather than the bare track.
+    fn thumb_contains(&self, row: u16) -> bool {
         if !self.contains(row) {
-            return None;
-        }
-        let travel = usize::from(self.rows).saturating_sub(1);
-        if travel == 0 {
-            return Some(0);
+            return false;
         }
         let local = usize::from(row - self.first_row);
-        let offset = local
+        let start = usize::from(self.thumb_start);
+        local >= start && local < start + usize::from(self.thumb_rows)
+    }
+
+    /// The thumb rows between the pointer and its top, so a drag keeps the grip it started with.
+    /// A press on bare track grabs the middle of the thumb, which centres it under the pointer.
+    fn grab_offset(&self, row: u16) -> usize {
+        if self.thumb_contains(row) {
+            usize::from(row - self.first_row - self.thumb_start)
+        } else {
+            usize::from(self.thumb_rows) / 2
+        }
+    }
+
+    /// The `scroll_from_bottom` a pointer on screen `row` reaches while holding `grab` thumb rows.
+    fn scroll_from_bottom_dragged(&self, row: u16, grab: usize) -> usize {
+        let track_rows = usize::from(self.rows);
+        let thumb_rows = usize::from(self.thumb_rows);
+        let travel = track_rows.saturating_sub(thumb_rows);
+        let local =
+            usize::from(row.saturating_sub(self.first_row)).min(track_rows.saturating_sub(1));
+        let thumb_top = local.saturating_sub(grab).min(travel);
+        if travel == 0 {
+            return self.max_offset;
+        }
+        let from_top = thumb_top
             .saturating_mul(self.max_offset)
             .saturating_add(travel / 2)
             / travel;
-        Some(offset.min(self.max_offset))
-    }
-
-    /// The `scroll_from_bottom` the pointer on screen `row` drags the window to.
-    fn scroll_from_bottom_at(&self, row: u16) -> Option<usize> {
-        self.first_line_at(row)
-            .map(|line| self.max_offset.saturating_sub(line))
+        self.max_offset
+            .saturating_sub(from_top.min(self.max_offset))
     }
 }
 
@@ -16680,6 +16766,32 @@ fn transcript_press(rows: &TranscriptRows, mouse: MouseEvent) -> TranscriptPress
     }
 }
 
+/// Starts a scrollbar drag at a left press on the track and reports whether the press scrolled.
+///
+/// A press inside the thumb records where the thumb was held; a press on bare track grabs the
+/// middle of the thumb and centres it under the pointer, the way pi jumps the bar on a track click.
+fn begin_transcript_scrollbar_drag(
+    app: &mut App,
+    rows: &TranscriptRows,
+    mouse: MouseEvent,
+) -> bool {
+    let Some(scrollbar) = rows.scrollbar else {
+        return false;
+    };
+    let grab = scrollbar.grab_offset(mouse.row);
+    app.transcript_scrollbar_drag = true;
+    app.transcript_scrollbar_grab = grab;
+    if scrollbar.thumb_contains(mouse.row) {
+        return false;
+    }
+    let from_bottom = scrollbar.scroll_from_bottom_dragged(mouse.row, grab);
+    if scrollbar.scroll.offset(app) == from_bottom {
+        return false;
+    }
+    scrollbar.scroll.set_offset(app, from_bottom);
+    true
+}
+
 /// Applies one left drag to the transcript and reports whether the painted frame changed.
 ///
 /// A scrollbar drag scrolls the window its track belongs to; otherwise the drag extends the text
@@ -16690,9 +16802,8 @@ fn apply_transcript_mouse_drag(app: &mut App, rows: &TranscriptRows, mouse: Mous
         let Some(scrollbar) = rows.scrollbar else {
             return false;
         };
-        let Some(from_bottom) = scrollbar.scroll_from_bottom_at(mouse.row) else {
-            return false;
-        };
+        let from_bottom =
+            scrollbar.scroll_from_bottom_dragged(mouse.row, app.transcript_scrollbar_grab);
         if scrollbar.scroll.offset(app) == from_bottom {
             return false;
         }
@@ -16757,7 +16868,8 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
     }
     if app.transcript_scrollbar_drag {
         return rows.scrollbar.is_some_and(|scrollbar| {
-            scrollbar.scroll_from_bottom_at(mouse.row) == Some(scrollbar.scroll.offset(app))
+            scrollbar.scroll_from_bottom_dragged(mouse.row, app.transcript_scrollbar_grab)
+                == scrollbar.scroll.offset(app)
         });
     }
     match app.transcript_selection {
@@ -17247,7 +17359,8 @@ fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
 /// When `selectable` is set, the painted rows are also reported as the text and geometry a mouse
 /// drag selection covers, and a live selection is highlighted with the `selectedBg` token.
 ///
-/// The window's right margin carries the scrollbar while the rows overflow the area.
+/// The window's right edge carries the scrollbar while `app`'s mode shows it: `Auto` only for a
+/// moment after the rows scroll, `Always` for as long as the window has rows.
 fn draw_transcript_lines(
     frame: &mut Frame,
     app: &App,
@@ -17475,7 +17588,17 @@ fn draw_transcript_lines(
             painted.pads.clone_from(&hits.transcript.pads);
         }
     }
-    if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {
+    let scrollbar_visible = widgets::scrollbar::is_visible(
+        app.scrollbar_mode,
+        output_rows,
+        total,
+        Instant::now(),
+        app.transcript_scroll_activity,
+        app.transcript_scrollbar_drag,
+    );
+    if let Some(column) =
+        widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
+    {
         widgets::scrollbar::paint(
             frame.buffer_mut(),
             transcript_start,
@@ -17483,20 +17606,41 @@ fn draw_transcript_lines(
             output_rows,
             total,
             start,
-            app.scrollbar_mode,
+            scrollbar_visible,
+            app.transcript_scrollbar_drag,
         );
         // A press on that column drags the track, which scrolls the window this paint follows.
-        if widgets::scrollbar::draws_track(app.scrollbar_mode, output_rows, total) {
+        if scrollbar_visible {
+            let thumb =
+                widgets::scrollbar::thumb_rows(output_rows, total, start).unwrap_or(0..output_rows);
             hits.transcript.scrollbar = Some(TranscriptScrollbar {
                 column,
                 first_row: transcript_start.min(usize::from(u16::MAX)) as u16,
                 rows: output_rows.min(usize::from(u16::MAX)) as u16,
+                thumb_start: thumb.start.min(usize::from(u16::MAX)) as u16,
+                thumb_rows: (thumb.end - thumb.start).min(usize::from(u16::MAX)) as u16,
                 max_offset: total.saturating_sub(output_rows),
                 scroll,
             });
         }
     }
     hits
+}
+
+/// The wrap width of the transcript document: the area width minus both output paddings and, in
+/// `Always` mode, the column the scrollbar reserves at the right edge.
+///
+/// `Auto` paints over the last content column instead of reserving one, so it never changes the
+/// layout of a document that fits.
+fn transcript_output_width(
+    area_width: usize,
+    output_padding: usize,
+    mode: preferences::ScrollbarMode,
+) -> usize {
+    let scrollbar = usize::from(mode == preferences::ScrollbarMode::Always && area_width > 1);
+    area_width
+        .saturating_sub(output_padding * 2 + scrollbar)
+        .max(1)
 }
 
 fn draw(
@@ -17526,7 +17670,7 @@ fn draw(
         && !app.has_pending_session_operation();
     let editor_padding = app.editor_padding_x.min(3);
     let output_padding = app.output_pad.min(1);
-    let output_width = safe_width.saturating_sub(output_padding * 2).max(1);
+    let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let prompt_input_width = safe_width.saturating_sub(editor_padding * 2).max(1);
     let interaction_label_width = display_width("? ");
     let interaction_input_width = safe_width
@@ -26424,7 +26568,10 @@ mod tests {
     ) -> (ratatui::buffer::Buffer, TranscriptHitRows) {
         let lines = TranscriptLines::from_text(
             Vec::new(),
-            text::wrap_lines(body, usize::from(width).saturating_sub(output_pad * 2)),
+            text::wrap_lines(
+                body,
+                transcript_output_width(usize::from(width), output_pad, app.scrollbar_mode),
+            ),
         );
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .expect("test terminal");
@@ -26992,7 +27139,8 @@ mod tests {
     #[test]
     fn a_press_on_the_scrollbar_column_grabs_the_track_instead_of_selecting_text() {
         init_test_theme();
-        let app = test_app();
+        let mut app = test_app();
+        app.transcript_scroll_activity = Some(Instant::now());
         let body = text::raw_rows(&"row\n".repeat(20));
         let (_, hits) =
             draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
@@ -27035,6 +27183,7 @@ mod tests {
         let body = text::raw_rows(&"row\n".repeat(40));
         let mut app = test_app();
         app.scroll_from_bottom = 10;
+        app.transcript_scroll_activity = Some(Instant::now());
         let (_, hits) =
             draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
         let scrollbar = hits
@@ -27076,12 +27225,99 @@ mod tests {
     }
 
     #[test]
+    fn a_press_inside_the_thumb_keeps_the_grab_offset_while_dragging() {
+        init_test_theme();
+        let body = text::raw_rows(&"row\n".repeat(40));
+        let mut app = test_app();
+        app.scroll_from_bottom = 20;
+        app.transcript_scroll_activity = Some(Instant::now());
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let scrollbar = hits
+            .transcript
+            .scrollbar
+            .expect("the overflow draws a track");
+        assert_eq!((scrollbar.thumb_start, scrollbar.thumb_rows), (2, 2));
+        let press_row = scrollbar.first_row + scrollbar.thumb_start + 1;
+
+        assert!(
+            !begin_transcript_scrollbar_drag(
+                &mut app,
+                &hits.transcript,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), press_row, 19)
+            ),
+            "grabbing the thumb does not move it"
+        );
+        assert_eq!(app.scroll_from_bottom, 20);
+        assert_eq!(
+            app.transcript_scrollbar_grab, 1,
+            "the press held the second thumb row"
+        );
+
+        assert!(apply_transcript_mouse_drag(
+            &mut app,
+            &hits.transcript,
+            left_drag(press_row + 1, 19)
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, 9,
+            "the thumb keeps its grip while the pointer moves one track row"
+        );
+        let (_, moved) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let moved_bar = moved
+            .transcript
+            .scrollbar
+            .expect("the drag keeps the track");
+        assert_eq!((moved_bar.thumb_start, moved_bar.thumb_rows), (3, 2));
+    }
+
+    #[test]
+    fn a_track_click_centres_the_thumb_under_the_pointer() {
+        init_test_theme();
+        let body = text::raw_rows(&"row\n".repeat(40));
+        let mut app = test_app();
+        app.scroll_from_bottom = 20;
+        app.transcript_scroll_activity = Some(Instant::now());
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let scrollbar = hits
+            .transcript
+            .scrollbar
+            .expect("the overflow draws a track");
+        let click_row = scrollbar.first_row + scrollbar.rows - 1;
+
+        assert!(begin_transcript_scrollbar_drag(
+            &mut app,
+            &hits.transcript,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), click_row, 19)
+        ));
+        assert_eq!(
+            app.transcript_scrollbar_grab, 1,
+            "bare track grabs the middle of the thumb"
+        );
+
+        let (_, after) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let after = after
+            .transcript
+            .scrollbar
+            .expect("the click keeps the track");
+        assert_eq!(
+            after.thumb_start + after.thumb_rows / 2,
+            click_row - after.first_row,
+            "the thumb centre lands on the clicked track row"
+        );
+    }
+
+    #[test]
     fn only_the_scrollbar_modes_that_draw_a_track_grab_the_margin() {
         init_test_theme();
         let overflow = text::raw_rows(&"row\n".repeat(20));
         let fitting = text::raw_rows("one\ntwo\nthree\n");
         let press = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 19);
         let mut app = test_app();
+        app.transcript_scroll_activity = Some(Instant::now());
 
         let (_, auto) =
             draw_transcript_window_with(&app, &overflow, 20, 6, 6, 1, true, ImageProtocol::Off);
@@ -27699,21 +27935,35 @@ mod tests {
     }
 
     #[test]
-    fn an_overflowing_transcript_draws_the_scrollbar_in_the_right_margin() {
+    fn an_overflowing_transcript_draws_the_scrollbar_in_the_right_margin_after_a_scroll() {
         init_test_theme();
         let mut app = test_app();
+        app.transcript_scroll_activity = Some(Instant::now());
 
         let bottom =
             draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
-        assert_eq!(column_symbols(&bottom, 19), "│││││█");
+        assert_eq!(column_symbols(&bottom, 19), "││││┃┃");
         assert_eq!(bottom[(0, 0)].symbol(), " ", "the left output padding");
         assert_eq!(bottom[(1, 0)].symbol(), "l");
         assert_eq!(bottom[(18, 0)].symbol(), " ", "the right output padding");
 
         app.scroll_from_bottom = 14;
         let top = draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
-        assert_eq!(column_symbols(&top, 19), "█│││││");
+        assert_eq!(column_symbols(&top, 19), "┃┃││││");
         assert_eq!(top[(1, 0)].symbol(), "l");
+    }
+
+    #[test]
+    fn a_dragged_scrollbar_thumb_uses_the_active_glyph() {
+        init_test_theme();
+        let mut app = test_app();
+        app.transcript_scroll_activity = Some(Instant::now());
+        app.transcript_scrollbar_drag = true;
+
+        let buffer =
+            draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
+
+        assert_eq!(column_symbols(&buffer, 19), "││││██");
     }
 
     #[test]
@@ -27729,17 +27979,85 @@ mod tests {
     }
 
     #[test]
-    fn without_output_padding_the_rows_own_the_last_column() {
+    fn always_draws_the_scrollbar_at_the_right_edge_without_output_padding() {
         init_test_theme();
-        let app = test_app();
+        let mut app = test_app();
+        app.scrollbar_mode = preferences::ScrollbarMode::Always;
 
-        let buffer = draw_transcript_window(&app, &text::raw_rows(&"x".repeat(200)), 20, 6, 6, 0);
+        let buffer =
+            draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 0);
 
         assert_eq!(
             column_symbols(&buffer, 19),
-            "xxxxxx",
-            "the overflowing rows keep the last column when no padding leaves it free"
+            "││││┃┃",
+            "always keeps its column even when the output padding leaves no margin"
         );
+    }
+
+    #[test]
+    fn auto_covers_the_last_content_column_without_output_padding() {
+        init_test_theme();
+        let body = text::raw_rows(&"x".repeat(200));
+        let mut app = test_app();
+
+        let hidden = draw_transcript_window(&app, &body, 20, 6, 6, 0);
+        assert_eq!(
+            column_symbols(&hidden, 19),
+            "xxxxxx",
+            "without recent activity the rows own the last column"
+        );
+
+        app.transcript_scroll_activity = Some(Instant::now());
+        let shown = draw_transcript_window(&app, &body, 20, 6, 6, 0);
+        assert_eq!(
+            column_symbols(&shown, 19),
+            "│││┃┃┃",
+            "the auto track paints over the last content column instead of reserving one"
+        );
+        assert_eq!(
+            shown[(18, 0)].symbol(),
+            "x",
+            "the text keeps the column beside it"
+        );
+    }
+
+    #[test]
+    fn always_reserves_one_wrap_column_and_auto_does_not() {
+        assert_eq!(
+            transcript_output_width(80, 1, preferences::ScrollbarMode::Auto),
+            78
+        );
+        assert_eq!(
+            transcript_output_width(80, 1, preferences::ScrollbarMode::Always),
+            77,
+            "always takes its column out of the wrap width"
+        );
+        assert_eq!(
+            transcript_output_width(80, 0, preferences::ScrollbarMode::Always),
+            79
+        );
+        assert_eq!(
+            transcript_output_width(80, 0, preferences::ScrollbarMode::Auto),
+            80
+        );
+        assert_eq!(
+            transcript_output_width(1, 0, preferences::ScrollbarMode::Always),
+            1,
+            "a one-column area keeps a usable wrap width"
+        );
+    }
+
+    #[test]
+    fn the_auto_scrollbar_activity_expires_after_the_hide_delay() {
+        let mut app = test_app();
+        let now = Instant::now();
+        app.mark_transcript_scroll(now);
+
+        assert!(!app.expire_transcript_scroll_activity(now + Duration::from_millis(999)));
+        assert!(app.transcript_scroll_activity.is_some());
+        assert!(app.expire_transcript_scroll_activity(now + widgets::scrollbar::AUTO_HIDE_DELAY));
+        assert!(app.transcript_scroll_activity.is_none());
+        assert!(!app.expire_transcript_scroll_activity(now + Duration::from_secs(2)));
     }
 
     #[test]
