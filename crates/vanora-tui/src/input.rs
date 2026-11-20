@@ -1890,6 +1890,224 @@ fn submit_prompt_action(app: &mut App) -> Action {
     }
 }
 
+/// What a mouse event over the docked picker did.
+pub(crate) enum PickerMouseEvent {
+    /// The pointer was not over a picker, so the links, the tab strip and the transcript keep the
+    /// event.
+    Ignored,
+    /// The picker consumed the event and changed the row it selects.
+    Handled,
+    /// The picker consumed the event as the key that means the same thing. The caller runs it
+    /// through the key path, so a mouse press and the keyboard share one activation.
+    Key(KeyEvent),
+}
+
+/// Routes a mouse event over the docked picker, which is hit before the transcript and its links.
+///
+/// The wheel over a picker panel moves the picker the keyboard owns one row, a left press selects
+/// the row it lands on, and a press on the row that is already selected hands back the picker's
+/// confirm key. A row of a picker the keyboard does not own only selects, because the confirm key
+/// runs the picker `handle_key` checks first.
+pub(crate) fn handle_picker_mouse(
+    app: &mut App,
+    hits: &PickerMouseHits,
+    mouse: MouseEvent,
+) -> PickerMouseEvent {
+    let owner = active_picker(app);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let (Some(owner), Some((_, row))) =
+                (owner, hits.items.iter().find(|(row, _)| *row == mouse.row))
+            else {
+                return PickerMouseEvent::Ignored;
+            };
+            let already_selected = select_picker_row(app, *row).unwrap_or(false);
+            if already_selected && owner == row.target {
+                return PickerMouseEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            PickerMouseEvent::Handled
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let Some(owner) = owner else {
+                return PickerMouseEvent::Ignored;
+            };
+            let over_panel = hits.panels.iter().any(|panel| {
+                panel.target == owner && (panel.first..=panel.last).contains(&mouse.row)
+            });
+            if !over_panel {
+                return PickerMouseEvent::Ignored;
+            }
+            let code = match mouse.kind {
+                MouseEventKind::ScrollUp => KeyCode::Up,
+                _ => KeyCode::Down,
+            };
+            PickerMouseEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+        }
+        _ => PickerMouseEvent::Ignored,
+    }
+}
+
+/// Previews the theme a selection moved to, the way pi's theme list does.
+fn preview_theme_selection(app: &mut App, setting: &str) {
+    match theme::preview_setting(setting) {
+        Ok(name) => {
+            app.status = format!(
+                "Previewing {name} · Enter save · Esc cancel · /theme reload rescans files"
+            );
+        }
+        Err(error) => {
+            app.status = format!(
+                "Could not preview theme: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+        }
+    }
+    app.scroll_from_bottom = 0;
+}
+
+/// The picker `handle_key` hands the confirm key to first, in the order it checks the panels.
+///
+/// `None` while something above the picker owns the keys: the login panel, a tree label edit, or
+/// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
+fn active_picker(app: &App) -> Option<PickerMouseTarget> {
+    if app.login.is_some() || app.tree_label_edit.is_some() {
+        return None;
+    }
+    if app
+        .session_picker
+        .as_ref()
+        .is_some_and(|picker| picker.rename.is_some() || picker.pending_delete.is_some())
+    {
+        return None;
+    }
+    if app.scoped_models_editor.is_some() {
+        return Some(PickerMouseTarget::ScopedModels);
+    }
+    if app.model_picker.is_some() {
+        return Some(PickerMouseTarget::Model);
+    }
+    if app.settings_picker.is_some() {
+        return Some(PickerMouseTarget::Settings);
+    }
+    if app.theme_picker.is_some() {
+        return Some(PickerMouseTarget::Theme);
+    }
+    if app.thinking_picker.is_some() {
+        return Some(PickerMouseTarget::Thinking);
+    }
+    if app.session_picker.is_some() {
+        return Some(PickerMouseTarget::Session);
+    }
+    match app.branch_picker.as_ref().map(|picker| picker.kind) {
+        Some(BranchPickerKind::Fork) => Some(PickerMouseTarget::Fork),
+        Some(BranchPickerKind::Tree) => Some(PickerMouseTarget::Tree),
+        None => None,
+    }
+}
+
+/// The row the picker selects, `None` when it is not open.
+fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usize> {
+    match target {
+        PickerMouseTarget::Thinking => app
+            .thinking_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Theme => app.theme_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::Session => app
+            .session_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Tree | PickerMouseTarget::Fork => app
+            .branch_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Settings => app
+            .settings_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Model => app.model_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::ScopedModels => app
+            .scoped_models_editor
+            .as_mut()
+            .map(|editor| &mut editor.selected),
+    }
+}
+
+/// How many rows the picker's `selected` index counts, `None` when it is not open.
+fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
+    match target {
+        PickerMouseTarget::Thinking => app
+            .thinking_picker
+            .as_ref()
+            .map(|picker| picker.items.len()),
+        PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
+        PickerMouseTarget::Session => {
+            let picker = app.session_picker.as_ref()?;
+            Some(
+                filtered_session_picker_items(
+                    &picker.items,
+                    &picker.query,
+                    picker.scope,
+                    picker.current_dir.as_deref(),
+                    picker.sort,
+                    picker.named_only,
+                )
+                .len(),
+            )
+        }
+        PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
+            app.branch_picker.as_ref().map(|picker| picker.items.len())
+        }
+        PickerMouseTarget::Settings => app
+            .settings_picker
+            .as_ref()
+            .map(|picker| picker.items.len()),
+        PickerMouseTarget::Model => {
+            let picker = app.model_picker.as_ref()?;
+            Some(
+                filtered_model_picker_items(
+                    &picker.items,
+                    &picker.query,
+                    app.model_picker_scope,
+                    &app.scoped_models,
+                    app.current_model_value.as_deref(),
+                    app.default_model_value.as_deref(),
+                )
+                .len(),
+            )
+        }
+        PickerMouseTarget::ScopedModels => app
+            .scoped_models_editor
+            .as_ref()
+            .map(|editor| editor.items.len()),
+    }
+}
+
+/// Selects the row a press landed on, taking the preview a keyboard selection change takes.
+///
+/// Reports whether the row already was the selection. A row the picker's list no longer has, which
+/// a list that shrank since the frame recording the hits leaves behind, reports `None`.
+fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
+    let rows = picker_rows(app, row.target)?;
+    if row.item >= rows {
+        return None;
+    }
+    let selected = picker_selection(app, row.target)?;
+    let already_selected = *selected == row.item;
+    *selected = row.item;
+    if row.target == PickerMouseTarget::Theme && !already_selected {
+        let setting = app
+            .theme_picker
+            .as_ref()
+            .and_then(|picker| picker.items.get(row.item))
+            .cloned();
+        if let Some(setting) = setting {
+            preview_theme_selection(app, &setting);
+        }
+    }
+    Some(already_selected)
+}
+
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
     // An open transcript search owns every key: it edits its query and walks its matches, so
@@ -2508,20 +2726,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
         };
         if changed && let Some(setting) = picker.items.get(picker.selected) {
-            match theme::preview_setting(setting) {
-                Ok(name) => {
-                    app.status = format!(
-                        "Previewing {name} · Enter save · Esc cancel · /theme reload rescans files"
-                    );
-                }
-                Err(error) => {
-                    app.status = format!(
-                        "Could not preview theme: {}",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    );
-                }
-            }
-            app.scroll_from_bottom = 0;
+            preview_theme_selection(app, setting);
         }
         app.theme_picker = Some(picker);
         return Action::None;

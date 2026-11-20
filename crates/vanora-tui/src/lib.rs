@@ -1534,6 +1534,60 @@ struct SettingsPicker {
     selected: usize,
 }
 
+/// The docked picker a mouse row belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerMouseTarget {
+    Thinking,
+    Theme,
+    Session,
+    Tree,
+    Fork,
+    Settings,
+    Model,
+    ScopedModels,
+}
+
+/// What a press on a picker's already-selected row does, which is what its confirm key does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PickerMouseActivate {
+    /// Apply the row and close: the model, session, theme and thinking pickers.
+    Select,
+    /// Open the entry the row stands for: the `/tree` and `/fork` lists.
+    Confirm,
+    /// Flip the row's value in place: `/settings` and the model scope editor.
+    Toggle,
+}
+
+/// One selectable row of a docked picker: the item it selects and how a second press activates it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PickerMouseRow {
+    target: PickerMouseTarget,
+    /// The index `selected` takes, in the space the picker navigates: the filtered list for the
+    /// model and session pickers, the picker's own list otherwise.
+    item: usize,
+    activate: PickerMouseActivate,
+}
+
+/// The screen rows a picker panel covers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PickerMousePanel {
+    /// The first screen row of the panel, its first row.
+    first: u16,
+    /// The last screen row of the panel, its last row.
+    last: u16,
+    target: PickerMouseTarget,
+}
+
+/// The picker rows a mouse event in the dock can hit, in screen rows.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct PickerMouseHits {
+    /// The panel of every shown picker: a wheel over one moves that picker's selection instead of
+    /// scrolling the transcript.
+    panels: Vec<PickerMousePanel>,
+    /// The selectable rows, in screen order.
+    items: Vec<(u16, PickerMouseRow)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SettingsRow {
     Model,
@@ -11077,8 +11131,20 @@ pub async fn run() -> Result<()> {
                         tabs[active_tab].app.transcript_selection = None;
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
                         tabs[active_tab].app.transcript_scrollbar_grab = 0;
-                        // The tab strip is the pinned row above the transcript document.
-                        if mouse.row == 0
+                        // A docked picker keeps a press on its own rows: the press selected the
+                        // row, or it is the picker's confirm key, which runs through the key path
+                        // on the next turn so the mouse and the keyboard share one activation.
+                        let picker_press = handle_picker_mouse(
+                            &mut tabs[active_tab].app,
+                            &last_rows.picker,
+                            mouse,
+                        );
+                        if let PickerMouseEvent::Key(key) = &picker_press {
+                            deferred_terminal_events.push_back(Event::Key(*key));
+                        }
+                        if !matches!(picker_press, PickerMouseEvent::Ignored) {
+                            // The picker took the press; no tab, link or selection starts from it.
+                        } else if mouse.row == 0
                             && let Some((index, close)) = tab_hits
                                 .iter()
                                 .find(|hit| mouse.column >= hit.start && mouse.column <= hit.end)
@@ -11191,21 +11257,29 @@ pub async fn run() -> Result<()> {
                         let tab_id = tabs[active_tab].id;
                         request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
                     }
-                    MouseEventKind::ScrollUp => {
-                        let lines = tabs[active_tab].app.wheel_scroll_lines.unwrap_or(3);
-                        tabs[active_tab].app.transcript_selection = None;
-                        tabs[active_tab].app.scroll_from_bottom = tabs[active_tab]
-                            .app
-                            .scroll_from_bottom
-                            .saturating_add(lines);
-                    }
-                    MouseEventKind::ScrollDown => {
-                        let lines = tabs[active_tab].app.wheel_scroll_lines.unwrap_or(3);
-                        tabs[active_tab].app.transcript_selection = None;
-                        tabs[active_tab].app.scroll_from_bottom = tabs[active_tab]
-                            .app
-                            .scroll_from_bottom
-                            .saturating_sub(lines);
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        match handle_picker_mouse(
+                            &mut tabs[active_tab].app,
+                            &last_rows.picker,
+                            mouse,
+                        ) {
+                            // The wheel over a picker panel moves its selection one row, through
+                            // the selection key the picker already answers.
+                            PickerMouseEvent::Key(key) => {
+                                deferred_terminal_events.push_back(Event::Key(key));
+                            }
+                            PickerMouseEvent::Handled => {}
+                            PickerMouseEvent::Ignored => {
+                                let app = &mut tabs[active_tab].app;
+                                let lines = app.wheel_scroll_lines.unwrap_or(3);
+                                app.transcript_selection = None;
+                                app.scroll_from_bottom = if mouse.kind == MouseEventKind::ScrollUp {
+                                    app.scroll_from_bottom.saturating_add(lines)
+                                } else {
+                                    app.scroll_from_bottom.saturating_sub(lines)
+                                };
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -16568,6 +16642,8 @@ struct DrawnRows {
     transcript: TranscriptRows,
     /// The clickable link labels the frame painted, in screen cells.
     hyperlinks: Vec<HyperlinkHit>,
+    /// The docked picker rows the frame painted, empty when no picker is open.
+    picker: PickerMouseHits,
     /// The transcript rows the frame had room for.
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
@@ -17429,12 +17505,29 @@ fn fingerprint_len(hash: u64, value: usize) -> u64 {
 /// This is the one transcript row source that is wrapped and ingested on every frame, because the
 /// overlay is rebuilt from live state; the cached transcript rows are not re-parsed.
 fn overlay_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
-    let body = match lines.split_first() {
-        None => return Vec::new(),
-        Some((first, rest)) if widgets::text::line_width(first) == 0 => rest,
-        Some(_) => lines,
-    };
-    widgets::text::wrap_lines(body, width)
+    overlay_rows_starts(lines, width).0
+}
+
+/// [`overlay_lines`] with the row the wrapped rows of every source row start on.
+///
+/// `starts` has one entry per source row, and the rows that were dropped share the start of the
+/// row after them, so `starts[source]..starts[source + 1]` is the span the source row paints in.
+fn overlay_rows_starts(lines: &[Line<'static>], width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+    let dropped = usize::from(
+        lines
+            .first()
+            .is_some_and(|first| widgets::text::line_width(first) == 0),
+    );
+    let mut wrapped = Vec::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        starts.push(wrapped.len());
+        if index < dropped {
+            continue;
+        }
+        wrapped.extend(widgets::text::wrap_lines(std::slice::from_ref(line), width));
+    }
+    (wrapped, starts)
 }
 
 /// Paints one transcript line into its screen row, with the output padding in front of it.
@@ -18027,18 +18120,18 @@ fn draw(
     // An open picker or login panel is docked above the queued messages and the editor instead of
     // being appended to the document, so scrolling the history cannot carry it off the screen.
     // The rows come out of the transcript window, which keeps at least one row of history.
-    let dock_overlay = if base_lines.is_none() && !todos_body && !goal_body {
-        overlay_lines(
-            &widgets::overlays::transcript_dock(app, overlay_width),
-            output_width,
-        )
+    let (dock_overlay, dock_picker_rows) = if base_lines.is_none() && !todos_body && !goal_body {
+        widgets::overlays::transcript_dock(app, overlay_width, output_width)
     } else {
-        Vec::new()
+        (Vec::new(), widgets::overlays::DockPickerRows::default())
     };
     let dock_overlay_rows = dock_overlay
         .len()
         .min(pending_start_row.saturating_sub(transcript_start + 1));
     let dock_overlay_start_row = pending_start_row.saturating_sub(dock_overlay_rows);
+    // The picker rows are the rows this frame paints, so a press only hits a row that is on
+    // screen and a closed picker leaves no hits behind.
+    let picker_hits = dock_picker_rows.screen_hits(dock_overlay_start_row, dock_overlay_rows);
     // No row is reserved for a status line or a rule: the transcript runs down to the row above the
     // docked panel or the queued messages, and the editor's top border follows them directly.
     let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
@@ -18266,6 +18359,7 @@ fn draw(
         tabs: tab_hits,
         transcript: transcript_rows,
         hyperlinks,
+        picker: picker_hits,
         painted_rows: output_rows,
         document_rows: hits.document_rows,
         transcript_text,
@@ -29115,6 +29209,443 @@ mod tests {
             !rows.iter().any(|row| row.contains("Select model")),
             "the docked picker leaves the screen rather than covering the editor: {rows:?}"
         );
+    }
+
+    /// The action a mouse event at `row` produces once the picker hit test and then the key path
+    /// have seen it, `None` when no picker took the event.
+    fn picker_mouse_action(
+        app: &mut App,
+        drawn: &DrawnRows,
+        kind: MouseEventKind,
+        row: u16,
+    ) -> Option<Action> {
+        match handle_picker_mouse(app, &drawn.picker, mouse_event(kind, row, 0)) {
+            PickerMouseEvent::Ignored => None,
+            PickerMouseEvent::Handled => Some(Action::None),
+            PickerMouseEvent::Key(key) => Some(handle_key(app, key, 80)),
+        }
+    }
+
+    /// The screen row of the picker row that selects `item`.
+    fn picker_item_row(drawn: &DrawnRows, item: usize) -> u16 {
+        drawn
+            .picker
+            .items
+            .iter()
+            .find(|(_, row)| row.item == item)
+            .map(|(row, _)| *row)
+            .unwrap_or_else(|| panic!("no picker row selects item {item}"))
+    }
+
+    #[test]
+    fn the_wheel_over_a_picker_moves_its_selection_and_not_the_transcript() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(4));
+        app.scroll_from_bottom = 2;
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let panel = drawn.picker.panels[0];
+        assert_eq!(panel.target, PickerMouseTarget::Model);
+
+        assert!(matches!(
+            picker_mouse_action(&mut app, &drawn, MouseEventKind::ScrollDown, panel.first),
+            Some(Action::None)
+        ));
+        let picker = app
+            .model_picker
+            .as_ref()
+            .expect("the wheel keeps the picker open");
+        assert_eq!(
+            picker.selected, 1,
+            "a wheel tick moves the selection one row"
+        );
+        assert_eq!(
+            app.scroll_from_bottom, 2,
+            "the wheel over the picker leaves the transcript where it was"
+        );
+        assert!(
+            app.transcript_selection.is_none(),
+            "the picker wheel starts no transcript selection"
+        );
+
+        assert!(matches!(
+            picker_mouse_action(&mut app, &drawn, MouseEventKind::ScrollUp, panel.last),
+            Some(Action::None)
+        ));
+        assert_eq!(
+            app.model_picker.as_ref().expect("open").selected,
+            0,
+            "the wheel walks the selection back up"
+        );
+        assert_eq!(
+            app.scroll_from_bottom, 2,
+            "no wheel tick reached the transcript"
+        );
+
+        assert!(
+            picker_mouse_action(
+                &mut app,
+                &drawn,
+                MouseEventKind::ScrollDown,
+                panel.first - 1
+            )
+            .is_none(),
+            "a wheel off the picker panel keeps the transcript scrolling"
+        );
+        assert_eq!(app.model_picker.as_ref().expect("open").selected, 0);
+    }
+
+    #[test]
+    fn a_press_on_a_picker_row_selects_it() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(5));
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+
+        assert!(matches!(
+            picker_mouse_action(
+                &mut app,
+                &drawn,
+                MouseEventKind::Down(MouseButton::Left),
+                picker_item_row(&drawn, 3)
+            ),
+            Some(Action::None)
+        ));
+        let picker = app
+            .model_picker
+            .as_ref()
+            .expect("the press keeps the picker open");
+        assert_eq!(picker.selected, 3, "the press selects the row it lands on");
+        assert!(
+            app.transcript_selection.is_none(),
+            "a press on a picker row selects no transcript text"
+        );
+    }
+
+    #[test]
+    fn a_second_press_on_the_selected_row_activates_the_picker() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let press = MouseEventKind::Down(MouseButton::Left);
+
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(3));
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let row = picker_item_row(&drawn, 2);
+        assert!(matches!(
+            picker_mouse_action(&mut app, &drawn, press, row),
+            Some(Action::None)
+        ));
+        assert!(
+            matches!(
+                picker_mouse_action(&mut app, &drawn, press, row),
+                Some(Action::SelectModel(value)) if value == "test-provider/model-2"
+            ),
+            "the second press runs the confirm key of the selected model row"
+        );
+
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = scrollable_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha notes", None),
+                session_item(beta, "beta notes", None),
+            ],
+            None,
+        ));
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let row = picker_item_row(&drawn, 1);
+        let resumed = {
+            let picker = app.session_picker.as_ref().expect("open");
+            filtered_session_picker_items(
+                &picker.items,
+                &picker.query,
+                picker.scope,
+                picker.current_dir.as_deref(),
+                picker.sort,
+                picker.named_only,
+            )[1]
+            .id
+        };
+        assert!(matches!(
+            picker_mouse_action(&mut app, &drawn, press, row),
+            Some(Action::None)
+        ));
+        assert!(
+            matches!(
+                picker_mouse_action(&mut app, &drawn, press, row),
+                Some(Action::ResumeTab(session)) if session == resumed
+            ),
+            "the second press resumes the selected session"
+        );
+
+        let mut app = scrollable_app();
+        app.settings_picker = Some(SettingsPicker {
+            items: vec![SettingsRow::ThinkingLevel, SettingsRow::TuiMode],
+            selected: 0,
+        });
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let row = picker_item_row(&drawn, 1);
+        assert!(matches!(
+            picker_mouse_action(&mut app, &drawn, press, row),
+            Some(Action::None)
+        ));
+        assert!(
+            matches!(
+                picker_mouse_action(&mut app, &drawn, press, row),
+                Some(Action::Settings(SettingsRow::TuiMode))
+            ),
+            "the second press changes the selected setting"
+        );
+    }
+
+    #[test]
+    fn a_press_off_the_picker_rows_keeps_the_transcript_path() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        // A closed picker leaves no hits, so every press reaches the transcript as before.
+        let app = scrollable_app();
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert!(
+            drawn.picker.panels.is_empty(),
+            "no panel hit without a picker"
+        );
+        assert!(drawn.picker.items.is_empty(), "no row hit without a picker");
+        let row = drawn.transcript.first_row;
+        assert!(
+            matches!(
+                transcript_press(
+                    &drawn.transcript,
+                    mouse_event(MouseEventKind::Down(MouseButton::Left), row, 1)
+                ),
+                TranscriptPress::Selection(_)
+            ),
+            "a transcript press still starts a selection"
+        );
+
+        // A picker only takes the presses on its item rows: the panel's hint row keeps the
+        // transcript path, and a press there changes no selection.
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(3));
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let panel = drawn.picker.panels[0];
+        assert!(matches!(
+            handle_picker_mouse(
+                &mut app,
+                &drawn.picker,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), panel.last, 0)
+            ),
+            PickerMouseEvent::Ignored
+        ));
+        assert_eq!(app.model_picker.as_ref().expect("open").selected, 0);
+        assert!(
+            !drawn.picker.items.iter().any(|(row, _)| *row == panel.last),
+            "the hint row is not an item row"
+        );
+    }
+
+    #[test]
+    fn a_press_does_not_confirm_a_session_delete() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let alpha = SessionId::new();
+        let mut picker = session_picker_with(vec![session_item(alpha, "alpha notes", None)], None);
+        // The delete confirmation's Enter deletes the session, so the press keeps away from it.
+        picker.pending_delete = Some(alpha);
+        let mut app = scrollable_app();
+        app.session_picker = Some(picker);
+        let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+
+        assert!(
+            picker_mouse_action(
+                &mut app,
+                &drawn,
+                MouseEventKind::Down(MouseButton::Left),
+                picker_item_row(&drawn, 0)
+            )
+            .is_none(),
+            "a press while the delete is confirmed is not the picker's"
+        );
+        assert_eq!(
+            app.session_picker
+                .as_ref()
+                .expect("the picker stays open")
+                .pending_delete,
+            Some(alpha)
+        );
+    }
+
+    #[test]
+    fn the_picker_hits_record_what_a_second_press_does() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let activate = |app: &mut App| {
+            let (_, drawn) = draw_rows(app, &tabs, 80, 24);
+            drawn.picker.items[0].1.activate
+        };
+
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(2));
+        assert_eq!(
+            activate(&mut app),
+            PickerMouseActivate::Select,
+            "the model row applies its model"
+        );
+
+        let mut app = scrollable_app();
+        app.settings_picker = Some(SettingsPicker {
+            items: vec![SettingsRow::ThinkingLevel],
+            selected: 0,
+        });
+        assert_eq!(
+            activate(&mut app),
+            PickerMouseActivate::Toggle,
+            "a settings row flips its value"
+        );
+
+        let mut app = scrollable_app();
+        app.scoped_models_editor = Some(ScopedModelsEditor {
+            items: vec![ScopedModelsEditorItem {
+                provider: "test".to_owned(),
+                model_id: "model-1".to_owned(),
+                key: scoped_model_key("test", "model-1"),
+                name: String::new(),
+                current: false,
+            }],
+            selected: 0,
+            enabled_ids: None,
+            dirty: false,
+        });
+        assert_eq!(
+            activate(&mut app),
+            PickerMouseActivate::Toggle,
+            "a model scope row toggles its model"
+        );
+
+        let mut app = scrollable_app();
+        app.thinking_picker = Some(ThinkingPicker {
+            items: vec![PromptAutocompleteItem {
+                value: "off".to_owned(),
+                label: "off".to_owned(),
+                description: "No reasoning".to_owned(),
+                is_directory: false,
+            }],
+            selected: 0,
+        });
+        assert_eq!(
+            activate(&mut app),
+            PickerMouseActivate::Select,
+            "a thinking row applies its level"
+        );
+
+        let mut app = scrollable_app();
+        app.theme_picker = Some(ThemePicker {
+            items: vec![theme::active_setting()],
+            selected: 0,
+        });
+        assert_eq!(
+            activate(&mut app),
+            PickerMouseActivate::Select,
+            "a theme row saves its theme"
+        );
+    }
+
+    #[test]
+    fn the_picker_hits_follow_the_rows_the_frame_paints() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(20));
+
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let panel = drawn.picker.panels[0];
+        assert_eq!(
+            drawn
+                .picker
+                .items
+                .iter()
+                .map(|(_, row)| row.item)
+                .collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>(),
+            "the frame records the ten rows its window shows"
+        );
+        assert_picker_rows_paint_their_items(&app, &rows, &drawn, panel);
+
+        // A selection at the end of the list scrolls the window, and the hits move with it.
+        app.model_picker.as_mut().expect("open").selected = 19;
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        assert_eq!(
+            drawn
+                .picker
+                .items
+                .iter()
+                .map(|(_, row)| row.item)
+                .collect::<Vec<_>>(),
+            (10..20).collect::<Vec<_>>(),
+            "the hits follow the scrolled window"
+        );
+        assert_picker_rows_paint_their_items(&app, &rows, &drawn, panel);
+    }
+
+    /// Asserts every model picker hit row paints the model its item index stands for.
+    fn assert_picker_rows_paint_their_items(
+        app: &App,
+        rows: &[String],
+        drawn: &DrawnRows,
+        panel: PickerMousePanel,
+    ) {
+        let picker = app.model_picker.as_ref().expect("the model picker is open");
+        let filtered = filtered_model_picker_items(
+            &picker.items,
+            &picker.query,
+            app.model_picker_scope,
+            &app.scoped_models,
+            app.current_model_value.as_deref(),
+            app.default_model_value.as_deref(),
+        );
+        for (row, picker_row) in &drawn.picker.items {
+            assert!(
+                (panel.first..=panel.last).contains(row),
+                "row {row} is inside the panel"
+            );
+            let (_, model_id) = model_picker_identity(&filtered[picker_row.item].value);
+            assert!(
+                rows[usize::from(*row)].contains(&format!("{model_id} ")),
+                "row {row} paints {model_id}: {:?}",
+                rows[usize::from(*row)]
+            );
+        }
     }
 
     #[test]

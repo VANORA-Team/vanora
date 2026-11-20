@@ -16,9 +16,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
-    MODEL_CATALOG_REFRESH_FAILED, ModelScope, SessionPicker, SessionPickerItem, SessionScope,
-    ThinkingSelection, display_width,
-    distinct_model_name, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    MODEL_CATALOG_REFRESH_FAILED, ModelScope, PickerMouseActivate, PickerMouseHits,
+    PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker, SessionPickerItem,
+    SessionScope, ThinkingSelection, display_width, distinct_model_name,
+    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
     model_picker_identity, sanitize_single_line, sanitize_terminal_text,
     scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
     session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
@@ -42,11 +43,95 @@ pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
 }
 
 /// The picker and login rows the dock fixes between the transcript and the editor, so opening a
-/// picker does not put it inside the rows the transcript scrolls.
-pub(crate) fn transcript_dock(app: &App, width: u16) -> Vec<Line<'static>> {
+/// picker does not put it inside the rows the transcript scrolls, with the picker rows a mouse
+/// event in the dock can hit.
+pub(crate) fn transcript_dock(
+    app: &App,
+    width: u16,
+    output_width: usize,
+) -> (Vec<Line<'static>>, DockPickerRows) {
     let mut lines = Vec::new();
-    push_dock_blocks(&mut lines, app, width);
-    lines
+    let rows = push_dock_blocks(&mut lines, app, width);
+    wrap_dock_rows(&lines, rows, output_width)
+}
+
+/// The dock rows a picker paints and the rows a mouse press selects an item on, in dock rows.
+#[derive(Debug, Default)]
+pub(crate) struct DockPickerRows {
+    /// The dock row span of every shown picker panel.
+    panels: Vec<(std::ops::Range<usize>, PickerMouseTarget)>,
+    /// The dock row of every selectable item row, with the picker row it stands for.
+    items: Vec<(usize, PickerMouseRow)>,
+}
+
+impl DockPickerRows {
+    /// The hits as screen rows, dropping the rows the dock clipped off its bottom.
+    ///
+    /// `start_row` is the screen row the dock's first row paints on and `rows` the rows it has
+    /// room for.
+    pub(crate) fn screen_hits(&self, start_row: usize, rows: usize) -> PickerMouseHits {
+        let screen_row = |dock_row: usize| {
+            if dock_row >= rows {
+                return None;
+            }
+            u16::try_from(start_row.checked_add(dock_row)?).ok()
+        };
+        let panel = |range: &std::ops::Range<usize>| {
+            let last = range.end.checked_sub(1)?.min(rows.checked_sub(1)?);
+            if range.start > last {
+                return None;
+            }
+            Some((screen_row(range.start)?, screen_row(last)?))
+        };
+        PickerMouseHits {
+            panels: self
+                .panels
+                .iter()
+                .filter_map(|(range, target)| {
+                    let (first, last) = panel(range)?;
+                    Some(PickerMousePanel {
+                        first,
+                        last,
+                        target: *target,
+                    })
+                })
+                .collect(),
+            items: self
+                .items
+                .iter()
+                .filter_map(|(dock_row, row)| Some((screen_row(*dock_row)?, *row)))
+                .collect(),
+        }
+    }
+}
+
+/// The dock rows as the frame wraps them, with every hit moved to the row it paints on.
+///
+/// The wrapping is `overlay_lines`: the dock's leading separator row is dropped and every row is
+/// wrapped on its own, so a panel taller than the terminal keeps its first rows.
+fn wrap_dock_rows(
+    lines: &[Line<'static>],
+    rows: DockPickerRows,
+    output_width: usize,
+) -> (Vec<Line<'static>>, DockPickerRows) {
+    let (wrapped, starts) = crate::overlay_rows_starts(lines, output_width);
+    let start_of = |dock_row: usize| starts.get(dock_row).copied();
+    let end_of = |dock_row: usize| starts.get(dock_row + 1).copied().unwrap_or(wrapped.len());
+    let panels = rows
+        .panels
+        .iter()
+        .filter_map(|(range, target)| {
+            let first = start_of(range.start)?;
+            let last = end_of(range.end.checked_sub(1)?);
+            (first < last).then_some((first..last, *target))
+        })
+        .collect();
+    let items = rows
+        .items
+        .iter()
+        .filter_map(|(dock_row, row)| Some((start_of(*dock_row)?, *row)))
+        .collect();
+    (wrapped, DockPickerRows { panels, items })
 }
 
 /// Appends the rows that stay in the scrolling document.
@@ -59,16 +144,126 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App) {
     }
 }
 
-/// Appends the rows the dock pins above the editor.
-fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
-    push_block(lines, thinking_picker(app, width));
-    push_block(lines, theme_picker(app, width));
-    push_block(lines, session_picker(app, width));
-    push_block(lines, branch_picker(app, width));
-    push_block(lines, settings_picker(app, width));
-    push_block(lines, model_picker(app, width));
-    push_block(lines, scoped_models_editor(app, width));
+/// Appends the rows the dock pins above the editor, recording the rows a mouse event can hit.
+fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> DockPickerRows {
+    let mut rows = DockPickerRows::default();
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Thinking,
+        PickerMouseActivate::Select,
+        thinking_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Theme,
+        PickerMouseActivate::Select,
+        theme_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Session,
+        PickerMouseActivate::Select,
+        session_picker_block(app, width),
+    );
+    let branch = match app.branch_picker.as_ref().map(|picker| picker.kind) {
+        Some(BranchPickerKind::Fork) => PickerMouseTarget::Fork,
+        _ => PickerMouseTarget::Tree,
+    };
+    push_picker_block(
+        lines,
+        &mut rows,
+        branch,
+        PickerMouseActivate::Confirm,
+        branch_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Settings,
+        PickerMouseActivate::Toggle,
+        settings_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Model,
+        PickerMouseActivate::Select,
+        model_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::ScopedModels,
+        PickerMouseActivate::Toggle,
+        scoped_models_editor_block(app, width),
+    );
     push_block(lines, login_panel(app));
+    rows
+}
+
+/// One picker's rows and the row each of its selectable items paints on.
+#[derive(Debug, Default)]
+struct PickerBlock {
+    rows: Vec<Line<'static>>,
+    /// The `rows` index of every selectable row, with the item it selects.
+    items: Vec<(usize, usize)>,
+}
+
+impl PickerBlock {
+    fn new(rows: impl IntoIterator<Item = Line<'static>>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            items: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, row: Line<'static>) {
+        self.rows.push(row);
+    }
+
+    fn extend(&mut self, rows: impl IntoIterator<Item = Line<'static>>) {
+        self.rows.extend(rows);
+    }
+
+    /// Appends `rows` as the selectable rows of `item`.
+    fn push_item(&mut self, rows: impl IntoIterator<Item = Line<'static>>, item: usize) {
+        for row in rows {
+            self.items.push((self.rows.len(), item));
+            self.rows.push(row);
+        }
+    }
+}
+
+/// Appends one framed picker block and records the row span of its panel and of its items.
+fn push_picker_block(
+    lines: &mut Vec<Line<'static>>,
+    rows: &mut DockPickerRows,
+    target: PickerMouseTarget,
+    activate: PickerMouseActivate,
+    picker: PickerBlock,
+) {
+    if picker.rows.is_empty() {
+        return;
+    }
+    // `push_block` keeps the first block's leading separator row and drops it for every later
+    // block, so the picker's first row lands one row lower in an empty dock.
+    let first_row = lines.len() + usize::from(lines.is_empty());
+    rows.panels
+        .push((first_row..first_row + picker.rows.len(), target));
+    rows.items.extend(picker.items.iter().map(|(offset, item)| {
+        (
+            first_row + offset,
+            PickerMouseRow {
+                target,
+                item: *item,
+                activate,
+            },
+        )
+    }));
+    push_block(lines, block(picker.rows));
 }
 
 /// Appends the rows of one block, leaving out its leading separator blank row once rows are
@@ -363,11 +558,16 @@ fn thinking_picker_hints() -> Vec<PickerHint> {
     ]
 }
 
+#[cfg(test)]
 fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(thinking_picker_block(app, width).rows)
+}
+
+fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.thinking_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let mut rows = vec![header_row("── Thinking level ──")];
+    let mut rows = PickerBlock::new([header_row("── Thinking level ──")]);
     let current = match app.thinking_selection {
         ThinkingSelection::Unspecified => None,
         selection => Some(thinking_selection_label(selection)),
@@ -383,15 +583,18 @@ fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         } else {
             description.to_owned()
         };
-        rows.push(select_row(
-            &item.value,
-            &description,
-            index == picker.selected,
-            width,
-        ));
+        rows.push_item(
+            [select_row(
+                &item.value,
+                &description,
+                index == picker.selected,
+                width,
+            )],
+            index,
+        );
     }
     rows.push(hint_row(app, width, &thinking_picker_hints()));
-    block(rows)
+    rows
 }
 
 /// The theme picker footer: preview a theme, save it, leave.
@@ -403,11 +606,16 @@ fn theme_picker_hints() -> Vec<PickerHint> {
     ]
 }
 
+#[cfg(test)]
 fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(theme_picker_block(app, width).rows)
+}
+
+fn theme_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.theme_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let mut rows = vec![header_row("── Theme ──")];
+    let mut rows = PickerBlock::new([header_row("── Theme ──")]);
     for (index, setting) in picker.items.iter().enumerate() {
         let described = theme::describe_setting(setting);
         let description = if setting == &theme::active_setting() {
@@ -415,15 +623,18 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         } else {
             described
         };
-        rows.push(select_row(
-            setting,
-            &description,
-            index == picker.selected,
-            width,
-        ));
+        rows.push_item(
+            [select_row(
+                setting,
+                &description,
+                index == picker.selected,
+                width,
+            )],
+            index,
+        );
     }
     rows.push(hint_row(app, width, &theme_picker_hints()));
-    block(rows)
+    rows
 }
 
 /// One painted run of a picker row: the text and the theme tokens and weight it prints with.
@@ -810,11 +1021,16 @@ fn session_picker_counter_runs(selected: usize, count: usize) -> Vec<RowRun> {
     )]
 }
 
+#[cfg(test)]
 fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(session_picker_block(app, width).rows)
+}
+
+fn session_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.session_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let mut rows = vec![runs_row(session_picker_header_runs(picker, width))];
+    let mut rows = PickerBlock::new([runs_row(session_picker_header_runs(picker, width))]);
     rows.extend(
         session_picker_hint_runs(app, picker, width)
             .into_iter()
@@ -863,13 +1079,16 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        rows.push(runs_row(session_picker_row_runs(
-            picker,
-            item,
-            index == picker.selected,
-            now_ms,
-            width,
-        )));
+        rows.push_item(
+            [runs_row(session_picker_row_runs(
+                picker,
+                item,
+                index == picker.selected,
+                now_ms,
+                width,
+            ))],
+            index,
+        );
     }
     if filtered.len() > VISIBLE_PICKER_ITEMS {
         rows.push(runs_row(session_picker_counter_runs(
@@ -877,7 +1096,7 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             filtered.len(),
         )));
     }
-    block(rows)
+    rows
 }
 
 /// The tree help items in pi's `{keys} {label}` shape: every key comes from the current keymap,
@@ -1103,14 +1322,19 @@ fn tree_status_labels(picker: &BranchPicker) -> String {
     labels
 }
 
+#[cfg(test)]
 fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(branch_picker_block(app, width).rows)
+}
+
+fn branch_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.branch_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
     if matches!(picker.kind, BranchPickerKind::Fork) {
-        return fork_picker(app, picker, width);
+        return fork_picker_block(app, picker, width);
     }
-    tree_picker(app, picker, width)
+    tree_picker_block(app, picker, width)
 }
 
 /// pi's title over the fork list, bold in the accent colour.
@@ -1153,19 +1377,19 @@ fn fork_message_runs(message: &str, selected: bool, width: u16) -> Vec<RowRun> {
 
 /// The fork list: pi's title and explanation over two-line message entries, the window counter,
 /// and the selection keys.
-fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
+fn fork_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBlock {
     let width = width.max(1);
-    let mut rows = vec![
+    let mut rows = PickerBlock::new([
         runs_row(fork_title_runs()),
         muted_row(text::clip_text(FORK_DESCRIPTION, usize::from(width))),
-    ];
+    ]);
     if picker.items.is_empty() {
         rows.push(muted_row("  No user messages found"));
         rows.push(muted_row(text::clip_text(
             &fork_hint_content(app),
             usize::from(width),
         )));
-        return block(rows);
+        return rows;
     }
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
@@ -1184,17 +1408,15 @@ fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static
             BranchPickerRow::Fork(message) => message.as_str(),
             BranchPickerRow::Tree(_) => "",
         };
-        rows.push(runs_row(fork_message_runs(
-            message,
-            index == picker.selected,
-            width,
-        )));
-        rows.push(muted_row(format!(
-            "  Message {} of {}",
-            index + 1,
-            picker.items.len()
-        )));
-        rows.push(blank_row());
+        // The message, its counter and the gap under it are one selectable entry.
+        rows.push_item(
+            [
+                runs_row(fork_message_runs(message, index == picker.selected, width)),
+                muted_row(format!("  Message {} of {}", index + 1, picker.items.len())),
+                blank_row(),
+            ],
+            index,
+        );
     }
     if start > 0 || end < picker.items.len() {
         rows.push(muted_row(format!(
@@ -1207,13 +1429,13 @@ fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static
         &fork_hint_content(app),
         usize::from(width),
     )));
-    block(rows)
+    rows
 }
 
 /// The `/tree` picker: pi's title, wrapped help, and search line over the indented rows and the
 /// entry count.
-fn tree_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
-    let mut rows = vec![runs_row(tree_title_runs())];
+fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBlock {
+    let mut rows = PickerBlock::new([runs_row(tree_title_runs())]);
     rows.extend(tree_help_runs(app, width).into_iter().map(runs_row));
     if let Some(row) = tree_search_row(picker, app.tree_label_edit.is_none(), width) {
         rows.push(row);
@@ -1241,32 +1463,37 @@ fn tree_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static
     if picker.items.is_empty() {
         rows.push(muted_row("  No entries found"));
         rows.push(muted_row(format!("  (0/0){}", tree_status_labels(picker))));
-        return block(rows);
+        return rows;
     }
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
         .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    let window = picker
+    let mut window = Vec::new();
+    let mut window_items = Vec::new();
+    for (index, item) in picker
         .items
         .iter()
         .enumerate()
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
-        .filter_map(|(index, item)| match &item.row {
-            BranchPickerRow::Tree(tree) => Some(tree_viewport_row(tree, index == picker.selected)),
-            BranchPickerRow::Fork(_) => None,
-        })
-        .collect::<Vec<_>>();
-    rows.extend(tree_viewport_runs(&window, width).into_iter().map(runs_row));
+    {
+        if let BranchPickerRow::Tree(tree) = &item.row {
+            window_items.push(index);
+            window.push(tree_viewport_row(tree, index == picker.selected));
+        }
+    }
+    for (item, runs) in window_items.iter().zip(tree_viewport_runs(&window, width)) {
+        rows.push_item([runs_row(runs)], *item);
+    }
     rows.push(muted_row(format!(
         "  ({}/{}){}",
         picker.selected + 1,
         picker.items.len(),
         tree_status_labels(picker)
     )));
-    block(rows)
+    rows
 }
 
 /// The widest label column the settings list leaves before the value column.
@@ -1353,15 +1580,20 @@ fn settings_hint_content(app: &App) -> String {
     )
 }
 
+#[cfg(test)]
 fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(settings_picker_block(app, width).rows)
+}
+
+fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.settings_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
     // The settings list never shows together with the pickers it opens.
     if app.model_picker.is_some() || app.theme_picker.is_some() || app.thinking_picker.is_some() {
-        return Vec::new();
+        return PickerBlock::default();
     }
-    let mut rows = vec![header_row("── Settings ──")];
+    let mut rows = PickerBlock::new([header_row("── Settings ──")]);
     let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
@@ -1375,13 +1607,16 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        rows.push(settings_row(
-            row.label(),
-            &settings_row_value(app, *row),
-            label_width,
-            index == picker.selected,
-            width,
-        ));
+        rows.push_item(
+            [settings_row(
+                row.label(),
+                &settings_row_value(app, *row),
+                label_width,
+                index == picker.selected,
+                width,
+            )],
+            index,
+        );
     }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
         rows.push(dim_row(format!(
@@ -1403,7 +1638,7 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         &settings_hint_content(app),
         usize::from(width.max(1)),
     )));
-    block(rows)
+    rows
 }
 
 /// pi's note above the model list when the session has no scoped model list, so the picker can
@@ -1501,11 +1736,16 @@ fn model_picker_hints(app: &App) -> Vec<PickerHint> {
     hints
 }
 
+#[cfg(test)]
 fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(model_picker_block(app, width).rows)
+}
+
+fn model_picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.model_picker else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let mut rows = vec![header_row("── Select model ──")];
+    let mut rows = PickerBlock::new([header_row("── Select model ──")]);
     if app.scoped_models.is_empty() {
         rows.push(warning_row(MODEL_PICKER_NO_SCOPE_WARNING));
     } else {
@@ -1534,7 +1774,10 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             .skip(start)
             .take(VISIBLE_PICKER_ITEMS)
         {
-            rows.push(model_picker_row(app, item, index == picker.selected, width));
+            rows.push_item(
+                [model_picker_row(app, item, index == picker.selected, width)],
+                index,
+            );
         }
         if filtered.len() > VISIBLE_PICKER_ITEMS {
             rows.push(muted_row(format!(
@@ -1558,7 +1801,7 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         None => {}
     }
     rows.push(hint_row(app, width, &model_picker_hints(app)));
-    block(rows)
+    rows
 }
 
 /// The name the model picker's tail row shows: the catalog name, or the model id when the catalog
@@ -1613,14 +1856,19 @@ fn scoped_models_hints() -> Vec<PickerHint> {
     ]
 }
 
+#[cfg(test)]
 fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
+    block(scoped_models_editor_block(app, width).rows)
+}
+
+fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     let Some(editor) = &app.scoped_models_editor else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let mut rows = vec![
+    let mut rows = PickerBlock::new([
         header_row("── Model scope ──"),
         muted_row(scoped_models_subtitle(app)),
-    ];
+    ]);
     const VISIBLE_MODELS: usize = 10;
     let start = editor
         .selected
@@ -1648,12 +1896,15 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
             parts.push("current".to_owned());
         }
         let description = parts.join(" · ");
-        rows.push(select_row(
-            &label,
-            &description,
-            index == editor.selected,
-            width,
-        ));
+        rows.push_item(
+            [select_row(
+                &label,
+                &description,
+                index == editor.selected,
+                width,
+            )],
+            index,
+        );
     }
     if editor.items.len() > VISIBLE_MODELS {
         rows.push(muted_row(format!(
@@ -1667,7 +1918,7 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
         scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
     )));
     rows.push(hint_row(app, width, &scoped_models_hints()));
-    block(rows)
+    rows
 }
 
 fn login_panel(app: &App) -> Vec<Line<'static>> {
