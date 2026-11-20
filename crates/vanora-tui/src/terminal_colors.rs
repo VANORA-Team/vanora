@@ -303,7 +303,7 @@ where
     let mut pending = Vec::new();
     let deadline = Instant::now() + timeout;
     loop {
-        if replies.received_da1 || replies.is_complete() {
+        if replies.received_da1 || (replies.is_complete() && replies.scratch.is_empty()) {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
