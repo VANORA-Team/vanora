@@ -41,6 +41,7 @@ impl CardStyle {
 }
 
 /// The rows one tool call paints: the summary card, or the expanded detail card.
+#[cfg_attr(not(test), allow(dead_code))] // Kept for the frozen card tests the inset path reuses.
 pub(crate) fn render(
     detail: &ToolCallDetails,
     show_details: bool,

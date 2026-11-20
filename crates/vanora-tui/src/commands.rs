@@ -429,11 +429,93 @@ pub(crate) fn handle_tui_import_command(
     true
 }
 
+/// The status `/resume` shows until its session listing arrives.
+const SESSION_PICKER_LOADING_STATUS: &str = "Loading sessions…";
+
+/// Open the `/resume` picker over `items`; an empty listing keeps the picker closed and says so.
+pub(crate) fn open_session_picker(
+    app: &mut App,
+    items: Vec<SessionPickerItem>,
+    current_dir: Option<PathBuf>,
+    current_session: Option<SessionId>,
+) {
+    if items.is_empty() {
+        app.status = "No saved sessions found".to_owned();
+        return;
+    }
+    app.session_picker = Some(SessionPicker {
+        items,
+        selected: 0,
+        rename: None,
+        query: LineEditor::default(),
+        scope: SessionScope::All,
+        pending_delete: None,
+        sort: SessionSort::Recent,
+        current_dir,
+        current_session,
+        show_path: false,
+        named_only: false,
+    });
+    app.status = "Resume session".to_owned();
+}
+
+/// List sessions off the event loop: every session file is parsed, so the rows are built on the
+/// blocking pool and delivered as [`UiEvent::SessionsLoaded`] for `request_id`.
+fn request_session_picker(
+    tab_id: usize,
+    store: SessionStore,
+    request_id: u64,
+    current_dir: Option<PathBuf>,
+    current_session: Option<SessionId>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let listed = tokio::task::spawn_blocking(move || {
+            store
+                .list_sessions()
+                .map(|summaries| {
+                    summaries
+                        .into_iter()
+                        .map(|summary| SessionPickerItem {
+                            id: summary.id,
+                            name: summary
+                                .display_name
+                                .clone()
+                                .or(summary.first_message_preview)
+                                .unwrap_or_else(|| "(unnamed)".to_owned()),
+                            display_name: summary.display_name,
+                            entries: summary.entry_count,
+                            cwd: summary.cwd.map(PathBuf::from),
+                            last_message_at_ms: summary.last_message_at_ms,
+                            path: Some(store.session_path(summary.id)),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await;
+        let result =
+            listed.unwrap_or_else(|error| Err(format!("session listing task failed: {error}")));
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::SessionsLoaded {
+                request_id,
+                current_dir,
+                current_session,
+                result,
+            },
+        ));
+    });
+}
+
 pub(crate) fn handle_tui_resume_command(
     app: &mut App,
+    tab_id: usize,
     store: Option<&SessionStore>,
     current_dir: Option<PathBuf>,
     current_session: Option<SessionId>,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -462,47 +544,16 @@ pub(crate) fn handle_tui_resume_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    match store.list_sessions() {
-        Ok(summaries) => {
-            let items = summaries
-                .into_iter()
-                .map(|summary| SessionPickerItem {
-                    id: summary.id,
-                    name: summary
-                        .display_name
-                        .clone()
-                        .or(summary.first_message_preview)
-                        .unwrap_or_else(|| "(unnamed)".to_owned()),
-                    display_name: summary.display_name,
-                    entries: summary.entry_count,
-                    cwd: summary.cwd.map(PathBuf::from),
-                    last_message_at_ms: summary.last_message_at_ms,
-                    path: Some(store.session_path(summary.id)),
-                })
-                .collect::<Vec<_>>();
-            if items.is_empty() {
-                app.status = "No saved sessions found".to_owned();
-            } else {
-                app.session_picker = Some(SessionPicker {
-                    items,
-                    selected: 0,
-                    rename: None,
-                    query: LineEditor::default(),
-                    scope: SessionScope::All,
-                    pending_delete: None,
-                    sort: SessionSort::Recent,
-                    current_dir,
-                    current_session,
-                    show_path: false,
-                    named_only: false,
-                });
-                app.status = "Resume session".to_owned();
-            }
-        }
-        Err(error) => {
-            app.status = format!("Could not list sessions: {error:#}");
-        }
-    }
+    app.session_picker_request_id = app.session_picker_request_id.wrapping_add(1).max(1);
+    app.status = SESSION_PICKER_LOADING_STATUS.to_owned();
+    request_session_picker(
+        tab_id,
+        store.clone(),
+        app.session_picker_request_id,
+        current_dir,
+        current_session,
+        event_tx,
+    );
     clear_submitted_command(app, prompt);
     true
 }

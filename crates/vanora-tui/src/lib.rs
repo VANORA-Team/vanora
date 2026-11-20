@@ -508,6 +508,13 @@ enum UiEvent {
         items: Vec<PromptAutocompleteItem>,
         reload: bool,
     },
+    /// The `/resume` picker rows listed off the event loop.
+    SessionsLoaded {
+        request_id: u64,
+        current_dir: Option<PathBuf>,
+        current_session: Option<SessionId>,
+        result: std::result::Result<Vec<SessionPickerItem>, String>,
+    },
     QueueModesInfo {
         steering: Option<QueueMode>,
         follow_up: Option<QueueMode>,
@@ -1851,6 +1858,9 @@ struct Transcript {
     /// Monotonic counter for text mutations so an unchanged transcript reuses the render cache.
     text_revision: u64,
     cache: RefCell<Option<RenderCache>>,
+    /// The rows of the tool cards already rendered, so a rebuild that reaches an unchanged card
+    /// copies its rows instead of sanitizing and wrapping its output again.
+    tool_card_cache: RefCell<ToolCardCache>,
 }
 
 impl Default for Transcript {
@@ -1868,6 +1878,7 @@ impl Default for Transcript {
             detail_revisions: BTreeMap::new(),
             text_revision: 0,
             cache: RefCell::new(None),
+            tool_card_cache: RefCell::new(ToolCardCache::default()),
         }
     }
 }
@@ -1890,6 +1901,8 @@ const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 const USER_MESSAGE_BACKGROUND_TOKEN: &str = "userMessageBg";
 const THINKING_START_MARKER: &str = "\u{e000}vanora-thinking:start\u{e001}";
 const THINKING_END_MARKER: &str = "\u{e000}vanora-thinking:end\u{e001}";
+/// How many rendered tool cards the transcript keeps; a long session paints many more.
+const MAX_CACHED_TOOL_CARDS: usize = 64;
 const MAX_TOOL_IMAGE_PREVIEWS: usize = 3;
 const MAX_TRANSCRIPT_IMAGE_PREVIEWS: usize = 24;
 const MAX_MESSAGE_IMAGE_PREVIEWS: usize = 3;
@@ -2335,7 +2348,10 @@ impl Transcript {
         f(&RenderedTranscript {
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
+            plain: &cache.plain,
+            revision: cache.revision,
             tool_detail_lines: &cache.tool_detail_lines,
+            user_prompt_lines: &cache.user_prompt_lines,
             thinking_hit_lines: &cache.thinking_hit_lines,
             focused_line: cache.focused_line,
         })
@@ -2390,6 +2406,8 @@ impl Transcript {
         let blocks = self.parse_transcript_blocks(&self.text, 0, self.text.len(), &mut state, key);
         let mut cache = RenderCache {
             key: key.clone(),
+            plain: Arc::new(Vec::new()),
+            revision: 0,
             consumed: self.text.len(),
             markdown: MarkdownLayout::default(),
             in_markdown: false,
@@ -2401,6 +2419,7 @@ impl Transcript {
             text_revision: self.text_revision,
             line_starts: Vec::new(),
             tool_detail_lines: Vec::new(),
+            user_prompt_lines: Vec::new(),
             thinking_hit_lines: Vec::new(),
             focused_line: None,
         };
@@ -2435,7 +2454,7 @@ impl Transcript {
         cache.blocks.extend(tail);
         if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
             // Nothing follows the retained block now, so it owns the transcript's final line.
-            last.lines = wrap_transcript_block_lines(&last.content, key.width, true);
+            last.set_lines(key.width, true);
             // The retained block is the rebuilt one, so the line summaries must resume there.
             first_rebuilt = first_rebuilt.saturating_sub(1);
         }
@@ -2476,10 +2495,72 @@ impl Transcript {
             let block = &mut cache.blocks[index];
             block.content = content;
             block.tools = tools;
-            block.lines = wrap_transcript_block_lines(&block.content, key.width, is_last);
+            block.set_lines(key.width, is_last);
             first_rebuilt = Some(index);
         }
         first_rebuilt
+    }
+
+    /// The card rows of one tool detail, reused while everything they are built from is unchanged.
+    ///
+    /// A card re-renders whenever its block is rebuilt, and rebuilding one block (an expanded or
+    /// focused detail, a resumed history) replays the parse over every block. A card that the
+    /// rebuild did not change, a finished card with a large output above all, would sanitize and
+    /// wrap that output again for nothing, so its rows are kept per detail revision and per render
+    /// key and copied forward instead.
+    fn tool_card_rows(
+        &self,
+        detail_id: u64,
+        detail: &ToolCallDetails,
+        key: &RenderKey,
+    ) -> Arc<Vec<Line<'static>>> {
+        let revision = self.detail_revisions.get(&detail_id).copied().unwrap_or(0);
+        let expanded = key.is_expanded(detail_id);
+        let focused = key.focused == Some(detail_id);
+        let output_pad = crate::preferences::current().output_pad.min(1);
+        let mut cache = self.tool_card_cache.borrow_mut();
+        if let Some(cached) = cache.cards.get(&detail_id)
+            && cached.matches(revision, expanded, focused, key, output_pad)
+        {
+            let rows = Arc::clone(&cached.rows);
+            #[cfg(test)]
+            cache.note_hit();
+            return rows;
+        }
+        let rows = Arc::new(widgets::tool_card::render_with_inset(
+            detail,
+            expanded,
+            focused,
+            key.width,
+            key.workspace_root.as_deref(),
+            &key.tool_details_key,
+            output_pad,
+        ));
+        if cache.cards.len() >= MAX_CACHED_TOOL_CARDS && !cache.cards.contains_key(&detail_id) {
+            // A session can paint far more cards than it shows; past the bound the memo starts
+            // over, so the cards still on screen re-render once and the ones gone are not held.
+            cache.cards.clear();
+        }
+        cache.cards.insert(
+            detail_id,
+            CachedToolCard {
+                revision,
+                expanded,
+                focused,
+                output_pad,
+                width: key.width,
+                workspace_root: key.workspace_root.clone(),
+                tool_details_key: key.tool_details_key.clone(),
+                rows: Arc::clone(&rows),
+            },
+        );
+        rows
+    }
+
+    /// How many rebuilds reused a cached card instead of rendering it again.
+    #[cfg(test)]
+    fn tool_card_cache_hits(&self) -> u64 {
+        self.tool_card_cache.borrow().hits
     }
 
     /// Re-renders a single block by replaying the parse over its own text range.
@@ -2540,7 +2621,15 @@ impl Transcript {
         }
         self.image_preview_count = 0;
         self.note_text_change();
+        // A card can paint the previews of its own result, and no detail revision reports their
+        // removal, so the rendered rows are dropped instead of rebuilt from the cache.
+        self.drop_render_cache();
+    }
+
+    /// Drops every cache of rendered rows, so the next frame reads the transcript again.
+    fn drop_render_cache(&mut self) {
         self.cache.borrow_mut().take();
+        self.tool_card_cache.borrow_mut().cards.clear();
     }
 
     /// Replace the conversation, keeping the transcript rendering settings.
@@ -2553,7 +2642,7 @@ impl Transcript {
         *self = history;
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
-        self.cache.borrow_mut().take();
+        self.drop_render_cache();
         self.rebuild_tool_order();
     }
 
@@ -2596,7 +2685,7 @@ impl Transcript {
             .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS);
         self.text.insert_str(insert_at, &history_text);
         self.note_text_change();
-        self.cache.borrow_mut().take();
+        self.drop_render_cache();
         self.rebuild_tool_order();
     }
 
@@ -2611,7 +2700,7 @@ impl Transcript {
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
         self.note_text_change();
-        self.cache.borrow_mut().take();
+        self.drop_render_cache();
         self.rebuild_tool_order();
     }
 }
@@ -2711,6 +2800,9 @@ struct CachedBlock {
     content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
     lines: Vec<Line<'static>>,
+    /// The visible text of `lines`, one entry per row, kept so a search can read the document
+    /// without extracting it again.
+    plain: Vec<String>,
     markdown_before: MarkdownLayout,
     in_markdown_before: bool,
     in_user_message_band_before: bool,
@@ -2740,6 +2832,14 @@ struct OpenBlock {
     thinking_run: Option<usize>,
 }
 
+impl CachedBlock {
+    /// Re-wraps the block's rows and refreshes the text a search reads from them.
+    fn set_lines(&mut self, width: usize, is_last: bool) {
+        self.lines = wrap_transcript_block_lines(&self.content, width, is_last);
+        self.plain = block_plain(&self.lines);
+    }
+}
+
 impl OpenBlock {
     fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
         let lines = wrap_transcript_block_lines(&self.content, key.width, is_last);
@@ -2748,6 +2848,7 @@ impl OpenBlock {
             text_end: self.text_end,
             kind: self.kind,
             content: self.content,
+            plain: block_plain(&lines),
             lines,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
@@ -2890,6 +2991,13 @@ struct RenderCache {
     key: RenderKey,
     /// Blocks covering `0..consumed`, plus the open tail block that starts at `consumed`.
     blocks: Vec<CachedBlock>,
+    /// The visible text of every cached row, indexed by transcript line. It is spliced forward
+    /// from the first rebuilt block, so streaming a token only walks the block it changed, and the
+    /// render revision below is the frame identity a caller compares instead of the rows.
+    plain: Arc<Vec<String>>,
+    /// Bumped whenever the cached rows or their text change, so a caller can tell a repaint of the
+    /// same document from a frame that has to read it again.
+    revision: u64,
     consumed: usize,
     markdown: MarkdownLayout,
     in_markdown: bool,
@@ -2901,6 +3009,8 @@ struct RenderCache {
     /// `line_starts[i]` is the first line index of block `i`; the last entry is the total.
     line_starts: Vec<usize>,
     tool_detail_lines: Vec<(u64, usize)>,
+    /// The first transcript line of every user message band, in document order.
+    user_prompt_lines: Vec<usize>,
     /// Every transcript line a thinking run occupies, so a click anywhere on the run toggles it.
     thinking_hit_lines: Vec<(usize, usize)>,
     focused_line: Option<usize>,
@@ -2933,11 +3043,13 @@ impl RenderCache {
         self.refresh_summaries_from(0);
     }
 
-    /// Recomputes the line prefix sums and the tool and thinking line indexes from `from` onwards.
+    /// Recomputes the line prefix sums and the tool, user-prompt, and thinking line indexes from
+    /// `from` onwards.
     fn refresh_summaries_from(&mut self, from: usize) {
         let from = from.min(self.blocks.len());
         let mut line_starts = std::mem::take(&mut self.line_starts);
         let mut tool_detail_lines = std::mem::take(&mut self.tool_detail_lines);
+        let mut user_prompt_lines = std::mem::take(&mut self.user_prompt_lines);
         let mut thinking_hit_lines = std::mem::take(&mut self.thinking_hit_lines);
         line_starts.truncate(from + 1);
         if line_starts.is_empty() {
@@ -2945,10 +3057,25 @@ impl RenderCache {
         }
         let mut line = *line_starts.last().expect("line starts has the first entry");
         tool_detail_lines.retain(|(_, tool_line)| *tool_line < line);
+        user_prompt_lines.retain(|prompt_line| *prompt_line < line);
         thinking_hit_lines.retain(|(_, hit_line)| *hit_line < line);
         if self.focused_line.is_some_and(|focused| focused >= line) {
             self.focused_line = None;
         }
+        // The text of the rows before `from` is unchanged, so only the rebuilt tail is read again.
+        // While a search holds its own reference the vec is shared and this copies once, which is
+        // why the frame only asks for it while the search is open.
+        self.revision = self.revision.wrapping_add(1);
+        let plaintext = Arc::make_mut(&mut self.plain);
+        plaintext.truncate(line);
+        // The band can open in the block before `from`; only its first row is a prompt start.
+        let mut in_user_band = from
+            .checked_sub(1)
+            .and_then(|previous| self.blocks.get(previous))
+            .is_some_and(|block| {
+                let last_row = block.lines.len().saturating_sub(1);
+                block.content.band.get(last_row).copied().unwrap_or(false)
+            });
         for index in from..self.blocks.len() {
             for tool in &self.blocks[index].tools {
                 tool_detail_lines.push((tool.id, line));
@@ -2956,16 +3083,80 @@ impl RenderCache {
                     self.focused_line = Some(line);
                 }
             }
+            let band_rows = self.blocks[index].lines.len();
+            for row in 0..band_rows {
+                let band = self.blocks[index]
+                    .content
+                    .band
+                    .get(row)
+                    .copied()
+                    .unwrap_or(false);
+                if band && !in_user_band {
+                    user_prompt_lines.push(line.saturating_add(row));
+                }
+                in_user_band = band;
+            }
             if let Some(run) = self.blocks[index].thinking_run {
                 let rows = self.blocks[index].lines.len();
                 thinking_hit_lines.extend((line..line.saturating_add(rows)).map(|row| (run, row)));
             }
+            plaintext.extend(self.blocks[index].plain.iter().cloned());
             line = line.saturating_add(self.blocks[index].lines.len());
             line_starts.push(line);
         }
+        debug_assert_eq!(plaintext.len(), line);
         self.line_starts = line_starts;
         self.tool_detail_lines = tool_detail_lines;
+        self.user_prompt_lines = user_prompt_lines;
         self.thinking_hit_lines = thinking_hit_lines;
+    }
+}
+
+/// The card rows of each tool detail, kept across the rebuilds that changed another card.
+#[derive(Default)]
+struct ToolCardCache {
+    cards: BTreeMap<u64, CachedToolCard>,
+    /// How many rebuilds reused a card instead of rendering it again.
+    #[cfg(test)]
+    hits: u64,
+}
+
+impl ToolCardCache {
+    #[cfg(test)]
+    fn note_hit(&mut self) {
+        self.hits = self.hits.saturating_add(1);
+    }
+}
+
+/// One card's rows and the inputs they were rendered from.
+struct CachedToolCard {
+    revision: u64,
+    expanded: bool,
+    focused: bool,
+    output_pad: usize,
+    width: usize,
+    workspace_root: Option<PathBuf>,
+    tool_details_key: String,
+    rows: Arc<Vec<Line<'static>>>,
+}
+
+impl CachedToolCard {
+    /// Whether these rows are still what `tool_card::render` would paint for these inputs.
+    fn matches(
+        &self,
+        revision: u64,
+        expanded: bool,
+        focused: bool,
+        key: &RenderKey,
+        output_pad: usize,
+    ) -> bool {
+        self.revision == revision
+            && self.expanded == expanded
+            && self.focused == focused
+            && self.output_pad == output_pad
+            && self.width == key.width
+            && self.workspace_root == key.workspace_root
+            && self.tool_details_key == key.tool_details_key
     }
 }
 
@@ -2985,7 +3176,12 @@ pub(crate) struct TranscriptRenderRequest<'a> {
 pub(crate) struct RenderedTranscript<'a> {
     blocks: &'a [CachedBlock],
     line_starts: &'a [usize],
+    /// The visible text of every cached row, indexed by transcript line.
+    plain: &'a Arc<Vec<String>>,
+    /// Cache revision the rows were built at; a repaint of the same revision paints the same rows.
+    revision: u64,
     tool_detail_lines: &'a [(u64, usize)],
+    user_prompt_lines: &'a [usize],
     thinking_hit_lines: &'a [(usize, usize)],
     focused_line: Option<usize>,
 }
@@ -3034,6 +3230,11 @@ impl RenderedTranscript<'_> {
         self.tool_detail_lines
     }
 
+    /// The first transcript line of every user message band, in document order.
+    pub(crate) fn user_prompt_lines(&self) -> &[usize] {
+        self.user_prompt_lines
+    }
+
     /// Transcript lines each thinking run occupies, in transcript order.
     pub(crate) fn thinking_hit_lines(&self) -> &[(usize, usize)] {
         self.thinking_hit_lines
@@ -3041,6 +3242,16 @@ impl RenderedTranscript<'_> {
 
     pub(crate) fn focused_line(&self) -> Option<usize> {
         self.focused_line
+    }
+
+    /// The visible text of every cached row, shared rather than rebuilt for a frame.
+    pub(crate) fn plain(&self) -> &Arc<Vec<String>> {
+        self.plain
+    }
+
+    /// The cache revision these rows were built at.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
@@ -3157,15 +3368,7 @@ impl Transcript {
                                     .unwrap_or(0),
                                 line_offset: 0,
                             });
-                            atom.append(&crate::widgets::tool_card::render_with_inset(
-                                detail,
-                                key.is_expanded(detail_id),
-                                key.focused == Some(detail_id),
-                                width,
-                                key.workspace_root.as_deref(),
-                                &key.tool_details_key,
-                                crate::preferences::current().output_pad.min(1),
-                            ));
+                            atom.append(&self.tool_card_rows(detail_id, detail, key));
                         } else {
                             atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
                         }
@@ -3300,7 +3503,7 @@ impl Transcript {
             Some(block) => blocks.push(block.finish(key, true)),
             None => {
                 if let Some(last) = blocks.last_mut() {
-                    last.lines = wrap_transcript_block_lines(&last.content, key.width, true);
+                    last.set_lines(key.width, true);
                 }
             }
         }
@@ -4178,9 +4381,14 @@ struct App {
     transcript_last_click: Option<TranscriptClick>,
     /// The open transcript search, `None` while the prompt editor owns the keys.
     search: Option<TranscriptSearch>,
+    /// Set when the search opens before the frame that reports the text it matches against.
+    search_pending_refresh: bool,
     /// The plain text of every transcript document row the last painted frame drew from, which is
     /// what an open search matches against.
-    last_transcript_text: Vec<String>,
+    last_transcript_text: TranscriptText,
+    /// The document rows the last painted frame drew from, which is what a prompt jump measures by
+    /// and does not need the plain text for.
+    document_rows: usize,
     /// The document row that starts each user prompt of the last painted frame, in document order,
     /// which is what a prompt jump scrolls to.
     last_user_prompt_rows: Vec<usize>,
@@ -4213,6 +4421,8 @@ struct App {
     thinking_picker: Option<ThinkingPicker>,
     login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
+    /// The newest `/resume` listing; rows from a superseded request are dropped.
+    session_picker_request_id: u64,
     settings_picker: Option<SettingsPicker>,
     trust_picker: Option<TrustPicker>,
     scoped_models: Vec<ScopedModel>,
@@ -4977,7 +5187,9 @@ impl App {
             transcript_selection: None,
             transcript_last_click: None,
             search: None,
-            last_transcript_text: Vec::new(),
+            search_pending_refresh: false,
+            last_transcript_text: TranscriptText::default(),
+            document_rows: 0,
             last_user_prompt_rows: Vec::new(),
             last_hyperlink_hits: Vec::new(),
             transcript_scrollbar_drag: false,
@@ -5002,6 +5214,7 @@ impl App {
             thinking_picker: None,
             login: None,
             session_picker: None,
+            session_picker_request_id: 0,
             settings_picker: None,
             trust_picker: None,
             scoped_models: Vec::new(),
@@ -6181,6 +6394,20 @@ impl App {
                 self.prompt_resource_items = items;
                 if reload {
                     self.status = format!("Remote slash commands refreshed · {count} command(s)");
+                }
+            }
+            UiEvent::SessionsLoaded {
+                request_id,
+                current_dir,
+                current_session,
+                result,
+            } => {
+                if request_id != self.session_picker_request_id || self.session_picker.is_some() {
+                    return;
+                }
+                match result {
+                    Ok(items) => open_session_picker(self, items, current_dir, current_session),
+                    Err(error) => self.status = format!("Could not list sessions: {error}"),
                 }
             }
             UiEvent::CommandRefreshFailed(message) => {
@@ -8827,25 +9054,56 @@ fn next_terminal_event(
     }
 
     let event = event::read().context("read terminal input")?;
-    if matches!(
-        &event,
-        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
-    ) {
-        for _ in 0..256 {
+    // A pointer that reports every cell would otherwise queue one frame per sample: the loop
+    // handles one event per iteration, so a drag would trail the pointer and keep moving after
+    // the button is released. The handlers place the pointer by position, so only the newest
+    // sample is worth painting; anything else waiting ends the batch and is handled next.
+    let mut latest = event;
+    if is_pointer_motion(&latest) {
+        for _ in 0..MAX_COALESCED_MOTION {
             if !event::poll(Duration::ZERO).context("poll terminal input")? {
                 break;
             }
             let pending = event::read().context("read terminal input")?;
-            if !matches!(
-                &pending,
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
-            ) {
-                deferred.push_back(pending);
-                break;
+            match coalesce_pointer_motion(pending) {
+                Ok(newest) => latest = newest,
+                Err(queued) => {
+                    deferred.push_back(queued);
+                    break;
+                }
             }
         }
     }
-    Ok(Some(event))
+    Ok(Some(latest))
+}
+
+/// The most motion samples one loop iteration folds into a single paint.
+const MAX_COALESCED_MOTION: usize = 256;
+
+/// Whether `event` moves the pointer without changing the buttons or the wheel.
+fn is_pointer_motion(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
+            )
+    )
+}
+
+/// Folds one waiting event into a pointer batch.
+///
+/// The newest motion sample replaces the one the batch kept, so a drag that reported ten cells
+/// ends on the tenth. Any other event ends the batch and goes back to the caller, which queues it
+/// for the next iteration: a press, a release, a key, or a wheel step all change something the
+/// dropped samples could not.
+fn coalesce_pointer_motion(pending: Event) -> std::result::Result<Event, Event> {
+    if is_pointer_motion(&pending) {
+        Ok(pending)
+    } else {
+        Err(pending)
+    }
 }
 
 /// Turn bytes cached by the startup palette query back into the keys they
@@ -9063,18 +9321,22 @@ pub async fn run() -> Result<()> {
         let store = vanora_settings
             .session_store()
             .context("locate the session store")?;
+        let mut resumed_snapshot = None;
         if let Some(id) = args.resume {
-            if !explicit_tool_dir {
-                let snapshot = store
-                    .load(id)
-                    .with_context(|| format!("load session {id} working directory"))?;
-                if let Some(cwd) = vanora_core::session_working_directory(&snapshot) {
-                    tool_dir = cwd;
-                    args.tool_dir = Some(tool_dir.clone());
-                    vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
-                }
+            // One read serves the working directory, the model selection, and the transcript the
+            // tab starts from, instead of parsing the same session three times.
+            let snapshot = store
+                .load(id)
+                .with_context(|| format!("load session {id}"))?;
+            if !explicit_tool_dir
+                && let Some(cwd) = vanora_core::session_working_directory(&snapshot)
+            {
+                tool_dir = cwd;
+                args.tool_dir = Some(tool_dir.clone());
+                vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
             }
-            restore_session_model_selection(&mut args, &store, id)?;
+            restore_session_model_selection(&mut args, &snapshot)?;
+            resumed_snapshot = Some((id, snapshot));
         }
         // Resolve project plugin trust before any tab loads plugins. This runs
         // while the terminal is still on the normal screen, so an Ask prompt
@@ -9273,12 +9535,20 @@ pub async fn run() -> Result<()> {
         let mut request_options = auth.request_options;
         vanora_settings.apply_provider_retry_options(&mut request_options);
         if provider.is_builtin() {
-            vanora_core::refresh_provider_model_catalog(
-                provider.id(),
-                (!api_key.is_empty()).then_some(api_key.as_str()),
-                base_url.as_deref(),
-            )
-            .await;
+            // The catalog this session resolved came from the cache above, so the refresh only
+            // changes later lookups. Refreshing before the first frame would hold the UI for up to
+            // the refresh timeout on a cold or slow network.
+            let catalog_provider = provider.id().to_owned();
+            let catalog_key = (!api_key.is_empty()).then(|| api_key.clone());
+            let catalog_base = base_url.clone();
+            tokio::spawn(async move {
+                vanora_core::refresh_provider_model_catalog(
+                    &catalog_provider,
+                    catalog_key.as_deref(),
+                    catalog_base.as_deref(),
+                )
+                .await;
+            });
         }
         let thinking_selection = args
             .thinking
@@ -9458,7 +9728,13 @@ pub async fn run() -> Result<()> {
                 } else {
                     AgentSession::resume(config, store.clone(), id)?
                 };
-                (session, Some(transcript_from_session(&store, id)?))
+                let transcript = match &resumed_snapshot {
+                    Some((snapshot_id, snapshot)) if *snapshot_id == id => {
+                        transcript_from_snapshot(snapshot)?
+                    }
+                    _ => transcript_from_session(&store, id)?,
+                };
+                (session, Some(transcript))
             }
             None => (settings.create_session()?, None),
         };
@@ -9551,6 +9827,13 @@ pub async fn run() -> Result<()> {
     // Input polling and the spinner share the old 50 ms ticker cadence.
     const TICK: Duration = Duration::from_millis(50);
     let mut last_animation = Instant::now();
+    // The loop paints dozens of frames per second, so the terminal size is read once and kept
+    // current from the resize events instead of asking the terminal on every iteration.
+    let (mut width, mut height) = terminal::size().context("read terminal size")?;
+    // A theme edit is a file the user saves while the TUI runs, so the file is checked for a
+    // change at this pace rather than on every frame.
+    const THEME_CHECK: Duration = Duration::from_secs(1);
+    let mut last_theme_check = Instant::now();
 
     loop {
         let mut changed = false;
@@ -9685,15 +9968,16 @@ pub async fn run() -> Result<()> {
             changed = true;
         }
 
-        if let Some(message) = theme::reload_if_changed() {
-            tabs[active_tab].app.status = message;
-            changed = true;
+        if now.saturating_duration_since(last_theme_check) >= THEME_CHECK {
+            last_theme_check = now;
+            if let Some(message) = theme::reload_if_changed() {
+                tabs[active_tab].app.status = message;
+                changed = true;
+            }
         }
         if tabs.iter().any(|tab| tab.app.login.is_some()) {
             changed = true;
         }
-
-        let (width, height) = terminal::size().context("read terminal size")?;
 
         if let Some(terminal_event) =
             next_terminal_event(&mut deferred_terminal_events, &mut pending_input)?
@@ -9718,6 +10002,10 @@ pub async fn run() -> Result<()> {
                 }
                 Event::FocusLost => {
                     terminal_io.set_terminal_focused(false);
+                }
+                Event::Resize(columns, rows) => {
+                    width = columns;
+                    height = rows;
                 }
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -9836,12 +10124,14 @@ pub async fn run() -> Result<()> {
                                 )
                                 || handle_tui_resume_command(
                                     &mut tabs[active_tab].app,
+                                    tab_id,
                                     match &mode {
                                         SessionMode::Local(local) => Some(&local.settings.store),
                                         SessionMode::Remote(_) => None,
                                     },
                                     current_dir,
                                     session_id,
+                                    &event_tx,
                                     &prompt,
                                 )
                                 || handle_tui_clone_command(
@@ -10110,7 +10400,9 @@ pub async fn run() -> Result<()> {
                                     "View-only guest · cancellation is disabled".to_owned();
                             } else if tabs[active_tab].app.bash_running {
                                 tabs[active_tab].bash_control.abort_bash();
-                                tabs[active_tab].app.status = "Interrupting command…".to_owned();
+                                // Keep the exit hint visible through the abort.
+                                tabs[active_tab].app.status =
+                                    "Interrupting command · Ctrl+C again to exit".to_owned();
                             } else if tabs[active_tab].cancel_tx.send_replace(CancelCommand::User)
                                 != CancelCommand::Shutdown
                             {
@@ -10417,14 +10709,17 @@ pub async fn run() -> Result<()> {
                         Action::OpenResume => {
                             let current_dir = tabs[active_tab].autocomplete_root.clone();
                             let session_id = tabs[active_tab].session_id;
+                            let tab_id = tabs[active_tab].id;
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
+                                tab_id,
                                 match &mode {
                                     SessionMode::Local(local) => Some(&local.settings.store),
                                     SessionMode::Remote(_) => None,
                                 },
                                 current_dir,
                                 session_id,
+                                &event_tx,
                                 "/resume",
                             );
                         }
@@ -11437,6 +11732,10 @@ pub async fn run() -> Result<()> {
                 }
                 if terminal_state.generation != seen_generation {
                     seen_generation = terminal_state.generation;
+                    // The terminal was released to the shell or an external editor, which may
+                    // have resized it without a resize event reaching this loop, so the size
+                    // the loop caches is read again here.
+                    (width, height) = terminal::size().context("read terminal size")?;
                     if tui_mode == preferences::TuiMode::Regular {
                         // The main screen still shows the last frame and whatever was
                         // printed while the terminal was released (the external editor
@@ -11449,7 +11748,7 @@ pub async fn run() -> Result<()> {
                         // cell. `Terminal::clear` would do that too, but it first
                         // round-trips a cursor position query that fails on terminals which
                         // do not answer it.
-                        let area = Rect::from(terminal.size().context("read terminal size")?);
+                        let area = Rect::new(0, 0, width, height);
                         terminal
                             .resize(area)
                             .context("reset terminal after re-enter")?;
@@ -11526,6 +11825,11 @@ pub async fn run() -> Result<()> {
                     if let Some(text) = last_rows.transcript_text.take() {
                         app.last_transcript_text = text;
                     }
+                    app.document_rows = last_rows.document_rows;
+                    if app.search.is_some() && app.search_pending_refresh {
+                        app.search_pending_refresh = false;
+                        input::refresh_transcript_search(app);
+                    }
                     app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
                     app.last_hyperlink_hits = std::mem::take(&mut last_rows.hyperlinks);
                 }
@@ -11586,7 +11890,9 @@ pub async fn run() -> Result<()> {
     // Hand the screen back before the session leaves the alternate screen so a
     // ratatui frame can never land on the restored terminal.
     terminal.show_cursor().context("show terminal cursor")?;
-    let exit_width = terminal::size().map_or(80, |(width, _)| width);
+    // The cached size is the width the last frame was painted at, so the output that follows the
+    // closed TUI does not probe the terminal again.
+    let exit_width = width;
     drop(terminal);
     drop(session);
     // The alternate screen is gone now, so the transcript or resume hint lands in
@@ -11600,7 +11906,10 @@ pub async fn run() -> Result<()> {
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
-    Ok(())
+    // The screen is restored and every tab had its grace window, so leave now instead of dropping
+    // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and
+    // dropping it would keep the process alive until that command finishes.
+    std::process::exit(0);
 }
 
 async fn choose_remote_session(
@@ -12168,6 +12477,9 @@ fn user_agent_dir() -> Result<PathBuf> {
     user_config_dir().map(|directory| directory.join("agents"))
 }
 
+/// How long a closing tab waits for its workers before detaching them.
+const SHUTDOWN_WORKER_GRACE: Duration = Duration::from_millis(300);
+
 async fn shutdown_tab(
     tab: Tab,
     event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
@@ -12181,11 +12493,13 @@ async fn shutdown_tab(
     drop(tab.queue_tx);
     drop(tab.setting_tx);
     drop(tab.cancel_tx);
+    // Exit must never wait on a worker that is parked in a long tool call.
+    // Detaching the handle leaves the task to observe `Shutdown` on its own.
     if let Some(worker) = tab.worker {
-        let _ = worker.await;
+        let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
     }
     if let Some(interaction_worker) = tab.interaction_worker {
-        let _ = interaction_worker.await;
+        let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
     }
 
     let mut deferred = VecDeque::new();
@@ -15462,14 +15776,40 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                     .send((tab_id, UiEvent::Agent(event)))
                                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
                             };
-                            let result = session
-                                .execute_bash_rpc(
-                                    &command,
-                                    exclude_from_context,
-                                    &mut on_output,
-                                    &mut sink,
-                                )
-                                .await;
+                            let bash_control = session.bash_control_handle();
+                            let mut bash_future = Box::pin(session.execute_bash_rpc(
+                                &command,
+                                exclude_from_context,
+                                &mut on_output,
+                                &mut sink,
+                            ));
+                            let result = loop {
+                                tokio::select! {
+                                    biased;
+                                    result = &mut bash_future => break result,
+                                    command = cancel_rx.changed() => {
+                                        let command = if command.is_ok() {
+                                            *cancel_rx.borrow_and_update()
+                                        } else {
+                                            CancelCommand::Shutdown
+                                        };
+                                        match command {
+                                            // Abort and keep waiting so the caller still
+                                            // receives `BashFinished` for an interrupt.
+                                            CancelCommand::User => bash_control.abort_bash(),
+                                            // Dropping the future kills the command's
+                                            // process group, so shutdown does not wait
+                                            // for the shell to finish.
+                                            CancelCommand::Shutdown => {
+                                                bash_control.abort_bash();
+                                                return Ok(());
+                                            }
+                                            CancelCommand::Idle => {}
+                                        }
+                                    }
+                                }
+                            };
+                            drop(bash_future);
                             let (result, error) = match result {
                                 Ok(result) => (Some(result), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),
@@ -16729,9 +17069,9 @@ struct DrawnRows {
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
     document_rows: usize,
-    /// The plain text of every transcript document row when this frame had to extract it; a frame
-    /// that painted the same lines reports `None`, and the text already reported stays current.
-    transcript_text: Option<Vec<String>>,
+    /// The plain text of every transcript document row while an open search reads it; the text the
+    /// last frame reported stays current while no search is open.
+    transcript_text: Option<TranscriptText>,
     /// The document row that starts each user prompt the frame drew from.
     user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
@@ -16752,9 +17092,9 @@ struct TranscriptHitRows {
     hyperlinks: Vec<HyperlinkHit>,
     /// The document rows the painted window was cut from.
     document_rows: usize,
-    /// The plain text of every document row the paint covered, indexed by document row, when the
-    /// paint had to extract it.
-    document_text: Option<Vec<String>>,
+    /// The plain text of every document row the paint covered, indexed by document row, reported
+    /// while an open search reads it.
+    transcript_text: Option<TranscriptText>,
     /// The document row that starts each user prompt, in document order; one entry per run of
     /// consecutive band rows.
     user_prompts: Vec<usize>,
@@ -17323,9 +17663,7 @@ fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> b
 /// padding of its selectable rows are kept until the painted lines change.
 #[derive(Default)]
 struct PaintedTranscript {
-    /// Fingerprint of the document the last paint walked for its plain text, when it reported it.
-    document: Option<u64>,
-    /// Fingerprint of the document and the selectable window the cached rows were cut from.
+    /// Fingerprint of the document, selectable window and geometry the cached rows were cut from.
     window: Option<u64>,
     /// Text of the selectable rows, indexed from the window's first row.
     rows: Vec<String>,
@@ -17352,6 +17690,11 @@ fn line_text(line: &Line<'_>) -> String {
         }
     }
     text
+}
+
+/// The visible text of every row of one rendered block.
+fn block_plain(lines: &[Line<'static>]) -> Vec<String> {
+    lines.iter().map(line_text).collect()
 }
 
 /// The text of `text` that covers the display-column cells `start..=end`.
@@ -17698,23 +18041,91 @@ impl<'a> TranscriptLines<'a> {
             .unwrap_or(&widgets::text::EMPTY_LINE)
     }
 
-    /// A fingerprint of the document's rows, for the paint cache that keeps the text a frame
-    /// extracted from them.
+    /// The text of the cached transcript rows, shared rather than copied.
+    fn cached_plain(&self) -> Arc<Vec<String>> {
+        self.cached
+            .map(|rendered| Arc::clone(rendered.plain()))
+            .unwrap_or_default()
+    }
+
+    /// The identity of the rows this frame paints.
     ///
-    /// The cached transcript already knows when it was re-rendered, but the opening rows and the
-    /// overlay are rebuilt from live state on every frame, so the painted lines are the only
-    /// definition of "the same document" a paint can use.
-    fn fingerprint(&self) -> u64 {
-        let mut hash = fingerprint_len(FINGERPRINT_OFFSET, self.prefix.len());
-        for index in 0..self.line_count() {
-            let line = self.line(index);
-            hash = fingerprint_len(hash, line.spans.len());
-            for span in &line.spans {
-                hash = fingerprint_len(hash, span.content.len());
-                hash = fingerprint_bytes(hash, span.content.as_bytes());
-            }
+    /// The render cache revision covers the cached transcript, and the opening rows and the overlay
+    /// are rebuilt from live state every frame but never exceed a screenful, so only their text is
+    /// folded in here. Two frames with the same identity paint the same rows.
+    fn identity(&self) -> u64 {
+        let revision = self
+            .cached
+            .map_or(0, |rendered| rendered.revision().wrapping_add(1));
+        let mut hash = fingerprint_len(FINGERPRINT_OFFSET, revision as usize);
+        hash = fingerprint_len(hash, self.prefix.len());
+        fingerprint_rows(hash, &self.prefix, &self.extra)
+    }
+}
+
+/// The plain text of every document row a frame painted, in document order.
+///
+/// The opening rows and the rows appended after the cached transcript belong to the frame and are
+/// rebuilt with it; the cached rows are shared with the render cache, so a frame that reports the
+/// text costs an `Arc` clone instead of a walk over the whole transcript.
+#[derive(Clone, Default)]
+pub(crate) struct TranscriptText {
+    prefix: Vec<String>,
+    cached: Arc<Vec<String>>,
+    extra: Vec<String>,
+}
+
+impl TranscriptText {
+    fn from_lines(lines: &TranscriptLines<'_>) -> Self {
+        Self {
+            prefix: lines.prefix.iter().map(line_text).collect(),
+            cached: lines.cached_plain(),
+            extra: lines.extra.iter().map(line_text).collect(),
         }
-        hash
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prefix.is_empty() && self.cached.is_empty() && self.extra.is_empty()
+    }
+
+    /// Builds the text of a document from its rows, for tests that do not paint a frame.
+    #[cfg(test)]
+    pub(crate) fn from_rows(rows: Vec<String>) -> Self {
+        Self {
+            prefix: Vec::new(),
+            cached: Arc::new(Vec::new()),
+            extra: rows,
+        }
+    }
+
+    /// The text of every row, for tests that compare the whole document.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> Vec<&str> {
+        self.lines().collect()
+    }
+
+    /// The text of document row `index`, `None` when the row is past the end.
+    #[cfg(test)]
+    pub(crate) fn line(&self, index: usize) -> Option<&str> {
+        if index < self.prefix.len() {
+            return self.prefix.get(index).map(String::as_str);
+        }
+        let index = index - self.prefix.len();
+        if index < self.cached.len() {
+            return self.cached.get(index).map(String::as_str);
+        }
+        self.extra
+            .get(index - self.cached.len())
+            .map(String::as_str)
+    }
+
+    /// Every row of the text, in document order.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
+        self.prefix
+            .iter()
+            .chain(self.cached.iter())
+            .chain(self.extra.iter())
+            .map(String::as_str)
     }
 }
 
@@ -17734,6 +18145,18 @@ fn fingerprint_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Folds `value` into `hash`, so a change in a count alone still changes the fingerprint.
 fn fingerprint_len(hash: u64, value: usize) -> u64 {
     fingerprint_bytes(hash, &(value as u64).to_le_bytes())
+}
+
+/// Folds the text of the opening and overlay rows into `hash`; they never exceed a screenful.
+fn fingerprint_rows(mut hash: u64, prefix: &[Line<'static>], extra: &[Line<'static>]) -> u64 {
+    for line in prefix.iter().chain(extra) {
+        hash = fingerprint_len(hash, line.spans.len());
+        for span in &line.spans {
+            hash = fingerprint_len(hash, span.content.len());
+            hash = fingerprint_bytes(hash, span.content.as_bytes());
+        }
+    }
+    hash
 }
 
 /// Wraps the rows appended after the transcript body so they join the cached lines exactly as
@@ -17970,21 +18393,16 @@ fn draw_transcript_lines(
         .filter(|selection| selectable && selection.window_start == start);
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
-    // The plain text of the document and the text of the selectable rows cost a walk over the
-    // painted lines. A frame that only moves the selection highlight or a dragged scrollbar
-    // repaints the same lines, so the text the last frame extracted is reused until they change.
-    let document = lines.fingerprint();
-    let mut painted = app.painted_transcript.borrow_mut();
-    if painted.document != Some(document) {
-        painted.document = Some(document);
-        // Reported once: the caller keeps the text and a frame that reuses the extraction leaves
-        // it untouched.
-        hits.document_text = Some(
-            (0..total)
-                .map(|index| line_text(lines.line(index)))
-                .collect(),
-        );
+    // Only an open search reads the document text, and the cached rows already carry theirs, so
+    // the frame reports it then and leaves the render cache the only owner of the rows otherwise.
+    if app.search.is_some() {
+        hits.transcript_text = Some(TranscriptText::from_lines(lines));
     }
+    // The selectable row text costs a walk over the painted window; a frame that only moves the
+    // selection highlight or a dragged scrollbar repaints the same rows, so the text the last
+    // frame extracted is reused until the identity or the geometry changes.
+    let document = lines.identity();
+    let mut painted = app.painted_transcript.borrow_mut();
     // The open search highlights the columns each occurrence covers, with the current one
     // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
     // spans.
@@ -18005,14 +18423,10 @@ fn draw_transcript_lines(
     if let Some(rendered) = rendered {
         // A prompt jump walks the whole document, not just the rows this window painted, so a
         // prompt above or below the window is still reachable. The band paints every row of a
-        // user message, and only the row that opens a run of band rows is a prompt start.
-        let mut in_prompt = false;
-        for cached_line in 0..rendered.line_count() {
-            let band = rendered.line_is_band(cached_line);
-            if band && !in_prompt {
-                hits.user_prompts.push(lines.document_line(cached_line));
-            }
-            in_prompt = band;
+        // user message, and only the row that opens a run of band rows is a prompt start, which
+        // the cache records once per rebuild instead of this frame scanning the rows again.
+        for prompt_line in rendered.user_prompt_lines() {
+            hits.user_prompts.push(lines.document_line(*prompt_line));
         }
         for (detail_id, line) in rendered.tool_detail_lines() {
             let line = lines.document_line(*line);
@@ -18493,7 +18907,7 @@ fn draw(
     let images = hits.images;
     let transcript_rows = hits.transcript;
     let hyperlinks = hits.hyperlinks;
-    let transcript_text = hits.document_text;
+    let transcript_text = hits.transcript_text;
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
     if let Some(search) = &app.search {
@@ -19927,8 +20341,7 @@ fn select_configured_default_model<'a>(
 
 fn restore_session_model_selection(
     args: &mut Args,
-    store: &SessionStore,
-    id: SessionId,
+    snapshot: &vanora_core::SessionSnapshot,
 ) -> Result<()> {
     if args.provider.is_some()
         || args.model.is_some()
@@ -19938,10 +20351,7 @@ fn restore_session_model_selection(
         return Ok(());
     }
 
-    let snapshot = store
-        .load(id)
-        .with_context(|| format!("load session {id} model selection"))?;
-    let Some(selection) = vanora_core::persisted_model_selection(&snapshot)? else {
+    let Some(selection) = vanora_core::persisted_model_selection(snapshot)? else {
         return Ok(());
     };
     args.provider = Some(selection.provider);
@@ -20461,10 +20871,74 @@ mod tests {
     }
 
     #[test]
+    fn cached_user_prompt_lines_open_each_band_run() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        append_user_transcript_message(&mut transcript, "first prompt", "");
+        transcript.begin_markdown();
+        transcript.push_str("first reply\n");
+        transcript.end_markdown();
+        transcript.record_tool_start(
+            "call-1".to_owned(),
+            "bash".to_owned(),
+            json!({ "command": "make" }),
+        );
+        append_user_transcript_message(&mut transcript, "second prompt", "");
+        transcript.begin_markdown();
+        transcript.push_str("second reply\n");
+        transcript.end_markdown();
+
+        let expanded = HashSet::new();
+        let toggled = HashSet::new();
+        let rendered = |transcript: &Transcript| {
+            transcript.with_rendered(
+                &TranscriptRenderRequest {
+                    expanded: &expanded,
+                    all_tool_details_expanded: false,
+                    focused: None,
+                    width: 40,
+                    workspace_root: None,
+                    hide_thinking: false,
+                    toggled_thinking: &toggled,
+                    tool_details_key: "Ctrl+O",
+                },
+                |rendered| {
+                    let rows = (0..rendered.line_count())
+                        .map(|index| line_text(rendered.line(index)))
+                        .collect::<Vec<_>>();
+                    (rendered.user_prompt_lines().to_vec(), rows)
+                },
+            )
+        };
+
+        // One prompt line per user message, on the blank band row above its text.
+        let prompt_lines = |rows: &[String]| {
+            ["first prompt", "second prompt"]
+                .map(|needle| {
+                    rows.iter()
+                        .position(|row| row.contains(needle))
+                        .expect("the message row is rendered")
+                        - 1
+                })
+                .to_vec()
+        };
+        let (prompts, rows) = rendered(&transcript);
+        assert_eq!(prompts, prompt_lines(&rows));
+
+        // Finishing the tool card rebuilds only the blocks from it on, and the prompt on either
+        // side of that block survives the partial refresh.
+        transcript.record_tool_end("call-1", "built\n".to_owned(), false, Some(10), None);
+        let (rebuilt, rows) = rendered(&transcript);
+        assert_eq!(rebuilt, prompt_lines(&rows));
+    }
+
+    #[test]
     fn alt_screen_prompt_jumps_centre_the_previous_and_next_prompt() {
         let mut app = test_app();
         app.transcript_rows = 10;
-        app.last_transcript_text = (0..40).map(|row| format!("row {row}")).collect();
+        app.document_rows = 40;
+        app.last_transcript_text =
+            TranscriptText::from_rows((0..40).map(|row| format!("row {row}")).collect());
         app.last_user_prompt_rows = vec![2, 15, 28];
         let up = || KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
         let down = || KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
@@ -20502,7 +20976,9 @@ mod tests {
     fn an_open_interaction_keeps_prompt_jump_keys_off_the_transcript() {
         let mut app = test_app();
         app.transcript_rows = 10;
-        app.last_transcript_text = (0..40).map(|row| format!("row {row}")).collect();
+        app.document_rows = 40;
+        app.last_transcript_text =
+            TranscriptText::from_rows((0..40).map(|row| format!("row {row}")).collect());
         app.last_user_prompt_rows = vec![2, 15, 28];
         app.scroll_from_bottom = 4;
         app.state = RunState::AwaitingInteraction;
@@ -22116,6 +22592,95 @@ mod tests {
     }
 
     #[test]
+    fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
+        init_test_theme();
+        let mut transcript = Transcript::default();
+        transcript.record_tool_start(
+            "call-1".to_owned(),
+            "bash".to_owned(),
+            json!({ "command": "make first" }),
+        );
+        transcript.record_tool_start(
+            "call-2".to_owned(),
+            "bash".to_owned(),
+            json!({ "command": "make second" }),
+        );
+        let toggled = HashSet::new();
+        // The card's rows start at the blank row the card opens with.
+        let card = |transcript: &Transcript, expanded: &HashSet<u64>, focused: Option<u64>| {
+            transcript.with_rendered(
+                &TranscriptRenderRequest {
+                    expanded,
+                    all_tool_details_expanded: false,
+                    focused,
+                    width: 60,
+                    workspace_root: None,
+                    hide_thinking: false,
+                    toggled_thinking: &toggled,
+                    tool_details_key: "Ctrl+O",
+                },
+                |rendered| {
+                    let lines = rendered.tool_detail_lines();
+                    let line = lines
+                        .iter()
+                        .find(|(detail_id, _)| *detail_id == 1)
+                        .expect("the first card is on the transcript")
+                        .1;
+                    // The card's rows end where the next card starts.
+                    let end = lines
+                        .iter()
+                        .filter(|(detail_id, _)| *detail_id != 1)
+                        .map(|(_, line)| *line)
+                        .min()
+                        .unwrap_or_else(|| rendered.line_count());
+                    let rows = (line..end)
+                        .map(|row| line_text(rendered.line(row)))
+                        .collect::<Vec<_>>();
+                    (rows, transcript.tool_card_cache_hits())
+                },
+            )
+        };
+
+        let collapsed = HashSet::new();
+        let (settled, hits) = card(&transcript, &collapsed, None);
+        assert_eq!(hits, 0, "the first render builds every card");
+        assert!(
+            settled[1].trim_end().ends_with("$ make first"),
+            "the card opens with its call: {settled:?}"
+        );
+
+        // Moving the focus onto the other card rebuilds the cache and leaves this card unchanged.
+        let (unfocused, hits) = card(&transcript, &collapsed, Some(2));
+        assert_eq!(
+            unfocused, settled,
+            "a rebuild the card does not change paints the same rows"
+        );
+        assert_eq!(hits, 1, "only the card the focus left was reused");
+
+        // The card still renders again when its own detail changes.
+        transcript.record_tool_end(
+            "call-1",
+            "first output\n".to_owned(),
+            false,
+            Some(120),
+            None,
+        );
+        let (streamed, _) = card(&transcript, &collapsed, None);
+        assert!(
+            streamed[2].trim_end().ends_with("first output"),
+            "the card previews the output it just got: {streamed:?}"
+        );
+
+        // Expanding the card changes the rows the cache holds for it.
+        let expanded = HashSet::from([1u64]);
+        let (expanded_rows, _) = card(&transcript, &expanded, None);
+        assert_ne!(
+            expanded_rows, streamed,
+            "expanding the card repaints it with its details: {expanded_rows:?}"
+        );
+    }
+
+    #[test]
     fn tool_detail_order_is_rebuilt_when_history_is_merged_in() {
         init_test_theme();
         let mut transcript = Transcript::default();
@@ -23452,6 +24017,115 @@ mod tests {
         ));
         assert!(app.model_picker.is_none());
         assert!(app.settings_picker.is_some());
+    }
+
+    #[test]
+    fn ctrl_c_clears_the_prompt_with_the_autocomplete_menu_open() {
+        let mut app = test_app();
+        app.set_prompt("@".to_owned());
+        app.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+            items: vec![PromptAutocompleteItem {
+                value: "@src/".to_owned(),
+                label: "src/".to_owned(),
+                description: "directory".to_owned(),
+                is_directory: true,
+            }],
+            selected: 0,
+        });
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+        assert!(
+            app.prompt.is_empty(),
+            "the first press clears the draft instead of closing the list"
+        );
+        assert!(app.last_ctrl_c.is_some());
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
+    }
+
+    #[test]
+    fn ctrl_c_quits_after_aborting_a_running_bash_command() {
+        let ctrl_c = |app: &mut App| {
+            handle_key(
+                app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                80,
+            )
+        };
+
+        let mut app = test_app();
+        app.bash_running = true;
+        assert!(matches!(ctrl_c(&mut app), Action::Cancel));
+        assert!(
+            app.last_ctrl_c.is_some(),
+            "the abort press arms the double-press quit"
+        );
+        assert!(matches!(ctrl_c(&mut app), Action::Quit));
+        assert!(app.last_ctrl_c.is_none());
+
+        let mut app = test_app();
+        app.bash_running = true;
+        app.last_ctrl_c = Some(Instant::now() - Duration::from_millis(600));
+        assert!(matches!(ctrl_c(&mut app), Action::Cancel));
+        assert!(
+            app.last_ctrl_c
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(500)),
+            "a press outside the window re-arms instead of quitting"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
+        let (_event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
+        let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
+        let (dequeue_tx, _dequeue_rx) = mpsc::unbounded_channel();
+        let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let tab = Tab {
+            id: 7,
+            title: "Busy tab".to_owned(),
+            app: test_app(),
+            autocomplete_root: None,
+            git_branch: None,
+            session_reader: None,
+            session_store: None,
+            session_id: None,
+            bash_control: BashControlHandle::default(),
+            queue_control: None,
+            remote_session_id: None,
+            prompt_tx,
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            remote_interaction_tx: None,
+            cancel_tx,
+            // Both workers ignore the shutdown request for far longer than the
+            // grace window, mirroring a command that is still running.
+            worker: Some(tokio::spawn(async {
+                time::sleep(Duration::from_secs(30)).await;
+                Ok::<(), anyhow::Error>(())
+            })),
+            interaction_worker: Some(tokio::spawn(async {
+                time::sleep(Duration::from_secs(30)).await;
+            })),
+        };
+        let mut deferred_events =
+            VecDeque::from([(8, UiEvent::CommandRefreshFailed("other tab".to_owned()))]);
+
+        let started = Instant::now();
+        shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown waits for the grace window instead of the running command"
+        );
+        assert!(matches!(*cancel_rx.borrow(), CancelCommand::Shutdown));
+        assert_eq!(
+            deferred_events.len(),
+            1,
+            "events from other tabs survive the shutdown"
+        );
     }
 
     #[test]
@@ -26396,6 +27070,112 @@ mod tests {
     }
 
     #[test]
+    fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut created = Vec::new();
+        for name in ["older", "newer"] {
+            let metadata = vanora_core::SessionMetadata::new(json!({
+                "provider": "openai",
+                "api": "openai-responses",
+                "model": "gpt-4o-mini",
+                "cwd": directory.path(),
+            }));
+            let session = store.create(metadata).unwrap();
+            store
+                .append(
+                    session.id,
+                    "message",
+                    json!({"role": "user", "content": name}),
+                )
+                .unwrap();
+            store.set_display_name(session.id, name).unwrap();
+            created.push(session.id);
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        app.prompt = "/resume".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        runtime.block_on(async {
+            assert!(handle_tui_resume_command(
+                &mut app,
+                3,
+                Some(&store),
+                Some(directory.path().to_path_buf()),
+                Some(created[0]),
+                &event_tx,
+                "/resume",
+            ));
+        });
+        assert_eq!(app.status, "Loading sessions…");
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.session_picker_request_id, 1);
+
+        let (tab_id, event) = runtime
+            .block_on(event_rx.recv())
+            .expect("the listing is delivered");
+        assert_eq!(tab_id, 3);
+        app.handle_worker_event(event);
+
+        let picker = app.session_picker.as_ref().expect("the picker opens");
+        let summaries = store.list_sessions().unwrap();
+        assert_eq!(picker.items.len(), summaries.len());
+        for summary in &summaries {
+            let item = picker
+                .items
+                .iter()
+                .find(|item| item.id == summary.id)
+                .expect("every listed session has a row");
+            assert_eq!(item.display_name, summary.display_name);
+            assert_eq!(item.name, summary.display_name.clone().unwrap());
+            assert_eq!(item.entries, summary.entry_count);
+            assert_eq!(item.cwd, summary.cwd.clone().map(PathBuf::from));
+            assert_eq!(item.path, Some(store.session_path(summary.id)));
+        }
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.scope, SessionScope::All);
+        assert_eq!(picker.sort, SessionSort::Recent);
+        assert_eq!(picker.current_dir, Some(directory.path().to_path_buf()));
+        assert_eq!(picker.current_session, Some(created[0]));
+        assert_eq!(app.status, "Resume session");
+    }
+
+    #[test]
+    fn session_listings_that_are_stale_or_after_the_picker_opens_are_ignored() {
+        let mut app = test_app();
+        app.session_picker_request_id = 7;
+        app.status = "Loading sessions…".to_owned();
+        app.handle_worker_event(UiEvent::SessionsLoaded {
+            request_id: 6,
+            current_dir: None,
+            current_session: None,
+            result: Ok(vec![session_item(SessionId::new(), "stale", None)]),
+        });
+        assert!(app.session_picker.is_none());
+        assert_eq!(app.status, "Loading sessions…");
+
+        let open = SessionId::new();
+        app.session_picker = Some(session_picker_with(
+            vec![session_item(open, "open", None)],
+            None,
+        ));
+        app.handle_worker_event(UiEvent::SessionsLoaded {
+            request_id: 7,
+            current_dir: None,
+            current_session: None,
+            result: Err("late failure".to_owned()),
+        });
+        let picker = app.session_picker.as_ref().expect("the open picker stays");
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.items[0].id, open);
+        assert_eq!(app.status, "Loading sessions…");
+    }
+
+    #[test]
     fn session_picker_query_filters_and_backspace_restores_the_list() {
         let alpha = SessionId::new();
         let beta = SessionId::new();
@@ -28767,23 +29547,38 @@ mod tests {
     }
 
     #[test]
-    fn a_repaint_of_the_same_document_reuses_the_extracted_text() {
+    fn a_repaint_without_a_search_does_not_report_the_document_text() {
         init_test_theme();
         let mut app = test_app();
         let body = text::raw_rows("one\ntwo\nthree\n");
         let (_, first) =
             draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
 
-        assert!(first.document_text.is_some());
+        assert!(
+            first.transcript_text.is_none(),
+            "no search reads the document text"
+        );
         app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
         let (_, repaint) =
             draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
 
-        assert!(
-            repaint.document_text.is_none(),
-            "a frame that only moves the highlight does not walk the document again"
-        );
+        assert!(repaint.transcript_text.is_none());
         assert_eq!(repaint.transcript.rows, first.transcript.rows);
+    }
+
+    #[test]
+    fn an_open_search_reports_the_text_of_every_painted_row() {
+        init_test_theme();
+        let mut app = test_app();
+        app.search = Some(TranscriptSearch::new());
+        let body = text::raw_rows("one\ntwo\nthree\n");
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        let text = hits
+            .transcript_text
+            .expect("an open search reports the document text");
+        assert_eq!(text.rows(), ["one", "two", "three", ""]);
 
         let (_, changed) = draw_transcript_window_with(
             &app,
@@ -28795,9 +29590,12 @@ mod tests {
             true,
             ImageProtocol::Off,
         );
-        assert!(
-            changed.document_text.is_some(),
-            "a changed document is extracted again"
+        assert_eq!(
+            changed
+                .transcript_text
+                .expect("the changed document is reported again")
+                .rows(),
+            ["one", "two", "four", ""]
         );
     }
 
@@ -29028,7 +29826,8 @@ mod tests {
     fn ctrl_shift_f_opens_a_search_that_owns_every_key() {
         let mut app = test_app();
         app.set_prompt("draft".to_owned());
-        app.last_transcript_text = vec!["alpha".to_owned(), "beta".to_owned()];
+        app.last_transcript_text =
+            TranscriptText::from_rows(vec!["alpha".to_owned(), "beta".to_owned()]);
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
         let opened = handle_key(
@@ -29113,12 +29912,13 @@ mod tests {
         let mut app = test_app();
         // Four rows in a three-row window put the last row above the window, so a match scrolls
         // the transcript to its middle.
-        app.last_transcript_text = vec![
+        app.last_transcript_text = TranscriptText::from_rows(vec![
             "Alpha".to_owned(),
             "beta".to_owned(),
             "alphabet".to_owned(),
             "gamma".to_owned(),
-        ];
+        ]);
+        app.document_rows = 4;
         app.transcript_rows = 3;
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
         handle_key(
@@ -29170,7 +29970,8 @@ mod tests {
     #[test]
     fn a_query_without_matches_reports_none_and_keeps_the_window() {
         let mut app = test_app();
-        app.last_transcript_text = vec!["alpha".to_owned(), "beta".to_owned()];
+        app.last_transcript_text =
+            TranscriptText::from_rows(vec!["alpha".to_owned(), "beta".to_owned()]);
         app.transcript_rows = 2;
         app.scroll_from_bottom = 1;
         app.search = Some(TranscriptSearch::new());
@@ -29195,7 +29996,7 @@ mod tests {
     fn the_search_counts_occurrences_on_one_row_and_walks_them() {
         init_test_theme();
         let mut app = test_app();
-        app.last_transcript_text = vec!["aba".to_owned()];
+        app.last_transcript_text = TranscriptText::from_rows(vec!["aba".to_owned()]);
         app.transcript_rows = 2;
         open_search(&mut app);
         handle_key(
@@ -29254,7 +30055,7 @@ mod tests {
 
     #[test]
     fn the_search_matches_across_rows_with_collapsed_whitespace() {
-        let lines = vec!["foo   bar".to_owned(), "baz qux".to_owned()];
+        let lines = TranscriptText::from_rows(vec!["foo   bar".to_owned(), "baz qux".to_owned()]);
 
         let same_row = transcript_search_matches("foo bar", &lines);
         assert_eq!(same_row.len(), 1, "the collapsed space still matches");
@@ -30656,8 +31457,11 @@ mod tests {
     fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stronger() {
         init_test_theme();
         let mut app = test_app();
-        app.last_transcript_text =
-            vec!["alpha".to_owned(), "beta".to_owned(), "alphabet".to_owned()];
+        app.last_transcript_text = TranscriptText::from_rows(vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "alphabet".to_owned(),
+        ]);
         app.search = Some(TranscriptSearch {
             editor: LineEditor::at("alp", 3),
             matches: vec![search_match(0, 0, 3), search_match(2, 0, 3)],
@@ -30676,8 +31480,9 @@ mod tests {
         );
 
         assert_eq!(
-            hits.document_text
-                .expect("the first paint extracts the document text"),
+            hits.transcript_text
+                .expect("an open search reports the document text")
+                .rows(),
             ["alpha", "beta", "alphabet"]
         );
         let match_bg = theme::bg("searchMatchBg")

@@ -371,13 +371,13 @@ struct SearchCorpus {
 /// position.
 pub(crate) fn transcript_search_matches(
     query: &str,
-    lines: &[String],
+    lines: &TranscriptText,
 ) -> Vec<TranscriptSearchMatch> {
     let query = normalize_search_query(query);
     if query.is_empty() {
         return Vec::new();
     }
-    find_search_corpus_matches(&build_search_corpus(lines), &query)
+    find_search_corpus_matches(&build_search_corpus(lines.lines()), &query)
 }
 
 /// The query with each run of whitespace collapsed to one space and the ends trimmed, matching
@@ -388,11 +388,11 @@ fn normalize_search_query(query: &str) -> String {
 
 /// The search corpus of `lines`, with the whitespace between words and rows collapsed to one
 /// space each.
-fn build_search_corpus(lines: &[String]) -> SearchCorpus {
+fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus {
     let mut text = String::new();
     let mut spans = Vec::new();
     let mut pending_separator = false;
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in lines.enumerate() {
         let mut column = 0usize;
         // A run of one-byte, one-column graphemes shares one span, which keeps the span count
         // near the word count instead of the character count on a long transcript.
@@ -539,7 +539,7 @@ fn match_ignore_case_at(haystack: &str, start: usize, needle: &str) -> Option<us
 
 /// Recomputes the open search's matches from the last painted transcript rows and moves the
 /// transcript to the first occurrence.
-fn refresh_transcript_search(app: &mut App) {
+pub(crate) fn refresh_transcript_search(app: &mut App) {
     let Some(search) = app.search.as_mut() else {
         return;
     };
@@ -564,7 +564,7 @@ fn scroll_to_transcript_search_match(app: &mut App) {
 
 /// The `scroll_from_bottom` that puts document row `row` in the middle of the transcript window.
 fn transcript_center_offset(app: &App, row: usize) -> usize {
-    let total = app.last_transcript_text.len();
+    let total = app.document_rows;
     let rows = app.transcript_rows.max(1);
     total
         .saturating_sub(1 + row + rows / 2)
@@ -578,7 +578,7 @@ fn transcript_center_offset(app: &App, row: usize) -> usize {
 /// is what a prompt jump measures from: the same key walks the prompts one at a time, and a jump
 /// with no prompt on that side of the middle keeps the offset it had.
 fn adjacent_prompt_offset(app: &App, forward: bool) -> usize {
-    let total = app.last_transcript_text.len();
+    let total = app.document_rows;
     let rows = app.transcript_rows.max(1);
     let top = total
         .saturating_sub(rows)
@@ -595,6 +595,17 @@ fn adjacent_prompt_offset(app: &App, forward: bool) -> usize {
     target.map_or(app.scroll_from_bottom, |&row| {
         transcript_center_offset(app, row)
     })
+}
+
+/// Recomputes the matches of an open search when the last frame already reported the text.
+///
+/// A search that just opened has no reported text yet: the frame that paints it reports the rows
+/// while the search is open, and the caller recomputes the matches right after that frame.
+fn refresh_transcript_search_if_ready(app: &mut App) {
+    if app.last_transcript_text.is_empty() {
+        return;
+    }
+    refresh_transcript_search(app);
 }
 
 /// Moves the open search to the next match, wrapping at the ends.
@@ -656,9 +667,10 @@ fn handle_transcript_search_key(app: &mut App, keymap: &keymap::Keymap, key: &Ke
         edit_query_line(search, &mut app.prompt_kill_ring, keymap, key)
     };
     // Only a query edit recomputes the matches; moving the cursor leaves them and the scroll where
-    // they are.
+    // they are. The text they match against is reported by the frame that paints it, so the first
+    // keystrokes after opening wait for that frame.
     if changed {
-        refresh_transcript_search(app);
+        refresh_transcript_search_if_ready(app);
     }
     Action::None
 }
@@ -1556,6 +1568,43 @@ pub(crate) fn schedule_prompt_autocomplete(
     app.prompt_autocomplete_task = Some(task.abort_handle());
 }
 
+/// How long one workspace walk serves path completions.
+///
+/// Typing a path walks the tree for every character otherwise: the walk is capped at 20,000
+/// entries, which is seconds of filesystem work in a large repository. The window is short because
+/// the user is usually still typing the same path, and a new file shows up on the next walk.
+const PATH_SUGGESTION_TTL: Duration = Duration::from_secs(2);
+
+/// The entries the last path completion walked, kept so a keystroke filters them again instead of
+/// walking the tree again.
+static PATH_SUGGESTIONS: Mutex<Option<PathSuggestionCache>> = Mutex::new(None);
+
+struct PathSuggestionCache {
+    root: PathBuf,
+    walked_at: Instant,
+    /// Relative path and whether it is a directory, in walk order.
+    entries: Arc<Vec<(String, bool)>>,
+}
+
+fn cached_path_entries(root: &Path) -> Option<Arc<Vec<(String, bool)>>> {
+    let cache = PATH_SUGGESTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.as_ref()?;
+    (cache.root == root && cache.walked_at.elapsed() < PATH_SUGGESTION_TTL)
+        .then(|| Arc::clone(&cache.entries))
+}
+
+fn store_path_entries(root: &Path, entries: Arc<Vec<(String, bool)>>) {
+    *PATH_SUGGESTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PathSuggestionCache {
+        root: root.to_path_buf(),
+        walked_at: Instant::now(),
+        entries,
+    });
+}
+
 async fn prompt_path_suggestions(
     root: &Path,
     key: &PromptAutocompleteKey,
@@ -1608,13 +1657,26 @@ async fn prompt_path_suggestions(
         return Vec::new();
     }
 
-    let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
-    let walk = match LocalToolFileSystem
-        .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
-        .await
-    {
-        Ok(walk) => walk,
-        Err(_) => return Vec::new(),
+    let entries = match cached_path_entries(root) {
+        Some(entries) => entries,
+        None => {
+            let workspace_path = ToolPath::new(root.to_string_lossy().into_owned());
+            let walk = match LocalToolFileSystem
+                .walk_entries(&workspace_path, MAX_WALK_ENTRIES)
+                .await
+            {
+                Ok(walk) => walk,
+                Err(_) => return Vec::new(),
+            };
+            let entries = Arc::new(
+                walk.entries
+                    .into_iter()
+                    .map(|entry| (entry.relative_path, entry.is_directory))
+                    .collect::<Vec<_>>(),
+            );
+            store_path_entries(root, Arc::clone(&entries));
+            entries
+        }
     };
     let query_lower = name_query.to_lowercase();
     let query_is_case_sensitive = name_query.chars().any(char::is_uppercase);
@@ -1626,8 +1688,8 @@ async fn prompt_path_suggestions(
         format!("{search_base}/")
     };
     let mut matches = Vec::new();
-    for entry in walk.entries {
-        let Some(relative_path) = entry.relative_path.strip_prefix(&base_prefix) else {
+    for (relative_path, is_directory) in entries.iter() {
+        let Some(relative_path) = relative_path.strip_prefix(&base_prefix) else {
             continue;
         };
         if relative_path.is_empty() {
@@ -1656,7 +1718,7 @@ async fn prompt_path_suggestions(
             30
         } else {
             0
-        }) + if entry.is_directory { 10 } else { 0 };
+        }) + if *is_directory { 10 } else { 0 };
         let display_path = format!("{display_base}{relative_path}");
         let depth = relative_path.matches('/').count();
         matches.push((
@@ -1665,7 +1727,7 @@ async fn prompt_path_suggestions(
             display_path.len(),
             display_path,
             basename.to_owned(),
-            entry.is_directory,
+            *is_directory,
         ));
     }
     matches.sort_by(|left, right| {
@@ -1723,6 +1785,12 @@ pub(crate) fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Op
         return None;
     }
     app.prompt_autocomplete_menu.as_ref()?;
+    // Pi keeps Ctrl+C for the app while the prompt is editable, so the clear-and-exit gesture
+    // still works with the list open; Esc is what closes it. Remapping it to the selection
+    // cancel would spend every press on the list and leave the user unable to exit.
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
     let keymap = app.keymap.current();
     let tab = keymap.matches(&key, keymap::INPUT_TAB);
     let key = remap_selection_key(&keymap, &key);
@@ -2129,6 +2197,21 @@ fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
 
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
+    // Ctrl+C is the app's exit gesture, so it is counted before any panel, picker, or search
+    // can consume it: the first press does what the state below decides (close the panel, clear
+    // the draft, abort the command), and the second press inside the window quits. Nothing can
+    // leave Ctrl+C without a way out.
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let now = Instant::now();
+        if app
+            .last_ctrl_c
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+        {
+            app.last_ctrl_c = None;
+            return Action::Quit;
+        }
+        app.last_ctrl_c = Some(now);
+    }
     // An open transcript search owns every key: it edits its query and walks its matches, so
     // nothing reaches the prompt editor or a panel until it closes.
     if app.search.is_some() {
@@ -2138,6 +2221,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // an interruption panel keeps the key for itself.
     if prompt_editor_active(app) && keymap.matches(&key, keymap::ALT_SCREEN_SEARCH) {
         app.search = Some(TranscriptSearch::new());
+        // The text a search matches against is reported by the frame that paints it while the
+        // search is open, so the first match set is computed right after that frame.
+        app.search_pending_refresh = true;
         return Action::None;
     }
     if app.show_todos {
@@ -3549,26 +3635,21 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             // Session operations such as manual compaction advertise Ctrl+C
             // as an interrupt alongside Esc, so keep that path.
             RunState::Running if app.has_pending_session_operation() => Action::Cancel,
-            _ if app.bash_running => Action::Cancel,
+            // A running `!` command is what the first press stops; the exit gesture is
+            // counted above, so this arm only has to abort it.
+            _ if app.bash_running => {
+                app.status = "Interrupting command · Ctrl+C again to exit".to_owned();
+                Action::Cancel
+            }
             RunState::Cancelling => Action::None,
             _ => {
-                let now = Instant::now();
-                if app
-                    .last_ctrl_c
-                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
-                {
-                    app.last_ctrl_c = None;
-                    Action::Quit
+                let had_draft = app.clear_prompt_draft();
+                app.status = if had_draft {
+                    "Draft cleared · Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
                 } else {
-                    app.last_ctrl_c = Some(now);
-                    let had_draft = app.clear_prompt_draft();
-                    app.status = if had_draft {
-                        "Draft cleared · Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
-                    } else {
-                        "Press Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
-                    };
-                    Action::None
-                }
+                    "Press Ctrl+C again to exit · Ctrl+D exits when empty".to_owned()
+                };
+                Action::None
             }
         };
     }
@@ -4011,5 +4092,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             _ => Action::None,
         },
+    }
+}
+
+#[cfg(test)]
+mod path_suggestion_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_walk_serves_every_completion_of_the_same_root() {
+        let root = std::env::temp_dir().join("vanora-path-suggestion-cache");
+        store_path_entries(&root, Arc::new(vec![("src/lib.rs".to_owned(), false)]));
+
+        let served = cached_path_entries(&root).expect("the root that was just walked is cached");
+        assert_eq!(served.as_ref(), &vec![("src/lib.rs".to_owned(), false)]);
+        assert!(
+            cached_path_entries(&root.join("elsewhere")).is_none(),
+            "another workspace walks its own tree"
+        );
     }
 }

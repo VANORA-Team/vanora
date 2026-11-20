@@ -663,6 +663,10 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    // Ctrl+C belongs to the app: the login panel must not make the exit gesture unreachable.
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
     let Some(mut login) = app.login.take() else {
         return false;
     };
