@@ -1,18 +1,17 @@
-//! Linux OS sandbox backend for the command execution boundary.
+//! OS sandbox backend for the command execution boundary.
 //!
-//! The backend runs every command inside unprivileged Linux namespaces built
-//! by the vendored `linux-agent-sandbox` runner. It is deliberately separate
-//! from [`crate::tool_command::LocalToolCommandExecutor`]: when the sandbox is
-//! disabled or configured for `danger-full-access` this executor refuses to
-//! run instead of silently falling back to an unsandboxed process.
+//! Commands are executed through the portable [`agent_sandbox::Sandbox`]
+//! facade. The selected platform backend is an implementation detail of that
+//! upstream crate; this module never names Linux or Windows types.
 //!
-//! The tools/agent/TUI wiring lands in a follow-up slice, so this module is
-//! not reachable from the crate root yet. Keep the backend compiled and tested
-//! without warning until that wiring uses it.
+//! The executor is deliberately separate from
+//! [`crate::tool_command::LocalToolCommandExecutor`]: when the sandbox is
+//! disabled or configured for `danger-full-access` it refuses to run instead
+//! of silently falling back to an unsandboxed process.
 #![allow(dead_code)]
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
@@ -23,11 +22,10 @@ use std::{
 };
 
 use agent_sandbox::{
-    HostError, HostErrorStage, NetworkMode, RunOptions, SandboxError, SandboxEvent, SandboxHost,
-    SandboxHostConfig, TransportMode, WorkloadHandle,
+    Command, HostError, HostErrorStage, NetworkMode, Sandbox, SandboxConfig, SandboxEvent,
+    WorkloadHandle,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use linux_agent_sandbox::{LinuxHostTransport, LinuxSandbox, LinuxSandboxConfig, policy::PROFILE};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
@@ -80,8 +78,6 @@ impl Default for SandboxSettings {
 struct SandboxPaths {
     config_file: PathBuf,
     legacy_config_file: PathBuf,
-    state_dir: PathBuf,
-    policy_file: PathBuf,
 }
 
 impl SandboxPaths {
@@ -98,18 +94,8 @@ impl SandboxPaths {
         Ok(Self {
             config_file: vanora_dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: agent_dir.join(SETTINGS_FILE_NAME),
-            state_dir: xdg_dir("XDG_STATE_HOME", &home, ".local/state").join("vanora/sandbox"),
-            policy_file: xdg_dir("XDG_CONFIG_HOME", &home, ".config")
-                .join("vanora/sandbox/linux-policy.json"),
         })
     }
-}
-
-fn xdg_dir(variable: &str, home: &Path, fallback: &str) -> PathBuf {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(fallback))
 }
 
 impl SandboxSettings {
@@ -141,41 +127,6 @@ impl SandboxSettings {
     }
 }
 
-fn resolve_runner(settings: &SandboxSettings) -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("VANORA_SANDBOX_RUNNER") {
-        return Ok(PathBuf::from(path));
-    }
-    if let Some(path) = &settings.runner_path {
-        return Ok(path.clone());
-    }
-    let executable = std::env::current_exe()
-        .context("cannot locate the current executable to find linux-sandbox-runner")?;
-    let sibling = executable.with_file_name("linux-sandbox-runner");
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    // Development and test binaries live in a target directory while the
-    // sandbox runner is built from the vendored workspace. Installed builds
-    // still use the sibling path above; this fallback only shortens the local
-    // feedback loop and never invents a binary that does not exist.
-    if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-    {
-        for candidate in [
-            workspace.join("target/debug/linux-sandbox-runner"),
-            workspace.join("target/release/linux-sandbox-runner"),
-            workspace.join("vendor/vanora-sandbox/target/debug/linux-sandbox-runner"),
-            workspace.join("vendor/vanora-sandbox/target/release/linux-sandbox-runner"),
-        ] {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Ok(sibling)
-}
-
 /// Everything the executor needs to build a sandbox host for one workspace.
 ///
 /// The executor keeps this value immutable; `isolated_for` clones it with a
@@ -184,24 +135,19 @@ fn resolve_runner(settings: &SandboxSettings) -> Result<PathBuf> {
 pub struct SandboxExecutorConfig {
     pub workspace_root: PathBuf,
     pub settings: SandboxSettings,
-    /// Settings file whose `toolRoots` the backend adds as read roots.
-    pub settings_file: PathBuf,
-    pub state_dir: PathBuf,
-    pub policy_file: PathBuf,
-    pub runner: PathBuf,
+    pub runner: Option<PathBuf>,
 }
 
 impl SandboxExecutorConfig {
     pub fn from_environment(workspace_root: impl Into<PathBuf>) -> Result<Self> {
         let paths = SandboxPaths::from_environment()?;
-        let (settings, settings_file) = SandboxSettings::load_from_paths(&paths)?;
-        let runner = resolve_runner(&settings)?;
+        let (settings, _settings_file) = SandboxSettings::load_from_paths(&paths)?;
+        let runner = std::env::var_os("VANORA_SANDBOX_RUNNER")
+            .map(PathBuf::from)
+            .or_else(|| settings.runner_path.clone());
         Ok(Self {
             workspace_root: workspace_root.into(),
             settings,
-            settings_file,
-            state_dir: paths.state_dir,
-            policy_file: paths.policy_file,
             runner,
         })
     }
@@ -219,21 +165,19 @@ impl SandboxExecutorConfig {
                 "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
             );
         }
-        if !self.runner.is_absolute() {
-            bail!(
-                "sandbox runner path must be absolute: {}",
-                self.runner.display()
-            );
-        }
-        let metadata = std::fs::metadata(&self.runner).with_context(|| {
-            format!(
-                "sandbox runner {} is not usable; set runnerPath in {} or VANORA_SANDBOX_RUNNER",
-                self.runner.display(),
-                self.settings_file.display()
-            )
-        })?;
-        if !metadata.is_file() {
-            bail!("sandbox runner {} is not a file", self.runner.display());
+        if let Some(runner) = &self.runner {
+            if !runner.is_absolute() {
+                bail!("sandbox runner path must be absolute: {}", runner.display());
+            }
+            let metadata = std::fs::metadata(runner).with_context(|| {
+                format!(
+                    "sandbox runner {} is not usable; set runnerPath or VANORA_SANDBOX_RUNNER",
+                    runner.display()
+                )
+            })?;
+            if !metadata.is_file() {
+                bail!("sandbox runner {} is not a file", runner.display());
+            }
         }
         Ok(())
     }
@@ -241,15 +185,12 @@ impl SandboxExecutorConfig {
     fn ensure_enabled(&self) -> Result<()> {
         match self.settings.enabled {
             true => Ok(()),
-            false => bail!(
-                "the sandbox is disabled in {}; use the local command executor instead",
-                self.settings_file.display()
-            ),
+            false => bail!("the sandbox is disabled; use the local command executor instead"),
         }
     }
 }
 
-/// Command executor backed by the Linux OS sandbox.
+/// Command executor backed by the OS sandbox.
 pub struct SandboxCommandExecutor {
     config: Arc<SandboxExecutorConfig>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
@@ -267,6 +208,9 @@ impl SandboxCommandExecutor {
 
     pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
         config.validate()?;
+        // Probe the platform backend once so a missing runner or unavailable
+        // sandbox falls back to the local executor at session construction.
+        build_sandbox(&config)?;
         Ok(Self {
             config: Arc::new(config),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
@@ -421,14 +365,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let tty = request.tty;
             let timeout = request.timeout;
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
-                let host = build_host(&config)?;
-                let options = run_options(&config, &working_directory, tty, timeout);
-                let handle = host
-                    .run(&shell_command(&command), options)
+                let sandbox = build_sandbox(&config)?;
+                let command = sandbox_command(&config, &command, &working_directory, tty, timeout);
+                let handle = sandbox
+                    .run(&command)
                     .map_err(|error| host_error("cannot start the sandboxed command", error))?;
                 let worker = spawn_session_worker(handle, worker_shared, input_rx)?;
                 Ok(SandboxSession {
-                    _host: host,
+                    _sandbox: sandbox,
                     shared,
                     input,
                     worker: StdMutex::new(Some(worker)),
@@ -526,62 +470,40 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     }
 }
 
-fn build_host(config: &SandboxExecutorConfig) -> Result<SandboxHost> {
-    let engine = LinuxSandbox::open(LinuxSandboxConfig {
-        runner: config.runner.clone(),
-        state_dir: config.state_dir.clone(),
-        policy_file: config.policy_file.clone(),
-        vanora_settings: Some(config.settings_file.clone()),
-    })
-    .map_err(|error| sandbox_error("cannot open the Linux sandbox", error))?;
-    let transport = LinuxHostTransport::new(engine, config.workspace_root.clone())
-        .map_err(|error| host_error("cannot create the Linux sandbox transport", error))?
+fn build_sandbox(config: &SandboxExecutorConfig) -> Result<Sandbox> {
+    let mut sandbox = SandboxConfig::new(&config.workspace_root)
         .read_only(config.settings.mode == SandboxMode::ReadOnly);
-    let host_config = SandboxHostConfig {
-        profile: PROFILE.to_owned(),
-        transport: TransportMode::Sidecar {
-            broker_path: config.runner.clone(),
-            trusted_config: config.policy_file.clone(),
-        },
-        broker: Default::default(),
-    };
-    SandboxHost::connect_with_transport(host_config, Box::new(transport))
-        .map_err(|error| host_error("cannot connect to the sandbox host", error))
+    if let Some(runner) = &config.runner {
+        sandbox = sandbox.runner(runner);
+    }
+    Sandbox::open(sandbox).map_err(|error| host_error("cannot open the OS sandbox", error))
 }
 
-fn run_options(
+fn sandbox_command(
     config: &SandboxExecutorConfig,
+    command: &str,
     working_directory: &ToolPath,
     tty: bool,
     timeout: Option<Duration>,
-) -> RunOptions {
-    let mut environment = BTreeMap::new();
-    if tty {
-        environment.insert("TERM".to_owned(), "xterm-256color".to_owned());
-    }
-    RunOptions {
-        cwd: PathBuf::from(working_directory.as_str()),
-        tty,
-        network: Some(if config.settings.network_access {
+) -> Command {
+    let mut command = Command::shell(command)
+        .cwd(PathBuf::from(working_directory.as_str()))
+        .tty(tty)
+        .network(if config.settings.network_access {
             NetworkMode::Unrestricted
         } else {
             NetworkMode::Offline
-        }),
-        environment,
-        timeout,
-        stdin: None,
+        });
+    if tty {
+        command = command.env("TERM", "xterm-256color");
     }
-}
-
-fn shell_command(command: &str) -> Vec<String> {
-    vec!["bash".to_owned(), "-c".to_owned(), command.to_owned()]
+    if let Some(timeout) = timeout {
+        command = command.timeout(timeout);
+    }
+    command
 }
 
 fn host_error(context: &str, error: HostError) -> anyhow::Error {
-    anyhow!("{context}: {error}")
-}
-
-fn sandbox_error(context: &str, error: SandboxError) -> anyhow::Error {
     anyhow!("{context}: {error}")
 }
 
@@ -660,10 +582,16 @@ fn run_one_shot(
     request: &ToolCommandRequest,
     capture: OneShotCapture,
 ) -> Result<OneShotOutput> {
-    let host = build_host(config)?;
-    let options = run_options(config, &request.working_directory, false, request.timeout);
-    let mut workload = host
-        .run(&shell_command(&request.command), options)
+    let sandbox = build_sandbox(config)?;
+    let command = sandbox_command(
+        config,
+        &request.command,
+        &request.working_directory,
+        false,
+        request.timeout,
+    );
+    let mut workload = sandbox
+        .run(&command)
         .map_err(|error| host_error("cannot start the sandboxed command", error))?;
     let mut sink = OneShotSink::new(&capture);
     let mut exit_code = None;
@@ -701,7 +629,7 @@ fn run_one_shot(
                     format!("vanora-sandbox: {message}\n").into_bytes(),
                 );
                 let _ = workload.cancel("workload failed");
-                let _ = host.close();
+                let _ = sandbox.close();
                 return Err(anyhow!("sandboxed command failed: {message}"));
             }
             Err(error) => {
@@ -712,7 +640,7 @@ fn run_one_shot(
                     format!("{error}\n").into_bytes(),
                 );
                 let _ = workload.cancel("workload failed");
-                let _ = host.close();
+                let _ = sandbox.close();
                 return Err(error);
             }
         }
@@ -721,7 +649,7 @@ fn run_one_shot(
         let _ = workload.cancel("output consumer stopped");
     }
     let _ = workload.release();
-    let _ = host.close();
+    let _ = sandbox.close();
     Ok(OneShotOutput {
         stdout: sink.stdout,
         stderr: sink.stderr,
@@ -943,7 +871,7 @@ enum SessionInput {
 struct SandboxSession {
     /// Keeps the sandbox host (and therefore the engine and PTY master) alive
     /// for as long as the session table holds this session.
-    _host: SandboxHost,
+    _sandbox: Sandbox,
     shared: Arc<SandboxSessionShared>,
     input: mpsc::UnboundedSender<SessionInput>,
     worker: StdMutex<Option<JoinHandle<()>>>,
@@ -1113,8 +1041,6 @@ mod tests {
         SandboxPaths {
             config_file: dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: dir.join("agent").join(SETTINGS_FILE_NAME),
-            state_dir: dir.join("state"),
-            policy_file: dir.join("policy.json"),
         }
     }
 
@@ -1181,10 +1107,7 @@ mod tests {
         let config = SandboxExecutorConfig {
             workspace_root: dir.path().to_path_buf(),
             settings: SandboxSettings::default(),
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner: dir.path().join("missing-linux-sandbox-runner"),
+            runner: Some(dir.path().join("missing-linux-sandbox-runner")),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("missing runner must fail")
@@ -1204,10 +1127,7 @@ mod tests {
                 enabled: false,
                 ..SandboxSettings::default()
             },
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner,
+            runner: Some(runner),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("disabled sandbox must fail")
@@ -1227,10 +1147,7 @@ mod tests {
                 mode: SandboxMode::DangerFullAccess,
                 ..SandboxSettings::default()
             },
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner,
+            runner: Some(runner),
         };
         let error = SandboxCommandExecutor::with_config(config)
             .expect_err("danger-full-access must fail")
@@ -1254,15 +1171,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
-        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
-        std::fs::write(&settings_file, r#"{"enabled":true}"#)?;
+
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
-            settings_file,
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner,
+            runner: Some(runner),
         })?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1316,18 +1229,11 @@ mod tests {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
         std::fs::write(workspace.join("hello.txt"), "hello from sandbox")?;
-        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
-        std::fs::write(
-            &settings_file,
-            r#"{"enabled":true,"mode":"workspace-write","networkAccess":false}"#,
-        )?;
+
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
-            settings_file,
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner,
+            runner: Some(runner),
         })?;
         let output = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1361,15 +1267,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
-        let settings_file = dir.path().join(SETTINGS_FILE_NAME);
-        std::fs::write(&settings_file, r#"{"enabled":true}"#)?;
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
-            settings_file,
-            state_dir: dir.path().join("state"),
-            policy_file: dir.path().join("policy.json"),
-            runner,
+            runner: Some(runner),
         })?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

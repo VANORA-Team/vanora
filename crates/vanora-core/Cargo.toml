@@ -5,8 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-agent-sandbox = { package = "agent-sandbox", path = "../../vendor/vanora-sandbox" }
-linux-agent-sandbox = { package = "linux-agent-sandbox", path = "../../vendor/vanora-sandbox/backends/linux" }
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../../vendor/vanora-sandbox" }
 base64.workspace = true
 image.workspace = true
 anyhow.workspace = true
@@ -40,3 +39,6 @@ yaml-rust2 = { version = "=0.13.0", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+linux-agent-sandbox = { package = "linux-agent-sandbox", path = "../../vendor/vanora-sandbox/backends/linux" }
