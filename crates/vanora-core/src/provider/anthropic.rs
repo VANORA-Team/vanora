@@ -1669,6 +1669,13 @@ impl AnthropicProvider {
         if let Some(usage) = &mut usage {
             update_total_tokens(usage);
         }
+        // Pi attaches input-transformation diagnostics only to completed
+        // responses; error and aborted outputs carry none.
+        let diagnostics = if matches!(stop_reason.as_str(), "error" | "aborted") {
+            Vec::new()
+        } else {
+            anthropic_input_transformation_diagnostics(input_transformations.as_deref())
+        };
         let completion = Completion {
             text,
             tool_calls,
@@ -1680,9 +1687,7 @@ impl AnthropicProvider {
             response_model,
             raw_stop_reason,
             error_message: stop_error_message,
-            diagnostics: anthropic_input_transformation_diagnostics(
-                input_transformations.as_deref(),
-            ),
+            diagnostics,
             ..Completion::default()
         };
         if should_record_thread
