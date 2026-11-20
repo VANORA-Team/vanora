@@ -280,7 +280,10 @@ fn expanded(
         );
         rows.newline();
     }
-    for image_preview in &detail.image_previews {
+    for (preview_index, image_preview) in detail.image_previews.iter().enumerate() {
+        if preview_index > 0 {
+            rows.newline();
+        }
         rows.push_lines(image_preview.clone());
         if image_preview
             .last()
@@ -1902,11 +1905,16 @@ mod tests {
                     .then(|| legacy_more_lines_hint(remaining_lines, tool_details_key));
                 (None, generic_preview_lines, more_notice)
             };
-            let title = format!(
+            let mut title = format!(
                 "{}{}",
                 if focused { "› " } else { "  " },
                 tool_call_summary(detail, workspace_root)
             );
+            if detail.name == "bash"
+                && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
+            {
+                title.push_str(&format!(" (timeout {timeout}s)"));
+            }
             // The collapsed card is pi's `Box(1, 1, bg)`: a full-width blank row on either side
             // and every content row inset and filled to the width.
             let mut rows = vec![legacy_blank_row(background, width)];
@@ -2102,17 +2110,22 @@ mod tests {
             ));
             expanded.push('\n');
         }
-        for image_preview in &detail.image_previews {
+        for (preview_index, image_preview) in detail.image_previews.iter().enumerate() {
+            if preview_index > 0 {
+                expanded.push('\n');
+            }
             for (index, row) in image_preview.iter().enumerate() {
                 if index > 0 {
                     expanded.push('\n');
                 }
                 expanded.push_str(&text::to_ansi(&[card_row(row.clone(), background, width)]));
             }
-            if !image_preview.last().is_some_and(text::is_blank_row) {
-                expanded.push('\n');
-            }
         }
+        if expanded.ends_with('\n') {
+            expanded.pop();
+        }
+        expanded.push('\n');
+        expanded.push_str(&legacy_blank_row(background, width));
         expanded
     }
 
