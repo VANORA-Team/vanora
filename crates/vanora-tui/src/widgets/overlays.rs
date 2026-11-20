@@ -15,12 +15,13 @@ use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPickerKind, InteractionKind, ModelScope, SessionPicker, SessionPickerItem,
-    SessionScope, ThinkingSelection, display_width, filtered_model_picker_items,
-    filtered_session_picker_items, keymap, login, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
-    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, unix_now_ms, widgets::text,
+    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, ModelScope,
+    SessionPicker, SessionPickerItem, SessionScope, ThinkingSelection, display_width,
+    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
+    scoped_selection_label, session_picker_item_label, session_picker_item_stats,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -187,28 +188,6 @@ fn select_row_with_cursor(
     width: u16,
 ) -> Line<'static> {
     let content = select_row_content(cursor, label, description, selected, width);
-    let style = if selected {
-        theme::style(Some("text"), Some("selectedBg"))
-    } else {
-        theme::fg("muted")
-    };
-    let line = text::line(vec![text::span(style, content)]);
-    if selected {
-        text::pad(line, width.max(1))
-    } else {
-        line
-    }
-}
-
-/// One branch-picker row: `› label` when selected, `  label` otherwise.
-///
-/// pi prints every tree entry as one text row, so the label keeps the indentation the tree
-/// builder put in front of it and there is no label or description column. The row is clipped to
-/// `width`, so an entry always paints one row; the selected row is padded to `width` because the
-/// ANSI builder padded inside the styled segment.
-fn branch_row(label: &str, selected: bool, width: u16) -> Line<'static> {
-    let prefix = if selected { THREAD_CURSOR } else { "  " };
-    let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
     let style = if selected {
         theme::style(Some("text"), Some("selectedBg"))
     } else {
@@ -412,8 +391,8 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-/// One painted run of a session picker row: the text and the theme tokens and weight it prints
-/// with.
+/// One painted run of a picker row: the text and the theme tokens and weight it prints with.
+#[derive(Clone)]
 struct RowRun {
     text: String,
     foreground: Option<&'static str>,
@@ -768,54 +747,332 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-/// The tree picker footer; the fork list shares the selection keys but has no filters, labels,
-/// or folds.
-fn branch_picker_hints(kind: BranchPickerKind) -> Vec<PickerHint> {
-    if matches!(kind, BranchPickerKind::Fork) {
-        return vec![
-            (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
-            (&[keymap::SELECT_CONFIRM], "open"),
-            (&[keymap::SELECT_CANCEL], "cancel"),
-        ];
-    }
+/// The fork list's footer: the selection keys. The tree picker prints its keys under the title
+/// the way pi does, so it has no footer.
+fn fork_picker_hints() -> Vec<PickerHint> {
     vec![
-        (&[], "type to search"),
-        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "move"),
-        (&[keymap::SELECT_PAGE_UP, keymap::SELECT_PAGE_DOWN], "page"),
-        (
-            &[keymap::TREE_FOLD_OR_UP, keymap::TREE_UNFOLD_OR_DOWN],
-            "fold",
-        ),
-        (&[keymap::TREE_EDIT_LABEL], "label"),
-        (&[keymap::TREE_TOGGLE_LABEL_TIMESTAMP], "label times"),
-        (&[keymap::TREE_FILTER_CYCLE_FORWARD], "filter"),
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
         (&[keymap::SELECT_CONFIRM], "open"),
         (&[keymap::SELECT_CANCEL], "cancel"),
     ]
+}
+
+/// The tree help items in pi's `{keys} {label}` shape: every key comes from the current keymap,
+/// and a step without a key keeps its word alone.
+fn tree_help_items(app: &App) -> Vec<String> {
+    let keymap = app.keymap.current();
+    let step = |actions: &[&str], label: &'static str| {
+        let keys = actions
+            .iter()
+            .map(|action| primary_display_keys(&keymap, action))
+            .collect::<Vec<_>>()
+            .join("/");
+        if keys.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{keys} {label}")
+        }
+    };
+    vec![
+        "type to search".to_owned(),
+        step(&[keymap::SELECT_UP, keymap::SELECT_DOWN], "move"),
+        step(&[keymap::SELECT_PAGE_UP, keymap::SELECT_PAGE_DOWN], "page"),
+        step(
+            &[keymap::TREE_FOLD_OR_UP, keymap::TREE_UNFOLD_OR_DOWN],
+            "fold",
+        ),
+        step(&[keymap::TREE_EDIT_LABEL], "label"),
+        step(&[keymap::TREE_TOGGLE_LABEL_TIMESTAMP], "label times"),
+        step(&[keymap::TREE_FILTER_CYCLE_FORWARD], "filter"),
+        step(&[keymap::SELECT_CONFIRM], "open"),
+        step(&[keymap::SELECT_CANCEL], "cancel"),
+    ]
+}
+
+/// pi's help row under the tree title: the items ` · `-joined and wrapped at `width`, every line
+/// muted and indented two columns.
+fn tree_help_runs(app: &App, width: u16) -> Vec<Vec<RowRun>> {
+    let width = usize::from(width.max(1));
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for item in tree_help_items(app) {
+        if current.is_empty() {
+            current = format!("  {item}");
+        } else if display_width(&current) + 3 + display_width(&item) <= width {
+            current.push_str(" · ");
+            current.push_str(&item);
+        } else {
+            lines.push(current);
+            current = format!("  {item}");
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+        .into_iter()
+        .map(|line| vec![row_run(Some("muted"), text::clip_text(&line, width))])
+        .collect()
+}
+
+/// The title pi prints over the tree, indented two columns and bold in the accent colour.
+fn tree_title_runs() -> Vec<RowRun> {
+    let mut title = row_run(Some("accent"), "  Session Tree");
+    title.bold = true;
+    vec![title]
+}
+
+/// The search line pi prints under the help: `Type to search:` in muted, the query in accent,
+/// and a reversed cursor while the tree has the focus.
+///
+/// Returns the row's runs and whether the focus cursor follows them.
+fn tree_search_runs(picker: &BranchPicker, focused: bool, width: u16) -> (Vec<RowRun>, bool) {
+    let width = usize::from(width.max(1));
+    let query = picker
+        .tree
+        .as_ref()
+        .map(|tree| sanitize_single_line(&tree.search_query))
+        .unwrap_or_default();
+    let mut runs = vec![
+        row_run(None, "  "),
+        row_run(Some("muted"), "Type to search:"),
+        row_run(None, " "),
+    ];
+    if !query.is_empty() {
+        runs.push(row_run(Some("accent"), query));
+    }
+    if focused && width > 0 {
+        (clip_runs(runs, width - 1), true)
+    } else {
+        (clip_runs(runs, width), false)
+    }
+}
+
+/// The search row: [`tree_search_runs`] with the reversed focus cursor appended.
+fn tree_search_row(picker: &BranchPicker, focused: bool, width: u16) -> Line<'static> {
+    let (runs, cursor) = tree_search_runs(picker, focused, width);
+    let mut row = runs_row(runs);
+    if cursor {
+        row.spans.push(text::span(
+            theme::style(None, None).add_modifier(Modifier::REVERSED),
+            " ",
+        ));
+    }
+    row
+}
+
+/// The columns kept in front of the tree body while the row pans: the `› ` cursor.
+const TREE_GUTTER_WIDTH: usize = 2;
+/// The fewest columns of the selected entry text the viewport keeps after its anchor.
+const MIN_VISIBLE_ANCHOR_CONTENT_WIDTH: usize = 4;
+/// The most columns of the selected entry text the viewport keeps after its anchor.
+const MAX_VISIBLE_ANCHOR_CONTENT_WIDTH: usize = 20;
+/// The fewest columns of context the viewport keeps before the selected anchor.
+const MIN_ANCHOR_CONTEXT_WIDTH: usize = 2;
+/// The most columns of context the viewport keeps before the selected anchor.
+const MAX_ANCHOR_CONTEXT_WIDTH: usize = 12;
+
+/// One tree row in the horizontal viewport: the fixed cursor gutter and the body that pans left
+/// with the selected row.
+struct TreeViewportRow {
+    gutter: Vec<RowRun>,
+    body: Vec<RowRun>,
+    /// The column where the entry text starts, after the indentation and markers.
+    anchor: usize,
+    body_width: usize,
+    selected: bool,
+}
+
+/// One tree row from the parts pi paints: the indent is dim, the fold and path markers are
+/// accent, the label is warning, the timestamp is muted, and the entry text takes the colour of
+/// its kind. The selected row takes pi's `selectedBg` band and bold entry text.
+fn tree_viewport_row(tree: &crate::TreeRow, selected: bool) -> TreeViewportRow {
+    let mut body = vec![row_run(Some("dim"), tree.prefix.clone())];
+    if !tree.fold_marker.is_empty() {
+        body.push(row_run(Some("accent"), tree.fold_marker));
+    }
+    if tree.on_active_path {
+        body.push(row_run(Some("accent"), "• "));
+    }
+    let anchor = runs_width(&body);
+    if let Some(label) = &tree.label {
+        body.push(row_run(Some("warning"), format!("[{label}] ")));
+    }
+    if let Some(timestamp) = &tree.label_timestamp {
+        body.push(row_run(Some("muted"), format!("{timestamp} ")));
+    }
+    body.extend(tree.content.iter().map(|run| RowRun {
+        text: run.text.clone(),
+        foreground: run.foreground,
+        background: None,
+        bold: selected,
+    }));
+    let body_width = runs_width(&body);
+    let mut gutter = if selected {
+        vec![row_run(Some("accent"), "› ")]
+    } else {
+        vec![row_run(None, "  ")]
+    };
+    if selected {
+        band_runs(&mut gutter);
+        band_runs(&mut body);
+    }
+    TreeViewportRow {
+        gutter,
+        body,
+        anchor,
+        body_width,
+        selected,
+    }
+}
+
+/// `runs` with the columns before `start` dropped and at most `width` columns kept, each run
+/// keeping its style.
+fn slice_runs(runs: &[RowRun], start: usize, width: usize) -> Vec<RowRun> {
+    let mut sliced = Vec::new();
+    let mut column = 0;
+    let mut remaining = width;
+    for run in runs {
+        if remaining == 0 {
+            break;
+        }
+        let mut text = String::new();
+        for grapheme in run.text.graphemes(true) {
+            let grapheme_width = crate::grapheme_width(grapheme);
+            if column < start {
+                column += grapheme_width;
+                continue;
+            }
+            if grapheme_width > remaining {
+                remaining = 0;
+                break;
+            }
+            text.push_str(grapheme);
+            remaining -= grapheme_width;
+        }
+        if !text.is_empty() {
+            let mut sliced_run = run.clone();
+            sliced_run.text = text;
+            sliced.push(sliced_run);
+        }
+    }
+    sliced
+}
+
+/// The visible tree rows in pi's horizontal viewport: the cursor gutter stays in place and the
+/// bodies shift left only when the selected row's entry text would otherwise be cut off.
+fn tree_viewport_runs(rows: &[TreeViewportRow], width: u16) -> Vec<Vec<RowRun>> {
+    let width = usize::from(width.max(1));
+    let viewport_width = width.saturating_sub(TREE_GUTTER_WIDTH);
+    let max_body_width = rows
+        .iter()
+        .map(|row| row.body_width)
+        .max()
+        .unwrap_or_default();
+    let max_scroll = max_body_width.saturating_sub(viewport_width);
+    let scroll = if max_scroll == 0 {
+        0
+    } else {
+        rows.iter().find(|row| row.selected).map_or(0, |row| {
+            let min_visible = MAX_VISIBLE_ANCHOR_CONTENT_WIDTH
+                .min(MIN_VISIBLE_ANCHOR_CONTENT_WIDTH.max(viewport_width / 3));
+            if row.anchor <= viewport_width.saturating_sub(min_visible) {
+                return 0;
+            }
+            let context =
+                MAX_ANCHOR_CONTEXT_WIDTH.min(MIN_ANCHOR_CONTEXT_WIDTH.max(viewport_width / 4));
+            max_scroll.min(row.anchor.saturating_sub(context))
+        })
+    };
+    rows.iter()
+        .map(|row| {
+            let mut runs = row.gutter.clone();
+            if scroll > 0 {
+                runs.extend(slice_runs(&row.body, scroll, viewport_width));
+            } else {
+                runs.extend(row.body.iter().cloned());
+            }
+            clip_runs(runs, width)
+        })
+        .collect()
+}
+
+/// The filter labels pi appends to the entry count.
+fn tree_status_labels(picker: &BranchPicker) -> String {
+    let Some(tree) = &picker.tree else {
+        return String::new();
+    };
+    let mut labels = tree.filter.status_label().to_owned();
+    if tree.show_label_timestamps {
+        labels.push_str(" [+label time]");
+    }
+    labels
 }
 
 fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.branch_picker else {
         return Vec::new();
     };
-    let title = match picker.kind {
-        BranchPickerKind::Fork => "Fork session".to_owned(),
-        BranchPickerKind::Tree => {
-            let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
-                format!(
-                    " · filter: {}{}",
-                    tree.filter.label(),
-                    if tree.show_label_timestamps {
-                        " · label times"
-                    } else {
-                        ""
-                    }
-                )
-            });
-            format!("Session tree{suffix}")
-        }
-    };
-    let mut rows = vec![header_row(format!("── {title} ──"))];
+    if matches!(picker.kind, BranchPickerKind::Fork) {
+        return fork_picker(app, picker, width);
+    }
+    tree_picker(app, picker, width)
+}
+
+/// The fork list: pi's select rows over the user messages, with its selection keys in the footer.
+fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
+    let mut rows = vec![header_row("── Fork session ──")];
+    const VISIBLE_PICKER_ITEMS: usize = 10;
+    let start = picker
+        .selected
+        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    for (index, item) in picker
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_PICKER_ITEMS)
+    {
+        let selected = index == picker.selected;
+        let label = match &item.row {
+            BranchPickerRow::Fork(label) => label.as_str(),
+            BranchPickerRow::Tree(_) => "",
+        };
+        let description = if item.has_children {
+            if item.folded { "folded" } else { "expanded" }
+        } else {
+            ""
+        };
+        rows.push(select_row_with_cursor(
+            THREAD_CURSOR,
+            label,
+            description,
+            selected,
+            width,
+        ));
+    }
+    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+        rows.push(muted_row(format!(
+            "  ({}/{})",
+            picker.selected + 1,
+            picker.items.len()
+        )));
+    }
+    rows.push(hint_row(app, width, &fork_picker_hints()));
+    block(rows)
+}
+
+/// The `/tree` picker: pi's title, wrapped help, and search line over the indented rows and the
+/// entry count.
+fn tree_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
+    let mut rows = vec![runs_row(tree_title_runs())];
+    rows.extend(tree_help_runs(app, width).into_iter().map(runs_row));
+    rows.push(tree_search_row(
+        picker,
+        app.tree_label_edit.is_none(),
+        width,
+    ));
     if let Some(editor) = &app.tree_label_edit {
         let cursor = editor.cursor.min(editor.text.graphemes(true).count());
         let (before, after) = editor
@@ -836,51 +1093,34 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             text::plain("]"),
         ]));
     }
-    if let Some(tree) = &picker.tree
-        && !tree.search_query.is_empty()
-    {
-        rows.push(muted_row(format!(
-            "  search: {}{}",
-            sanitize_single_line(&tree.search_query),
-            tree.filter.status_label()
-        )));
-    }
     if picker.items.is_empty() {
-        rows.push(muted_row("  No matching entries"));
+        rows.push(muted_row("  No entries found"));
+        rows.push(muted_row(format!("  (0/0){}", tree_status_labels(picker))));
+        return block(rows);
     }
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
         .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    for (index, item) in picker
+    let window = picker
         .items
         .iter()
         .enumerate()
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
-    {
-        let selected = index == picker.selected;
-        rows.push(match picker.kind {
-            BranchPickerKind::Tree => branch_row(&item.label, selected, width),
-            BranchPickerKind::Fork => {
-                let description = if item.has_children {
-                    if item.folded { "folded" } else { "expanded" }
-                } else {
-                    ""
-                };
-                select_row_with_cursor(THREAD_CURSOR, &item.label, description, selected, width)
-            }
-        });
-    }
-    if picker.items.len() > VISIBLE_PICKER_ITEMS {
-        rows.push(muted_row(format!(
-            "  ({}/{})",
-            picker.selected + 1,
-            picker.items.len()
-        )));
-    }
-    rows.push(hint_row(app, width, &branch_picker_hints(picker.kind)));
+        .filter_map(|(index, item)| match &item.row {
+            BranchPickerRow::Tree(tree) => Some(tree_viewport_row(tree, index == picker.selected)),
+            BranchPickerRow::Fork(_) => None,
+        })
+        .collect::<Vec<_>>();
+    rows.extend(tree_viewport_runs(&window, width).into_iter().map(runs_row));
+    rows.push(muted_row(format!(
+        "  ({}/{}){}",
+        picker.selected + 1,
+        picker.items.len(),
+        tree_status_labels(picker)
+    )));
     block(rows)
 }
 
@@ -1285,7 +1525,8 @@ mod tests {
         ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor,
         SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
         SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
-        TreeLabelEditor, UiInteractionRequest, overlay_lines, scoped_model_key, wrap_text,
+        TreeLabelEditor, TreeRow, TreeTextRun, UiInteractionRequest, overlay_lines,
+        scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -1365,15 +1606,44 @@ mod tests {
         }
     }
 
-    fn branch_items(count: usize) -> Vec<BranchPickerItem> {
+    /// One tree row for the overlay fixtures: the given indentation and the entry text painted
+    /// in `foreground`.
+    fn tree_item(prefix: &str, text: &str, foreground: Option<&'static str>) -> BranchPickerItem {
+        BranchPickerItem {
+            point: BranchPoint::Current,
+            prompt: None,
+            entry_id: Some(EntryId::new()),
+            has_children: false,
+            folded: false,
+            row: BranchPickerRow::Tree(TreeRow {
+                prefix: prefix.to_owned(),
+                fold_marker: "",
+                on_active_path: false,
+                label: None,
+                label_timestamp: None,
+                content: vec![TreeTextRun {
+                    text: text.to_owned(),
+                    foreground,
+                }],
+            }),
+        }
+    }
+
+    fn tree_items(count: usize) -> Vec<BranchPickerItem> {
+        (0..count)
+            .map(|index| tree_item("", &format!("turn {index}"), None))
+            .collect()
+    }
+
+    fn fork_items(count: usize) -> Vec<BranchPickerItem> {
         (0..count)
             .map(|index| BranchPickerItem {
                 point: BranchPoint::Current,
-                label: format!("turn {index}"),
                 prompt: None,
                 entry_id: Some(EntryId::new()),
                 has_children: index % 2 == 0,
                 folded: index % 3 == 0,
+                row: BranchPickerRow::Fork(format!("turn {index}")),
             })
             .collect()
     }
@@ -1630,7 +1900,7 @@ mod tests {
                     app.branch_picker = Some(BranchPicker {
                         session_id: SessionId::new(),
                         kind: BranchPickerKind::Tree,
-                        items: branch_items(3),
+                        items: tree_items(3),
                         selected,
                         tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
                     });
@@ -1655,7 +1925,7 @@ mod tests {
                 app.branch_picker = Some(BranchPicker {
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
-                    items: branch_items(13),
+                    items: tree_items(13),
                     selected: 12,
                     tree: Some(session_tree(SessionTreeFilter::All, "", false)),
                 });
@@ -1667,7 +1937,7 @@ mod tests {
                 app.branch_picker = Some(BranchPicker {
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
-                    items: branch_items(3),
+                    items: tree_items(3),
                     selected: 2,
                     tree: Some(session_tree(SessionTreeFilter::LabeledOnly, "", false)),
                 });
@@ -1684,7 +1954,7 @@ mod tests {
                 app.branch_picker = Some(BranchPicker {
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Fork,
-                    items: branch_items(3),
+                    items: fork_items(3),
                     selected: 1,
                     tree: None,
                 });
@@ -1943,7 +2213,7 @@ mod tests {
                 app.branch_picker = Some(BranchPicker {
                     session_id: SessionId::new(),
                     kind: BranchPickerKind::Tree,
-                    items: branch_items(12),
+                    items: tree_items(12),
                     selected: 11,
                     tree: Some(session_tree(SessionTreeFilter::NoTools, "refactor", true)),
                 });
@@ -2727,51 +2997,330 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tree_rows_render_the_whole_indented_label_without_a_description_column() {
-        init_test_theme();
-        let deep = format!("{}deep entry", "│   ".repeat(12));
-        let mut items = branch_items(2);
-        items[0].label = deep.clone();
-        items[1].label = "second entry".to_owned();
-        let app = app_with(|app| {
+    /// An app with the tree picker open over `items` and `tree`.
+    fn tree_picker_app(
+        items: Vec<BranchPickerItem>,
+        selected: usize,
+        tree: SessionTreeState,
+    ) -> App {
+        app_with(|app| {
             app.branch_picker = Some(BranchPicker {
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Tree,
                 items,
+                selected,
+                tree: Some(tree),
+            });
+        })
+    }
+
+    /// The index of the tree's selected row.
+    fn tree_first_item_index(rows: &[Line<'_>]) -> usize {
+        rows.iter()
+            .position(|row| row_text(row).starts_with("› "))
+            .expect("the tree paints a selected row")
+    }
+
+    #[test]
+    fn tree_header_renders_the_title_help_and_search_line() {
+        init_test_theme();
+        let app = tree_picker_app(
+            tree_items(3),
+            0,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
+        let rows = branch_picker(&app, 240);
+
+        assert_eq!(
+            row_text(&rows[1]),
+            "  Session Tree",
+            "pi's title sits over the tree instead of a bordered header"
+        );
+        assert_eq!(rows[1].spans[0].style.fg, theme::fg("accent").fg);
+        assert!(
+            rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD),
+            "the title is bold"
+        );
+
+        assert_eq!(
+            row_text(&rows[2]),
+            "  type to search · Up/Down move · PageUp/PageDown page · Alt+Left/Alt+Right fold · Shift+L label · Shift+T label times · Ctrl+O filter · Enter open · Esc cancel",
+            "the help row carries the tree keys in pi's `keys label` shape"
+        );
+        assert_eq!(rows[2].spans[0].style.fg, theme::fg("muted").fg);
+
+        assert_eq!(
+            row_text(&rows[3]),
+            "  Type to search:  ",
+            "the search line holds the focused cursor after the prompt"
+        );
+        assert!(
+            rows[3]
+                .spans
+                .last()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "the search line paints the reversed cursor while the tree has the focus"
+        );
+
+        let app = tree_picker_app(
+            tree_items(3),
+            0,
+            session_tree(SessionTreeFilter::Default, "fix", false),
+        );
+        let rows = branch_picker(&app, 240);
+        assert_eq!(row_text(&rows[3]), "  Type to search: fix ");
+        assert_eq!(
+            rows[3].spans[3].style.fg,
+            theme::fg("accent").fg,
+            "the query takes the accent colour"
+        );
+
+        let app = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Tree,
+                items: tree_items(3),
                 selected: 0,
                 tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
             });
+            app.tree_label_edit = Some(TreeLabelEditor {
+                target: EntryId::new(),
+                text: "checkpoint".to_owned(),
+                cursor: 4,
+            });
         });
+        let rows = branch_picker(&app, 240);
+        assert!(
+            !rows[3]
+                .spans
+                .last()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "the label editor takes the focus away from the search line"
+        );
+    }
 
+    #[test]
+    fn tree_help_wraps_instead_of_clipping_a_narrow_terminal() {
+        init_test_theme();
+        let app = tree_picker_app(
+            tree_items(3),
+            0,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
+        let rows = branch_picker(&app, 60);
+        let help = rows
+            .iter()
+            .map(row_text)
+            .filter(|row| row.contains("move") || row.contains("fold") || row.contains("cancel"))
+            .collect::<Vec<_>>();
+        assert!(
+            help.len() > 1,
+            "the help wraps instead of clipping: {help:?}"
+        );
+        for row in &help {
+            assert!(
+                display_width(row) <= 60,
+                "a wrapped help row stays inside the width: {row:?}"
+            );
+            assert!(row.starts_with("  "), "every help row keeps the indent");
+        }
+        let joined = rows.iter().map(row_text).collect::<Vec<_>>().join(" ");
+        for expected in [
+            "Up/Down move",
+            "Alt+Left/Alt+Right fold",
+            "Shift+T label times",
+            "Esc cancel",
+        ] {
+            assert!(joined.contains(expected), "the help carries {expected:?}");
+        }
+    }
+
+    #[test]
+    fn tree_rows_paint_the_gutter_connector_fold_and_active_path() {
+        init_test_theme();
+        let mut deep = tree_item("│   ├⊟ ", "", None);
+        let BranchPickerRow::Tree(row) = &mut deep.row else {
+            panic!("the fixture is a tree row");
+        };
+        row.on_active_path = true;
+        row.label = Some("checkpoint".to_owned());
+        row.label_timestamp = Some("12:34".to_owned());
+        row.content = vec![
+            TreeTextRun {
+                text: "assistant: ".to_owned(),
+                foreground: Some("success"),
+            },
+            TreeTextRun {
+                text: "done".to_owned(),
+                foreground: None,
+            },
+        ];
+        let mut folded_root = tree_item("", "user: hello", Some("accent"));
+        let BranchPickerRow::Tree(root_row) = &mut folded_root.row else {
+            panic!("the fixture is a tree row");
+        };
+        root_row.fold_marker = "⊞ ";
+        root_row.on_active_path = true;
+        let app = tree_picker_app(
+            vec![deep, folded_root],
+            0,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
+
+        let rows = branch_picker(&app, 120);
+        let first = tree_first_item_index(&rows);
+        assert_eq!(
+            row_text(&rows[first]),
+            "› │   ├⊟ • [checkpoint] 12:34 assistant: done",
+            "the row keeps pi's gutter, connector, fold marker, path marker, label, and timestamp"
+        );
+        assert_eq!(
+            rows[first].spans[0].style.fg,
+            theme::fg("accent").fg,
+            "the cursor takes the accent colour"
+        );
+        assert_eq!(
+            rows[first].spans[1].style.fg,
+            theme::fg("dim").fg,
+            "the indentation takes the dim colour"
+        );
+        assert_eq!(
+            row_text(&rows[first + 1]),
+            "  ⊞ • user: hello",
+            "a folded root carries its fold marker without a connector"
+        );
+    }
+
+    #[test]
+    fn tree_selected_row_takes_the_selected_background_and_bold_entry_text() {
+        init_test_theme();
+        let app = tree_picker_app(
+            vec![
+                tree_item("├─ ", "user: hello", Some("accent")),
+                tree_item("└─ ", "second entry", None),
+            ],
+            0,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
         let rows = branch_picker(&app, 80);
-        assert_eq!(
-            row_text(&rows[2]).trim_end(),
-            format!("› {deep}"),
-            "the deep indentation keeps the entry text instead of filling a fixed label column"
-        );
-        assert_eq!(
-            text::line_width(&rows[2]),
-            80,
-            "the selected row is padded to the full width"
-        );
-        assert_eq!(
-            row_text(&rows[3]),
-            "  second entry",
-            "an unselected row keeps the same marker column"
+        let first = tree_first_item_index(&rows);
+
+        assert!(
+            rows[first]
+                .spans
+                .iter()
+                .all(|span| span.style.bg == theme::bg("selectedBg").bg),
+            "every span of the selected row takes pi's selected background"
         );
         assert!(
-            rows.iter().all(|row| {
-                let content = row_text(row);
-                !content.contains("expanded") && !content.contains("folded")
-            }),
-            "the tree has no description column"
+            rows[first]
+                .spans
+                .last()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD)),
+            "the selected entry text is bold"
         );
+        assert!(
+            text::line_width(&rows[first]) < 80,
+            "pi bands the selected row's text instead of padding it to the width"
+        );
+        assert!(
+            rows[first + 1]
+                .spans
+                .iter()
+                .all(|span| span.style.bg != theme::bg("selectedBg").bg),
+            "an unselected row keeps the terminal background"
+        );
+        assert_eq!(row_text(&rows[first + 1]), "  └─ second entry");
+    }
+
+    #[test]
+    fn tree_rows_pan_horizontally_instead_of_clipping_the_entry_text() {
+        init_test_theme();
+        let prefix = format!("{}├─ ", "│   ".repeat(12));
+        let deep = tree_item(&prefix, "deep entry", None);
+        let shallow = tree_item("", "shallow entry", None);
+        let app = tree_picker_app(
+            vec![shallow, deep],
+            1,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
+
+        let rows = branch_picker(&app, 40);
+        let deep_row = &rows[tree_first_item_index(&rows)];
+        assert!(
+            row_text(deep_row).starts_with("› "),
+            "the fixed gutter stays visible while the body pans"
+        );
+        assert!(
+            row_text(deep_row).contains("deep entry"),
+            "the panned row keeps the entry text: {:?}",
+            row_text(deep_row)
+        );
+        assert!(
+            !row_text(deep_row).contains(&prefix),
+            "the body panned left instead of clipping the entry text"
+        );
+        assert!(
+            display_width(&row_text(deep_row)) <= 40,
+            "the panned row stays inside the width"
+        );
+
+        let app = tree_picker_app(
+            vec![tree_item("", "shallow entry", None)],
+            0,
+            session_tree(SessionTreeFilter::Default, "", false),
+        );
+        let rows = branch_picker(&app, 40);
+        let first = tree_first_item_index(&rows);
         assert_eq!(
-            text::line_width(&branch_picker(&app, 40)[2]),
-            40,
-            "an entry deeper than the terminal clips to one row"
+            row_text(&rows[first]),
+            "› shallow entry",
+            "a selected row whose body fits keeps the whole body"
         );
+    }
+
+    #[test]
+    fn tree_counter_and_empty_state_carry_the_filter_labels() {
+        init_test_theme();
+        let app = tree_picker_app(
+            tree_items(3),
+            1,
+            session_tree(SessionTreeFilter::NoTools, "", false),
+        );
+        let rows = branch_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[rows.len() - 2]),
+            "  (2/3) [no-tools]",
+            "the count row carries the filter instead of the title"
+        );
+        assert!(
+            !row_text(&rows[1]).contains("no-tools"),
+            "the title only names the panel"
+        );
+
+        let app = tree_picker_app(
+            tree_items(3),
+            0,
+            session_tree(SessionTreeFilter::LabeledOnly, "", true),
+        );
+        let rows = branch_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[rows.len() - 2]),
+            "  (1/3) [labeled] [+label time]"
+        );
+
+        let app = tree_picker_app(
+            Vec::new(),
+            0,
+            session_tree(SessionTreeFilter::UserOnly, "fix", false),
+        );
+        let rows = branch_picker(&app, 80);
+        assert_eq!(
+            row_text(&rows[rows.len() - 3]),
+            "  No entries found",
+            "the empty state uses pi's wording"
+        );
+        assert_eq!(row_text(&rows[rows.len() - 2]), "  (0/0) [user]");
     }
 
     /// Asserts the second-to-last row of a picker block is its footer hint and that every
@@ -2856,34 +3405,45 @@ mod tests {
             app.branch_picker = Some(BranchPicker {
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Tree,
-                items: branch_items(3),
+                items: tree_items(3),
                 selected: 0,
                 tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
             });
         });
         let rows = branch_picker(&tree, 240);
-        assert_panel_hint(
-            "tree",
-            &rows,
-            &[
-                "type to search",
-                "Up/Down move",
-                "Shift+L label",
-                "Enter open",
-                "Esc cancel",
-            ],
-        );
+        // The tree is the one panel whose keys sit under its title, the way pi's `TreeHelp`
+        // prints them, instead of in a footer.
+        assert_eq!(row_text(&rows[1]), "  Session Tree");
+        let help = row_text(&rows[2]);
+        for hint in [
+            "type to search",
+            "Up/Down move",
+            "Shift+L label",
+            "Enter open",
+            "Esc cancel",
+        ] {
+            assert!(
+                help.contains(hint),
+                "the tree help {help:?} carries {hint:?}"
+            );
+        }
         assert!(
-            row_text(&rows[2]).starts_with("› "),
+            row_text(&rows[3]).starts_with("  Type to search:"),
+            "the tree prints its search line under the help: {:?}",
+            row_text(&rows[3])
+        );
+        let first = tree_first_item_index(&rows);
+        assert!(
+            row_text(&rows[first]).starts_with("› "),
             "the tree paints the thread cursor: {:?}",
-            row_text(&rows[2])
+            row_text(&rows[first])
         );
 
         let fork = app_with(|app| {
             app.branch_picker = Some(BranchPicker {
                 session_id: SessionId::new(),
                 kind: BranchPickerKind::Fork,
-                items: branch_items(3),
+                items: fork_items(3),
                 selected: 1,
                 tree: None,
             });
@@ -3012,22 +3572,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    /// The ANSI form of one branch-picker row, built from the content the line builder paints.
-    fn legacy_branch_row(label: &str, selected: bool, width: u16) -> String {
-        let prefix = if selected { THREAD_CURSOR } else { "  " };
-        let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
-        if selected {
-            let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
-            theme::styled(
-                Some("text"),
-                Some("selectedBg"),
-                &format!("{content}{}", " ".repeat(padding)),
-            )
-        } else {
-            theme::foreground("muted", &content)
-        }
     }
 
     /// The ANSI form of one select-list row, built from the content the line builder paints.
@@ -3358,98 +3902,121 @@ mod tests {
             }
         }
         if let Some(picker) = &app.branch_picker {
-            let title = match picker.kind {
-                BranchPickerKind::Fork => "Fork session".to_owned(),
-                BranchPickerKind::Tree => {
-                    let suffix = picker.tree.as_ref().map_or(String::new(), |tree| {
-                        format!(
-                            " · filter: {}{}",
-                            tree.filter.label(),
-                            if tree.show_label_timestamps {
-                                " · label times"
-                            } else {
-                                ""
-                            }
-                        )
-                    });
-                    format!("Session tree{suffix}")
+            if matches!(picker.kind, BranchPickerKind::Fork) {
+                overlay.push_str(&theme::foreground("accent", "\n── Fork session ──\n"));
+                const VISIBLE_PICKER_ITEMS: usize = 10;
+                let start = picker
+                    .selected
+                    .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                    .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+                for (index, item) in picker
+                    .items
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(VISIBLE_PICKER_ITEMS)
+                {
+                    let selected = index == picker.selected;
+                    let label = match &item.row {
+                        BranchPickerRow::Fork(label) => label.as_str(),
+                        BranchPickerRow::Tree(_) => "",
+                    };
+                    let description = if item.has_children {
+                        if item.folded { "folded" } else { "expanded" }
+                    } else {
+                        ""
+                    };
+                    overlay.push_str(&legacy_select_row(
+                        THREAD_CURSOR,
+                        label,
+                        description,
+                        selected,
+                        width,
+                    ));
+                    overlay.push('\n');
                 }
-            };
-            overlay.push_str(&theme::foreground("accent", &format!("\n── {title} ──\n")));
-            if let Some(editor) = &app.tree_label_edit {
-                let cursor = editor.cursor.min(editor.text.graphemes(true).count());
-                let (before, after) = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(cursor)
-                    .map_or((editor.text.as_str(), ""), |(byte, _)| {
-                        (&editor.text[..byte], &editor.text[byte..])
-                    });
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    "  Edit label · Enter save · empty clears · Esc cancel\n",
-                ));
-                overlay.push_str(&format!(
-                    "  [{}{}{}]\n",
-                    sanitize_single_line(before),
-                    theme::foreground("accent", "▏"),
-                    sanitize_single_line(after)
-                ));
-            }
-            if let Some(tree) = &picker.tree
-                && !tree.search_query.is_empty()
-            {
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!(
-                        "  search: {}{}\n",
-                        sanitize_single_line(&tree.search_query),
-                        tree.filter.status_label()
-                    ),
-                ));
-            }
-            if picker.items.is_empty() {
-                overlay.push_str(&theme::foreground("muted", "  No matching entries\n"));
-            }
-            const VISIBLE_PICKER_ITEMS: usize = 10;
-            let start = picker
-                .selected
-                .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-            for (index, item) in picker
-                .items
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(VISIBLE_PICKER_ITEMS)
-            {
-                let selected = index == picker.selected;
-                let row = match picker.kind {
-                    BranchPickerKind::Tree => legacy_branch_row(&item.label, selected, width),
-                    BranchPickerKind::Fork => {
-                        let description = if item.has_children {
-                            if item.folded { "folded" } else { "expanded" }
-                        } else {
-                            ""
-                        };
-                        legacy_select_row(THREAD_CURSOR, &item.label, description, selected, width)
+                if picker.items.len() > VISIBLE_PICKER_ITEMS {
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
+                    ));
+                    overlay.push('\n');
+                }
+                overlay.push_str(&legacy_hint_row(app, width, &fork_picker_hints()));
+            } else {
+                overlay.push('\n');
+                overlay.push_str(&legacy_row(&tree_title_runs()));
+                overlay.push('\n');
+                for runs in tree_help_runs(app, width) {
+                    overlay.push_str(&legacy_row(&runs));
+                    overlay.push('\n');
+                }
+                let (runs, cursor) = tree_search_runs(picker, app.tree_label_edit.is_none(), width);
+                overlay.push_str(&legacy_row(&runs));
+                if cursor {
+                    overlay.push_str("\x1b[7m \x1b[27m");
+                }
+                overlay.push('\n');
+                if let Some(editor) = &app.tree_label_edit {
+                    let cursor = editor.cursor.min(editor.text.graphemes(true).count());
+                    let (before, after) = editor
+                        .text
+                        .grapheme_indices(true)
+                        .nth(cursor)
+                        .map_or((editor.text.as_str(), ""), |(byte, _)| {
+                            (&editor.text[..byte], &editor.text[byte..])
+                        });
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        "  Edit label · Enter save · empty clears · Esc cancel\n",
+                    ));
+                    overlay.push_str(&format!(
+                        "  [{}{}{}]\n",
+                        sanitize_single_line(before),
+                        theme::foreground("accent", "▏"),
+                        sanitize_single_line(after)
+                    ));
+                }
+                if picker.items.is_empty() {
+                    overlay.push_str(&theme::foreground("muted", "  No entries found\n"));
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        &format!("  (0/0){}\n", tree_status_labels(picker)),
+                    ));
+                } else {
+                    const VISIBLE_PICKER_ITEMS: usize = 10;
+                    let start = picker
+                        .selected
+                        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+                    let window = picker
+                        .items
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(VISIBLE_PICKER_ITEMS)
+                        .filter_map(|(index, item)| match &item.row {
+                            BranchPickerRow::Tree(tree) => {
+                                Some(tree_viewport_row(tree, index == picker.selected))
+                            }
+                            BranchPickerRow::Fork(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                    for runs in tree_viewport_runs(&window, width) {
+                        overlay.push_str(&legacy_row(&runs));
+                        overlay.push('\n');
                     }
-                };
-                overlay.push_str(&row);
-                overlay.push('\n');
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        &format!(
+                            "  ({}/{}){}\n",
+                            picker.selected + 1,
+                            picker.items.len(),
+                            tree_status_labels(picker)
+                        ),
+                    ));
+                }
             }
-            if picker.items.len() > VISIBLE_PICKER_ITEMS {
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-                ));
-                overlay.push('\n');
-            }
-            overlay.push_str(&legacy_hint_row(
-                app,
-                width,
-                &branch_picker_hints(picker.kind),
-            ));
         }
         if let Some(picker) = &app.settings_picker
             && app.model_picker.is_none()

@@ -1361,11 +1361,43 @@ struct BranchPicker {
 
 struct BranchPickerItem {
     point: BranchPoint,
-    label: String,
     prompt: Option<String>,
     entry_id: Option<EntryId>,
     has_children: bool,
     folded: bool,
+    /// The row content: a fork entry prints one label, a tree entry prints its indented parts.
+    row: BranchPickerRow,
+}
+
+/// The content of one branch picker row.
+enum BranchPickerRow {
+    /// The single label line of a fork entry.
+    Fork(String),
+    /// The indented, coloured parts of a tree entry.
+    Tree(TreeRow),
+}
+
+/// One tree row split into the parts pi paints with a colour of their own.
+struct TreeRow {
+    /// The indentation in front of the entry text: three columns per level, ending with the
+    /// connector `├`/`└` and the fold glyph `⊞`/`⊟`/`─` at the entry's own level.
+    prefix: String,
+    /// The `⊞ ` marker of a folded root, which has no connector to carry its fold state.
+    fold_marker: &'static str,
+    /// Whether the entry is on the path to the current leaf.
+    on_active_path: bool,
+    /// The label pi prints in the warning colour.
+    label: Option<String>,
+    /// The label's timestamp, already formatted the way pi prints it.
+    label_timestamp: Option<String>,
+    /// The entry text in the colours of its kind.
+    content: Vec<TreeTextRun>,
+}
+
+/// One run of a tree entry's text and the theme token pi paints it in.
+struct TreeTextRun {
+    text: String,
+    foreground: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -22368,11 +22400,15 @@ mod tests {
         };
         let items = flatten_session_tree(&tree);
         assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| !item.label.contains("[model:")));
         assert!(
             items
                 .iter()
-                .any(|item| item.label.contains("assistant: done"))
+                .all(|item| !branch_item_text(item).contains("[model:"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| branch_item_text(item).contains("assistant: done"))
         );
         assert!(session_tree_text_is_bookkeeping("[thinking: high]"));
         assert!(session_tree_text_is_bookkeeping("[settings]"));
@@ -23211,6 +23247,27 @@ mod tests {
         }
     }
 
+    /// The plain text of a branch picker row, without its colours.
+    fn branch_item_text(item: &BranchPickerItem) -> String {
+        match &item.row {
+            BranchPickerRow::Fork(label) => label.clone(),
+            BranchPickerRow::Tree(row) => {
+                let mut text = format!("{}{}", row.prefix, row.fold_marker);
+                if row.on_active_path {
+                    text.push_str("• ");
+                }
+                if let Some(label) = &row.label {
+                    text.push_str(&format!("[{label}] "));
+                }
+                if let Some(timestamp) = &row.label_timestamp {
+                    text.push_str(&format!("{timestamp} "));
+                }
+                text.extend(row.content.iter().map(|run| run.text.as_str()));
+                text
+            }
+        }
+    }
+
     fn sample_session_tree() -> (SessionTreeState, EntryId, EntryId, EntryId) {
         let root = EntryId::new();
         let assistant = EntryId::new();
@@ -23489,10 +23546,10 @@ mod tests {
         assert_eq!(items[0].entry_id, Some(root));
         assert_eq!(items[1].entry_id, Some(assistant));
         assert_eq!(items[2].entry_id, Some(sibling));
-        assert!(items[0].label.contains("• user: hello"));
-        assert!(items[0].label.contains("⊟ "));
-        assert!(items[1].label.starts_with("├─ • assistant: done"));
-        assert!(items[2].label.starts_with("└─ user: follow-up"));
+        assert!(branch_item_text(&items[0]).contains("• user: hello"));
+        assert!(items[0].has_children);
+        assert!(branch_item_text(&items[1]).starts_with("├─ • assistant: done"));
+        assert!(branch_item_text(&items[2]).starts_with("└─ user: follow-up"));
 
         tree.folded.insert(root);
         let folded = flatten_session_tree(&tree);
@@ -23500,7 +23557,42 @@ mod tests {
         assert_eq!(folded[0].entry_id, Some(root));
         assert!(folded[0].folded);
         assert!(folded[0].has_children);
-        assert!(folded[0].label.contains("⊞ "));
+        assert!(branch_item_text(&folded[0]).contains("⊞ "));
+    }
+
+    #[test]
+    fn session_tree_connector_carries_the_fold_state() {
+        let (mut tree, _root, assistant, _sibling) = sample_session_tree();
+        let leaf = EntryId::new();
+        tree.nodes
+            .insert(leaf, tree_node(leaf, Some(assistant), "user: leaf"));
+        tree.nodes.get_mut(&assistant).unwrap().children = vec![leaf];
+
+        let items = flatten_session_tree(&tree);
+        assert_eq!(
+            branch_item_text(&items[0]),
+            "• user: hello",
+            "an unfolded root has no connector to carry a fold marker"
+        );
+        assert!(
+            branch_item_text(&items[1]).starts_with("├⊟ • assistant: done"),
+            "a foldable entry shows the unfolded glyph in its connector: {}",
+            branch_item_text(&items[1])
+        );
+        assert!(
+            branch_item_text(&items[2]).starts_with("│  └─ user: leaf"),
+            "the gutter under a sibling keeps the branch alive: {}",
+            branch_item_text(&items[2])
+        );
+
+        tree.folded.insert(assistant);
+        let items = flatten_session_tree(&tree);
+        assert!(
+            branch_item_text(&items[1]).starts_with("├⊞ • assistant: done"),
+            "folding the entry swaps the glyph in its connector: {}",
+            branch_item_text(&items[1])
+        );
+        assert_eq!(items.len(), 3, "a folded entry hides its children");
     }
 
     #[test]
@@ -23981,8 +24073,8 @@ mod tests {
             show_label_timestamps: false,
         };
         let items = flatten_session_tree(&tree);
-        assert!(items[0].label.contains("[checkpoint] "));
-        assert!(!items[0].label.contains("12:34"));
+        assert!(branch_item_text(&items[0]).contains("[checkpoint] "));
+        assert!(!branch_item_text(&items[0]).contains("12:34"));
 
         let mut app = test_app();
         app.branch_picker = Some(BranchPicker {
@@ -24001,17 +24093,17 @@ mod tests {
             Action::None
         ));
         let toggled = &app.branch_picker.as_ref().unwrap().items[0];
-        assert!(toggled.label.contains("[checkpoint] "));
+        assert!(branch_item_text(toggled).contains("[checkpoint] "));
         assert!(
-            toggled.label.contains("12:34"),
+            branch_item_text(toggled).contains("12:34"),
             "timestamp should render when enabled: {}",
-            toggled.label
+            branch_item_text(toggled)
         );
         assert!(app.status.contains("label timestamps on"));
 
         tree.show_label_timestamps = false;
         let items = flatten_session_tree(&tree);
-        assert!(!items[0].label.contains("12:34"));
+        assert!(!branch_item_text(&items[0]).contains("12:34"));
     }
 
     #[test]
@@ -24097,11 +24189,15 @@ mod tests {
         let mut state =
             session_tree_state_from_values(tree.as_array().unwrap(), Some(&target)).unwrap();
         let items = flatten_session_tree(&state);
-        assert!(items[0].label.contains("[remote checkpoint] "));
-        assert!(!items[0].label.contains("12:34"));
+        assert!(branch_item_text(&items[0]).contains("[remote checkpoint] "));
+        assert!(!branch_item_text(&items[0]).contains("12:34"));
         state.show_label_timestamps = true;
         let items = flatten_session_tree(&state);
-        assert!(items[0].label.contains("12:34"), "{}", items[0].label);
+        assert!(
+            branch_item_text(&items[0]).contains("12:34"),
+            "{}",
+            branch_item_text(&items[0])
+        );
     }
 
     #[test]

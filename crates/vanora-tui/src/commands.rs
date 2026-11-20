@@ -589,11 +589,11 @@ pub(crate) fn handle_tui_fork_command(
             .unwrap_or("(image message)");
         items.push(BranchPickerItem {
             point: BranchPoint::At(entry.parent_id),
-            label: sanitize_single_line(text).chars().take(80).collect(),
             prompt: Some(text.to_owned()),
             entry_id: Some(entry.id),
             has_children: false,
             folded: false,
+            row: BranchPickerRow::Fork(sanitize_single_line(text).chars().take(80).collect()),
         });
     }
     if items.is_empty() {
@@ -759,6 +759,31 @@ pub(crate) fn session_tree_text_is_bookkeeping(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+/// The entry text in the runs pi colours: the role prefix takes the colour of the role and the
+/// rest stays in the default foreground, while a tool entry is muted and a bookkeeping entry is
+/// dimmed as a whole.
+fn session_tree_text_runs(node: &SessionTreeNode) -> Vec<TreeTextRun> {
+    let text = node.text.as_str();
+    let run = |foreground: Option<&'static str>, text: &str| TreeTextRun {
+        text: text.to_owned(),
+        foreground,
+    };
+    if let Some(rest) = text.strip_prefix("user: ") {
+        return vec![run(Some("accent"), "user: "), run(None, rest)];
+    }
+    if let Some(rest) = text.strip_prefix("assistant: ") {
+        let rest_color = matches!(rest, "(aborted)" | "(no text)").then_some("muted");
+        return vec![run(Some("success"), "assistant: "), run(rest_color, rest)];
+    }
+    if text.starts_with("tool_result ") {
+        return vec![run(Some("muted"), text)];
+    }
+    if session_tree_text_is_bookkeeping(text) {
+        return vec![run(Some("dim"), text)];
+    }
+    vec![run(None, text)]
+}
+
 fn session_tree_node_matches_filter(node: &SessionTreeNode, filter: SessionTreeFilter) -> bool {
     match filter {
         SessionTreeFilter::Default => !session_tree_text_is_bookkeeping(&node.text),
@@ -862,47 +887,44 @@ fn flatten_session_tree_node(
     }
     let folded = tree.folded.contains(&id);
     let has_children = !node.children.is_empty();
+    let fold = if has_children {
+        if folded { "⊞" } else { "⊟" }
+    } else {
+        "─"
+    };
     let connector = if is_root {
-        ""
+        String::new()
     } else if is_last {
-        "└─ "
+        format!("└{fold} ")
     } else {
-        "├─ "
+        format!("├{fold} ")
     };
-    let fold_marker = if has_children {
-        if folded { "⊞ " } else { "⊟ " }
-    } else {
-        ""
-    };
-    let path_marker = if tree.active_path.contains(&id) {
-        "• "
+    let fold_marker = if is_root && folded && has_children {
+        "⊞ "
     } else {
         ""
     };
-    let label_hint = node
-        .label
-        .as_ref()
-        .map(|label| format!("[{label}] "))
-        .unwrap_or_default();
-    let timestamp_hint = if tree.show_label_timestamps {
+    let label_timestamp = if tree.show_label_timestamps {
         node.label_timestamp
             .as_deref()
             .and_then(format_label_timestamp)
-            .map(|timestamp| format!("{timestamp} "))
-            .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
     items.push(BranchPickerItem {
         point: BranchPoint::At(Some(id)),
-        label: format!(
-            "{prefix}{connector}{fold_marker}{path_marker}{label_hint}{timestamp_hint}{}",
-            node.text
-        ),
         prompt: None,
         entry_id: Some(id),
         has_children,
         folded,
+        row: BranchPickerRow::Tree(TreeRow {
+            prefix: format!("{prefix}{connector}"),
+            fold_marker,
+            on_active_path: tree.active_path.contains(&id),
+            label: node.label.clone(),
+            label_timestamp,
+            content: session_tree_text_runs(node),
+        }),
     });
     if folded {
         return;
