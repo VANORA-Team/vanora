@@ -2484,7 +2484,7 @@ fn supports_store(provider: &str, base_url: &str, compat: Option<&Value>) -> boo
 
 fn supports_developer_role(
     provider: &str,
-    model: &str,
+    _model: &str,
     base_url: &str,
     compat: Option<&Value>,
 ) -> bool {
@@ -2494,11 +2494,10 @@ fn supports_developer_role(
     {
         return value;
     }
-    let openrouter_developer_model = is_openrouter(provider, base_url)
-        && (model.starts_with("anthropic/") || model.starts_with("openai/"));
-    openrouter_developer_model
-        || (!is_nonstandard_completions_provider(provider, base_url)
-            && !is_openrouter(provider, base_url))
+    // The developer role is OpenAI's. Other hosts' chat templates often reject
+    // it, and every host accepts system.
+    provider.eq_ignore_ascii_case("openai")
+        || base_url.to_ascii_lowercase().contains("api.openai.com")
 }
 
 fn is_nonstandard_completions_provider(provider: &str, base_url: &str) -> bool {
@@ -3553,4 +3552,43 @@ fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage>
         super::apply_openrouter_reported_cost(&mut usage, raw_value);
     }
     Some(usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn developer_role_defaults_to_openai_endpoints_only() {
+        assert!(supports_developer_role(
+            "openai",
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            None
+        ));
+        assert!(supports_developer_role(
+            "custom",
+            "gpt-6.2-sol",
+            "https://api.openai.com/v1",
+            None
+        ));
+        assert!(!supports_developer_role(
+            "openrouter",
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai/api/v1",
+            None
+        ));
+        assert!(!supports_developer_role(
+            "custom",
+            "gpt-6.2-sol",
+            "https://example.test/v1",
+            None
+        ));
+        assert!(supports_developer_role(
+            "custom",
+            "gpt-6.2-sol",
+            "https://example.test/v1",
+            Some(&serde_json::json!({"supportsDeveloperRole": true}))
+        ));
+    }
 }
