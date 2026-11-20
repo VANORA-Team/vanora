@@ -45,7 +45,8 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     style::{Print, ResetColor},
@@ -3863,6 +3864,11 @@ struct App {
     last_user_prompt_rows: Vec<usize>,
     /// The clickable link labels the last painted transcript frame drew, in screen cells.
     last_hyperlink_hits: Vec<HyperlinkHit>,
+    /// Set while a left press that landed on the transcript scrollbar is dragging it.
+    transcript_scrollbar_drag: bool,
+    /// The text the last transcript paint extracted from the document, reused while a frame paints
+    /// the same lines.
+    painted_transcript: RefCell<PaintedTranscript>,
     pending_interactions: VecDeque<UiInteractionRequest>,
     pending_remote_prompt: Option<PendingRemotePrompt>,
     remote_turn_uncertain: bool,
@@ -4651,6 +4657,8 @@ impl App {
             last_transcript_text: Vec::new(),
             last_user_prompt_rows: Vec::new(),
             last_hyperlink_hits: Vec::new(),
+            transcript_scrollbar_drag: false,
+            painted_transcript: RefCell::new(PaintedTranscript::default()),
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
@@ -9427,7 +9435,14 @@ pub async fn run() -> Result<()> {
         if let Some(terminal_event) =
             next_terminal_event(&mut deferred_terminal_events, &mut pending_input)?
         {
-            changed = true;
+            // Every terminal event repaints the frame, except a left drag that repeats the cell
+            // or the scrollbar row the pointer already covers: that paints the frame that is
+            // already on screen.
+            changed |= !repeats_transcript_drag(
+                &terminal_event,
+                &tabs[active_tab].app,
+                &last_rows.transcript,
+            );
             // Hit rows are the ones the terminal is currently showing.
             let tool_detail_rows = &last_rows.tool_details;
             let thinking_run_rows = &last_rows.thinking_runs;
@@ -10885,6 +10900,7 @@ pub async fn run() -> Result<()> {
                         // Every press drops the previous drag; a press in the transcript starts a
                         // new one, and a press without motion keeps today's click behaviour.
                         tabs[active_tab].app.transcript_selection = None;
+                        tabs[active_tab].app.transcript_scrollbar_drag = false;
                         // The tab strip is the pinned row above the transcript document.
                         if mouse.row == 0
                             && let Some((index, close)) = tab_hits
@@ -10923,26 +10939,41 @@ pub async fn run() -> Result<()> {
                             if let Err(error) = open_url(&hit.url) {
                                 tabs[active_tab].app.status = error;
                             }
-                        } else if let Some(cell) = transcript_rows.cell(mouse.row, mouse.column) {
-                            tabs[active_tab].app.transcript_selection = Some(TranscriptSelection {
-                                anchor: cell,
-                                cursor: cell,
-                                dragged: false,
-                                window_start: transcript_rows.first_line,
-                            });
+                        } else {
+                            match transcript_press(transcript_rows, mouse) {
+                                TranscriptPress::Scrollbar => {
+                                    // The press grabbed the track: a drag scrolls the window, and
+                                    // no text selection starts from the scrollbar column.
+                                    tabs[active_tab].app.transcript_scrollbar_drag = true;
+                                }
+                                TranscriptPress::Selection(anchor) => {
+                                    tabs[active_tab].app.transcript_selection =
+                                        Some(TranscriptSelection {
+                                            anchor,
+                                            cursor: anchor,
+                                            dragged: false,
+                                            window_start: transcript_rows.first_line,
+                                        });
+                                }
+                                TranscriptPress::Nothing => {}
+                            }
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        if let Some(selection) = tabs[active_tab].app.transcript_selection.as_mut()
-                            && let Some(cell) =
-                                transcript_rows.clamped_cell(mouse.row, mouse.column)
-                            && cell != selection.cursor
-                        {
-                            selection.cursor = cell;
-                            selection.dragged = true;
+                        // The repeat check above keeps a drag that paints nothing from
+                        // repainting; this marks the frame the drag does change.
+                        if apply_transcript_mouse_drag(
+                            &mut tabs[active_tab].app,
+                            transcript_rows,
+                            mouse,
+                        ) {
+                            changed = true;
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
+                        // The release ends a scrollbar drag; a text selection keeps the copy and
+                        // click-to-toggle handling below.
+                        tabs[active_tab].app.transcript_scrollbar_drag = false;
                         let keep_selection = !tabs[active_tab].app.copy_on_select
                             && tabs[active_tab]
                                 .app
@@ -11148,8 +11179,11 @@ pub async fn run() -> Result<()> {
                     app.transcript_rows = last_rows.painted_rows.max(1);
                     app.scroll_from_bottom = app.scroll_from_bottom.min(top);
                     // Replacing the rows truncates them when the document got shorter, so a
-                    // search never matches a row the last frame no longer drew.
-                    app.last_transcript_text = std::mem::take(&mut last_rows.transcript_text);
+                    // search never matches a row the last frame no longer drew. A frame that
+                    // reused the last extraction leaves the rows it reported in place.
+                    if let Some(text) = last_rows.transcript_text.take() {
+                        app.last_transcript_text = text;
+                    }
                     app.last_user_prompt_rows = std::mem::take(&mut last_rows.user_prompt_rows);
                     app.last_hyperlink_hits = std::mem::take(&mut last_rows.hyperlinks);
                 }
@@ -16388,8 +16422,9 @@ struct DrawnRows {
     painted_rows: usize,
     /// The document rows the painted transcript rows were cut from.
     document_rows: usize,
-    /// The plain text of every transcript document row the frame drew from.
-    transcript_text: Vec<String>,
+    /// The plain text of every transcript document row when this frame had to extract it; a frame
+    /// that painted the same lines reports `None`, and the text already reported stays current.
+    transcript_text: Option<Vec<String>>,
     /// The document row that starts each user prompt the frame drew from.
     user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
@@ -16410,8 +16445,9 @@ struct TranscriptHitRows {
     hyperlinks: Vec<HyperlinkHit>,
     /// The document rows the painted window was cut from.
     document_rows: usize,
-    /// The plain text of every document row the paint covered, indexed by document row.
-    document_text: Vec<String>,
+    /// The plain text of every document row the paint covered, indexed by document row, when the
+    /// paint had to extract it.
+    document_text: Option<Vec<String>>,
     /// The document row that starts each user prompt, in document order; one entry per run of
     /// consecutive band rows.
     user_prompts: Vec<usize>,
@@ -16485,6 +16521,82 @@ struct TranscriptRows {
     /// entry here is padded like the whole window; the document's opening rows carry their own
     /// margins instead.
     pads: Vec<u16>,
+    /// The scrollbar the window drew beside its rows, when a press can drag it.
+    scrollbar: Option<TranscriptScrollbar>,
+}
+
+/// The scroll state a transcript window follows, so a dragged scrollbar moves the offset that
+/// painted it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TranscriptScroll {
+    Transcript,
+    Todos,
+    Goal,
+}
+
+impl TranscriptScroll {
+    fn offset(self, app: &App) -> usize {
+        match self {
+            Self::Transcript => app.scroll_from_bottom,
+            Self::Todos => app.todos_scroll_from_bottom,
+            Self::Goal => app.goal_scroll_from_bottom,
+        }
+    }
+
+    fn set_offset(self, app: &mut App, rows: usize) {
+        match self {
+            Self::Transcript => app.scroll_from_bottom = rows,
+            Self::Todos => app.todos_scroll_from_bottom = rows,
+            Self::Goal => app.goal_scroll_from_bottom = rows,
+        }
+    }
+}
+
+/// The transcript scrollbar the last painted frame drew: the track's screen cells, the document
+/// rows it scrolls through, and the scroll offset its window follows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptScrollbar {
+    /// Screen column of the track.
+    column: u16,
+    /// Screen row of the first track cell.
+    first_row: u16,
+    /// Track cells, one per row of the transcript window.
+    rows: u16,
+    /// The furthest window start the track reaches: the document rows below the window.
+    max_offset: usize,
+    /// The scroll offset the painted window follows.
+    scroll: TranscriptScroll,
+}
+
+impl TranscriptScrollbar {
+    /// Whether a press on screen `row` lands on the track.
+    fn contains(&self, row: u16) -> bool {
+        row >= self.first_row && usize::from(row - self.first_row) < usize::from(self.rows)
+    }
+
+    /// The window start the pointer on screen `row` drags the transcript to: the track's first row
+    /// scrolls to the top of the document and its last row to the bottom.
+    fn first_line_at(&self, row: u16) -> Option<usize> {
+        if !self.contains(row) {
+            return None;
+        }
+        let travel = usize::from(self.rows).saturating_sub(1);
+        if travel == 0 {
+            return Some(0);
+        }
+        let local = usize::from(row - self.first_row);
+        let offset = local
+            .saturating_mul(self.max_offset)
+            .saturating_add(travel / 2)
+            / travel;
+        Some(offset.min(self.max_offset))
+    }
+
+    /// The `scroll_from_bottom` the pointer on screen `row` drags the window to.
+    fn scroll_from_bottom_at(&self, row: u16) -> Option<usize> {
+        self.first_line_at(row)
+            .map(|line| self.max_offset.saturating_sub(line))
+    }
 }
 
 impl TranscriptRows {
@@ -16566,6 +16678,112 @@ impl TranscriptRows {
         }
         Some(selected.join("\n"))
     }
+
+    /// What a left drag at `mouse` does to the selection: the cell it reaches, or `None` when the
+    /// drag repeats the cell the selection already ends on and so paints the same selection.
+    fn drag_cell(
+        &self,
+        selection: &TranscriptSelection,
+        mouse: MouseEvent,
+    ) -> Option<TranscriptCell> {
+        let cell = self.clamped_cell(mouse.row, mouse.column)?;
+        (cell != selection.cursor).then_some(cell)
+    }
+}
+
+/// What a left press on the transcript starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TranscriptPress {
+    /// The press grabbed the scrollbar: a drag scrolls the window instead of selecting text.
+    Scrollbar,
+    /// The press starts a drag selection on this cell.
+    Selection(TranscriptCell),
+    /// The press landed on no selectable row.
+    Nothing,
+}
+
+/// What a left press at `mouse` does, in the order the mouse handlers apply it: the scrollbar
+/// column first, so a press there never starts a text selection.
+fn transcript_press(rows: &TranscriptRows, mouse: MouseEvent) -> TranscriptPress {
+    if let Some(scrollbar) = rows.scrollbar
+        && mouse.column == scrollbar.column
+        && scrollbar.contains(mouse.row)
+    {
+        return TranscriptPress::Scrollbar;
+    }
+    match rows.cell(mouse.row, mouse.column) {
+        Some(cell) => TranscriptPress::Selection(cell),
+        None => TranscriptPress::Nothing,
+    }
+}
+
+/// Applies one left drag to the transcript and reports whether the painted frame changed.
+///
+/// A scrollbar drag scrolls the window its track belongs to; otherwise the drag extends the text
+/// selection. A drag that repeats the track row or the selection cell the pointer already covers
+/// leaves the frame as it is, so it must not repaint.
+fn apply_transcript_mouse_drag(app: &mut App, rows: &TranscriptRows, mouse: MouseEvent) -> bool {
+    if app.transcript_scrollbar_drag {
+        let Some(scrollbar) = rows.scrollbar else {
+            return false;
+        };
+        let Some(from_bottom) = scrollbar.scroll_from_bottom_at(mouse.row) else {
+            return false;
+        };
+        if scrollbar.scroll.offset(app) == from_bottom {
+            return false;
+        }
+        scrollbar.scroll.set_offset(app, from_bottom);
+        return true;
+    }
+    let Some(selection) = app.transcript_selection.as_mut() else {
+        return false;
+    };
+    let Some(cell) = rows.drag_cell(selection, mouse) else {
+        return false;
+    };
+    selection.cursor = cell;
+    selection.dragged = true;
+    true
+}
+
+/// Whether `event` leaves the transcript frame it painted unchanged: a left drag that repeats the
+/// cell the selection already ends on, or the track row the scrollbar window is already dragged
+/// to, paints exactly the frame that is on screen.
+fn repeats_transcript_drag(event: &Event, app: &App, rows: &TranscriptRows) -> bool {
+    let Event::Mouse(mouse) = event else {
+        return false;
+    };
+    if !matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
+        return false;
+    }
+    if app.transcript_scrollbar_drag {
+        return rows.scrollbar.is_some_and(|scrollbar| {
+            scrollbar.scroll_from_bottom_at(mouse.row) == Some(scrollbar.scroll.offset(app))
+        });
+    }
+    match app.transcript_selection {
+        Some(selection) => rows.drag_cell(&selection, *mouse).is_none(),
+        None => true,
+    }
+}
+
+/// The text the last transcript paint extracted from the document, reused while a frame paints the
+/// same lines.
+///
+/// Extracting it walks every document row, which is what makes a repaint expensive: a drag repaints
+/// at pointer rate while the document stays the same, so the plain text of its rows and the text and
+/// padding of its selectable rows are kept until the painted lines change.
+#[derive(Default)]
+struct PaintedTranscript {
+    /// Fingerprint of the document the last paint walked for its plain text, when it reported it.
+    document: Option<u64>,
+    /// Fingerprint of the document and the selectable window the cached rows were cut from.
+    window: Option<u64>,
+    /// Text of the selectable rows, indexed from the window's first row.
+    rows: Vec<String>,
+    /// Blank columns in front of each cached row, indexed like `rows`.
+    pads: Vec<u16>,
 }
 
 /// The visible text of `line`, dropping the zero-width terminal sequences a span may carry.
@@ -16786,6 +17004,43 @@ impl<'a> TranscriptLines<'a> {
             .get(index.saturating_sub(cached_lines))
             .unwrap_or(&widgets::text::EMPTY_LINE)
     }
+
+    /// A fingerprint of the document's rows, for the paint cache that keeps the text a frame
+    /// extracted from them.
+    ///
+    /// The cached transcript already knows when it was re-rendered, but the opening rows and the
+    /// overlay are rebuilt from live state on every frame, so the painted lines are the only
+    /// definition of "the same document" a paint can use.
+    fn fingerprint(&self) -> u64 {
+        let mut hash = fingerprint_len(FINGERPRINT_OFFSET, self.prefix.len());
+        for index in 0..self.line_count() {
+            let line = self.line(index);
+            hash = fingerprint_len(hash, line.spans.len());
+            for span in &line.spans {
+                hash = fingerprint_len(hash, span.content.len());
+                hash = fingerprint_bytes(hash, span.content.as_bytes());
+            }
+        }
+        hash
+    }
+}
+
+/// The FNV-1a offset and prime the transcript fingerprint folds the painted rows with: the
+/// fingerprint is only compared between frames, so it has to be cheap, not cryptographic.
+const FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fingerprint_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FINGERPRINT_PRIME);
+    }
+    hash
+}
+
+/// Folds `value` into `hash`, so a change in a count alone still changes the fingerprint.
+fn fingerprint_len(hash: u64, value: usize) -> u64 {
+    fingerprint_bytes(hash, &(value as u64).to_le_bytes())
 }
 
 /// Wraps the rows appended after the transcript body so they join the cached lines exactly as
@@ -16970,16 +17225,22 @@ fn draw_transcript_lines(
     let left_pad = window.left_pad;
     let transcript_start = window.start_row;
     let selectable = window.selectable;
-    let scroll_from_bottom = if app.durable_panel.is_some() {
-        app.scroll_from_bottom
+    let (scroll_from_bottom, scroll) = if app.durable_panel.is_some() {
+        (app.scroll_from_bottom, TranscriptScroll::Transcript)
     } else if app.show_todos {
-        app.todos_scroll_from_bottom
-            .min(total.saturating_sub(output_rows))
+        (
+            app.todos_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Todos,
+        )
     } else if app.show_goal {
-        app.goal_scroll_from_bottom
-            .min(total.saturating_sub(output_rows))
+        (
+            app.goal_scroll_from_bottom
+                .min(total.saturating_sub(output_rows)),
+            TranscriptScroll::Goal,
+        )
     } else {
-        app.scroll_from_bottom
+        (app.scroll_from_bottom, TranscriptScroll::Transcript)
     };
     let mut end = total.saturating_sub(scroll_from_bottom);
     let mut start = end.saturating_sub(output_rows);
@@ -16998,9 +17259,21 @@ fn draw_transcript_lines(
         .filter(|selection| selectable && selection.window_start == start);
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
-    hits.document_text = (0..total)
-        .map(|index| line_text(lines.line(index)))
-        .collect();
+    // The plain text of the document and the text of the selectable rows cost a walk over the
+    // painted lines. A frame that only moves the selection highlight or a dragged scrollbar
+    // repaints the same lines, so the text the last frame extracted is reused until they change.
+    let document = lines.fingerprint();
+    let mut painted = app.painted_transcript.borrow_mut();
+    if painted.document != Some(document) {
+        painted.document = Some(document);
+        // Reported once: the caller keeps the text and a frame that reuses the extraction leaves
+        // it untouched.
+        hits.document_text = Some(
+            (0..total)
+                .map(|index| line_text(lines.line(index)))
+                .collect(),
+        );
+    }
     // The open search highlights the document rows it matched, with the current match strongest.
     // The rows are restyled on the way to the screen only; the cached lines keep their spans.
     let search_matches = app
@@ -17051,6 +17324,17 @@ fn draw_transcript_lines(
         }
     }
     let visible = end.saturating_sub(start).min(output_rows);
+    // The selectable rows are cut from the document and the window, so the same fingerprint and
+    // window geometry means the rows the last frame extracted are the rows this frame paints.
+    let window_key = selectable.then(|| {
+        let mut key = fingerprint_len(document, start);
+        key = fingerprint_len(key, visible);
+        key = fingerprint_len(key, transcript_start);
+        key = fingerprint_len(key, left_pad);
+        key = fingerprint_len(key, usize::from(frame.area().width));
+        fingerprint_len(key, usize::from(window.image_protocol.is_enabled()))
+    });
+    let reuse_rows = window_key.is_some_and(|key| painted.window == Some(key));
     let mut row = 0;
     while row < visible {
         let preview = window
@@ -17111,10 +17395,12 @@ fn draw_transcript_lines(
                 frame.area().width,
                 &mut hits.hyperlinks,
             );
-            hits.transcript.rows.push(line_text(&line));
-            hits.transcript
-                .pads
-                .push(pad.min(usize::from(u16::MAX)) as u16);
+            if !reuse_rows {
+                hits.transcript.rows.push(line_text(&line));
+                hits.transcript
+                    .pads
+                    .push(pad.min(usize::from(u16::MAX)) as u16);
+            }
         }
         paint_line(frame, screen_row, line);
         if let Some(rendered) = rendered
@@ -17144,6 +17430,16 @@ fn draw_transcript_lines(
         }
         row += 1;
     }
+    if selectable {
+        if reuse_rows {
+            hits.transcript.rows.clone_from(&painted.rows);
+            hits.transcript.pads.clone_from(&painted.pads);
+        } else if let Some(key) = window_key {
+            painted.window = Some(key);
+            painted.rows.clone_from(&hits.transcript.rows);
+            painted.pads.clone_from(&hits.transcript.pads);
+        }
+    }
     if let Some(column) = widgets::scrollbar::transcript_column(frame.area().width, left_pad) {
         widgets::scrollbar::paint(
             frame.buffer_mut(),
@@ -17154,6 +17450,16 @@ fn draw_transcript_lines(
             start,
             app.scrollbar_mode,
         );
+        // A press on that column drags the track, which scrolls the window this paint follows.
+        if widgets::scrollbar::draws_track(app.scrollbar_mode, output_rows, total) {
+            hits.transcript.scrollbar = Some(TranscriptScrollbar {
+                column,
+                first_row: transcript_start.min(usize::from(u16::MAX)) as u16,
+                rows: output_rows.min(usize::from(u16::MAX)) as u16,
+                max_offset: total.saturating_sub(output_rows),
+                scroll,
+            });
+        }
     }
     hits
 }
@@ -17258,8 +17564,9 @@ fn draw(
     };
     let autocomplete_rows =
         requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
-    // The queued-message area sits between the status row and the editor's top border, so its rows
-    // come out of the transcript the same way the input and autocomplete rows do.
+    // The queued-message area sits between the transcript's bottom rule and the editor's top
+    // border, so its rows come out of the transcript the same way the input and autocomplete rows
+    // do.
     let pending_lines = tabs
         .get(active_tab)
         .and_then(|tab| tab.queue_control.as_ref())
@@ -17287,13 +17594,10 @@ fn draw(
         editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1 + pending_rows);
     let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
-    // An open search draws its own bar in the status slot directly above the editor. The status
-    // row moves up one row and the transcript gives up the row the bar takes, so neither the
-    // editor nor the dock shifts.
-    let status_slot_row = pending_start_row.saturating_sub(1);
-    let search_row = app.search.as_ref().map(|_| status_slot_row);
-    let status_row = search_row.map_or(status_slot_row, |row| row.saturating_sub(1));
-    let chat_bottom_row = status_row.saturating_sub(1);
+    // No row is reserved for a status line: the transcript runs down to the row above the queued
+    // messages, and the editor's top border follows it directly. No hint or transient status is
+    // painted above the editor.
+    let chat_bottom_row = pending_start_row.saturating_sub(1);
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
     let transcript_start = 1usize;
@@ -17420,21 +17724,13 @@ fn draw(
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
     if chat_bottom_row > transcript_start {
-        paint_line(frame, chat_bottom_row, rule_row(safe_width));
-    }
-
-    if status_row > transcript_start {
-        paint_line(
-            frame,
-            status_row,
-            widgets::status::status_line(app, tabs, active_tab, safe_width),
+        // The open search borrows the rule row: an overlay, not a row of its own, so opening the
+        // bar moves neither the transcript nor the editor.
+        let line = app.search.as_ref().map_or_else(
+            || rule_row(safe_width),
+            |search| widgets::status::search_line(search, safe_width),
         );
-    }
-
-    if let (Some(search), Some(row)) = (app.search.as_ref(), search_row)
-        && row > transcript_start
-    {
-        paint_line(frame, row, widgets::status::search_line(search, safe_width));
+        paint_line(frame, chat_bottom_row, line);
     }
 
     for (offset, line) in pending_lines.into_iter().enumerate() {
@@ -25872,6 +26168,19 @@ mod tests {
         assert_eq!(row_symbols(&scrolled, 3), format!("{:<20}", " row a"));
     }
 
+    fn mouse_event(kind: MouseEventKind, row: u16, column: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn left_drag(row: u16, column: u16) -> MouseEvent {
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), row, column)
+    }
+
     fn drag_selection(anchor: (u16, u16), cursor: (u16, u16)) -> TranscriptSelection {
         TranscriptSelection {
             anchor: TranscriptCell {
@@ -25896,6 +26205,7 @@ mod tests {
             width: 6,
             rows: vec![" one   ".to_owned(), " two   ".to_owned()],
             pads: Vec::new(),
+            ..Default::default()
         };
 
         let forward = rows.selected_text(&drag_selection((4, 1), (5, 3)));
@@ -25914,6 +26224,7 @@ mod tests {
             width: 5,
             rows: vec![" abc ".to_owned(), " def ".to_owned()],
             pads: Vec::new(),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -26076,6 +26387,326 @@ mod tests {
             ImageProtocol::Off,
         );
         assert!(scrolled.selection_expired);
+    }
+
+    #[test]
+    fn a_drag_that_repeats_the_selection_cell_repaints_nothing() {
+        let mut app = test_app();
+        let selection = drag_selection((4, 1), (5, 3));
+        app.transcript_selection = Some(selection);
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 5,
+            rows: vec![" abc ".to_owned(), " def ".to_owned()],
+            ..Default::default()
+        };
+
+        let repeat = left_drag(5, 3);
+
+        assert!(
+            repeats_transcript_drag(&Event::Mouse(repeat), &app, &rows),
+            "a drag that stays on the selection cell paints the selection already on screen"
+        );
+        assert!(!apply_transcript_mouse_drag(&mut app, &rows, repeat));
+        assert_eq!(
+            app.transcript_selection,
+            Some(selection),
+            "the repeated cell leaves the selection alone"
+        );
+    }
+
+    #[test]
+    fn a_drag_onto_a_new_cell_repaints_the_selection_once() {
+        let mut app = test_app();
+        app.transcript_selection = Some(drag_selection((4, 1), (5, 3)));
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 5,
+            rows: vec![" abc ".to_owned(), " def ".to_owned()],
+            ..Default::default()
+        };
+        let moved = left_drag(5, 4);
+
+        assert!(!repeats_transcript_drag(&Event::Mouse(moved), &app, &rows));
+        assert!(apply_transcript_mouse_drag(&mut app, &rows, moved));
+        let selection = app
+            .transcript_selection
+            .expect("the drag keeps the selection");
+        assert_eq!(selection.cursor, TranscriptCell { row: 5, column: 4 });
+        assert!(selection.dragged);
+        assert!(
+            !apply_transcript_mouse_drag(&mut app, &rows, moved),
+            "the cell the pointer already covers is not repainted again"
+        );
+    }
+
+    #[test]
+    fn the_selection_highlight_covers_only_the_rows_it_reaches() {
+        init_test_theme();
+        let body = text::raw_rows("one\ntwo\nthree\nfour\n");
+        let plain_app = test_app();
+        let (plain, _) =
+            draw_transcript_window_with(&plain_app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let mut app = test_app();
+        app.transcript_selection = Some(drag_selection((1, 1), (2, 2)));
+        let (selected, _) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let selected_bg = theme::bg("selectedBg")
+            .bg
+            .expect("the selectedBg token has a background");
+
+        for row in 1..=2u16 {
+            assert_eq!(selected[(1, row)].bg, selected_bg, "row {row} is covered");
+        }
+        assert_eq!(
+            selected[(10, 1)],
+            plain[(10, 1)],
+            "the covered row keeps the cells past its last selected column"
+        );
+        for row in [0u16, 3] {
+            for column in 0..20u16 {
+                assert_eq!(
+                    selected[(column, row)],
+                    plain[(column, row)],
+                    "row {row} lies outside the selection"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_released_drag_copies_the_same_text_after_a_cached_frame() {
+        init_test_theme();
+        let body = text::raw_rows("one\ntwo\nthree\n");
+        let mut app = test_app();
+        // The first frame fills the row cache with no selection, so the frame that paints the drag
+        // reuses the rows instead of cutting them from the document again.
+        draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let selection = drag_selection((0, 1), (2, 3));
+        app.transcript_selection = Some(selection);
+        let (_, cached) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let mut fresh_app = test_app();
+        fresh_app.transcript_selection = Some(selection);
+        let (_, fresh) =
+            draw_transcript_window_with(&fresh_app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        assert_eq!(
+            cached.transcript.selected_text(&selection),
+            fresh.transcript.selected_text(&selection),
+            "the cached rows copy the text the cold frame copied"
+        );
+        assert_eq!(
+            cached.transcript.selected_text(&selection).as_deref(),
+            Some("one\ntwo\nthr")
+        );
+    }
+
+    #[test]
+    fn scrolling_the_window_expires_the_selection_after_a_cached_frame() {
+        init_test_theme();
+        let rows: String = (0..20).map(|row| format!("row {row}\n")).collect();
+        let body = text::raw_rows(&rows);
+        let mut app = test_app();
+        let (_, first) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        app.transcript_selection = Some(TranscriptSelection {
+            anchor: TranscriptCell { row: 1, column: 1 },
+            cursor: TranscriptCell { row: 2, column: 2 },
+            dragged: true,
+            window_start: first.transcript.first_line,
+        });
+        let (_, selected) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        assert!(!selected.selection_expired);
+        assert_eq!(selected.transcript.rows, first.transcript.rows);
+
+        app.scroll_from_bottom = 4;
+        let (_, scrolled) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        assert!(
+            scrolled.selection_expired,
+            "a window that scrolled drops the selection even when the document is unchanged"
+        );
+        assert_ne!(scrolled.transcript.first_line, first.transcript.first_line);
+        assert_ne!(
+            scrolled.transcript.rows, first.transcript.rows,
+            "the reused rows are still cut from the window the frame paints"
+        );
+    }
+
+    #[test]
+    fn a_repaint_of_the_same_document_reuses_the_extracted_text() {
+        init_test_theme();
+        let mut app = test_app();
+        let body = text::raw_rows("one\ntwo\nthree\n");
+        let (_, first) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        assert!(first.document_text.is_some());
+        app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+        let (_, repaint) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+
+        assert!(
+            repaint.document_text.is_none(),
+            "a frame that only moves the highlight does not walk the document again"
+        );
+        assert_eq!(repaint.transcript.rows, first.transcript.rows);
+
+        let (_, changed) = draw_transcript_window_with(
+            &app,
+            &text::raw_rows("one\ntwo\nfour\n"),
+            20,
+            6,
+            6,
+            1,
+            true,
+            ImageProtocol::Off,
+        );
+        assert!(
+            changed.document_text.is_some(),
+            "a changed document is extracted again"
+        );
+    }
+
+    #[test]
+    fn a_press_on_the_scrollbar_column_grabs_the_track_instead_of_selecting_text() {
+        init_test_theme();
+        let app = test_app();
+        let body = text::raw_rows(&"row\n".repeat(20));
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let scrollbar = hits
+            .transcript
+            .scrollbar
+            .expect("a document that overflows draws a track");
+
+        assert_eq!(scrollbar.column, 19, "the track takes the right margin");
+        assert_eq!(scrollbar.first_row, 0);
+        assert_eq!(scrollbar.rows, 6);
+        assert_eq!(
+            transcript_press(
+                &hits.transcript,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 19)
+            ),
+            TranscriptPress::Scrollbar,
+            "the track column grabs the bar instead of starting a selection"
+        );
+        assert_eq!(
+            transcript_press(
+                &hits.transcript,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 5)
+            ),
+            TranscriptPress::Selection(TranscriptCell { row: 3, column: 5 })
+        );
+        assert_eq!(
+            transcript_press(
+                &hits.transcript,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 9, 19)
+            ),
+            TranscriptPress::Nothing,
+            "a press below the track reaches no row"
+        );
+    }
+
+    #[test]
+    fn dragging_the_scrollbar_scrolls_the_window_to_its_ends() {
+        init_test_theme();
+        let body = text::raw_rows(&"row\n".repeat(40));
+        let mut app = test_app();
+        app.scroll_from_bottom = 10;
+        let (_, hits) =
+            draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
+        let scrollbar = hits
+            .transcript
+            .scrollbar
+            .expect("the overflow draws a track");
+        app.transcript_scrollbar_drag = true;
+
+        assert!(apply_transcript_mouse_drag(
+            &mut app,
+            &hits.transcript,
+            left_drag(scrollbar.first_row, 19)
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, scrollbar.max_offset,
+            "the track's first row scrolls to the top of the document"
+        );
+        assert!(
+            app.transcript_selection.is_none(),
+            "a scrollbar drag never starts a text selection"
+        );
+        assert!(
+            !apply_transcript_mouse_drag(
+                &mut app,
+                &hits.transcript,
+                left_drag(scrollbar.first_row, 19)
+            ),
+            "the track row the window is already dragged to repaints nothing"
+        );
+        assert!(apply_transcript_mouse_drag(
+            &mut app,
+            &hits.transcript,
+            left_drag(scrollbar.first_row + scrollbar.rows - 1, 19)
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, 0,
+            "the track's last row scrolls to the bottom of the document"
+        );
+    }
+
+    #[test]
+    fn only_the_scrollbar_modes_that_draw_a_track_grab_the_margin() {
+        init_test_theme();
+        let overflow = text::raw_rows(&"row\n".repeat(20));
+        let fitting = text::raw_rows("one\ntwo\nthree\n");
+        let press = mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 19);
+        let mut app = test_app();
+
+        let (_, auto) =
+            draw_transcript_window_with(&app, &overflow, 20, 6, 6, 1, true, ImageProtocol::Off);
+        assert!(auto.transcript.scrollbar.is_some());
+        let (_, auto_fitting) =
+            draw_transcript_window_with(&app, &fitting, 20, 6, 6, 1, true, ImageProtocol::Off);
+        assert!(
+            auto_fitting.transcript.scrollbar.is_none(),
+            "auto hides a track with nothing to scroll"
+        );
+        assert_ne!(
+            transcript_press(&auto_fitting.transcript, press),
+            TranscriptPress::Scrollbar
+        );
+
+        app.scrollbar_mode = preferences::ScrollbarMode::Always;
+        let (_, always) =
+            draw_transcript_window_with(&app, &fitting, 20, 6, 6, 1, true, ImageProtocol::Off);
+        assert!(
+            always.transcript.scrollbar.is_some(),
+            "always keeps the track when the rows fit"
+        );
+        assert_eq!(
+            transcript_press(&always.transcript, press),
+            TranscriptPress::Scrollbar
+        );
+
+        app.scrollbar_mode = preferences::ScrollbarMode::Hidden;
+        let (_, hidden) =
+            draw_transcript_window_with(&app, &overflow, 20, 6, 6, 1, true, ImageProtocol::Off);
+        assert!(
+            hidden.transcript.scrollbar.is_none(),
+            "hidden draws no track to grab"
+        );
+        assert_eq!(
+            transcript_press(&hidden.transcript, press),
+            TranscriptPress::Selection(TranscriptCell { row: 3, column: 18 }),
+            "without a track the margin stays part of the transcript"
+        );
     }
 
     #[test]
@@ -26301,30 +26932,7 @@ mod tests {
     }
 
     #[test]
-    fn the_status_row_drops_the_search_text_while_the_bar_owns_it() {
-        init_test_theme();
-        let tabs = vec![crate::widgets::equivalence::test_tab(
-            1,
-            "Session 1",
-            RunState::Editing,
-        )];
-        let app = test_app();
-        let without = widgets::status::status_line(&app, &tabs, 0, 200).to_string();
-
-        let mut searching = test_app();
-        searching.search = Some(TranscriptSearch {
-            query: "a".to_owned(),
-            matches: vec![0, 1],
-            current: 0,
-        });
-        let with = widgets::status::status_line(&searching, &tabs, 0, 200).to_string();
-        assert_eq!(with, without, "the open search leaves the status row alone");
-        assert!(!with.contains("Search:"), "{with:?}");
-        assert!(!with.contains("Enter next"), "{with:?}");
-    }
-
-    #[test]
-    fn the_open_search_takes_one_transcript_row_for_its_bar() {
+    fn the_open_search_overlays_the_bottom_rule_without_moving_the_transcript() {
         init_test_theme();
         let tabs = vec![crate::widgets::equivalence::test_tab(
             1,
@@ -26336,6 +26944,7 @@ mod tests {
             Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
         let mut frame = terminal.get_frame();
         let closed = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
+        let closed_rows = frame_rows(frame.buffer_mut(), 80, 24);
 
         app.search = Some(TranscriptSearch {
             query: "alpha".to_owned(),
@@ -26346,24 +26955,31 @@ mod tests {
             Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
         let mut frame = terminal.get_frame();
         let open = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
-        assert_eq!(
-            open.painted_rows + 1,
-            closed.painted_rows,
-            "the bar takes its row out of the transcript"
-        );
+        let open_rows = frame_rows(frame.buffer_mut(), 80, 24);
 
-        let buffer = frame.buffer_mut().clone();
-        let rows = (0..24)
-            .map(|row| {
-                (0..80)
-                    .map(|column| buffer[(column, row)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>();
+        assert_eq!(
+            open.painted_rows, closed.painted_rows,
+            "the bar is an overlay, so it takes no transcript row"
+        );
+        for row in 1..=closed.painted_rows {
+            assert_eq!(
+                open_rows[row], closed_rows[row],
+                "opening the search leaves transcript row {row} where it was"
+            );
+        }
+        let rule_row = closed.painted_rows + 1;
         assert!(
-            rows.iter()
-                .any(|row| row.contains("Search: alpha▏ 1/1 · Enter next")),
-            "the bar paints above the editor: {rows:?}"
+            closed_rows[rule_row].contains('─'),
+            "the closed frame draws the transcript rule under its last row: {closed_rows:?}"
+        );
+        assert!(
+            open_rows[rule_row].contains("Search: alpha▏ 1/1 · Enter next"),
+            "the bar overlays the rule row: {open_rows:?}"
+        );
+        assert_eq!(
+            open_rows[rule_row + 1..],
+            closed_rows[rule_row + 1..],
+            "neither the editor nor the footer moves for the bar"
         );
     }
 
@@ -26389,7 +27005,11 @@ mod tests {
             ImageProtocol::Off,
         );
 
-        assert_eq!(hits.document_text, ["alpha", "beta", "alphabet"]);
+        assert_eq!(
+            hits.document_text
+                .expect("the first paint extracts the document text"),
+            ["alpha", "beta", "alphabet"]
+        );
         let match_bg = theme::bg("searchMatchBg")
             .bg
             .expect("the searchMatchBg token has a background");
@@ -26604,6 +27224,17 @@ mod tests {
             "mimeType": "image/png",
             "data": STANDARD.encode(PREVIEW_PNG),
         }))
+    }
+
+    /// Every row of `buffer` as text, one entry per screen row.
+    fn frame_rows(buffer: &ratatui::buffer::Buffer, width: u16, height: u16) -> Vec<String> {
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     fn row_symbols(buffer: &ratatui::buffer::Buffer, row: u16) -> String {

@@ -948,23 +948,6 @@ fn prompt_placeholder(prompt: &LoginPrompt) -> Option<&str> {
     }
 }
 
-pub(super) fn editor_hint(app: &App) -> Option<&'static str> {
-    let login = app.login.as_ref()?;
-    match &login.phase {
-        Phase::AuthType { .. } | Phase::Providers { .. } => {
-            Some(" · ↑/↓ select · Enter confirm · Esc cancel")
-        }
-        Phase::Running { prompt, .. } => match prompt {
-            Some(ActivePrompt {
-                prompt: LoginPrompt::Select { .. },
-                ..
-            }) => Some(" · ↑/↓ select · Enter confirm · Esc cancel"),
-            Some(_) => Some(" · Enter submit · Esc cancel · input is hidden for API keys"),
-            None => Some(" · Esc cancel"),
-        },
-    }
-}
-
 fn auth_type_label(auth_type: LoginAuthType) -> &'static str {
     match auth_type {
         LoginAuthType::OAuth => "account",
