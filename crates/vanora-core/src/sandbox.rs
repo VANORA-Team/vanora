@@ -1268,7 +1268,7 @@ mod tests {
             .enable_all()
             .build()?;
         let mut permissions = crate::permissions::SessionPermissions::new(
-            crate::permissions::PermissionPreset::Default.policy(),
+            crate::permissions::PermissionPreset::AskForApproval,
             crate::permissions::PermissionRules::empty(),
             true,
         );

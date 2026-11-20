@@ -20,8 +20,8 @@ use crate::{
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
-        Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionRules, PlanState,
-        RuleAction, SessionPermissions, classify_tool, decide, is_protected_path,
+        Boundary, DecisionAction, PermissionCall, PermissionPreset, PermissionRules, PlanState,
+        SessionPermissions, classify_tool, decide, is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
@@ -218,7 +218,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".to_owned(),
             description: "Run a shell command with the working directory as its current directory. Commands that finish within the yield window return their output and exit status. A command still running after `yieldMs` returns a process session ID; use the process tool with that sessionId to read more output, write stdin, or terminate it. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated","with_additional_permissions"],"description":"Use the session sandbox by default. Escalation requires approval and a justification."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum time to wait before returning a session ID for a still-running command. Defaults to 10000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"Use the session sandbox by default. Escalation requires approval and a justification."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -237,7 +237,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "waitMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum time to wait for initial output (start) or new output (read). Defaults to 1000ms."},
                     "timeout": {"type": "number", "description": "Optional maximum runtime in seconds for `start`; the process group is terminated when it expires."},
                     "tty": {"type": "boolean", "description": "Allocate a PTY for `start`. Defaults to false (separate stdout/stderr pipes)."},
-                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated", "with_additional_permissions"], "description": "Use the session sandbox by default. Escalation requires approval and a justification."},
+                    "sandboxPermissions": {"type": "string", "enum": ["use_default", "require_escalated"], "description": "Use the session sandbox by default. Escalation requires approval and a justification."},
                     "justification": {"type": "string", "description": "Why this process must leave the sandbox; required for escalation."}
                 },
                 "required": ["action"],
@@ -837,7 +837,7 @@ where
             };
             match decision {
                 PlanDecision::Execute => {
-                    permissions.plan.deactivate(&mut permissions.policy);
+                    permissions.plan.deactivate(&mut permissions.preset);
                     if let Err(error) = persist_plan(&permissions.plan) {
                         return error_result(format!(
                             "tool error: could not persist plan state: {error:#}"
@@ -849,8 +849,8 @@ where
                     ));
                 }
                 PlanDecision::AcceptEdits => {
-                    permissions.plan.deactivate(&mut permissions.policy);
-                    permissions.policy.edit = crate::permissions::EditMode::AcceptWorkspace;
+                    permissions.plan.deactivate(&mut permissions.preset);
+                    permissions.preset = PermissionPreset::ApproveForMe;
                     if let Err(error) = persist_plan(&permissions.plan) {
                         return error_result(format!(
                             "tool error: could not persist plan state: {error:#}"
@@ -880,7 +880,7 @@ where
         "codemode_wait" => {
             return Box::pin(crate::codemode::execute_wait(
                 &call.input,
-                permission_mode_for_policy(permissions.policy),
+                permission_mode_for(permissions),
                 interaction,
                 session_allowed_tools,
                 goal,
@@ -896,7 +896,7 @@ where
         "codemode_terminate" => {
             return Box::pin(crate::codemode::execute_terminate(
                 &call.input,
-                permission_mode_for_policy(permissions.policy),
+                permission_mode_for(permissions),
                 interaction,
                 session_allowed_tools,
                 goal,
@@ -943,7 +943,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                permission_mode_for_policy(permissions.policy),
+                permission_mode_for(permissions),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -1281,6 +1281,11 @@ pub(crate) async fn authorize(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
 ) -> Result<AuthorizedCall> {
+    if sandbox_permissions(&call.input) == Some("with_additional_permissions") {
+        bail!(
+            "sandboxPermissions \"with_additional_permissions\" is not supported by this sandbox"
+        );
+    }
     if call.name == "exit_plan_mode" {
         let permission_call = PermissionCall::new(&call.name, &call.input);
         if let Some(rule) = permissions.rules.deny_match(&permission_call) {
@@ -1316,17 +1321,16 @@ pub(crate) async fn authorize(
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let boundary = permission_boundary(call, permissions);
-    let decision = decide(
-        &permission_call,
-        &PermissionContext::new(permissions.policy, boundary, &permissions.rules)
-            .with_plan_active(permissions.plan.is_active()),
-    );
+    let decision = decide(&permission_call, &permissions.context(boundary));
     let permission_key = session_permission_key(call);
 
     match decision.action {
-        RuleAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
-        RuleAction::Deny => bail!("{}", decision.reason),
-        RuleAction::Ask => {}
+        DecisionAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
+        DecisionAction::Deny => bail!("{}", decision.reason),
+        DecisionAction::Ask => {}
+        // No AutoReviewer is wired into the core yet, so a review request falls
+        // back to the ordinary human approval prompt.
+        DecisionAction::Review => {}
     }
 
     // A session grant skips the ordinary approval, but never an explicit ask
@@ -1431,10 +1435,7 @@ fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Bou
     }
 
     if matches!(call.name.as_str(), "bash" | "process") {
-        if matches!(
-            sandbox_permissions(&call.input),
-            Some("require_escalated" | "with_additional_permissions")
-        ) {
+        if sandbox_permissions(&call.input) == Some("require_escalated") {
             return Boundary::OutsideSandbox;
         }
         return if permissions.sandbox_active {
@@ -1451,15 +1452,11 @@ fn sandbox_permissions(input: &Value) -> Option<&str> {
     input.get("sandboxPermissions").and_then(Value::as_str)
 }
 
-pub(crate) fn permission_mode_for_policy(policy: PermissionPolicy) -> PermissionMode {
-    if policy.sandbox == crate::permissions::SandboxMode::ReadOnly {
-        PermissionMode::ReadOnly
-    } else if policy.approval == crate::permissions::ApprovalPolicy::Never
-        || policy.sandbox == crate::permissions::SandboxMode::DangerFullAccess
-    {
-        PermissionMode::Allow
-    } else {
-        PermissionMode::Ask
+pub(crate) fn permission_mode_for(permissions: &SessionPermissions) -> PermissionMode {
+    match permissions.effective_sandbox_mode() {
+        crate::permissions::SandboxMode::ReadOnly => PermissionMode::ReadOnly,
+        crate::permissions::SandboxMode::DangerFullAccess => PermissionMode::Allow,
+        crate::permissions::SandboxMode::WorkspaceWrite => PermissionMode::Ask,
     }
 }
 
@@ -2514,7 +2511,7 @@ async fn run_one_subagent(
     let mut no_persist_todos = |_todos: &TodoState| Ok(());
     let mut sink = |_event| Ok(());
     let mut child_permissions = SessionPermissions::new(
-        crate::legacy_permission_policy(permission_mode),
+        crate::legacy_permission_preset(permission_mode),
         PermissionRules::empty(),
         false,
     );
@@ -3265,7 +3262,7 @@ mod tool_alignment_tests {
 
     fn test_permissions(mode: PermissionMode) -> SessionPermissions {
         SessionPermissions::new(
-            crate::legacy_permission_policy(mode),
+            crate::legacy_permission_preset(mode),
             PermissionRules::empty(),
             false,
         )
@@ -3274,11 +3271,11 @@ mod tool_alignment_tests {
     #[tokio::test]
     async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
         let mut permissions = SessionPermissions::new(
-            crate::permissions::PermissionPreset::Plan.policy(),
+            PermissionPreset::AskForApproval,
             PermissionRules::empty(),
             false,
         );
-        permissions.plan.activate(&mut permissions.policy);
+        permissions.plan.activate(&mut permissions.preset);
         let mut allowed = HashSet::new();
         authorize(
             &tool_call("read", json!({"path": "src/main.rs"})),
@@ -3421,6 +3418,45 @@ mod tool_alignment_tests {
         .await
         .expect("approved escalation must run");
         responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn additional_sandbox_permissions_are_rejected_before_execution() {
+        for (name, input) in [
+            (
+                "bash",
+                json!({
+                    "command": "true",
+                    "sandboxPermissions": "with_additional_permissions"
+                }),
+            ),
+            (
+                "process",
+                json!({
+                    "action": "start",
+                    "command": "true",
+                    "sandboxPermissions": "with_additional_permissions"
+                }),
+            ),
+        ] {
+            let mut permissions = test_permissions(PermissionMode::Allow);
+            let error = match authorize(
+                &tool_call(name, input),
+                &mut permissions,
+                None,
+                &mut HashSet::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(_) => panic!("{name} ran with unsupported additional sandbox permissions"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("not supported by this sandbox"),
+                "{name} returned {error:?}"
+            );
+        }
     }
 
     #[tokio::test]

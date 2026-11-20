@@ -1,10 +1,10 @@
 //! Pure permission policy for tool calls.
 //!
-//! [`decide`] answers one question: given the session policy, the caller's
-//! sandbox boundary, configured rules, session grants, and plan-mode state,
-//! should a tool call be allowed, asked about, or denied? A decision performs no
-//! I/O and no OS sandboxing; the caller reports the [`Boundary`] it can actually
-//! enforce and the policy only reasons about that report.
+//! [`decide`] answers one question: given the session preset, the caller's
+//! sandbox boundary, configured rules, and plan-mode state, should a tool call
+//! be allowed, asked about, sent to automatic review, or denied? A decision
+//! performs no I/O and no OS sandboxing; the caller reports the [`Boundary`] it
+//! can actually enforce and the policy only reasons about that report.
 //!
 //! Rule files are the one opt-in filesystem surface:
 //! `~/.vanora/permissions.json` for user rules and
@@ -12,7 +12,9 @@
 
 use std::{
     fmt, fs,
+    future::Future,
     path::{Component, Path, PathBuf},
+    pin::Pin,
     str::FromStr,
 };
 
@@ -20,9 +22,6 @@ use anyhow::{Context, Result, bail, ensure};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Tool that leaves plan mode; it stays usable while a plan is active.
-const EXIT_PLAN_MODE_TOOL: &str = "exit_plan_mode";
 
 /// Characters that separate one simple shell command from the next. A command
 /// containing any of them (or `$(`) is compound and cannot be proven to be a
@@ -69,192 +68,51 @@ impl FromStr for SandboxMode {
     }
 }
 
-/// Whether the session may prompt the user before an unconfined call.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ApprovalPolicy {
-    OnRequest,
-    Never,
-}
-
-impl ApprovalPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OnRequest => "on-request",
-            Self::Never => "never",
-        }
-    }
-}
-
-impl fmt::Display for ApprovalPolicy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ApprovalPolicy {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match normalize_name(value).as_str() {
-            "on-request" | "onrequest" | "ask" => Ok(Self::OnRequest),
-            "never" => Ok(Self::Never),
-            _ => Err(format!(
-                "unknown approval policy {value:?}; expected on-request or never"
-            )),
-        }
-    }
-}
-
-/// How file-writing tools are treated inside the workspace.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EditMode {
-    /// Ask before every write, even inside the workspace.
-    Ask,
-    /// Accept writes inside the workspace without asking.
-    AcceptWorkspace,
-    /// Deny every write.
-    Deny,
-    /// Apply the ordinary sandbox and approval policy to writes.
-    Allow,
-}
-
-impl EditMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::AcceptWorkspace => "accept-workspace",
-            Self::Deny => "deny",
-            Self::Allow => "allow",
-        }
-    }
-}
-
-impl fmt::Display for EditMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for EditMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match normalize_name(value).as_str() {
-            "ask" => Ok(Self::Ask),
-            "accept-workspace" | "acceptworkspace" => Ok(Self::AcceptWorkspace),
-            "deny" => Ok(Self::Deny),
-            "allow" => Ok(Self::Allow),
-            _ => Err(format!(
-                "unknown edit mode {value:?}; expected ask, accept-workspace, deny, or allow"
-            )),
-        }
-    }
-}
-
 fn normalize_name(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// Sandbox, approval, and edit policy for one session.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PermissionPolicy {
-    pub sandbox: SandboxMode,
-    pub approval: ApprovalPolicy,
-    pub edit: EditMode,
-}
-
-impl PermissionPolicy {
-    pub fn from_preset(preset: PermissionPreset) -> Self {
-        preset.policy()
-    }
-}
-
-impl Default for PermissionPolicy {
-    fn default() -> Self {
-        PermissionPreset::Default.policy()
-    }
-}
-
-/// Named policy bundles users select from the CLI, settings, or TUI.
+/// Permission bundles users select from the CLI, settings, or TUI.
+///
+/// Plan mode is not a preset; it is separate [`PlanState`] that temporarily
+/// forces the [`PermissionPreset::ReadOnly`] preset.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPreset {
-    /// Investigate without changing anything: read-only, no approvals, no edits.
-    #[serde(alias = "read-only", alias = "readonly")]
-    Plan,
     /// Confine writes to the workspace and ask before anything unconfined.
-    #[serde(alias = "ask")]
-    Default,
-    /// Confine writes to the workspace and accept them without asking.
-    #[serde(alias = "accept_edits")]
-    AcceptEdits,
-    /// Confine writes to the workspace and never ask: unconfined calls fail.
-    #[serde(alias = "dont_ask", alias = "don't-ask")]
-    DontAsk,
-    /// Confine writes to the workspace and run everything else without asking.
-    Allow,
+    AskForApproval,
+    /// Confine writes to the workspace and route unconfined calls through automatic review.
+    ApproveForMe,
     /// Run without confinement or approval.
-    #[serde(alias = "danger-full-access", alias = "danger")]
-    Bypass,
+    FullAccess,
+    /// Allow inspection only.
+    ReadOnly,
 }
 
 impl PermissionPreset {
     /// Every preset, in the order a picker should list them.
-    pub const ALL: [Self; 6] = [
-        Self::Plan,
-        Self::Default,
-        Self::AcceptEdits,
-        Self::DontAsk,
-        Self::Allow,
-        Self::Bypass,
+    pub const ALL: [Self; 4] = [
+        Self::AskForApproval,
+        Self::ApproveForMe,
+        Self::FullAccess,
+        Self::ReadOnly,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
-            Self::Default => "default",
-            Self::AcceptEdits => "accept-edits",
-            Self::DontAsk => "dont-ask",
-            Self::Allow => "allow",
-            Self::Bypass => "bypass",
+            Self::AskForApproval => "ask-for-approval",
+            Self::ApproveForMe => "approve-for-me",
+            Self::FullAccess => "full-access",
+            Self::ReadOnly => "read-only",
         }
     }
 
-    /// The policy this preset selects.
-    pub fn policy(self) -> PermissionPolicy {
+    /// The sandbox this preset asks the caller to enforce.
+    pub fn sandbox_mode(self) -> SandboxMode {
         match self {
-            Self::Plan => PermissionPolicy {
-                sandbox: SandboxMode::ReadOnly,
-                approval: ApprovalPolicy::Never,
-                edit: EditMode::Deny,
-            },
-            Self::Default => PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
-                edit: EditMode::Ask,
-            },
-            Self::AcceptEdits => PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
-                edit: EditMode::AcceptWorkspace,
-            },
-            Self::DontAsk => PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::Never,
-                edit: EditMode::Deny,
-            },
-            Self::Allow => PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::Never,
-                edit: EditMode::Allow,
-            },
-            Self::Bypass => PermissionPolicy {
-                sandbox: SandboxMode::DangerFullAccess,
-                approval: ApprovalPolicy::Never,
-                edit: EditMode::Allow,
-            },
+            Self::AskForApproval | Self::ApproveForMe => SandboxMode::WorkspaceWrite,
+            Self::FullAccess => SandboxMode::DangerFullAccess,
+            Self::ReadOnly => SandboxMode::ReadOnly,
         }
     }
 }
@@ -270,14 +128,12 @@ impl FromStr for PermissionPreset {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match normalize_name(value).as_str() {
-            "plan" | "read-only" | "readonly" => Ok(Self::Plan),
-            "default" | "ask" => Ok(Self::Default),
-            "accept-edits" | "acceptedits" => Ok(Self::AcceptEdits),
-            "dont-ask" | "don't-ask" => Ok(Self::DontAsk),
-            "allow" => Ok(Self::Allow),
-            "bypass" | "danger" | "danger-full-access" => Ok(Self::Bypass),
+            "ask-for-approval" | "askforapproval" => Ok(Self::AskForApproval),
+            "approve-for-me" | "approveforme" => Ok(Self::ApproveForMe),
+            "full-access" | "fullaccess" => Ok(Self::FullAccess),
+            "read-only" | "readonly" => Ok(Self::ReadOnly),
             _ => Err(format!(
-                "unknown permission preset {value:?}; expected plan, default, accept-edits, dont-ask, allow, or bypass"
+                "unknown permission preset {value:?}; expected ask-for-approval, approve-for-me, full-access, or read-only"
             )),
         }
     }
@@ -373,7 +229,7 @@ impl<'a> PermissionCall<'a> {
     }
 }
 
-/// The action a rule, grant, or decision assigns to a call.
+/// The action a configured rule assigns to a call.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleAction {
@@ -382,37 +238,58 @@ pub enum RuleAction {
     Allow,
 }
 
-impl RuleAction {
-    fn decision(self, reason: impl Into<String>) -> Decision {
-        Decision {
-            action: self,
-            reason: reason.into(),
-        }
-    }
+/// The outcome [`decide`] chooses for one tool call.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionAction {
+    /// Run without asking anyone.
+    Allow,
+    /// Ask the user for approval.
+    Ask,
+    /// Send the call to an [`AutoReviewer`] before deciding.
+    Review,
+    /// Refuse outright.
+    Deny,
 }
 
 /// Effective permission for one tool call plus an explanation for prompts and logs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Decision {
-    pub action: RuleAction,
+    pub action: DecisionAction,
     pub reason: String,
 }
 
 impl Decision {
     pub fn allow(reason: impl Into<String>) -> Self {
-        RuleAction::Allow.decision(reason)
+        Self {
+            action: DecisionAction::Allow,
+            reason: reason.into(),
+        }
     }
 
     pub fn ask(reason: impl Into<String>) -> Self {
-        RuleAction::Ask.decision(reason)
+        Self {
+            action: DecisionAction::Ask,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn review(reason: impl Into<String>) -> Self {
+        Self {
+            action: DecisionAction::Review,
+            reason: reason.into(),
+        }
     }
 
     pub fn deny(reason: impl Into<String>) -> Self {
-        RuleAction::Deny.decision(reason)
+        Self {
+            action: DecisionAction::Deny,
+            reason: reason.into(),
+        }
     }
 
     pub fn is_allowed(&self) -> bool {
-        self.action == RuleAction::Allow
+        self.action == DecisionAction::Allow
     }
 }
 
@@ -808,36 +685,16 @@ pub fn user_rules_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".vanora").join("permissions.json"))
 }
 
-/// An approval the user made for one matcher during this session.
-///
-/// Grants live only in memory; nothing about them is persisted.
-#[derive(Clone, Debug)]
-pub struct SessionGrant {
-    pub matcher: RuleMatcher,
-    pub action: RuleAction,
-}
-
-impl SessionGrant {
-    pub fn new(matcher: RuleMatcher, action: RuleAction) -> Self {
-        Self { matcher, action }
-    }
-
-    pub fn allow(matcher: RuleMatcher) -> Self {
-        Self::new(matcher, RuleAction::Allow)
-    }
-
-    pub fn matches(&self, call: &PermissionCall<'_>) -> bool {
-        self.matcher.matches(call, self.action)
-    }
-}
-
 /// Plan-mode bookkeeping for one session.
+///
+/// Entering plan mode records the current preset and forces [`PermissionPreset::ReadOnly`];
+/// leaving plan mode restores that preset.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlanState {
     active: bool,
     plan: Option<String>,
-    previous_policy: Option<PermissionPolicy>,
+    previous_preset: Option<PermissionPreset>,
 }
 
 impl PlanState {
@@ -853,25 +710,19 @@ impl PlanState {
         self.plan.as_deref()
     }
 
-    pub fn previous_policy(&self) -> Option<PermissionPolicy> {
-        self.previous_policy
+    pub fn previous_preset(&self) -> Option<PermissionPreset> {
+        self.previous_preset
     }
 
-    /// Enter plan mode with no plan text yet, remembering the policy to
+    /// Enter plan mode with no plan text yet, remembering the preset to
     /// restore later. The submitted plan arrives through [`Self::set_plan`].
-    pub fn activate(&mut self, policy: &mut PermissionPolicy) {
+    pub fn activate(&mut self, preset: &mut PermissionPreset) {
         if !self.active {
-            self.previous_policy = Some(*policy);
+            self.previous_preset = Some(*preset);
             self.plan = None;
             self.active = true;
         }
-        *policy = PermissionPreset::Plan.policy();
-    }
-
-    /// Enter plan mode with the plan text already known.
-    pub fn activate_with_plan(&mut self, policy: &mut PermissionPolicy, plan: impl Into<String>) {
-        self.activate(policy);
-        self.set_plan(plan);
+        *preset = PermissionPreset::ReadOnly;
     }
 
     /// Record the plan text for the active plan.
@@ -881,10 +732,10 @@ impl PlanState {
         }
     }
 
-    /// Leave plan mode and restore the policy that was active before.
-    pub fn deactivate(&mut self, policy: &mut PermissionPolicy) {
-        if let Some(previous) = self.previous_policy.take() {
-            *policy = previous;
+    /// Leave plan mode and restore the preset that was active before.
+    pub fn deactivate(&mut self, preset: &mut PermissionPreset) {
+        if let Some(previous) = self.previous_preset.take() {
+            *preset = previous;
         }
         self.active = false;
         self.plan = None;
@@ -894,49 +745,68 @@ impl PlanState {
 /// Session inputs to [`decide`].
 #[derive(Clone, Copy, Debug)]
 pub struct PermissionContext<'a> {
-    pub policy: PermissionPolicy,
+    pub preset: PermissionPreset,
     pub boundary: Boundary,
     pub rules: &'a PermissionRules,
-    pub grants: &'a [SessionGrant],
+    pub sandbox_active: bool,
     pub plan_active: bool,
 }
 
 /// Everything the tool gate needs to know about one session's permissions.
 ///
-/// `sandbox_active` reports whether commands are actually confined; the policy
+/// `sandbox_active` reports whether commands are actually confined; the preset
 /// alone is not evidence of a working sandbox.
 #[derive(Clone, Debug)]
 pub struct SessionPermissions {
-    pub policy: PermissionPolicy,
+    pub preset: PermissionPreset,
     pub plan: PlanState,
     pub rules: PermissionRules,
     pub sandbox_active: bool,
 }
 
 impl SessionPermissions {
-    pub fn new(policy: PermissionPolicy, rules: PermissionRules, sandbox_active: bool) -> Self {
+    pub fn new(preset: PermissionPreset, rules: PermissionRules, sandbox_active: bool) -> Self {
         Self {
-            policy,
+            preset,
             plan: PlanState::default(),
             rules,
             sandbox_active,
         }
     }
+
+    /// The sandbox the session should honor right now.
+    ///
+    /// An active plan always reports read-only, regardless of the preset it
+    /// will restore later.
+    pub fn effective_sandbox_mode(&self) -> SandboxMode {
+        if self.plan.is_active() {
+            SandboxMode::ReadOnly
+        } else {
+            self.preset.sandbox_mode()
+        }
+    }
+
+    /// Build a decision input from this session for one tool call.
+    pub fn context<'a>(&'a self, boundary: Boundary) -> PermissionContext<'a> {
+        PermissionContext::new(self.preset, boundary, &self.rules)
+            .with_sandbox_active(self.sandbox_active)
+            .with_plan_active(self.plan.is_active())
+    }
 }
 
 impl<'a> PermissionContext<'a> {
-    pub fn new(policy: PermissionPolicy, boundary: Boundary, rules: &'a PermissionRules) -> Self {
+    pub fn new(preset: PermissionPreset, boundary: Boundary, rules: &'a PermissionRules) -> Self {
         Self {
-            policy,
+            preset,
             boundary,
             rules,
-            grants: &[],
+            sandbox_active: false,
             plan_active: false,
         }
     }
 
-    pub fn with_grants(mut self, grants: &'a [SessionGrant]) -> Self {
-        self.grants = grants;
+    pub fn with_sandbox_active(mut self, sandbox_active: bool) -> Self {
+        self.sandbox_active = sandbox_active;
         self
     }
 
@@ -946,35 +816,65 @@ impl<'a> PermissionContext<'a> {
     }
 }
 
+/// One tool call offered to an [`AutoReviewer`].
+#[derive(Clone, Debug)]
+pub struct ReviewRequest {
+    pub tool_name: String,
+    pub input: Value,
+    pub boundary: Boundary,
+    pub preset: PermissionPreset,
+}
+
+impl ReviewRequest {
+    pub fn new(call: &PermissionCall<'_>, boundary: Boundary, preset: PermissionPreset) -> Self {
+        Self {
+            tool_name: call.name.to_owned(),
+            input: call.input.clone(),
+            boundary,
+            preset,
+        }
+    }
+}
+
+/// What an [`AutoReviewer`] decided for a call.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Future returned by [`AutoReviewer::review`].
+pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = ReviewDecision> + Send + 'a>>;
+
+/// Automatic reviewer for calls that [`decide`] sends to [`DecisionAction::Review`].
+///
+/// Classifier-backed implementations are wired by the frontend; the core
+/// policy only exposes the seam.
+pub trait AutoReviewer: Send + Sync {
+    fn review<'a>(&'a self, request: &'a ReviewRequest) -> ReviewFuture<'a>;
+}
+
 /// Decide one call.
 ///
 /// The checks run in this order:
 ///
-/// 1. Protected paths (`.git` anywhere, a `.env` file name) and a
-///    [`Boundary::ProtectedPath`] report are denied outright; no rule or grant
-///    reopens them.
+/// 1. A [`Boundary::ProtectedPath`] report or a protected call path is denied
+///    outright; no rule reopens it.
 /// 2. Deny rules.
-/// 3. Plan mode: `exit_plan_mode`, read-only tools, and state tools stay
-///    available; everything else is denied.
-/// 4. Ask rules, which force an approval.
-/// 5. Read-only and state tools, which are allowed.
-/// 6. Hard policy denials: a read-only sandbox, or an edit policy that denies
-///    writes. These come before grants so an earlier approval cannot widen the
-///    declared policy.
-/// 7. Session grants, which record that the user already approved that exact
-///    matcher.
-/// 8. The rest of the edit mode for file writes: ask, or accept inside the
-///    workspace.
-/// 9. Allow rules.
-/// 10. The sandbox and approval policy. Inside a usable sandbox the call is
-///     allowed. Outside the sandbox (or with an unavailable sandbox) the policy
-///     decides: workspace-write denies without approvals and asks when
-///     approvals are available, and full access allows without approvals and
-///     asks with them. A read-only sandbox never reaches this step; it denies
-///     everything except read-only and state tools.
+/// 3. Ask rules.
+/// 4. Plan mode: read-only and state tools stay available; shell commands are
+///    allowed only inside an active read-only sandbox; file writes, subagents,
+///    MCP calls, and unclassified tools are denied.
+/// 5. Read-only and state tools, which are always allowed.
+/// 6. Allow rules, which take effect before any preset approval.
+/// 7. The preset. Full access allows the rest; read-only denies writes and asks
+///    for shell outside the sandbox; ask-for-approval allows calls inside the
+///    sandbox and asks outside; approve-for-me does the same but sends calls
+///    outside the sandbox to automatic review.
 pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Decision {
     let capability = classify_tool(call.name, call.input);
-    let policy = context.policy;
 
     if context.boundary == Boundary::ProtectedPath {
         return Decision::deny("path is protected by permission policy");
@@ -992,71 +892,62 @@ pub fn decide(call: &PermissionCall<'_>, context: &PermissionContext<'_>) -> Dec
         return Decision::deny(format!("denied by permission rule {rule}"));
     }
 
-    if context.plan_active {
-        if call.name.eq_ignore_ascii_case(EXIT_PLAN_MODE_TOOL) {
-            return Decision::allow("plan mode may be left with exit_plan_mode");
-        }
-        if !matches!(capability, ToolCapability::ReadOnly | ToolCapability::State) {
-            return Decision::deny("plan mode only allows read-only and state tools");
-        }
-    }
-
     if let Some(rule) = context.rules.ask_match(call) {
         return Decision::ask(format!("permission rule {rule} requires approval"));
+    }
+
+    if context.plan_active {
+        return match capability {
+            ToolCapability::ReadOnly | ToolCapability::State => Decision::allow("read-only tool"),
+            ToolCapability::Shell
+                if context.sandbox_active && context.boundary == Boundary::InsideSandbox =>
+            {
+                Decision::allow("shell is confined by the read-only sandbox")
+            }
+            ToolCapability::Shell => {
+                Decision::deny("plan mode requires a read-only sandbox for shell commands")
+            }
+            ToolCapability::FileWrite
+            | ToolCapability::Subagent
+            | ToolCapability::Mcp
+            | ToolCapability::Other => Decision::deny("plan mode only allows read-only tools"),
+        };
     }
 
     if matches!(capability, ToolCapability::ReadOnly | ToolCapability::State) {
         return Decision::allow("read-only tool");
     }
 
-    // Hard policy denials come before grants: an approval recorded earlier in
-    // the session cannot widen the sandbox or the edit policy.
-    if policy.sandbox == SandboxMode::ReadOnly {
-        return Decision::deny("read-only sandbox blocks this tool");
-    }
-    if capability == ToolCapability::FileWrite && policy.edit == EditMode::Deny {
-        return Decision::deny("edits are denied by the edit policy");
-    }
-
-    if let Some(grant) = context.grants.iter().find(|grant| grant.matches(call)) {
-        return grant.action.decision(format!(
-            "already approved for this session by {}",
-            grant.matcher
-        ));
-    }
-
-    if capability == ToolCapability::FileWrite {
-        match policy.edit {
-            EditMode::Ask => return Decision::ask("edits require approval"),
-            EditMode::AcceptWorkspace => {
-                if context.boundary == Boundary::InsideSandbox {
-                    return Decision::allow("workspace edit accepted by the edit policy");
-                }
-            }
-            EditMode::Deny | EditMode::Allow => {}
-        }
-    }
-
     if let Some(rule) = context.rules.allow_match(call) {
         return Decision::allow(format!("allowed by permission rule {rule}"));
     }
 
+    match context.preset {
+        PermissionPreset::FullAccess => Decision::allow("full access"),
+        PermissionPreset::ReadOnly => match capability {
+            ToolCapability::FileWrite => Decision::deny("read-only preset denies file writes"),
+            ToolCapability::Shell if context.boundary == Boundary::InsideSandbox => {
+                Decision::allow("inside the read-only sandbox")
+            }
+            ToolCapability::Shell => Decision::ask("outside the read-only sandbox"),
+            ToolCapability::Subagent | ToolCapability::Mcp | ToolCapability::Other => {
+                Decision::ask("read-only preset requires approval")
+            }
+            ToolCapability::ReadOnly | ToolCapability::State => Decision::allow("read-only tool"),
+        },
+        PermissionPreset::AskForApproval => approval_decision(context, false),
+        PermissionPreset::ApproveForMe => approval_decision(context, true),
+    }
+}
+
+fn approval_decision(context: &PermissionContext<'_>, review: bool) -> Decision {
     if context.boundary == Boundary::InsideSandbox {
         return Decision::allow("inside the session sandbox");
     }
-
-    match policy.sandbox {
-        SandboxMode::ReadOnly => Decision::deny("read-only sandbox blocks this tool"),
-        SandboxMode::WorkspaceWrite => match policy.approval {
-            ApprovalPolicy::Never => {
-                Decision::deny("outside the sandbox and approvals are disabled")
-            }
-            ApprovalPolicy::OnRequest => Decision::ask("outside the sandbox"),
-        },
-        SandboxMode::DangerFullAccess => match policy.approval {
-            ApprovalPolicy::Never => Decision::allow("full access without approvals"),
-            ApprovalPolicy::OnRequest => Decision::ask("outside the sandbox"),
-        },
+    if review {
+        Decision::review("outside the sandbox; automatic review required")
+    } else {
+        Decision::ask("outside the sandbox")
     }
 }
 
@@ -1070,11 +961,11 @@ mod tests {
     }
 
     fn context<'a>(
-        policy: PermissionPolicy,
+        preset: PermissionPreset,
         boundary: Boundary,
         rules: &'a PermissionRules,
     ) -> PermissionContext<'a> {
-        PermissionContext::new(policy, boundary, rules)
+        PermissionContext::new(preset, boundary, rules)
     }
 
     fn decide_for(name: &str, input: &Value, context: &PermissionContext<'_>) -> Decision {
@@ -1086,126 +977,73 @@ mod tests {
     }
 
     #[test]
-    fn presets_map_to_policy() {
+    fn presets_map_to_sandbox_modes() {
         let expected = [
             (
-                PermissionPreset::Plan,
-                SandboxMode::ReadOnly,
-                ApprovalPolicy::Never,
-                EditMode::Deny,
-            ),
-            (
-                PermissionPreset::Default,
+                PermissionPreset::AskForApproval,
                 SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::OnRequest,
-                EditMode::Ask,
             ),
-            (
-                PermissionPreset::AcceptEdits,
-                SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::OnRequest,
-                EditMode::AcceptWorkspace,
-            ),
-            (
-                PermissionPreset::DontAsk,
-                SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::Never,
-                EditMode::Deny,
-            ),
-            (
-                PermissionPreset::Allow,
-                SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::Never,
-                EditMode::Allow,
-            ),
-            (
-                PermissionPreset::Bypass,
-                SandboxMode::DangerFullAccess,
-                ApprovalPolicy::Never,
-                EditMode::Allow,
-            ),
+            (PermissionPreset::ApproveForMe, SandboxMode::WorkspaceWrite),
+            (PermissionPreset::FullAccess, SandboxMode::DangerFullAccess),
+            (PermissionPreset::ReadOnly, SandboxMode::ReadOnly),
         ];
         assert_eq!(expected.len(), PermissionPreset::ALL.len());
-        for (preset, sandbox, approval, edit) in expected {
-            assert_eq!(
-                preset.policy(),
-                PermissionPolicy {
-                    sandbox,
-                    approval,
-                    edit
-                },
-                "preset {preset}"
-            );
+        for (preset, sandbox) in expected {
+            assert_eq!(preset.sandbox_mode(), sandbox, "preset {preset}");
         }
-        assert_eq!(
-            PermissionPolicy::default(),
-            PermissionPreset::Default.policy()
-        );
     }
 
     #[test]
     fn presets_round_trip_through_text_and_json() {
         for preset in PermissionPreset::ALL {
             assert_eq!(preset.to_string().parse::<PermissionPreset>(), Ok(preset));
+            assert_eq!(
+                serde_json::from_str::<PermissionPreset>(&format!("\"{preset}\"")).unwrap(),
+                preset
+            );
         }
         assert_eq!(
-            "plan".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::Plan)
+            "ask_for_approval".parse::<PermissionPreset>(),
+            Ok(PermissionPreset::AskForApproval)
         );
         assert_eq!(
-            "read-only".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::Plan)
+            "readonly".parse::<PermissionPreset>(),
+            Ok(PermissionPreset::ReadOnly)
         );
-        assert_eq!(
-            "read_only".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::Plan)
-        );
-        assert_eq!(
-            "ask".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::Default)
-        );
-        assert_eq!(
-            "accept_edits".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::AcceptEdits)
-        );
-        assert_eq!(
-            "dont-ask".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::DontAsk)
-        );
-        assert_eq!(
-            "danger-full-access".parse::<PermissionPreset>(),
-            Ok(PermissionPreset::Bypass)
-        );
-        assert!("wat".parse::<PermissionPreset>().is_err());
+        assert!("plan".parse::<PermissionPreset>().is_err());
+        assert!("default".parse::<PermissionPreset>().is_err());
+        assert!("accept-edits".parse::<PermissionPreset>().is_err());
+        assert!("bypass".parse::<PermissionPreset>().is_err());
 
         assert_eq!(
-            serde_json::to_string(&PermissionPreset::AcceptEdits).unwrap(),
-            "\"accept-edits\""
+            serde_json::to_string(&PermissionPreset::AskForApproval).unwrap(),
+            "\"ask-for-approval\""
         );
         assert_eq!(
-            serde_json::from_str::<PermissionPreset>("\"dont-ask\"").unwrap(),
-            PermissionPreset::DontAsk
+            serde_json::to_string(&PermissionPreset::ApproveForMe).unwrap(),
+            "\"approve-for-me\""
         );
         assert_eq!(
-            serde_json::from_str::<PermissionPreset>("\"read-only\"").unwrap(),
-            PermissionPreset::Plan
-        );
-        let policy = PermissionPolicy {
-            sandbox: SandboxMode::WorkspaceWrite,
-            approval: ApprovalPolicy::OnRequest,
-            edit: EditMode::AcceptWorkspace,
-        };
-        assert_eq!(
-            serde_json::to_string(&policy).unwrap(),
-            "{\"sandbox\":\"workspace-write\",\"approval\":\"on-request\",\"edit\":\"accept-workspace\"}"
+            serde_json::to_string(&PermissionPreset::FullAccess).unwrap(),
+            "\"full-access\""
         );
         assert_eq!(
-            serde_json::from_str::<PermissionPolicy>(
-                "{\"sandbox\":\"read-only\",\"approval\":\"never\",\"edit\":\"deny\"}"
-            )
-            .unwrap(),
-            PermissionPreset::Plan.policy()
+            serde_json::to_string(&PermissionPreset::ReadOnly).unwrap(),
+            "\"read-only\""
         );
+    }
+
+    #[test]
+    fn sandbox_modes_round_trip_through_text_and_json() {
+        for (text, mode) in [
+            ("read-only", SandboxMode::ReadOnly),
+            ("workspace-write", SandboxMode::WorkspaceWrite),
+            ("danger-full-access", SandboxMode::DangerFullAccess),
+        ] {
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(text.parse::<SandboxMode>(), Ok(mode));
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{text}\""));
+        }
     }
 
     #[test]
@@ -1397,9 +1235,8 @@ mod tests {
                 "deny": ["Bash(git status:*)"]
             }"#,
         );
-        let policy = PermissionPreset::Allow.policy();
-        let ctx = context(policy, Boundary::OutsideSandbox, &all);
-        assert_eq!(decide_for("bash", &call, &ctx).action, RuleAction::Deny);
+        let ctx = context(PermissionPreset::FullAccess, Boundary::OutsideSandbox, &all);
+        assert_eq!(decide_for("bash", &call, &ctx).action, DecisionAction::Deny);
 
         let ask_and_allow = rules(
             r#"{
@@ -1407,13 +1244,21 @@ mod tests {
                 "ask": ["Bash(git status:*)"]
             }"#,
         );
-        let ctx = context(policy, Boundary::OutsideSandbox, &ask_and_allow);
-        assert_eq!(decide_for("bash", &call, &ctx).action, RuleAction::Ask);
+        let ctx = context(
+            PermissionPreset::FullAccess,
+            Boundary::OutsideSandbox,
+            &ask_and_allow,
+        );
+        assert_eq!(decide_for("bash", &call, &ctx).action, DecisionAction::Ask);
 
         let allow_only = rules(r#"{"allow": ["Bash(git status:*)"]}"#);
-        let ctx = context(policy, Boundary::OutsideSandbox, &allow_only);
+        let ctx = context(
+            PermissionPreset::FullAccess,
+            Boundary::OutsideSandbox,
+            &allow_only,
+        );
         let decision = decide_for("bash", &call, &ctx);
-        assert_eq!(decision.action, RuleAction::Allow);
+        assert_eq!(decision.action, DecisionAction::Allow);
         assert!(decision.reason.contains("Bash(git status:*)"));
     }
 
@@ -1426,28 +1271,31 @@ mod tests {
                 "deny": ["Bash(rm:*)"]
             }"#,
         );
-        let policy = PermissionPreset::Default.policy();
-        let ctx = context(policy, Boundary::InsideSandbox, &rules);
+        let ctx = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &rules,
+        );
 
         let chained = json!({"command": "git status; ls"});
         let call = PermissionCall::new("bash", &chained);
         assert!(rules.allow_match(&call).is_none());
-        assert_eq!(decide(&call, &ctx).action, RuleAction::Allow);
+        assert_eq!(decide(&call, &ctx).action, DecisionAction::Allow);
 
         let destructive = json!({"command": "ls; rm -rf /"});
         let call = PermissionCall::new("bash", &destructive);
         assert!(rules.allow_match(&call).is_none());
-        assert_eq!(decide(&call, &ctx).action, RuleAction::Deny);
+        assert_eq!(decide(&call, &ctx).action, DecisionAction::Deny);
 
         let substituted = json!({"command": "echo $(rm -rf /)"});
         let call = PermissionCall::new("bash", &substituted);
         assert!(rules.allow_match(&call).is_none());
-        assert_eq!(decide(&call, &ctx).action, RuleAction::Deny);
+        assert_eq!(decide(&call, &ctx).action, DecisionAction::Deny);
 
         let pushed = json!({"command": "ls && git push --force"});
         let call = PermissionCall::new("bash", &pushed);
         assert!(rules.ask_match(&call).is_some());
-        assert_eq!(decide(&call, &ctx).action, RuleAction::Ask);
+        assert_eq!(decide(&call, &ctx).action, DecisionAction::Ask);
 
         let plain = json!({"command": "git status --short"});
         let call = PermissionCall::new("bash", &plain);
@@ -1489,30 +1337,37 @@ mod tests {
     #[test]
     fn protected_paths_are_denied_even_when_allowed_by_rules() {
         let rules = rules(r#"{"allow": ["Read(.env)", "Write(.git/**)", "Edit(.env)"]}"#);
-        let policy = PermissionPreset::Bypass.policy();
-        let ctx = context(policy, Boundary::InsideSandbox, &rules);
+        let ctx = context(
+            PermissionPreset::FullAccess,
+            Boundary::InsideSandbox,
+            &rules,
+        );
 
         assert_eq!(
             decide_for("read", &json!({"path": ".env"}), &ctx).action,
-            RuleAction::Deny
+            DecisionAction::Deny
         );
         assert_eq!(
             decide_for("write", &write_call(".git/config"), &ctx).action,
-            RuleAction::Deny
+            DecisionAction::Deny
         );
         assert_eq!(
             decide_for("edit", &write_call("nested/.env"), &ctx).action,
-            RuleAction::Deny
+            DecisionAction::Deny
         );
         assert!(
             decide_for("read", &json!({"path": "src/.envrc"}), &ctx).is_allowed(),
             "only .env itself is protected"
         );
 
-        let protected_boundary = context(policy, Boundary::ProtectedPath, &rules);
+        let protected_boundary = context(
+            PermissionPreset::FullAccess,
+            Boundary::ProtectedPath,
+            &rules,
+        );
         assert_eq!(
             decide_for("read", &json!({"path": "README.md"}), &protected_boundary).action,
-            RuleAction::Deny
+            DecisionAction::Deny
         );
         assert!(is_protected_path(Path::new("/repo/.git/HEAD")));
         assert!(is_protected_path(Path::new(".env")));
@@ -1520,334 +1375,301 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_gates_every_capability_except_read_and_state() {
-        let no_rules = PermissionRules::empty();
-        let policy = PermissionPreset::Plan.policy();
-        let ctx = context(policy, Boundary::InsideSandbox, &no_rules).with_plan_active(true);
+    fn plan_mode_allows_read_only_calls_and_confined_shell() {
+        let empty_rules = PermissionRules::empty();
+        let ctx = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &empty_rules,
+        )
+        .with_plan_active(true)
+        .with_sandbox_active(true);
 
-        assert!(decide_for("read", &json!({"path": "src/main.rs"}), &ctx).is_allowed());
-        assert!(decide_for("grep", &json!({"pattern": "x", "path": "."}), &ctx).is_allowed());
-        assert!(decide_for("todo", &json!({"action": "list"}), &ctx).is_allowed());
-        assert!(decide_for("exit_plan_mode", &json!({}), &ctx).is_allowed());
+        for (name, input) in [
+            ("read", json!({"path": "src/main.rs"})),
+            ("grep", json!({"pattern": "x", "path": "."})),
+            ("todo", json!({"action": "list"})),
+            ("exit_plan_mode", json!({})),
+        ] {
+            assert!(
+                decide_for(name, &input, &ctx).is_allowed(),
+                "{name} should be allowed in plan mode"
+            );
+        }
+        assert!(decide_for("bash", &json!({"command": "ls"}), &ctx).is_allowed());
 
         for (name, input) in [
             ("write", write_call("src/main.rs")),
             ("edit", json!({"path": "src/main.rs", "edits": []})),
-            ("bash", json!({"command": "ls"})),
             ("subagent", json!({"action": "start"})),
             ("mcp__github__create_issue", json!({})),
             ("codemode", json!({"code": "1"})),
         ] {
             assert_eq!(
                 decide_for(name, &input, &ctx).action,
-                RuleAction::Deny,
+                DecisionAction::Deny,
                 "{name}"
             );
         }
 
+        let no_sandbox = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &empty_rules,
+        )
+        .with_plan_active(true)
+        .with_sandbox_active(false);
+        assert_eq!(
+            decide_for("bash", &json!({"command": "ls"}), &no_sandbox).action,
+            DecisionAction::Deny,
+            "plan mode needs a working sandbox for shell commands"
+        );
+
+        let escalated = context(
+            PermissionPreset::AskForApproval,
+            Boundary::OutsideSandbox,
+            &empty_rules,
+        )
+        .with_plan_active(true)
+        .with_sandbox_active(true);
+        assert_eq!(
+            decide_for("bash", &json!({"command": "ls"}), &escalated).action,
+            DecisionAction::Deny,
+            "plan mode never allows shell commands outside the sandbox"
+        );
+
         let deny_read = rules(r#"{"deny": ["read"]}"#);
-        let ctx = context(policy, Boundary::InsideSandbox, &deny_read).with_plan_active(true);
+        let ctx = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &deny_read,
+        )
+        .with_plan_active(true)
+        .with_sandbox_active(true);
         assert_eq!(
             decide_for("read", &json!({"path": "src/main.rs"}), &ctx).action,
-            RuleAction::Deny
+            DecisionAction::Deny
+        );
+
+        let ask_write = rules(r#"{"ask": ["write"]}"#);
+        let ctx = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &ask_write,
+        )
+        .with_plan_active(true)
+        .with_sandbox_active(true);
+        assert_eq!(
+            decide_for("write", &write_call("src/main.rs"), &ctx).action,
+            DecisionAction::Ask
         );
     }
 
     #[test]
-    fn plan_state_restores_the_previous_policy() {
-        let mut policy = PermissionPreset::AcceptEdits.policy();
+    fn plan_state_restores_the_previous_preset_across_serde() {
+        let mut preset = PermissionPreset::ApproveForMe;
         let mut state = PlanState::new();
         assert!(!state.is_active());
         assert_eq!(state.plan(), None);
+        assert_eq!(state.previous_preset(), None);
 
-        state.activate(&mut policy);
+        state.activate(&mut preset);
         assert!(state.is_active());
         assert_eq!(state.plan(), None, "plan mode may start without text");
-        assert_eq!(policy, PermissionPreset::Plan.policy());
+        assert_eq!(preset, PermissionPreset::ReadOnly);
         assert_eq!(
-            state.previous_policy(),
-            Some(PermissionPreset::AcceptEdits.policy())
+            state.previous_preset(),
+            Some(PermissionPreset::ApproveForMe)
         );
 
         state.set_plan("investigate the bug");
         assert_eq!(state.plan(), Some("investigate the bug"));
 
-        state.activate(&mut policy);
+        let encoded = serde_json::to_value(&state).expect("serialize plan state");
+        assert_eq!(
+            encoded,
+            json!({
+                "active": true,
+                "plan": "investigate the bug",
+                "previousPreset": "approve-for-me",
+            })
+        );
+        let decoded: PlanState = serde_json::from_value(encoded).expect("deserialize plan state");
+        assert_eq!(decoded, state);
+
+        state.activate(&mut preset);
         assert_eq!(
             state.plan(),
             Some("investigate the bug"),
             "re-entering plan mode keeps submitted text"
         );
 
-        state.deactivate(&mut policy);
-        assert_eq!(state.plan(), None);
-        state.activate_with_plan(&mut policy, "narrow the plan");
-        assert_eq!(state.plan(), Some("narrow the plan"));
-
-        state.deactivate(&mut policy);
+        state.deactivate(&mut preset);
         assert!(!state.is_active());
+        assert_eq!(preset, PermissionPreset::ApproveForMe);
         assert_eq!(state.plan(), None);
-        assert_eq!(policy, PermissionPreset::AcceptEdits.policy());
-        assert_eq!(state.previous_policy(), None);
-    }
+        assert_eq!(state.previous_preset(), None);
 
-    #[test]
-    fn full_access_without_approvals_allows_outside_calls() {
-        let rules = PermissionRules::empty();
-        let bypass = context(
-            PermissionPreset::Bypass.policy(),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert!(decide_for("bash", &json!({"command": "make"}), &bypass).is_allowed());
-        assert!(decide_for("write", &write_call("/tmp/x"), &bypass).is_allowed());
-
-        let full_access_on_request = context(
-            PermissionPolicy {
-                sandbox: SandboxMode::DangerFullAccess,
-                approval: ApprovalPolicy::OnRequest,
-                edit: EditMode::Allow,
-            },
-            Boundary::OutsideSandbox,
-            &rules,
-        );
         assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &full_access_on_request).action,
-            RuleAction::Ask
-        );
-
-        let workspace_never = context(
-            PermissionPreset::Allow.policy(),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &workspace_never).action,
-            RuleAction::Deny
-        );
-
-        let workspace_on_request = context(
-            PermissionPreset::Default.policy(),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &workspace_on_request).action,
-            RuleAction::Ask
-        );
-
-        let read_only = context(
-            PermissionPreset::Plan.policy(),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &read_only).action,
-            RuleAction::Deny
-        );
-        assert_eq!(
-            decide_for(
-                "bash",
-                &json!({"command": "make"}),
-                &context(
-                    PermissionPreset::Plan.policy(),
-                    Boundary::SandboxUnavailable,
-                    &rules
-                )
-            )
-            .action,
-            RuleAction::Deny
+            serde_json::from_value::<PlanState>(json!({})).expect("empty plan state"),
+            PlanState::default()
         );
     }
 
     #[test]
-    fn edit_mode_governs_workspace_writes() {
-        let rules = PermissionRules::empty();
-        let write = write_call("src/main.rs");
-
-        let denied = context(
-            PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
-                edit: EditMode::Deny,
-            },
-            Boundary::InsideSandbox,
-            &rules,
+    fn effective_sandbox_mode_tracks_plan_state() {
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
         );
         assert_eq!(
-            decide_for("write", &write, &denied).action,
-            RuleAction::Deny
+            permissions.effective_sandbox_mode(),
+            SandboxMode::DangerFullAccess
         );
-        assert!(decide_for("bash", &json!({"command": "make"}), &denied).is_allowed());
-
-        let asked = context(
-            PermissionPreset::Default.policy(),
-            Boundary::InsideSandbox,
-            &rules,
-        );
-        assert_eq!(decide_for("write", &write, &asked).action, RuleAction::Ask);
-
-        let accepted = context(
-            PermissionPreset::AcceptEdits.policy(),
-            Boundary::InsideSandbox,
-            &rules,
-        );
-        assert!(decide_for("write", &write, &accepted).is_allowed());
-        let accepted_outside = context(
-            PermissionPreset::AcceptEdits.policy(),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
+        permissions.plan.activate(&mut permissions.preset);
+        assert_eq!(permissions.preset, PermissionPreset::ReadOnly);
+        assert_eq!(permissions.effective_sandbox_mode(), SandboxMode::ReadOnly);
+        permissions.plan.deactivate(&mut permissions.preset);
         assert_eq!(
-            decide_for("write", &write, &accepted_outside).action,
-            RuleAction::Ask
-        );
-
-        let allowed = context(
-            PermissionPreset::Allow.policy(),
-            Boundary::InsideSandbox,
-            &rules,
-        );
-        assert!(decide_for("write", &write, &allowed).is_allowed());
-    }
-
-    #[test]
-    fn session_grants_allow_exact_matchers_without_reopening_denials() {
-        let rules = rules(r#"{"deny": ["Bash(git push:*)"]}"#);
-        let grants = [
-            SessionGrant::allow(RuleMatcher::parse("Write(src/**)").unwrap()),
-            SessionGrant::allow(RuleMatcher::parse("Bash(git status:*)").unwrap()),
-            SessionGrant::allow(RuleMatcher::parse("Bash(git push:*)").unwrap()),
-        ];
-        let policy = PermissionPreset::Default.policy();
-        let ctx = context(policy, Boundary::OutsideSandbox, &rules).with_grants(&grants);
-
-        let write = decide_for("write", &write_call("src/main.rs"), &ctx);
-        assert_eq!(write.action, RuleAction::Allow);
-        assert!(write.reason.contains("Write(src/**)"));
-
-        assert_eq!(
-            decide_for("bash", &json!({"command": "git status"}), &ctx).action,
-            RuleAction::Allow
-        );
-        assert_eq!(
-            decide_for("bash", &json!({"command": "git push"}), &ctx).action,
-            RuleAction::Deny
-        );
-        assert_eq!(
-            decide_for("write", &write_call("docs/readme.md"), &ctx).action,
-            RuleAction::Ask
-        );
-        assert_eq!(
-            decide_for(
-                "write",
-                &write_call("src/main.rs"),
-                &context(policy, Boundary::OutsideSandbox, &rules)
-            )
-            .action,
-            RuleAction::Ask,
-            "grants are scoped to the context that carries them"
+            permissions.effective_sandbox_mode(),
+            SandboxMode::DangerFullAccess
         );
     }
 
     #[test]
-    fn grants_do_not_bypass_ask_rules_or_hard_policy_denials() {
-        let grants = [
-            SessionGrant::allow(RuleMatcher::parse("Edit(src/**)").unwrap()),
-            SessionGrant::allow(RuleMatcher::parse("Bash(git status:*)").unwrap()),
-        ];
-
-        let ask_rules = rules(r#"{"ask": ["Edit(src/**)"]}"#);
-        let ctx = context(
-            PermissionPreset::Allow.policy(),
-            Boundary::InsideSandbox,
-            &ask_rules,
-        )
-        .with_grants(&grants);
-        assert_eq!(
-            decide_for("edit", &write_call("src/main.rs"), &ctx).action,
-            RuleAction::Ask,
-            "an ask rule outranks a session grant"
-        );
-
-        let read_only_policy = PermissionPolicy {
-            sandbox: SandboxMode::ReadOnly,
-            approval: ApprovalPolicy::OnRequest,
-            edit: EditMode::Allow,
-        };
-        let no_rules = PermissionRules::empty();
-        let ctx =
-            context(read_only_policy, Boundary::InsideSandbox, &no_rules).with_grants(&grants);
-        assert_eq!(
-            decide_for("bash", &json!({"command": "git status"}), &ctx).action,
-            RuleAction::Deny,
-            "a read-only sandbox outranks a session grant"
-        );
-
-        let deny_edits_policy = PermissionPolicy {
-            sandbox: SandboxMode::WorkspaceWrite,
-            approval: ApprovalPolicy::OnRequest,
-            edit: EditMode::Deny,
-        };
-        let ctx =
-            context(deny_edits_policy, Boundary::InsideSandbox, &no_rules).with_grants(&grants);
-        assert_eq!(
-            decide_for("edit", &write_call("src/main.rs"), &ctx).action,
-            RuleAction::Deny,
-            "a denying edit policy outranks a session grant"
-        );
-
-        let ctx = context(
-            PermissionPreset::Allow.policy(),
-            Boundary::InsideSandbox,
-            &no_rules,
-        )
-        .with_grants(&grants);
-        assert_eq!(
-            decide_for("bash", &json!({"command": "git status"}), &ctx).action,
-            RuleAction::Allow,
-            "a grant still approves a call no hard check denies"
-        );
-    }
-
-    #[test]
-    fn read_only_tools_need_no_policy_and_unavailable_sandboxes_fail_closed() {
+    fn full_access_allows_outside_calls() {
         let rules = PermissionRules::empty();
         let ctx = context(
-            PermissionPreset::Plan.policy(),
-            Boundary::SandboxUnavailable,
+            PermissionPreset::FullAccess,
+            Boundary::OutsideSandbox,
             &rules,
         );
-        assert!(decide_for("read", &json!({"path": "src/main.rs"}), &ctx).is_allowed());
-        assert!(decide_for("process", &json!({"action": "read"}), &ctx).is_allowed());
+        assert!(decide_for("bash", &json!({"command": "make"}), &ctx).is_allowed());
+        assert!(decide_for("write", &write_call("/tmp/x"), &ctx).is_allowed());
         assert_eq!(
-            decide_for("bash", &json!({"command": "ls"}), &ctx).action,
-            RuleAction::Deny
+            decide_for("read", &json!({"path": ".env"}), &ctx).action,
+            DecisionAction::Deny
         );
+    }
 
-        let inside_read_only = context(
-            PermissionPreset::Plan.policy(),
-            Boundary::InsideSandbox,
-            &rules,
+    #[test]
+    fn read_only_preset_gates_writes_shell_and_other_tools() {
+        let rules = PermissionRules::empty();
+        let inside = context(PermissionPreset::ReadOnly, Boundary::InsideSandbox, &rules);
+        assert_eq!(
+            decide_for("write", &write_call("src/main.rs"), &inside).action,
+            DecisionAction::Deny
+        );
+        assert!(decide_for("bash", &json!({"command": "ls"}), &inside).is_allowed());
+        assert_eq!(
+            decide_for("subagent", &json!({"action": "start"}), &inside).action,
+            DecisionAction::Ask
         );
         assert_eq!(
-            decide_for("write", &write_call("src/main.rs"), &inside_read_only).action,
-            RuleAction::Deny
+            decide_for("mcp__github__create_issue", &json!({}), &inside).action,
+            DecisionAction::Ask
         );
+        assert_eq!(
+            decide_for("codemode", &json!({}), &inside).action,
+            DecisionAction::Ask
+        );
+        assert!(decide_for("read", &json!({"path": "src/main.rs"}), &inside).is_allowed());
 
-        let unavailable_on_request = context(
-            PermissionPolicy {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
-                edit: EditMode::Allow,
-            },
+        let outside = context(PermissionPreset::ReadOnly, Boundary::OutsideSandbox, &rules);
+        assert_eq!(
+            decide_for("bash", &json!({"command": "make"}), &outside).action,
+            DecisionAction::Ask
+        );
+        let unavailable = context(
+            PermissionPreset::ReadOnly,
             Boundary::SandboxUnavailable,
             &rules,
         );
         assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &unavailable_on_request).action,
-            RuleAction::Ask
+            decide_for("bash", &json!({"command": "make"}), &unavailable).action,
+            DecisionAction::Ask
         );
+    }
+
+    #[test]
+    fn ask_for_approval_allows_inside_and_asks_outside() {
+        let rules = PermissionRules::empty();
+        let inside = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &rules,
+        );
+        assert!(decide_for("write", &write_call("src/main.rs"), &inside).is_allowed());
+        assert!(decide_for("bash", &json!({"command": "make"}), &inside).is_allowed());
+
+        let outside = context(
+            PermissionPreset::AskForApproval,
+            Boundary::OutsideSandbox,
+            &rules,
+        );
+        assert_eq!(
+            decide_for("write", &write_call("/tmp/x"), &outside).action,
+            DecisionAction::Ask
+        );
+        assert_eq!(
+            decide_for("bash", &json!({"command": "make"}), &outside).action,
+            DecisionAction::Ask
+        );
+    }
+
+    #[test]
+    fn approve_for_me_reviews_outside_calls_instead_of_asking() {
+        let rules = PermissionRules::empty();
+        let inside = context(
+            PermissionPreset::ApproveForMe,
+            Boundary::InsideSandbox,
+            &rules,
+        );
+        assert!(decide_for("write", &write_call("src/main.rs"), &inside).is_allowed());
+        assert!(decide_for("bash", &json!({"command": "make"}), &inside).is_allowed());
+
+        let outside = context(
+            PermissionPreset::ApproveForMe,
+            Boundary::OutsideSandbox,
+            &rules,
+        );
+        let decision = decide_for("bash", &json!({"command": "make"}), &outside);
+        assert_eq!(decision.action, DecisionAction::Review);
+        assert_ne!(decision.action, DecisionAction::Ask);
+    }
+
+    #[test]
+    fn allow_rules_take_effect_before_preset_approval() {
+        let rules = rules(r#"{"allow": ["Bash(make:*)"]}"#);
+        for preset in [
+            PermissionPreset::AskForApproval,
+            PermissionPreset::ApproveForMe,
+        ] {
+            let ctx = context(preset, Boundary::OutsideSandbox, &rules);
+            let decision = decide_for("bash", &json!({"command": "make test"}), &ctx);
+            assert_eq!(decision.action, DecisionAction::Allow, "{preset}");
+            assert!(decision.reason.contains("Bash(make:*)"));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reviewer_trait_can_classify_a_review_request() {
+        struct AllowAll;
+        impl AutoReviewer for AllowAll {
+            fn review<'a>(&'a self, _request: &'a ReviewRequest) -> ReviewFuture<'a> {
+                Box::pin(async { ReviewDecision::Allow })
+            }
+        }
+
+        let reviewer: Box<dyn AutoReviewer> = Box::new(AllowAll);
+        let input = json!({"command": "make"});
+        let request = ReviewRequest::new(
+            &PermissionCall::new("bash", &input),
+            Boundary::OutsideSandbox,
+            PermissionPreset::ApproveForMe,
+        );
+        assert_eq!(reviewer.review(&request).await, ReviewDecision::Allow);
     }
 
     #[test]

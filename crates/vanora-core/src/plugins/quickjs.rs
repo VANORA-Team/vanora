@@ -1684,7 +1684,7 @@ module.exports = function (vanora) {
             command_executor: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             interaction: None,
             permissions: crate::permissions::SessionPermissions::new(
-                crate::legacy_permission_policy(crate::PermissionMode::Allow),
+                crate::legacy_permission_preset(crate::PermissionMode::Allow),
                 crate::permissions::PermissionRules::empty(),
                 false,
             ),

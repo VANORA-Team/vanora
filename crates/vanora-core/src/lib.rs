@@ -63,8 +63,8 @@ use crate::model_selection::{
     thinking_selection_entry, thinking_selection_from_name,
 };
 use crate::permissions::{
-    Boundary, PermissionCall, PermissionContext, PermissionPolicy, PermissionPreset,
-    PermissionRules, PlanState, RuleAction, SandboxMode, SessionPermissions, decide,
+    Boundary, DecisionAction, PermissionCall, PermissionPreset, PermissionRules, PlanState,
+    SandboxMode, SessionPermissions, decide,
 };
 use crate::queue::QueueRunState;
 use crate::sandbox::{SandboxCommandExecutor, SandboxExecutorConfig};
@@ -831,8 +831,8 @@ pub struct RunConfig {
     pub thinking_selection: ThinkingSelection,
     /// Policy for tools that may produce side effects.
     pub permission_mode: PermissionMode,
-    /// Claude-Code-style preset. When set, it supplies the two-axis policy and
-    /// starts plan mode for the `plan` preset. `None` keeps `permission_mode`.
+    /// Permission preset. When set, it selects the sandbox and approval
+    /// behavior. `None` keeps `permission_mode`.
     pub permission_preset: Option<crate::permissions::PermissionPreset>,
     /// Scheduling policy for calls in one assistant response. Parallel is the Pi default.
     pub tool_execution_mode: ToolExecutionMode,
@@ -1536,10 +1536,9 @@ impl RpcBashExecutionTask {
         };
         let decision = decide(
             &PermissionCall::new(&call.name, &call.input),
-            &PermissionContext::new(self.permissions.policy, boundary, &self.permissions.rules)
-                .with_plan_active(self.permissions.plan.is_active()),
+            &self.permissions.context(boundary),
         );
-        if decision.action != RuleAction::Allow {
+        if decision.action != DecisionAction::Allow {
             bail!("direct bash is not permitted: {}", decision.reason);
         }
         tools::run_rpc_bash(
@@ -1594,6 +1593,9 @@ pub struct AgentSession {
     append_system_prompt: Vec<String>,
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
+    /// Sandbox mode the current command executor was built for, so plan-mode
+    /// transitions rebuild it only when the effective mode changes.
+    command_executor_sandbox_mode: SandboxMode,
     messages: Vec<model::Message>,
     /// The last context estimate, kept so repeated stat reads during a turn do
     /// not rebuild the tool loadout and system prompt.
@@ -2307,11 +2309,11 @@ pub fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
     ))
 }
 
-pub(crate) fn legacy_permission_policy(mode: PermissionMode) -> PermissionPolicy {
+pub(crate) fn legacy_permission_preset(mode: PermissionMode) -> PermissionPreset {
     match mode {
-        PermissionMode::Allow => PermissionPreset::Bypass.policy(),
-        PermissionMode::Ask => PermissionPreset::Default.policy(),
-        PermissionMode::ReadOnly => PermissionPreset::Plan.policy(),
+        PermissionMode::Allow => PermissionPreset::FullAccess,
+        PermissionMode::Ask => PermissionPreset::AskForApproval,
+        PermissionMode::ReadOnly => PermissionPreset::ReadOnly,
     }
 }
 
@@ -2346,6 +2348,24 @@ fn build_command_executor(
         }
         Err(_) => Arc::new(LocalToolCommandExecutor::default()),
     }
+}
+
+/// Replace a command executor so it matches the session's effective sandbox.
+///
+/// Existing processes are terminated before the executor is swapped, and the
+/// returned mode records what the new executor was built for.
+fn rebuild_command_executor_for_session(
+    tool_dir: &Path,
+    command_executor: &mut Arc<dyn ToolCommandExecutor>,
+    permission: &mut SessionPermissions,
+) -> SandboxMode {
+    let sandbox_mode = permission.effective_sandbox_mode();
+    let mut sandbox_active = false;
+    let executor = build_command_executor(tool_dir, sandbox_mode, &mut sandbox_active);
+    command_executor.reset_sessions();
+    *command_executor = executor;
+    permission.sandbox_active = sandbox_active;
+    sandbox_mode
 }
 
 fn plugin_event_name(event: &AgentEvent) -> Option<plugins::PluginEventName> {
@@ -2480,28 +2500,24 @@ impl AgentSession {
             )
         })?;
         let tool_workspace = ToolWorkspace::local(&tool_dir)?;
-        let mut permission_policy = match config.permission_preset {
-            Some(preset) => preset.policy(),
-            None => legacy_permission_policy(config.permission_mode),
+        let permission_preset = match config.permission_preset {
+            Some(preset) => preset,
+            None => legacy_permission_preset(config.permission_mode),
         };
-        let mut plan = PlanState::new();
-        if config.permission_preset == Some(PermissionPreset::Plan) {
-            // Leave plan mode back into the normal confined default, not into
-            // the read-only policy that merely looks like plan mode.
-            permission_policy = PermissionPreset::Default.policy();
-            plan.activate(&mut permission_policy);
-        }
         let permission_rules = PermissionRules::load_project(&tool_dir)?;
         let mut sandbox_active = false;
-        let command_executor =
-            build_command_executor(&tool_dir, permission_policy.sandbox, &mut sandbox_active);
+        let command_executor = build_command_executor(
+            &tool_dir,
+            permission_preset.sandbox_mode(),
+            &mut sandbox_active,
+        );
         let permission = SessionPermissions {
-            policy: permission_policy,
-            plan,
+            preset: permission_preset,
+            plan: PlanState::new(),
             rules: permission_rules,
             sandbox_active,
         };
-        let legacy_permission_mode = crate::tools::permission_mode_for_policy(permission_policy);
+        let legacy_permission_mode = crate::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
         let context_files_enabled = !config.no_context_files;
         let context_agent_dir = config
@@ -2562,6 +2578,7 @@ impl AgentSession {
             append_system_prompt,
             tool_workspace,
             command_executor,
+            command_executor_sandbox_mode: permission_preset.sandbox_mode(),
             messages: Vec::new(),
             context_usage_cache: Mutex::new(None),
             #[cfg(test)]
@@ -3320,7 +3337,6 @@ impl AgentSession {
         };
         let (messages, retry_excluded_messages, goal, todos, plan, codemode_store, settings) =
             decode_persisted_session(&snapshot)?;
-        let resume_in_plan_preset = config.permission_preset == Some(PermissionPreset::Plan);
 
         let mut session = Self::new(config.with_session_defaults(settings))?;
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
@@ -3331,13 +3347,10 @@ impl AgentSession {
         session.todos = todos;
         session.permission.plan = plan;
         if session.permission.plan.is_active() {
-            session.permission.policy = PermissionPreset::Plan.policy();
-            session.permission_mode = PermissionMode::ReadOnly;
-        } else if resume_in_plan_preset {
-            session.permission.policy = PermissionPreset::Default.policy();
-            session.permission_mode =
-                crate::tools::permission_mode_for_policy(session.permission.policy);
+            session.permission.preset = PermissionPreset::ReadOnly;
         }
+        session.permission_mode = crate::tools::permission_mode_for(&session.permission);
+        session.sync_command_executor();
         session.codemode_store = codemode_store;
         *session
             .read_snapshot
@@ -3393,11 +3406,12 @@ impl AgentSession {
         self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();
-        let mut policy = self.permission.policy;
-        self.permission.plan.deactivate(&mut policy);
-        self.permission.policy = policy;
+        let mut preset = self.permission.preset;
+        self.permission.plan.deactivate(&mut preset);
+        self.permission.preset = preset;
         self.permission.plan = PlanState::default();
-        self.permission_mode = crate::tools::permission_mode_for_policy(policy);
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
         self.codemode_store.clear();
         self.session_allowed_tools.clear();
         self.invalidate_context_usage();
@@ -3518,9 +3532,10 @@ impl AgentSession {
         self.todos = todos;
         self.permission.plan = plan;
         if self.permission.plan.is_active() {
-            self.permission.policy = PermissionPreset::Plan.policy();
-            self.permission_mode = PermissionMode::ReadOnly;
+            self.permission.preset = PermissionPreset::ReadOnly;
         }
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
         self.codemode_store = codemode_store;
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;
@@ -3903,12 +3918,8 @@ impl AgentSession {
             Boundary::SandboxUnavailable
         };
         let permission_call = PermissionCall::new(&call.name, &call.input);
-        let decision = decide(
-            &permission_call,
-            &PermissionContext::new(self.permission.policy, boundary, &self.permission.rules)
-                .with_plan_active(self.permission.plan.is_active()),
-        );
-        let denied = (decision.action != RuleAction::Allow).then(|| {
+        let decision = decide(&permission_call, &self.permission.context(boundary));
+        let denied = (decision.action != DecisionAction::Allow).then(|| {
             format!(
                 "{}; use the bash tool when an approval is required",
                 decision.reason
@@ -4013,6 +4024,23 @@ impl AgentSession {
     /// Pi's bash output formatting remains in the shared core.
     pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
         self.command_executor = executor;
+        self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
+    }
+
+    /// Rebuild the command executor for the session's effective sandbox mode.
+    fn rebuild_command_executor(&mut self) {
+        self.command_executor_sandbox_mode = rebuild_command_executor_for_session(
+            &self.tool_dir,
+            &mut self.command_executor,
+            &mut self.permission,
+        );
+    }
+
+    /// Rebuild the executor only when the effective sandbox mode changed.
+    fn sync_command_executor(&mut self) {
+        if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
+            self.rebuild_command_executor();
+        }
     }
 
     /// Return the current plan-mode state.
@@ -4020,9 +4048,9 @@ impl AgentSession {
         &self.permission.plan
     }
 
-    /// Return the current two-axis permission policy.
-    pub fn permission_policy(&self) -> PermissionPolicy {
-        self.permission.policy
+    /// Return the current permission preset.
+    pub fn permission_preset(&self) -> PermissionPreset {
+        self.permission.preset
     }
 
     /// Apply a frontend-requested plan-mode mutation outside a model turn.
@@ -4042,12 +4070,12 @@ impl AgentSession {
             .filter(|plan| !plan.is_empty())
             .map(str::to_owned);
         let previous_plan = self.permission.plan.clone();
-        let previous_policy = self.permission.policy;
+        let previous_preset = self.permission.preset;
         let previous_mode = self.permission_mode;
         let changed = match action {
             "on" | "enter" | "start" => {
                 if !self.permission.plan.is_active() {
-                    self.permission.plan.activate(&mut self.permission.policy);
+                    self.permission.plan.activate(&mut self.permission.preset);
                 }
                 if let Some(plan) = plan_text {
                     self.permission.plan.set_plan(plan);
@@ -4056,7 +4084,7 @@ impl AgentSession {
             }
             "off" | "exit" | "stop" => {
                 if self.permission.plan.is_active() {
-                    self.permission.plan.deactivate(&mut self.permission.policy);
+                    self.permission.plan.deactivate(&mut self.permission.preset);
                 }
                 true
             }
@@ -4071,11 +4099,7 @@ impl AgentSession {
             "status" | "" => false,
             other => bail!("unknown plan action {other:?}; expected on, off, set, or status"),
         };
-        if self.permission.plan.is_active() {
-            self.permission_mode = PermissionMode::ReadOnly;
-        } else {
-            self.permission_mode = crate::tools::permission_mode_for_policy(self.permission.policy);
-        }
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         if changed
             && let Err(error) = append_session_entry(
                 self.persistence.as_ref(),
@@ -4085,10 +4109,12 @@ impl AgentSession {
             )
         {
             self.permission.plan = previous_plan;
-            self.permission.policy = previous_policy;
+            self.permission.preset = previous_preset;
             self.permission_mode = previous_mode;
+            self.sync_command_executor();
             return Err(error.context("could not persist plan state"));
         }
+        self.sync_command_executor();
         Ok(self.permission.plan.clone())
     }
 
@@ -4588,6 +4614,7 @@ impl AgentSession {
                 tool_dir,
                 tool_workspace,
                 command_executor,
+                command_executor_sandbox_mode,
                 messages,
                 read_snapshot,
                 compaction_active,
@@ -4781,6 +4808,13 @@ impl AgentSession {
                     &mut tracked_sink,
                 )
                 .await?;
+                if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
+                    *command_executor_sandbox_mode = rebuild_command_executor_for_session(
+                        tool_dir.as_path(),
+                        command_executor,
+                        permission,
+                    );
+                }
                 let cancelled = match outcome {
                     agent::RunPromptOutcome::Completed(cancelled) => cancelled,
                     agent::RunPromptOutcome::PendingSwitch {
@@ -5694,26 +5728,20 @@ module.exports = function (vanora) {
     }
 
     #[test]
-    fn plan_actions_persist_and_resume_with_the_previous_policy() {
+    fn plan_actions_persist_and_resume_with_the_previous_preset() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::Plan);
+        config.permission_preset = Some(PermissionPreset::ApproveForMe);
         let mut session =
             AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new()).unwrap();
         session.persist_pending_for_test().unwrap();
-        assert!(session.plan_state().is_active());
-        assert_eq!(session.permission_policy().sandbox, SandboxMode::ReadOnly);
-
-        session
-            .apply_plan_action(&json!({"action": "off"}))
-            .unwrap();
         assert!(!session.plan_state().is_active());
-        assert_eq!(
-            session.permission_policy(),
-            PermissionPreset::Default.policy()
-        );
+        assert_eq!(session.permission_preset(), PermissionPreset::ApproveForMe);
+
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
+        assert!(session.plan_state().is_active());
+        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
         session
             .apply_plan_action(&json!({"action": "set", "plan": "1. Add the gate"}))
             .unwrap();
@@ -5721,19 +5749,27 @@ module.exports = function (vanora) {
         let id = session.session_id().unwrap();
         drop(session);
 
-        let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+        let mut resumed = AgentSession::resume(config, store.clone(), id).unwrap();
         assert!(resumed.plan_state().is_active());
         assert_eq!(resumed.plan_state().plan(), Some("1. Add the gate"));
-        assert_eq!(resumed.permission_policy().sandbox, SandboxMode::ReadOnly);
+        assert_eq!(resumed.permission_preset(), PermissionPreset::ReadOnly);
 
-        // A persisted inactive plan must not keep a Plan preset session in
-        // read-only mode forever.
+        resumed
+            .apply_plan_action(&json!({"action": "off"}))
+            .unwrap();
+        assert_eq!(resumed.permission_preset(), PermissionPreset::ApproveForMe);
+
+        // A persisted inactive plan must not keep a session in read-only mode
+        // after it is resumed.
         let mut inactive_config = run_config(directory.path());
-        inactive_config.permission_preset = Some(PermissionPreset::Plan);
+        inactive_config.permission_preset = Some(PermissionPreset::ApproveForMe);
         let mut inactive =
             AgentSession::create_with_id(inactive_config.clone(), store.clone(), SessionId::new())
                 .unwrap();
         inactive.persist_pending_for_test().unwrap();
+        inactive
+            .apply_plan_action(&json!({"action": "on"}))
+            .unwrap();
         inactive
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
@@ -5742,18 +5778,63 @@ module.exports = function (vanora) {
         let resumed_inactive = AgentSession::resume(inactive_config, store, inactive_id).unwrap();
         assert!(!resumed_inactive.plan_state().is_active());
         assert_eq!(
-            resumed_inactive.permission_policy(),
-            PermissionPreset::Default.policy()
+            resumed_inactive.permission_preset(),
+            PermissionPreset::ApproveForMe
+        );
+    }
+
+    #[test]
+    fn plan_actions_switch_the_command_executor_sandbox_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let mut session = AgentSession::new(config).unwrap();
+        assert_eq!(
+            session.permission_preset(),
+            PermissionPreset::AskForApproval
+        );
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            SandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            session.command_executor_sandbox_mode,
+            SandboxMode::WorkspaceWrite
+        );
+
+        session.apply_plan_action(&json!({"action": "on"})).unwrap();
+        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            SandboxMode::ReadOnly
+        );
+        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
+
+        session
+            .apply_plan_action(&json!({"action": "off"}))
+            .unwrap();
+        assert_eq!(
+            session.permission_preset(),
+            PermissionPreset::AskForApproval
+        );
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            SandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            session.command_executor_sandbox_mode,
+            SandboxMode::WorkspaceWrite
         );
     }
 
     #[tokio::test]
-    async fn direct_rpc_bash_is_denied_in_plan_mode() {
+    async fn direct_rpc_bash_is_denied_in_plan_mode_without_a_sandbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::Plan);
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
         let mut session = AgentSession::new(config).unwrap();
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
+        session.permission.sandbox_active = false;
         let handle = session.rpc_bash_execution_handle();
         let task = handle.start("true", false);
         let error = task

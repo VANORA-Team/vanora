@@ -40,9 +40,7 @@ use crate::{
     TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::ToolCall,
-    permissions::{
-        Boundary, PermissionCall, PermissionContext, RuleAction, SessionPermissions, decide,
-    },
+    permissions::{Boundary, DecisionAction, PermissionCall, SessionPermissions, decide},
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
@@ -342,15 +340,14 @@ async fn authorize_action(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     let permission_call = PermissionCall::new(tool_name, &input);
-    let decision = decide(
-        &permission_call,
-        &PermissionContext::new(permissions.policy, boundary, &permissions.rules)
-            .with_plan_active(permissions.plan.is_active()),
-    );
+    let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
-        RuleAction::Allow => return Ok(()),
-        RuleAction::Deny => bail!("{}", decision.reason),
-        RuleAction::Ask => {}
+        DecisionAction::Allow => return Ok(()),
+        DecisionAction::Deny => bail!("{}", decision.reason),
+        DecisionAction::Ask => {}
+        // No AutoReviewer is wired into the core yet, so a review request falls
+        // back to the ordinary human approval prompt.
+        DecisionAction::Review => {}
     }
     if permissions.rules.ask_match(&permission_call).is_none()
         && session_allowed_tools.contains(permission_key)
@@ -564,7 +561,7 @@ pub(crate) async fn execute(
                 consume_cell_outcome(
                     outcome,
                     apply_effects,
-                    crate::tools::permission_mode_for_policy(permissions.policy),
+                    crate::tools::permission_mode_for(permissions),
                     interaction,
                     session_allowed_tools,
                     goal,
@@ -585,7 +582,7 @@ pub(crate) async fn execute(
         consume_cell_outcome(
             outcome,
             true,
-            crate::tools::permission_mode_for_policy(permissions.policy),
+            crate::tools::permission_mode_for(permissions),
             interaction,
             session_allowed_tools,
             goal,
@@ -1325,7 +1322,7 @@ async fn run_cell<S: CellEventSink>(
                         let background = job.background_subagents.clone();
                         let cancellation = job.cancellation.clone();
                         let subagent_permission_mode =
-                            crate::tools::permission_mode_for_policy(job.permissions.policy);
+                            crate::tools::permission_mode_for(&job.permissions);
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,

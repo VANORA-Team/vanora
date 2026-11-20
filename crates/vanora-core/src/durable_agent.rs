@@ -50,7 +50,7 @@ use crate::{
     AgentEvent, CancellationToken, GoalState, LocalToolCommandExecutor, PermissionMode,
     ProviderRequestOptions, RunConfig, SubagentConfig, TodoState, ToolCommandExecutor,
     ToolWorkspace, agent, codemode, context_files, mcp, model,
-    permissions::{PermissionPreset, PermissionRules, PlanState, SessionPermissions},
+    permissions::{PermissionRules, PlanState, SessionPermissions},
     provider, tools,
 };
 
@@ -150,17 +150,13 @@ impl DurableAgentBackend {
             .provider_client(None)?
             .model_image_resize()
             .cloned();
-        let mut policy = match config.permission_preset {
-            Some(preset) => preset.policy(),
-            None => crate::legacy_permission_policy(config.permission_mode),
+        let preset = match config.permission_preset {
+            Some(preset) => preset,
+            None => crate::legacy_permission_preset(config.permission_mode),
         };
-        let mut plan = PlanState::new();
-        if config.permission_preset == Some(PermissionPreset::Plan) {
-            plan.activate(&mut policy);
-        }
         let permission = SessionPermissions {
-            policy,
-            plan,
+            preset,
+            plan: PlanState::new(),
             rules: PermissionRules::load_project(&tool_dir)?,
             sandbox_active: false,
         };

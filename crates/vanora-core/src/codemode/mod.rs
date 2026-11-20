@@ -169,7 +169,7 @@ mod tests {
         cancellation: &CancellationToken,
     ) -> ToolResult {
         let mut permissions = crate::permissions::SessionPermissions::new(
-            crate::legacy_permission_policy(permission_mode),
+            crate::legacy_permission_preset(permission_mode),
             crate::permissions::PermissionRules::empty(),
             false,
         );
@@ -495,7 +495,7 @@ mod tests {
             &mut session,
             json!({
                 "code": r#"try {
-                    await tools.write({ path: "blocked.txt", content: "x" });
+                    await tools.write({ path: "../blocked.txt", content: "x" });
                     return "wrote";
                 } catch (error) {
                     return "permission: " + error;
@@ -517,7 +517,7 @@ mod tests {
             "{}",
             result.content
         );
-        assert!(!host.root.join("blocked.txt").exists());
+        assert!(!host.root.join("../blocked.txt").exists());
     }
 
     #[tokio::test]
