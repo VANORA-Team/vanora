@@ -1229,13 +1229,6 @@ impl SessionScope {
             Self::Current => Self::All,
         }
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Current => "Current",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1300,8 +1293,9 @@ fn unix_now_ms() -> u64 {
         })
 }
 
-/// The picker's relative age for the last message: `now` under a minute, minutes under an hour,
-/// hours under a day, and the UTC date before that. A session without a message shows `-`.
+/// The picker's relative age for the last message, in pi's units: `now` under a minute, then
+/// minutes under an hour, hours under a day, days under a week, weeks under a month, months
+/// under a year, and years. A session without a message shows `-`.
 fn session_picker_age_label(last_message_at_ms: Option<u64>, now_ms: u64) -> String {
     const MINUTE_MS: u64 = 60_000;
     const HOUR_MS: u64 = 3_600_000;
@@ -1310,40 +1304,39 @@ fn session_picker_age_label(last_message_at_ms: Option<u64>, now_ms: u64) -> Str
         return "-".to_owned();
     };
     let age_ms = now_ms.saturating_sub(last_message_at_ms);
-    if age_ms < MINUTE_MS {
+    let minutes = age_ms / MINUTE_MS;
+    let hours = age_ms / HOUR_MS;
+    let days = age_ms / DAY_MS;
+    if minutes < 1 {
         "now".to_owned()
-    } else if age_ms < HOUR_MS {
-        format!("{}m", age_ms / MINUTE_MS)
-    } else if age_ms < DAY_MS {
-        format!("{}h", age_ms / HOUR_MS)
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if hours < 24 {
+        format!("{hours}h")
+    } else if days < 7 {
+        format!("{days}d")
+    } else if days < 30 {
+        format!("{}w", days / 7)
+    } else if days < 365 {
+        format!("{}mo", days / 30)
     } else {
-        vanora_core::pi_iso_timestamp(last_message_at_ms)
-            .and_then(|timestamp| timestamp.get(..10).map(str::to_owned))
-            .unwrap_or_else(|| "-".to_owned())
+        format!("{}y", days / 365)
     }
 }
 
-/// The picker row's label column, marking the session the tab has open.
-fn session_picker_item_label(
-    item: &SessionPickerItem,
-    current_session: Option<SessionId>,
-) -> String {
-    let name = sanitize_single_line(&item.name);
-    if current_session == Some(item.id) {
-        format!("› {name}")
-    } else {
-        name
-    }
+/// The picker row's name column. The row's state colour, not a character in the text, marks the
+/// session the tab has open, so the column stays the plain name.
+fn session_picker_item_label(item: &SessionPickerItem) -> String {
+    sanitize_single_line(&item.name)
 }
 
-/// The picker row's detail column: the entry count and the detail Ctrl+P selects, the session
-/// file's path or the age of the last message.
-fn session_picker_item_detail(item: &SessionPickerItem, show_path: bool, now_ms: u64) -> String {
-    let detail = match (&item.path, show_path) {
-        (Some(path), true) => sanitize_single_line(&path.display().to_string()),
-        _ => session_picker_age_label(item.last_message_at_ms, now_ms),
-    };
-    format!("{} · {detail}", item.entries)
+/// The picker row's right-aligned stats: the entry count and the age of the last message.
+fn session_picker_item_stats(item: &SessionPickerItem, now_ms: u64) -> String {
+    format!(
+        "{} {}",
+        item.entries,
+        session_picker_age_label(item.last_message_at_ms, now_ms)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -25268,8 +25261,38 @@ mod tests {
         );
         assert_eq!(
             session_picker_age_label(Some(now - 24 * 3_600_000), now),
-            "2023-11-13",
-            "a day or more shows the UTC date of the last message"
+            "1d",
+            "a day is the first day age"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 6 * 24 * 3_600_000), now),
+            "6d",
+            "under a week counts days"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 7 * 24 * 3_600_000), now),
+            "1w",
+            "a week is the first week age"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 29 * 24 * 3_600_000), now),
+            "4w",
+            "under a month counts weeks"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 30 * 24 * 3_600_000), now),
+            "1mo",
+            "a month is the first month age"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 364 * 24 * 3_600_000), now),
+            "12mo",
+            "under a year counts months"
+        );
+        assert_eq!(
+            session_picker_age_label(Some(now - 365 * 24 * 3_600_000), now),
+            "1y",
+            "a year is the first year age"
         );
         assert_eq!(
             session_picker_age_label(Some(now + 60_000), now),
@@ -25284,45 +25307,32 @@ mod tests {
     }
 
     #[test]
-    fn session_picker_details_show_the_entries_with_the_age_or_the_path() {
+    fn session_picker_stats_show_the_entries_and_the_age() {
         let now = 1_700_000_000_000;
         let mut item = session_item(SessionId::new(), "alpha", None);
         item.entries = 4;
         item.last_message_at_ms = Some(now - 120_000);
-        item.path = Some(PathBuf::from("/work/.vanora/sessions/alpha.jsonl"));
         assert_eq!(
-            session_picker_item_detail(&item, false, now),
-            "4 · 2m",
-            "the detail column shows the entry count and the age"
+            session_picker_item_stats(&item, now),
+            "4 2m",
+            "the stats column shows the entry count and the age"
         );
+        item.last_message_at_ms = None;
         assert_eq!(
-            session_picker_item_detail(&item, true, now),
-            "4 · /work/.vanora/sessions/alpha.jsonl",
-            "Ctrl+P swaps the age for the session file"
-        );
-        item.path = None;
-        assert_eq!(
-            session_picker_item_detail(&item, true, now),
-            "4 · 2m",
-            "a session without a file keeps the age"
+            session_picker_item_stats(&item, now),
+            "4 -",
+            "a session without a message keeps the entry count"
         );
     }
 
     #[test]
-    fn session_picker_labels_mark_the_current_session() {
-        let id = SessionId::new();
-        let item = session_item(id, "alpha", None);
+    fn session_picker_labels_keep_the_name_free_of_state_markers() {
+        let item = session_item(SessionId::new(), "alpha\u{1b}[31m red", None);
         assert_eq!(
-            session_picker_item_label(&item, Some(id)),
-            "› alpha",
-            "the open session is marked in the label column"
+            session_picker_item_label(&item),
+            "alpha [31m red",
+            "the label is the flattened name, without a current-session marker"
         );
-        assert_eq!(
-            session_picker_item_label(&item, Some(SessionId::new())),
-            "alpha",
-            "another open session leaves the label alone"
-        );
-        assert_eq!(session_picker_item_label(&item, None), "alpha");
     }
 
     #[test]

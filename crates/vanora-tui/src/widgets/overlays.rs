@@ -9,18 +9,18 @@
 //! separate a block from the rows before it, which the previous block's trailing newline already
 //! did.
 
-use std::{borrow::Cow, iter};
+use std::{borrow::Cow, iter, path::Path};
 
 use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPickerKind, InteractionKind, ModelScope, SessionPicker, ThinkingSelection,
-    display_width, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
-    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
-    scoped_selection_label, session_picker_item_detail, session_picker_item_label,
-    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
-    widgets::text,
+    App, BranchPickerKind, InteractionKind, ModelScope, SessionPicker, SessionPickerItem,
+    SessionScope, ThinkingSelection, display_width, filtered_model_picker_items,
+    filtered_session_picker_items, keymap, login, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
+    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -85,27 +85,34 @@ fn dim_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
 /// One step of a picker footer hint: the actions that run it and the word that names it.
 type PickerHint = (&'static [&'static str], &'static str);
 
-/// The text of a picker footer row: `  {keys} {label} · …`, with every key set taken from the
-/// current keymap so an override reaches the hint without a second string.
-fn hint_content(app: &App, hints: &[PickerHint]) -> String {
-    let keymap = app.keymap.current();
-    let steps = hints
-        .iter()
-        .map(|(actions, label)| {
-            let keys = actions
-                .iter()
-                .map(|action| primary_display_keys(&keymap, action))
-                .collect::<Vec<_>>()
-                .join("/");
+/// The text of one hint row from the key set and the word of every step, ` · `-joined.
+fn hint_steps_text(steps: impl IntoIterator<Item = (String, &'static str)>) -> String {
+    steps
+        .into_iter()
+        .map(|(keys, label)| {
             if keys.is_empty() {
-                (*label).to_owned()
+                label.to_owned()
             } else {
                 format!("{keys} {label}")
             }
         })
         .collect::<Vec<_>>()
-        .join(" · ");
-    format!("  {steps}")
+        .join(" · ")
+}
+
+/// The text of a picker footer row: `  {keys} {label} · …`, with every key set taken from the
+/// current keymap so an override reaches the hint without a second string.
+fn hint_content(app: &App, hints: &[PickerHint]) -> String {
+    let keymap = app.keymap.current();
+    let steps = hints.iter().map(|(actions, label)| {
+        let keys = actions
+            .iter()
+            .map(|action| primary_display_keys(&keymap, action))
+            .collect::<Vec<_>>()
+            .join("/");
+        (keys, *label)
+    });
+    format!("  {}", hint_steps_text(steps))
 }
 
 /// One dim picker footer row, clipped to `width` so a narrow terminal never wraps a hint into
@@ -405,52 +412,303 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-fn session_picker_title(picker: &SessionPicker) -> String {
-    if picker.pending_delete.is_some() {
-        return "Delete session?".to_owned();
-    }
-    let named = if picker.named_only { " · named" } else { "" };
-    let query = sanitize_single_line(&picker.query);
-    if query.is_empty() {
-        format!(
-            "── Resume session · {}{named} · search: · sort: {} ──",
-            picker.scope.label(),
-            picker.sort.label()
-        )
-    } else {
-        format!(
-            "── Resume session · {}{named} · search: {query} · sort: {} ──",
-            picker.scope.label(),
-            picker.sort.label()
-        )
+/// One painted run of a session picker row: the text and the theme tokens and weight it prints
+/// with.
+struct RowRun {
+    text: String,
+    foreground: Option<&'static str>,
+    background: Option<&'static str>,
+    bold: bool,
+}
+
+/// One run in `foreground`, with no band behind it and no bold text.
+fn row_run(foreground: Option<&'static str>, text: impl Into<String>) -> RowRun {
+    RowRun {
+        text: text.into(),
+        foreground,
+        background: None,
+        bold: false,
     }
 }
 
-/// The session picker footer: search, walk, and resume; the delete confirmation replaces the
-/// list's keys with the two answers it accepts.
-fn session_picker_hints(picker: &SessionPicker) -> Vec<PickerHint> {
+/// The columns `runs` paint.
+fn runs_width(runs: &[RowRun]) -> usize {
+    runs.iter().map(|run| display_width(&run.text)).sum()
+}
+
+/// `runs` cut to `width` columns, so one row never wraps into the row below it.
+fn clip_runs(runs: impl IntoIterator<Item = RowRun>, width: usize) -> Vec<RowRun> {
+    let mut remaining = width;
+    let mut clipped = Vec::new();
+    for mut run in runs {
+        if remaining == 0 {
+            break;
+        }
+        let text = text::clip_text(&run.text, remaining);
+        remaining -= display_width(&text);
+        run.text = text;
+        if !run.text.is_empty() {
+            clipped.push(run);
+        }
+    }
+    clipped
+}
+
+/// The `selectedBg` band pi paints behind the selected row: every run of the row takes it.
+fn band_runs(runs: &mut [RowRun]) {
+    for run in runs {
+        run.background = Some("selectedBg");
+    }
+}
+
+/// One session picker row from its runs.
+fn runs_row(runs: Vec<RowRun>) -> Line<'static> {
+    text::line(
+        runs.into_iter()
+            .map(|run| {
+                let style = theme::style(run.foreground, run.background);
+                let style = if run.bold {
+                    style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                text::span(style, run.text)
+            })
+            .collect(),
+    )
+}
+
+/// The title pi writes over the session list; the scope is named here instead of in the rows.
+fn session_picker_title(picker: &SessionPicker) -> &'static str {
+    match picker.scope {
+        SessionScope::Current => "Resume Session (Current Folder)",
+        SessionScope::All => "Resume Session (All)",
+    }
+}
+
+/// The right half of the header: the scope indicator, the name filter, and the sort, each in the
+/// accent colour while it is the active choice.
+fn session_picker_status_runs(picker: &SessionPicker) -> Vec<RowRun> {
+    let active = |text: &str| row_run(Some("accent"), text);
+    let inactive = |text: &str| row_run(Some("muted"), text);
+    let mut runs = match picker.scope {
+        SessionScope::Current => vec![active("◉ Current Folder"), inactive(" | ○ All")],
+        SessionScope::All => vec![inactive("○ Current Folder | "), active("◉ All")],
+    };
+    let name = if picker.named_only { "Named" } else { "All" };
+    runs.push(row_run(None, "  "));
+    runs.push(inactive("Name: "));
+    runs.push(active(name));
+    runs.push(row_run(None, "  "));
+    runs.push(inactive("Sort: "));
+    runs.push(active(picker.sort.label()));
+    runs
+}
+
+/// The picker's first row: pi's title on the left and its status pushed to the right edge.
+fn session_picker_header_runs(picker: &SessionPicker, width: u16) -> Vec<RowRun> {
+    let width = usize::from(width.max(1));
+    let right = clip_runs(session_picker_status_runs(picker), width);
+    let right_width = runs_width(&right);
+    let title = text::clip_text(
+        session_picker_title(picker),
+        width.saturating_sub(right_width + 1),
+    );
+    let spacing = width.saturating_sub(display_width(&title) + right_width);
+    let mut title_run = row_run(Some("accent"), title);
+    title_run.bold = true;
+    let mut runs = vec![title_run];
+    if spacing > 0 {
+        runs.push(row_run(None, " ".repeat(spacing)));
+    }
+    runs.extend(right);
+    runs
+}
+
+/// The key pair that walks the list: pi's hints print the two arrows as `↑↓`, and a keymap that
+/// binds the walk to anything else keeps the display keys separated.
+fn select_keys_display(keymap: &keymap::Keymap) -> String {
+    let up = primary_display_keys(keymap, keymap::SELECT_UP);
+    let down = primary_display_keys(keymap, keymap::SELECT_DOWN);
+    match (arrow_glyph(&up), arrow_glyph(&down)) {
+        (Some(up), Some(down)) => format!("{up}{down}"),
+        _ => format!("{up}/{down}"),
+    }
+}
+
+/// The glyph pi's hints print for an arrow key.
+fn arrow_glyph(key: &str) -> Option<&'static str> {
+    match key {
+        "Up" => Some("↑"),
+        "Down" => Some("↓"),
+        _ => None,
+    }
+}
+
+/// The session picker's two hint rows, in pi's split: walking and filtering on the first, the
+/// actions on the second. A delete confirmation replaces them with the answers it takes.
+fn session_picker_hint_runs(app: &App, picker: &SessionPicker, width: u16) -> [Vec<RowRun>; 2] {
+    let width = usize::from(width.max(1));
+    let keymap = app.keymap.current();
+    let keys = |action: &str| primary_display_keys(&keymap, action);
     if picker.pending_delete.is_some() {
-        return vec![
-            (&[keymap::SELECT_CONFIRM], "confirm"),
-            (&[keymap::SELECT_CANCEL], "cancel"),
+        let answers = hint_steps_text([
+            (keys(keymap::SELECT_CONFIRM), "confirm"),
+            (keys(keymap::SELECT_CANCEL), "cancel"),
+        ]);
+        return [
+            clip_runs(
+                [row_run(Some("error"), format!("Delete session? {answers}"))],
+                width,
+            ),
+            Vec::new(),
         ];
     }
-    vec![
-        (&[], "type to search"),
-        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
-        (&[keymap::INPUT_TAB], "scope"),
-        (&[keymap::SESSION_RENAME], "rename"),
-        (&[keymap::SELECT_CONFIRM], "open"),
-        (&[keymap::SELECT_CANCEL], "cancel"),
+    let first = hint_steps_text([
+        (select_keys_display(&keymap), "select"),
+        (keys(keymap::INPUT_TAB), "scope"),
+        (keys(keymap::SESSION_TOGGLE_NAMED_FILTER), "named"),
+        (keys(keymap::SESSION_TOGGLE_PATH), "path"),
+        (keys(keymap::SESSION_TOGGLE_SORT), "sort"),
+        (keys(keymap::SESSION_DELETE), "delete"),
+    ]);
+    let second = hint_steps_text([
+        (keys(keymap::SELECT_CONFIRM), "open"),
+        (keys(keymap::SESSION_RENAME), "rename"),
+        (keys(keymap::SELECT_CANCEL), "cancel"),
+    ]);
+    [
+        clip_runs([row_run(Some("muted"), first)], width),
+        clip_runs([row_run(Some("muted"), second)], width),
     ]
+}
+
+/// The message pi prints for an empty list, naming the key that widens the filter.
+fn session_picker_empty_runs(app: &App, picker: &SessionPicker, width: u16) -> Vec<RowRun> {
+    let keymap = app.keymap.current();
+    let message = if picker.named_only {
+        format!(
+            "  No named sessions found. Press {} to show all.",
+            primary_display_keys(&keymap, keymap::SESSION_TOGGLE_NAMED_FILTER)
+        )
+    } else if picker.scope == SessionScope::Current {
+        format!(
+            "  No sessions in current folder. Press {} to view all.",
+            primary_display_keys(&keymap, keymap::INPUT_TAB)
+        )
+    } else {
+        "  No sessions found".to_owned()
+    };
+    clip_runs([row_run(Some("muted"), message)], usize::from(width.max(1)))
+}
+
+/// The colour pi paints a session row's name: the delete confirmation first, then the session the
+/// tab has open, then a name the user set.
+fn session_picker_name_color(
+    item: &SessionPickerItem,
+    picker: &SessionPicker,
+) -> Option<&'static str> {
+    if picker.pending_delete == Some(item.id) {
+        Some("error")
+    } else if picker.current_session == Some(item.id) {
+        Some("accent")
+    } else if item.is_named() {
+        Some("warning")
+    } else {
+        None
+    }
+}
+
+/// One session path with the home directory shortened to `~`, like pi's `shortenHomePath`.
+fn shorten_session_path(path: &Path, home: Option<&Path>) -> String {
+    let path = path.to_string_lossy();
+    sanitize_single_line(&crate::shorten_display_path(&path, None, home))
+}
+
+/// The prefix pi prints in front of the entry count: the session file while Ctrl+P shows paths,
+/// and the working directory while the scope lists every folder.
+fn session_picker_item_prefix(item: &SessionPickerItem, picker: &SessionPicker) -> String {
+    let home = crate::home_dir();
+    let mut prefix = String::new();
+    if picker.show_path
+        && let Some(path) = item.path.as_deref()
+    {
+        prefix.push_str(&shorten_session_path(path, home.as_deref()));
+        prefix.push(' ');
+    }
+    if picker.scope == SessionScope::All
+        && let Some(cwd) = item.cwd.as_deref()
+    {
+        prefix.push_str(&shorten_session_path(cwd, home.as_deref()));
+        prefix.push(' ');
+    }
+    prefix
+}
+
+/// One session row: pi's `› ` cursor, the name in its state colour, and the entry count with the
+/// age pushed to the right edge.
+fn session_picker_row_runs(
+    picker: &SessionPicker,
+    item: &SessionPickerItem,
+    selected: bool,
+    now_ms: u64,
+    width: u16,
+) -> Vec<RowRun> {
+    let width = usize::from(width.max(1));
+    let right = format!(
+        "{}{}",
+        session_picker_item_prefix(item, picker),
+        session_picker_item_stats(item, now_ms)
+    );
+    let right_width = display_width(&right);
+    let name = text::clip_text(
+        &session_picker_item_label(item),
+        width.saturating_sub(2 + right_width + 2).max(10),
+    );
+    let spacing = width
+        .saturating_sub(2 + display_width(&name) + right_width)
+        .max(1);
+    let mut name_run = row_run(session_picker_name_color(item, picker), name);
+    name_run.bold = selected;
+    let cursor = if selected { "› " } else { "  " };
+    let right_color = if picker.pending_delete == Some(item.id) {
+        "error"
+    } else {
+        "dim"
+    };
+    let mut runs = clip_runs(
+        [
+            row_run(selected.then_some("accent"), cursor),
+            name_run,
+            row_run(None, " ".repeat(spacing)),
+            row_run(Some(right_color), right),
+        ],
+        width,
+    );
+    if selected {
+        band_runs(&mut runs);
+    }
+    runs
+}
+
+/// The counter row pi prints under a list longer than the visible rows.
+fn session_picker_counter_runs(selected: usize, count: usize) -> Vec<RowRun> {
+    vec![row_run(
+        Some("muted"),
+        format!("  ({}/{count})", selected + 1),
+    )]
 }
 
 fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.session_picker else {
         return Vec::new();
     };
-    let title = session_picker_title(picker);
-    let mut rows = vec![header_row(title)];
+    let mut rows = vec![runs_row(session_picker_header_runs(picker, width))];
+    rows.extend(
+        session_picker_hint_runs(app, picker, width)
+            .into_iter()
+            .map(runs_row),
+    );
     if let Some(rename) = &picker.rename {
         let cursor = rename.cursor.min(rename.name.graphemes(true).count());
         let (before, after) = rename
@@ -478,8 +736,8 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         picker.sort,
         picker.named_only,
     );
-    if filtered.is_empty() && picker.named_only {
-        rows.push(muted_row("  No named sessions"));
+    if filtered.is_empty() {
+        rows.push(runs_row(session_picker_empty_runs(app, picker, width)));
     }
     let now_ms = unix_now_ms();
     const VISIBLE_PICKER_ITEMS: usize = 10;
@@ -493,24 +751,20 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let label = session_picker_item_label(item, picker.current_session);
-        let detail = session_picker_item_detail(item, picker.show_path, now_ms);
-        rows.push(select_row_with_cursor(
-            THREAD_CURSOR,
-            &label,
-            &detail,
+        rows.push(runs_row(session_picker_row_runs(
+            picker,
+            item,
             index == picker.selected,
+            now_ms,
             width,
-        ));
-    }
-    if filtered.len() > VISIBLE_PICKER_ITEMS {
-        rows.push(muted_row(format!(
-            "  ({}/{})",
-            picker.selected + 1,
-            filtered.len()
         )));
     }
-    rows.push(hint_row(app, width, &session_picker_hints(picker)));
+    if filtered.len() > VISIBLE_PICKER_ITEMS {
+        rows.push(runs_row(session_picker_counter_runs(
+            picker.selected,
+            filtered.len(),
+        )));
+    }
     block(rows)
 }
 
@@ -1313,6 +1567,61 @@ mod tests {
                 ));
             }),
         );
+        push(
+            "session picker with paths and folders".to_owned(),
+            app_with(|app| {
+                let mut items = session_items(3);
+                for item in &mut items {
+                    item.cwd = Some(PathBuf::from("/work/project"));
+                    item.path = Some(PathBuf::from("/work/.vanora/sessions/session.jsonl"));
+                }
+                let mut picker = session_picker_state(items, 1, None);
+                picker.show_path = true;
+                app.session_picker = Some(picker);
+            }),
+        );
+        push(
+            "session picker with no named sessions".to_owned(),
+            app_with(|app| {
+                let mut picker = session_picker_state(session_items(2), 0, None);
+                picker.named_only = true;
+                app.session_picker = Some(picker);
+            }),
+        );
+        push(
+            "session picker with no sessions in the folder".to_owned(),
+            app_with(|app| {
+                let mut items = session_items(2);
+                for item in &mut items {
+                    item.cwd = Some(PathBuf::from("/work/other"));
+                }
+                let mut picker = session_picker_state(items, 0, None);
+                picker.scope = SessionScope::Current;
+                picker.current_dir = Some(PathBuf::from("/work/project"));
+                app.session_picker = Some(picker);
+            }),
+        );
+        push(
+            "session picker with the open session".to_owned(),
+            app_with(|app| {
+                let mut items = session_items(2);
+                items[1].display_name = Some("session 1".to_owned());
+                let current = items[0].id;
+                let mut picker = session_picker_state(items, 1, None);
+                picker.current_session = Some(current);
+                app.session_picker = Some(picker);
+            }),
+        );
+        push(
+            "session picker confirming a delete".to_owned(),
+            app_with(|app| {
+                let items = session_items(2);
+                let deleted = items[1].id;
+                let mut picker = session_picker_state(items, 1, None);
+                picker.pending_delete = Some(deleted);
+                app.session_picker = Some(picker);
+            }),
+        );
 
         for (label, selected) in SELECTIONS {
             push(
@@ -1695,7 +2004,7 @@ mod tests {
     #[test]
     fn overlay_rows_match_the_frozen_ansi_overlay() {
         let cases = overlay_cases();
-        assert_eq!(cases.len(), 49, "every overlay state stays covered");
+        assert_eq!(cases.len(), 54, "every overlay state stays covered");
         for (label, app) in cases {
             for width in WIDTHS {
                 let legacy = legacy_transcript_overlay(&app, frame_width(width));
@@ -2082,7 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn session_picker_header_shows_the_scope_and_search() {
+    fn session_picker_query_and_scope_filter_the_rows() {
         init_test_theme();
         let mut items = session_items(3);
         items[0].cwd = Some(PathBuf::from("/work/other"));
@@ -2096,16 +2405,11 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 80);
-        assert_eq!(
-            row_text(&rows[1]),
-            "── Resume session · Current · search: SESSION 2 · sort: Recent ──",
-            "the header carries the scope, the query, and the sort"
-        );
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
-            body[2].starts_with("› session 2"),
+            body[4].starts_with("› session 2"),
             "the filtered match is the selected row: {:?}",
-            body[2]
+            body[4]
         );
         assert!(
             !body
@@ -2113,6 +2417,77 @@ mod tests {
                 .any(|row| row.contains("session 0") || row.contains("session 1")),
             "the scope and query hide the other sessions: {body:?}"
         );
+    }
+
+    #[test]
+    fn session_picker_header_keeps_the_title_on_the_left_and_the_status_on_the_right() {
+        init_test_theme();
+        let mut picker = session_picker_state(session_items(1), 0, None);
+        picker.scope = SessionScope::Current;
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 100);
+        let title = "Resume Session (Current Folder)";
+        let status = "◉ Current Folder | ○ All  Name: All  Sort: Recent";
+        let header = row_text(&rows[1]);
+        assert_eq!(
+            header,
+            format!(
+                "{title}{}{status}",
+                " ".repeat(100 - display_width(title) - display_width(status))
+            ),
+            "the title opens the row and the status fills its right edge"
+        );
+        assert_eq!(
+            text::line_width(&rows[1]),
+            100,
+            "the status ends at the terminal's right edge"
+        );
+        assert_eq!(rows[1].spans[0].content.as_ref(), title);
+        assert!(
+            rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD),
+            "pi bolds the title"
+        );
+        assert_eq!(rows[1].spans[0].style.fg, theme::fg("accent").fg);
+        assert!(
+            header.ends_with("Name: All  Sort: Recent"),
+            "the header names the name filter and the sort: {header:?}"
+        );
+    }
+
+    #[test]
+    fn session_picker_header_names_the_active_scope_name_filter_and_sort() {
+        init_test_theme();
+        let mut picker = session_picker_state(session_items(1), 0, None);
+        picker.sort = SessionSort::Name;
+        picker.named_only = true;
+        let app = app_with(|app| app.session_picker = Some(picker));
+        let header = row_text(&session_picker(&app, 120)[1]);
+        assert!(
+            header.starts_with("Resume Session (All)")
+                && header.ends_with("○ Current Folder | ◉ All  Name: Named  Sort: Name"),
+            "the scope title and the status follow the picker's state: {header:?}"
+        );
+    }
+
+    #[test]
+    fn session_picker_hint_rows_name_the_keymap_keys() {
+        init_test_theme();
+        let picker = session_picker_state(session_items(1), 0, None);
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 100);
+        assert_eq!(
+            row_text(&rows[2]),
+            "↑↓ select · Tab scope · Ctrl+N named · Ctrl+P path · Ctrl+S sort · Ctrl+D delete",
+            "the first hint row walks and filters the list"
+        );
+        assert_eq!(
+            row_text(&rows[3]),
+            "Enter open · Ctrl+R rename · Esc cancel",
+            "the second hint row carries the actions"
+        );
+        assert_eq!(rows[3].spans[0].style.fg, theme::fg("muted").fg);
     }
 
     /// Two picker items: the open session with a file and an age of a minute, and an older
@@ -2142,7 +2517,7 @@ mod tests {
     }
 
     #[test]
-    fn session_picker_rows_show_the_entries_age_and_current_marker() {
+    fn session_picker_rows_put_the_cursor_first_and_the_stats_last() {
         init_test_theme();
         let current = SessionId::new();
         let mut picker = session_picker_state(aged_session_items(current), 0, None);
@@ -2150,106 +2525,205 @@ mod tests {
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 80);
-        let current_row = row_text(&rows[2]);
-        assert!(
-            // The session list paints `› ` for the cursor and the open-session marker in the
-            // label is also `› ` until that marker becomes a colour.
-            current_row.starts_with("› › current session"),
-            "the open session is marked in the label column: {current_row:?}"
+        let selected = row_text(&rows[4]);
+        assert_eq!(
+            selected,
+            format!("› current session{}5 1m", " ".repeat(80 - 2 - 15 - 4)),
+            "the selected row opens with the cursor and ends with its stats"
+        );
+        let other = row_text(&rows[5]);
+        assert_eq!(
+            other,
+            format!("  older session{}2 30m", " ".repeat(80 - 2 - 13 - 5)),
+            "an unselected row keeps the two-column cursor gap"
+        );
+        assert_eq!(
+            rows[5].spans.len(),
+            4,
+            "the unselected row paints the cursor gap, the name, the spacing, and the stats"
         );
         assert!(
-            current_row.contains("5 · 1m"),
-            "the detail column carries the entry count and the age: {current_row:?}"
-        );
-        let other_row = row_text(&rows[3]);
-        assert!(
-            other_row.starts_with("  older session") && !other_row.contains('›'),
-            "a session that is not open keeps a plain label: {other_row:?}"
-        );
-        assert!(
-            other_row.contains("2 · 30m"),
-            "the older session keeps its own age: {other_row:?}"
+            !other.contains('›'),
+            "the open-session marker is a colour, not a character: {other:?}"
         );
     }
 
     #[test]
-    fn session_picker_path_toggle_replaces_the_age() {
+    fn session_picker_rows_colour_the_name_by_its_state() {
+        init_test_theme();
+        let current = SessionId::new();
+        let mut items = aged_session_items(current);
+        items.push(SessionPickerItem {
+            id: SessionId::new(),
+            name: "named session".to_owned(),
+            display_name: Some("named session".to_owned()),
+            entries: 1,
+            cwd: None,
+            last_message_at_ms: None,
+            path: None,
+        });
+        let mut picker = session_picker_state(items, 0, None);
+        picker.current_session = Some(current);
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 80);
+        let selected = &rows[4];
+        assert_eq!(
+            selected.spans[0].style.fg,
+            theme::fg("accent").fg,
+            "the cursor takes the accent colour"
+        );
+        assert_eq!(
+            selected.spans[1].style.fg,
+            theme::fg("accent").fg,
+            "the open session's name takes the accent colour"
+        );
+        assert!(
+            selected.spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD),
+            "the selected row bolds its name"
+        );
+        assert!(
+            selected
+                .spans
+                .iter()
+                .all(|span| span.style.bg == theme::bg("selectedBg").bg),
+            "the selected band covers every span of the row"
+        );
+        assert_eq!(
+            selected.spans.last().map(|span| span.style.fg),
+            Some(theme::fg("dim").fg),
+            "the stats take the dim colour"
+        );
+        let other = &rows[5];
+        assert_eq!(
+            other.spans[0].style.fg,
+            theme::style(None, None).fg,
+            "an unselected row paints no cursor"
+        );
+        assert_eq!(
+            other.spans[0].style.bg,
+            theme::style(None, None).bg,
+            "an unselected row paints no band"
+        );
+        let named = rows[6].spans[1].clone();
+        assert_eq!(
+            named.style.fg,
+            theme::fg("warning").fg,
+            "a name the user set takes the warning colour"
+        );
+        assert!(
+            !named.style.add_modifier.contains(Modifier::BOLD),
+            "the unselected name keeps its weight"
+        );
+    }
+
+    #[test]
+    fn session_picker_all_scope_prefixes_the_working_directory() {
+        init_test_theme();
+        let mut items = aged_session_items(SessionId::new());
+        items[1].cwd = Some(PathBuf::from("/work/project"));
+        let picker = session_picker_state(items, 0, None);
+        let app = app_with(|app| app.session_picker = Some(picker));
+
+        let rows = session_picker(&app, 120);
+        assert!(
+            row_text(&rows[5]).ends_with("/work/project 2 30m"),
+            "the all scope shows the folder in front of the stats: {:?}",
+            row_text(&rows[5])
+        );
+        assert!(
+            !row_text(&rows[5]).contains("/work/project /work/project"),
+            "a row without a folder keeps the stats alone: {:?}",
+            row_text(&rows[5])
+        );
+    }
+
+    #[test]
+    fn session_picker_path_toggle_prefixes_the_session_file() {
         init_test_theme();
         let mut picker = session_picker_state(aged_session_items(SessionId::new()), 0, None);
         picker.show_path = true;
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 120);
-        let current_row = row_text(&rows[2]);
+        let current_row = row_text(&rows[4]);
         assert!(
-            current_row.contains("5 · /work/.vanora/sessions/current.jsonl"),
-            "the detail column shows the session file: {current_row:?}"
+            current_row.ends_with("/work/.vanora/sessions/current.jsonl 5 1m"),
+            "the path leads the stats instead of replacing the age: {current_row:?}"
         );
         assert!(
-            !current_row.contains("1m"),
-            "the path replaces the age instead of extending the row: {current_row:?}"
-        );
-        assert!(
-            row_text(&rows[3]).contains("2 · 30m"),
-            "a session without a file keeps the age: {:?}",
-            row_text(&rows[3])
+            row_text(&rows[5]).ends_with("2 30m"),
+            "a session without a file keeps the stats: {:?}",
+            row_text(&rows[5])
         );
     }
 
     #[test]
-    fn session_picker_named_filter_reports_when_no_session_is_named() {
+    fn session_picker_empty_states_name_the_key_that_widens_the_list() {
         init_test_theme();
         let mut picker = session_picker_state(session_items(2), 0, None);
         picker.named_only = true;
         let app = app_with(|app| app.session_picker = Some(picker));
-
-        let rows = session_picker(&app, 80);
-        let header = row_text(&rows[1]);
-        assert!(
-            header.contains(" · named · "),
-            "the header carries the named filter: {header:?}"
+        assert_eq!(
+            row_text(&session_picker(&app, 80)[4]),
+            "  No named sessions found. Press Ctrl+N to show all.",
+            "the named filter names the key that drops it"
         );
-        assert!(
-            rows.iter()
-                .any(|row| row_text(row) == "  No named sessions"),
-            "the empty named list says so: {:?}",
-            rows.iter().map(row_text).collect::<Vec<_>>()
+
+        let mut picker = session_picker_state(session_items(2), 0, None);
+        picker.scope = SessionScope::Current;
+        picker.current_dir = Some(PathBuf::from("/work/project"));
+        let app = app_with(|app| app.session_picker = Some(picker));
+        assert_eq!(
+            row_text(&session_picker(&app, 80)[4]),
+            "  No sessions in current folder. Press Tab to view all.",
+            "the current scope names the key that widens it"
+        );
+
+        let app =
+            app_with(|app| app.session_picker = Some(session_picker_state(Vec::new(), 0, None)));
+        assert_eq!(
+            row_text(&session_picker(&app, 80)[4]),
+            "  No sessions found",
+            "an empty all-scope list only says it is empty"
         );
     }
 
     #[test]
-    fn session_picker_header_shows_the_sort_and_delete_confirmation() {
+    fn session_picker_delete_confirmation_colours_the_row_and_asks() {
         init_test_theme();
-        let mut picker = session_picker_state(session_items(2), 0, None);
-        picker.sort = SessionSort::Name;
-        let app = app_with(|app| app.session_picker = Some(picker));
-        let rows = session_picker(&app, 80);
-        assert!(
-            row_text(&rows[1]).contains(" · sort: Name ──"),
-            "the header carries the active sort: {:?}",
-            row_text(&rows[1])
-        );
-
-        let id = SessionId::new();
-        let mut picker = session_picker_state(session_items(2), 0, None);
+        let items = aged_session_items(SessionId::new());
+        let id = items[1].id;
+        let mut picker = session_picker_state(items, 1, None);
         picker.pending_delete = Some(id);
         let app = app_with(|app| app.session_picker = Some(picker));
-        let rows = session_picker(&app, 80);
+
+        let rows = session_picker(&app, 120);
+        assert!(
+            row_text(&rows[1]).starts_with("Resume Session (All)"),
+            "the header keeps naming the scope: {:?}",
+            row_text(&rows[1])
+        );
         assert_eq!(
-            row_text(&rows[1]),
-            "Delete session?",
-            "the header asks for confirmation"
+            row_text(&rows[2]),
+            "Delete session? Enter confirm · Esc cancel",
+            "the first hint row asks for the confirmation"
         );
-        assert!(
-            rows.iter()
-                .map(row_text)
-                .any(|row| row.contains("session 1")),
-            "the delete confirmation keeps the session list"
+        assert_eq!(rows[2].spans[0].style.fg, theme::fg("error").fg);
+        assert_eq!(row_text(&rows[3]), "", "the second hint row is empty");
+        let pending = &rows[5];
+        assert_eq!(
+            pending.spans[1].style.fg,
+            theme::fg("error").fg,
+            "the pending session's name takes the error colour"
         );
-        assert!(
-            row_text(&rows[rows.len() - 2]).contains("Enter confirm · Esc cancel"),
-            "the confirmation carries its own footer hints: {:?}",
-            row_text(&rows[rows.len() - 2])
+        assert_eq!(
+            pending.spans.last().map(|span| span.style.fg),
+            Some(theme::fg("error").fg),
+            "the pending session's stats take the error colour"
         );
     }
 
@@ -2322,7 +2796,7 @@ mod tests {
     }
 
     #[test]
-    fn every_picker_paints_its_keys_in_a_footer_row() {
+    fn every_picker_names_its_keys() {
         init_test_theme();
 
         let thinking = app_with(|app| app.thinking_picker = Some(thinking_picker()));
@@ -2356,26 +2830,26 @@ mod tests {
             row_text(&rows[2])
         );
 
+        // The session picker is the one panel whose keys sit in the header's hint rows, the way
+        // pi writes them, instead of in a footer.
         let session = app_with(|app| {
             app.session_picker = Some(session_picker_state(session_items(3), 0, None));
         });
         let rows = session_picker(&session, 240);
-        assert_panel_hint(
-            "session",
-            &rows,
-            &[
-                "type to search",
-                "Up/Down select",
-                "Tab scope",
-                "Ctrl+R rename",
-                "Enter open",
-                "Esc cancel",
-            ],
+        assert_eq!(
+            row_text(&rows[2]),
+            "↑↓ select · Tab scope · Ctrl+N named · Ctrl+P path · Ctrl+S sort · Ctrl+D delete",
+            "the first hint row carries the walk and the filters"
+        );
+        assert_eq!(
+            row_text(&rows[3]),
+            "Enter open · Ctrl+R rename · Esc cancel",
+            "the second hint row carries the actions"
         );
         assert!(
-            row_text(&rows[2]).starts_with("› "),
+            row_text(&rows[4]).starts_with("› "),
             "the session list paints the thread cursor: {:?}",
-            row_text(&rows[2])
+            row_text(&rows[4])
         );
 
         let tree = app_with(|app| {
@@ -2523,6 +2997,20 @@ mod tests {
         line.spans
             .iter()
             .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// The ANSI form of one session-picker row, built from the runs the line builder paints.
+    fn legacy_row(runs: &[RowRun]) -> String {
+        runs.iter()
+            .map(|run| {
+                let styled = theme::styled(run.foreground, run.background, &run.text);
+                if run.bold {
+                    format!("\x1b[1m{styled}\x1b[22m")
+                } else {
+                    styled
+                }
+            })
             .collect()
     }
 
@@ -2801,8 +3289,13 @@ mod tests {
             overlay.push_str(&legacy_hint_row(app, width, &theme_picker_hints()));
         }
         if let Some(picker) = &app.session_picker {
-            let title = session_picker_title(picker);
-            overlay.push_str(&theme::foreground("accent", &format!("\n{title}\n")));
+            overlay.push('\n');
+            overlay.push_str(&legacy_row(&session_picker_header_runs(picker, width)));
+            overlay.push('\n');
+            for runs in session_picker_hint_runs(app, picker, width) {
+                overlay.push_str(&legacy_row(&runs));
+                overlay.push('\n');
+            }
             if let Some(rename) = &picker.rename {
                 let cursor = rename.cursor.min(rename.name.graphemes(true).count());
                 let (before, after) = rename
@@ -2831,8 +3324,9 @@ mod tests {
                 picker.sort,
                 picker.named_only,
             );
-            if filtered.is_empty() && picker.named_only {
-                overlay.push_str(&theme::foreground("muted", "  No named sessions\n"));
+            if filtered.is_empty() {
+                overlay.push_str(&legacy_row(&session_picker_empty_runs(app, picker, width)));
+                overlay.push('\n');
             }
             let now_ms = unix_now_ms();
             const VISIBLE_PICKER_ITEMS: usize = 10;
@@ -2846,25 +3340,22 @@ mod tests {
                 .skip(start)
                 .take(VISIBLE_PICKER_ITEMS)
             {
-                let label = session_picker_item_label(item, picker.current_session);
-                let detail = session_picker_item_detail(item, picker.show_path, now_ms);
-                overlay.push_str(&legacy_select_row(
-                    THREAD_CURSOR,
-                    &label,
-                    &detail,
+                overlay.push_str(&legacy_row(&session_picker_row_runs(
+                    picker,
+                    item,
                     index == picker.selected,
+                    now_ms,
                     width,
-                ));
+                )));
                 overlay.push('\n');
             }
             if filtered.len() > VISIBLE_PICKER_ITEMS {
-                overlay.push_str(&theme::foreground(
-                    "muted",
-                    &format!("  ({}/{})", picker.selected + 1, filtered.len()),
-                ));
+                overlay.push_str(&legacy_row(&session_picker_counter_runs(
+                    picker.selected,
+                    filtered.len(),
+                )));
                 overlay.push('\n');
             }
-            overlay.push_str(&legacy_hint_row(app, width, &session_picker_hints(picker)));
         }
         if let Some(picker) = &app.branch_picker {
             let title = match picker.kind {
