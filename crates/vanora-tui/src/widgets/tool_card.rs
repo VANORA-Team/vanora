@@ -1,8 +1,9 @@
 //! The collapsed and expanded tool card rows.
 //!
 //! A collapsed card summarises the call and previews its output per tool, an
-//! expanded card adds the JSON arguments and the full result. Both are rows of
-//! spans, so the transcript wraps and paints them without re-parsing ANSI.
+//! expanded card shows the full result in its place. A tool without a renderer
+//! falls back to its JSON arguments. Both are rows of spans, so the transcript
+//! wraps and paints them without re-parsing ANSI.
 
 use std::path::Path;
 
@@ -210,7 +211,6 @@ fn expanded(
     card: &CardStyle,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
     let title = format!(
         "{}{}",
         if focused { "› " } else { "  " },
@@ -220,28 +220,32 @@ fn expanded(
     rows.push_styled(card.row("toolTitle"), &title);
     rows.push_styled(card.row("muted"), " · − Hide details");
     rows.newline();
-    rows.push_styled(card.row("muted"), "Input:");
-    rows.newline();
-    rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
-    rows.newline();
-    if let Some(output) = detail.output.as_deref() {
-        let (label, label_color) = if detail.is_error {
-            ("tool error", "error")
-        } else {
-            ("tool result", "success")
-        };
-        let output_color = if detail.is_error {
-            "error"
-        } else {
-            "toolOutput"
-        };
-        rows.push_styled(
-            card.row(label_color),
-            &format!("[{label}: {}]", sanitize_single_line(&detail.name)),
-        );
+    let result_only = shows_result_only(&detail.name);
+    if result_only {
+        push_expanded_result(detail, card, &mut rows);
+    } else {
+        let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
+        rows.push_styled(card.row("muted"), "Input:");
         rows.newline();
-        rows.push_styled(card.row(output_color), &sanitize_terminal_text(output));
+        rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
         rows.newline();
+        if let Some(output) = detail.output.as_deref() {
+            let (label, label_color) = if detail.is_error {
+                ("tool error", "error")
+            } else {
+                ("tool result", "success")
+            };
+            rows.push_styled(
+                card.row(label_color),
+                &format!("[{label}: {}]", sanitize_single_line(&detail.name)),
+            );
+            rows.newline();
+            rows.push_styled(
+                card.row(output_color(detail)),
+                &sanitize_terminal_text(output),
+            );
+            rows.newline();
+        }
     }
     let shown_lines = output_shown_lines(detail);
     if let Some(result_details) = detail.result_details.as_ref() {
@@ -408,6 +412,100 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
     ))
 }
 
+/// The tools whose expanded card paints the call's result instead of its JSON arguments.
+const RESULT_FIRST_TOOLS: [&str; 7] = ["bash", "read", "edit", "write", "grep", "find", "ls"];
+
+/// Whether `name` names a tool whose expanded card shows its result on its own.
+fn shows_result_only(name: &str) -> bool {
+    RESULT_FIRST_TOOLS.contains(&name)
+}
+
+/// The token an output row paints in: the error colour once the call failed.
+fn output_color(detail: &ToolCallDetails) -> &'static str {
+    if detail.is_error {
+        "error"
+    } else {
+        "toolOutput"
+    }
+}
+
+/// The expanded body of a result-first tool: its result instead of the input arguments.
+fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut Rows) {
+    let output_style = card.row(output_color(detail));
+    let push_output = |rows: &mut Rows, output: &str| {
+        if output.is_empty() {
+            return;
+        }
+        rows.push_styled(output_style, &sanitize_terminal_text(output));
+        rows.newline();
+    };
+    match detail.name.as_str() {
+        "read" => {
+            let path = detail.input.get("path").and_then(Value::as_str);
+            for line in expanded_read_lines(
+                detail.output.as_deref().unwrap_or_default(),
+                path,
+                output_style,
+            ) {
+                rows.push_spans(line.spans);
+                rows.newline();
+            }
+        }
+        "edit" => {
+            let has_diff = detail.result_details.as_ref().is_some_and(has_edit_diff)
+                || detail.preview_details.as_ref().is_some_and(has_edit_diff);
+            if !has_diff {
+                push_output(rows, detail.output.as_deref().unwrap_or_default());
+            }
+        }
+        "write" if !detail.is_error => match write_content_lines(detail) {
+            Some(lines) => {
+                for line in lines {
+                    rows.push_styled(output_style, &sanitize_terminal_text(line));
+                    rows.newline();
+                }
+            }
+            None => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+        },
+        _ => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+    }
+}
+
+/// The expanded read body: every output row, highlighted like the collapsed error preview.
+fn expanded_read_lines(output: &str, path: Option<&str>, style: Style) -> Vec<Line<'static>> {
+    let language = path.and_then(read_preview_language);
+    let mut in_block_comment = false;
+    output
+        .lines()
+        .map(|line| {
+            let sanitized = sanitize_terminal_text(line);
+            match &language {
+                Some(language) => text::line(markdown::highlight_tool_line(
+                    language,
+                    &sanitized,
+                    &mut in_block_comment,
+                )),
+                None => styled_row(style, sanitized),
+            }
+        })
+        .collect()
+}
+
+/// Whether a tool-details value carries an edit diff the card paints.
+fn has_edit_diff(details: &Value) -> bool {
+    details.get("editDiff").is_some() || details.get("diff").is_some()
+}
+
+/// The file body a write call carries, with the trailing blank lines trimmed.
+fn write_content_lines(detail: &ToolCallDetails) -> Option<Vec<&str>> {
+    let content = detail.input.get("content").and_then(Value::as_str)?;
+    let mut lines = content.lines().collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
 /// The output rows the card paints. A bash or read result records only how much output it dropped,
 /// so the truncation notice counts the shown rows from the output itself.
 fn output_shown_lines(detail: &ToolCallDetails) -> usize {
@@ -555,16 +653,9 @@ pub(crate) fn collapsed_write_preview(
     tool_details_key: &str,
     style: Style,
 ) -> (Vec<Line<'static>>, Option<String>) {
-    let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
+    let Some(lines) = write_content_lines(detail) else {
         return (Vec::new(), None);
     };
-    if content.is_empty() {
-        return (Vec::new(), None);
-    }
-    let mut lines = content.lines().collect::<Vec<_>>();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
     let total_lines = lines.len();
     let preview = lines
         .iter()
@@ -981,7 +1072,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 200);
+        assert_eq!(cases, 208);
     }
 
     #[test]
@@ -1490,30 +1581,302 @@ mod tests {
         let rows = card_texts(&lines);
         assert_eq!(rows[0], "   bash · − Hide details");
         assert_eq!(display_width(&texts(&lines)[0]), 60);
-        assert_eq!(rows[1], " Input:");
-        assert_eq!(rows[5], " [tool result: bash]");
-        assert_eq!(rows[7], " [Earlier live output omitted from this preview.]");
+        assert_eq!(rows[1], " ok", "the expanded bash card prints its output");
+        assert_eq!(rows[2], " [Earlier live output omitted from this preview.]");
         assert_eq!(
-            display_width(&texts(&lines)[7]),
+            display_width(&texts(&lines)[2]),
             60,
             "a row without a background of its own is still filled with the card's"
         );
-        assert_eq!(lines[7].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(lines[2].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
         assert_eq!(
-            lines[7].spans[1].style.fg,
+            lines[2].spans[1].style.fg,
             theme::fg("muted").fg,
             "the notice keeps its muted foreground"
         );
         assert_eq!(
-            lines[7].spans[1].style.bg,
+            lines[2].spans[1].style.bg,
             theme::bg("toolSuccessBg").bg,
             "the notice text sits on the card background"
         );
         assert_eq!(
-            display_width(&texts(&lines)[8]),
+            display_width(&texts(&lines)[3]),
             60,
             "the blank row that closes the card is a band too"
         );
+    }
+
+    #[test]
+    fn expanded_known_tool_cards_drop_the_input_arguments() {
+        init_test_theme();
+        let cases = [
+            (
+                "bash",
+                json!({"command": "cargo test", "env": {"RUST_LOG": "debug"}}),
+                "result row",
+            ),
+            (
+                "read",
+                json!({"path": "src/lib.rs", "offset": 3, "limit": 9}),
+                "result row",
+            ),
+            (
+                "edit",
+                json!({"path": "src/lib.rs", "oldText": "old", "newText": "new"}),
+                "result row",
+            ),
+            (
+                "write",
+                json!({"path": "out.txt", "content": "hello"}),
+                "hello",
+            ),
+            (
+                "grep",
+                json!({"pattern": "fn main", "glob": "*.rs"}),
+                "result row",
+            ),
+            (
+                "find",
+                json!({"pattern": "*.rs", "path": "src"}),
+                "result row",
+            ),
+            ("ls", json!({"path": "docs", "limit": 20}), "result row"),
+        ];
+        for (name, input, result_row) in cases {
+            let detail = with_output(tool_detail(name, input.clone()), "result row");
+            let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.contains("Input:") || row.contains('{') || row.contains('}')),
+                "{name} prints its arguments: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.trim_start() == result_row),
+                "{name} prints its result: {rows:?}"
+            );
+
+            let bare = tool_detail(name, input);
+            let bare_rows = card_texts(&render(&bare, true, false, 80, None, "Ctrl+O"));
+            assert!(
+                !bare_rows
+                    .iter()
+                    .any(|row| row.contains("Input:") || row.contains('{') || row.contains('}')),
+                "{name} without output still prints no arguments: {bare_rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_read_card_shows_the_whole_highlighted_output() {
+        init_test_theme();
+        let body = format!(
+            "fn main() {{\n{}",
+            (1..=30)
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let detail = with_output(tool_detail("read", json!({"path": "src/main.rs"})), &body);
+        let lines = render(&detail, true, false, 80, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+
+        assert!(
+            rows.iter().any(|row| row == " 30"),
+            "the expanded card keeps every row: {rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("more lines")));
+        assert!(rows.iter().any(|row| row == " fn main() {"));
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content == "fn" && span.style.fg == theme::fg("syntaxKeyword").fg),
+            "the expanded body keeps the read highlighting"
+        );
+    }
+
+    #[test]
+    fn expanded_failed_read_card_shows_the_whole_error() {
+        init_test_theme();
+        let output = (1..=30)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = failed(with_output(
+            tool_detail("read", json!({"path": "notes.md"})),
+            &output,
+        ));
+        let lines = render(&detail, true, false, 80, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+
+        assert!(rows.iter().any(|row| row == " 30"), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("more lines")));
+        assert_eq!(lines[1].spans[1].style.fg, theme::fg("error").fg);
+    }
+
+    #[test]
+    fn expanded_edit_card_shows_the_diff_without_the_result_line() {
+        init_test_theme();
+        let mut detail = with_output(
+            tool_detail(
+                "edit",
+                json!({"path": "src/lib.rs", "oldText": "old", "newText": "new"}),
+            ),
+            "Successfully replaced 1 occurrence(s)",
+        );
+        detail.preview_details = Some(json!({
+            "diff": "-old\n+new",
+            "editDiff": {
+                "path": "src/lib.rs",
+                "replacementCount": 1,
+                "addedLines": 1,
+                "removedLines": 1
+            }
+        }));
+        let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+
+        assert!(rows.iter().any(|row| row == " -old"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == " +new"), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("Successfully")));
+        assert!(!rows.iter().any(|row| row.contains("Input:")));
+    }
+
+    #[test]
+    fn expanded_edit_card_falls_back_to_the_result_without_a_diff() {
+        init_test_theme();
+        let detail = with_output(
+            tool_detail(
+                "edit",
+                json!({"path": "src/lib.rs", "oldText": "a", "newText": "b"}),
+            ),
+            "No changes made to src/lib.rs",
+        );
+        let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+
+        assert!(
+            rows.iter()
+                .any(|row| row == " No changes made to src/lib.rs"),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("Input:")));
+    }
+
+    #[test]
+    fn expanded_write_card_shows_the_whole_file_body() {
+        init_test_theme();
+        let content = (1..=15)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\n";
+        let detail = with_output(
+            tool_detail("write", json!({"path": "out.txt", "content": content})),
+            "Successfully wrote to out.txt",
+        );
+        let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+
+        assert!(rows.iter().any(|row| row == " 15"), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("more lines")));
+        assert!(!rows.iter().any(|row| row.contains("Input:")));
+    }
+
+    #[test]
+    fn expanded_write_error_card_shows_the_error_text() {
+        init_test_theme();
+        let detail = failed(with_output(
+            tool_detail("write", json!({"path": "out.txt", "content": "body"})),
+            "permission denied\nsecond row",
+        ));
+        let lines = render(&detail, true, false, 80, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+
+        assert_eq!(rows[1], " permission denied");
+        assert_eq!(rows[2], " second row");
+        assert_eq!(lines[1].spans[1].style.fg, theme::fg("error").fg);
+        assert!(
+            !rows.iter().any(|row| row == " body"),
+            "a failed write paints no file body: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_search_and_list_cards_show_the_whole_output() {
+        init_test_theme();
+        let output = (1..=25)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (name, input) in [
+            ("grep", json!({"pattern": "fn main", "path": "crates"})),
+            ("find", json!({"pattern": "*.rs", "path": "src"})),
+            ("ls", json!({"path": "docs"})),
+        ] {
+            let detail = with_output(tool_detail(name, input), &output);
+            let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+            assert!(
+                rows.iter().any(|row| row == " 25"),
+                "{name} keeps every row: {rows:?}"
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.contains("more lines") || row.contains("Input:")),
+                "{name}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_bash_card_shows_the_whole_output_and_its_timer() {
+        init_test_theme();
+        let output = (1..=12)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut detail = with_output(
+            tool_detail("bash", json!({"command": "cargo test"})),
+            &output,
+        );
+        detail.duration_ms = Some(4200);
+        let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+
+        assert_eq!(rows[0], "   bash · − Hide details");
+        assert_eq!(rows[1], " 1");
+        assert_eq!(rows[12], " 12");
+        assert_eq!(rows[13], " Took 4.2s");
+        assert_eq!(rows[14], "");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("earlier lines") || row.contains("Input:"))
+        );
+    }
+
+    #[test]
+    fn expanded_unknown_tool_card_keeps_the_input_json_and_labels() {
+        init_test_theme();
+        let detail = with_output(
+            tool_detail("custom", json!({"query": "hello"})),
+            "custom result",
+        );
+        let rows = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+
+        assert_eq!(rows[1], " Input:");
+        assert!(
+            rows.iter().any(|row| row.contains("\"query\": \"hello\"")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == " [tool result: custom]"));
+        assert!(rows.iter().any(|row| row == " custom result"));
+
+        let failed = failed(with_output(
+            tool_detail("custom", json!({"query": "hello"})),
+            "boom",
+        ));
+        let failed_rows = card_texts(&render(&failed, true, false, 80, None, "Ctrl+O"));
+        assert!(failed_rows.iter().any(|row| row == " [tool error: custom]"));
+        assert!(failed_rows.iter().any(|row| row == " boom"));
     }
 
     #[test]
@@ -1545,6 +1908,7 @@ mod tests {
         let expanded = card_texts(&render(&took, true, false, 80, None, "Ctrl+O"));
         assert_eq!(expanded.last().map(String::as_str), Some(""));
         assert_eq!(expanded[expanded.len() - 2], " Took 4.2s");
+        assert_eq!(expanded[expanded.len() - 3], " ok");
 
         let mut elapsed = running(bash());
         elapsed.duration_ms = Some(90_000);
@@ -1841,6 +2205,16 @@ mod tests {
                 )),
             ),
             ("edit diff preview", with_output(edit, "")),
+            (
+                "edit failed",
+                failed(with_output(
+                    tool_detail(
+                        "edit",
+                        json!({"path": "src/lib.rs", "oldText": "a", "newText": "b"}),
+                    ),
+                    "No changes made\nsecond row",
+                )),
+            ),
             ("edit expanded args", edit_expanded),
             ("edit running preview", edit_running),
             ("todo list preview", todo),
@@ -1945,16 +2319,9 @@ mod tests {
         detail: &ToolCallDetails,
         tool_details_key: &str,
     ) -> (Vec<String>, Option<String>) {
-        let Some(content) = detail.input.get("content").and_then(Value::as_str) else {
+        let Some(lines) = write_content_lines(detail) else {
             return (Vec::new(), None);
         };
-        if content.is_empty() {
-            return (Vec::new(), None);
-        }
-        let mut lines = content.lines().collect::<Vec<_>>();
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
-        }
         let total_lines = lines.len();
         let preview = lines
             .iter()
@@ -1982,12 +2349,25 @@ mod tests {
         if !is_error || output.is_empty() {
             return (Vec::new(), None);
         }
+        let rows = legacy_read_rows(output, path, "error", background);
+        let omitted_lines = rows.len().saturating_sub(MAX_ERROR_LINES);
+        let preview = rows.into_iter().take(MAX_ERROR_LINES).collect();
+        let notice =
+            (omitted_lines > 0).then(|| legacy_more_lines_hint(omitted_lines, tool_details_key));
+        (preview, notice)
+    }
+
+    /// Every row of a read body, highlighted like the collapsed error preview.
+    fn legacy_read_rows(
+        output: &str,
+        path: Option<&str>,
+        style: &str,
+        background: &str,
+    ) -> Vec<String> {
         let language = path.and_then(read_preview_language);
         let mut in_block_comment = false;
-        let output_lines = output.lines().collect::<Vec<_>>();
-        let preview = output_lines
-            .iter()
-            .take(MAX_ERROR_LINES)
+        output
+            .lines()
             .map(|line| {
                 let sanitized = sanitize_terminal_text(line);
                 match &language {
@@ -2003,14 +2383,66 @@ mod tests {
                         }
                         text::to_ansi(&[text::line(spans)])
                     }
-                    None => theme::styled(Some("error"), Some(background), &sanitized),
+                    None => theme::styled(Some(style), Some(background), &sanitized),
                 }
             })
-            .collect::<Vec<_>>();
-        let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
-        let notice =
-            (omitted_lines > 0).then(|| legacy_more_lines_hint(omitted_lines, tool_details_key));
-        (preview, notice)
+            .collect()
+    }
+
+    /// The expanded body of a result-first tool, before its details rows.
+    fn legacy_expanded_result(
+        detail: &ToolCallDetails,
+        background: &str,
+        width: usize,
+    ) -> Vec<String> {
+        let style = output_color(detail);
+        let band_output = |output: &str| -> Vec<String> {
+            if output.is_empty() {
+                return Vec::new();
+            }
+            legacy_band_rows(&sanitize_terminal_text(output), style, background, width)
+                .split('\n')
+                .map(str::to_owned)
+                .collect()
+        };
+        match detail.name.as_str() {
+            "read" => legacy_read_rows(
+                detail.output.as_deref().unwrap_or_default(),
+                detail.input.get("path").and_then(Value::as_str),
+                style,
+                background,
+            )
+            .iter()
+            .map(|row| legacy_band_row(row, background, width))
+            .collect(),
+            "edit" => {
+                let has_diff = detail.result_details.as_ref().is_some_and(has_edit_diff)
+                    || detail.preview_details.as_ref().is_some_and(has_edit_diff);
+                if has_diff {
+                    Vec::new()
+                } else {
+                    band_output(detail.output.as_deref().unwrap_or_default())
+                }
+            }
+            "write" if !detail.is_error => match write_content_lines(detail) {
+                Some(lines) => lines
+                    .into_iter()
+                    .map(|line| {
+                        legacy_band_row(
+                            &theme::styled(
+                                Some(style),
+                                Some(background),
+                                &sanitize_terminal_text(line),
+                            ),
+                            background,
+                            width,
+                        )
+                    })
+                    .collect(),
+                None => band_output(detail.output.as_deref().unwrap_or_default()),
+            },
+            _ => band_output(detail.output.as_deref().unwrap_or_default()),
+        }
     }
 
     /// The input diff the call stage paints before the server's preview diff arrives.
@@ -2251,14 +2683,13 @@ mod tests {
             return rows.join("\n");
         }
 
-        let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
         let title = format!(
             "{}{}",
             if focused { "› " } else { "  " },
             sanitize_single_line(&detail.name)
         );
         let mut expanded = format!(
-            "{}\n{}\n{}\n",
+            "{}\n",
             legacy_band_row(
                 &format!(
                     "{}{}",
@@ -2268,47 +2699,55 @@ mod tests {
                 background,
                 width,
             ),
-            legacy_band_row(
+        );
+        let result_only = shows_result_only(&detail.name);
+        if result_only {
+            for row in legacy_expanded_result(detail, background, width) {
+                expanded.push_str(&row);
+                expanded.push('\n');
+            }
+        } else {
+            let input =
+                serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
+            expanded.push_str(&legacy_band_row(
                 &theme::styled(Some("muted"), Some(background), "Input:"),
                 background,
                 width,
-            ),
-            legacy_band_rows(
+            ));
+            expanded.push('\n');
+            expanded.push_str(&legacy_band_rows(
                 &sanitize_terminal_text(&input),
                 "toolOutput",
                 background,
                 width,
-            ),
-        );
-        if let Some(output) = detail.output.as_deref() {
-            let label = if detail.is_error {
-                "tool error"
-            } else {
-                "tool result"
-            };
-            let label_color = if detail.is_error { "error" } else { "success" };
-            expanded.push_str(&format!(
-                "{}\n{}\n",
-                legacy_band_row(
-                    &theme::styled(
-                        Some(label_color),
-                        Some(background),
-                        &format!("[{label}: {}]", sanitize_single_line(&detail.name))
-                    ),
-                    background,
-                    width,
-                ),
-                legacy_band_rows(
-                    &sanitize_terminal_text(output),
-                    if detail.is_error {
-                        "error"
-                    } else {
-                        "toolOutput"
-                    },
-                    background,
-                    width,
-                )
             ));
+            expanded.push('\n');
+            if let Some(output) = detail.output.as_deref() {
+                let label = if detail.is_error {
+                    "tool error"
+                } else {
+                    "tool result"
+                };
+                let label_color = if detail.is_error { "error" } else { "success" };
+                expanded.push_str(&format!(
+                    "{}\n{}\n",
+                    legacy_band_row(
+                        &theme::styled(
+                            Some(label_color),
+                            Some(background),
+                            &format!("[{label}: {}]", sanitize_single_line(&detail.name))
+                        ),
+                        background,
+                        width,
+                    ),
+                    legacy_band_rows(
+                        &sanitize_terminal_text(output),
+                        output_color(detail),
+                        background,
+                        width,
+                    )
+                ));
+            }
         }
         if let Some(result_details) = detail.result_details.as_ref() {
             for line in legacy_render_tool_result_details(
