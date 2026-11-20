@@ -1337,14 +1337,57 @@ fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
-    let encoded = STANDARD.encode(text.as_bytes());
-    let mut stdout = io::stdout();
-    if write!(stdout, "\x1b]52;c;{encoded}\x07").is_err() || stdout.flush().is_err() {
-        Err("OSC 52 clipboard write failed".to_owned())
+/// How OSC 52 has to be wrapped so it reaches the outer terminal: tmux and GNU
+/// screen swallow a bare OSC 52 and only forward it as a passthrough payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Osc52Transport {
+    Terminal,
+    Tmux,
+    Screen,
+}
+
+/// Picks the OSC 52 wrapper from the `$TMUX` and `$STY` multiplexer markers.
+fn osc52_transport(in_tmux: bool, in_screen: bool) -> Osc52Transport {
+    if in_tmux {
+        Osc52Transport::Tmux
+    } else if in_screen {
+        Osc52Transport::Screen
     } else {
-        Ok(())
+        Osc52Transport::Terminal
     }
+}
+
+fn terminal_osc52_transport() -> Osc52Transport {
+    osc52_transport(env::var_os("TMUX").is_some(), env::var_os("STY").is_some())
+}
+
+/// Encodes `text` as an OSC 52 clipboard write in the wrapper `transport` needs.
+/// tmux only forwards a DCS passthrough when every escape inside the payload is
+/// doubled; screen forwards the payload verbatim.
+fn osc52_sequence(transport: Osc52Transport, text: &str) -> String {
+    let encoded = STANDARD.encode(text.as_bytes());
+    match transport {
+        Osc52Transport::Terminal => format!("\x1b]52;c;{encoded}\x07"),
+        Osc52Transport::Tmux => format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\"),
+        Osc52Transport::Screen => format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\"),
+    }
+}
+
+/// Writes one OSC 52 sequence and flushes it, so the copy reaches the terminal
+/// before the next frame repaints.
+fn write_osc52_to(
+    writer: &mut impl Write,
+    transport: Osc52Transport,
+    text: &str,
+) -> std::result::Result<(), String> {
+    writer
+        .write_all(osc52_sequence(transport, text).as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("OSC 52 clipboard write failed: {error}"))
+}
+
+pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<(), String> {
+    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text)
 }
 
 /// Plan approval choices in panel order, paired with their panel label.
@@ -3956,4 +3999,138 @@ pub(crate) fn queue_follow_up_prompt(
         message.clone(),
         message,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records the writes and flushes a clipboard sequence performs.
+    #[derive(Default)]
+    struct RecordingWriter {
+        written: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    struct BrokenWriter;
+
+    impl Write for BrokenWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "no terminal"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn osc52_payload_is_base64_of_the_selected_bytes() {
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Terminal, "hi"),
+            "\x1b]52;c;aGk=\x07"
+        );
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Terminal, "hé"),
+            format!("\x1b]52;c;{}\x07", STANDARD.encode("hé".as_bytes()))
+        );
+    }
+
+    #[test]
+    fn osc52_wraps_the_payload_for_tmux_with_doubled_escapes() {
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Tmux, "hi"),
+            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+        );
+        assert!(
+            osc52_sequence(Osc52Transport::Tmux, "hi").contains("\x1b\x1b]52;c;"),
+            "tmux only forwards passthrough payloads with doubled escapes"
+        );
+    }
+
+    #[test]
+    fn osc52_wraps_the_payload_for_screen() {
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Screen, "hi"),
+            "\x1bP\x1b]52;c;aGk=\x07\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc52_keeps_empty_text_a_single_well_formed_sequence() {
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Terminal, ""),
+            "\x1b]52;c;\x07"
+        );
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Tmux, ""),
+            "\x1bPtmux;\x1b\x1b]52;c;\x07\x1b\\"
+        );
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Screen, ""),
+            "\x1bP\x1b]52;c;\x07\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc52_encodes_a_maximum_copy_as_one_unbroken_sequence() {
+        // MAX_COPY_BYTES of UTF-8 text: the payload is the largest a copy can hand over.
+        let text = "ä".repeat(50_000);
+        assert_eq!(text.len(), 100_000);
+        let encoded = STANDARD.encode(text.as_bytes());
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Terminal, &text),
+            format!("\x1b]52;c;{encoded}\x07")
+        );
+        assert!(!encoded.contains('\x1b') && !encoded.contains('\x07'));
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Tmux, &text),
+            format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+        );
+        assert_eq!(
+            osc52_sequence(Osc52Transport::Screen, &text),
+            format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
+        );
+    }
+
+    #[test]
+    fn osc52_transport_prefers_tmux_over_screen_and_defaults_to_the_terminal() {
+        assert_eq!(osc52_transport(true, false), Osc52Transport::Tmux);
+        assert_eq!(osc52_transport(false, true), Osc52Transport::Screen);
+        assert_eq!(osc52_transport(false, false), Osc52Transport::Terminal);
+        assert_eq!(
+            osc52_transport(true, true),
+            Osc52Transport::Tmux,
+            "an inherited $STY must not hide a tmux session"
+        );
+    }
+
+    #[test]
+    fn osc52_write_flushes_the_wrapped_sequence() {
+        let mut writer = RecordingWriter::default();
+        write_osc52_to(&mut writer, Osc52Transport::Screen, "hi").unwrap();
+        assert_eq!(writer.written, b"\x1bP\x1b]52;c;aGk=\x07\x1b\\");
+        assert_eq!(writer.flushes, 1);
+    }
+
+    #[test]
+    fn osc52_write_reports_a_terminal_write_failure() {
+        let error = write_osc52_to(&mut BrokenWriter, Osc52Transport::Terminal, "hi").unwrap_err();
+        assert!(
+            error.starts_with("OSC 52 clipboard write failed"),
+            "{error}"
+        );
+    }
 }
