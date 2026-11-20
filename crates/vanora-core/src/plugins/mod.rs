@@ -412,6 +412,14 @@ impl PluginManager {
             .flat_map(|host| host.commands().iter())
     }
 
+    /// Whether any loaded plugin declares a handler for `event`.
+    pub fn subscribes(&self, event: PluginEventName) -> bool {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| plugin.host.as_ref())
+            .any(|host| host.events().contains(&event))
+    }
+
     /// Load one plugin package. Fails if the plugin id, a tool name, or a
     /// command name collides with an already loaded plugin.
     pub async fn load_plugin(
@@ -681,6 +689,7 @@ mod tests {
         assert!(manager.is_empty());
         assert_eq!(manager.tools().count(), 0);
         assert_eq!(manager.commands().count(), 0);
+        assert!(!manager.subscribes(PluginEventName::MessageUpdate));
     }
 
     #[test]

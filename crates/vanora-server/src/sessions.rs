@@ -24,7 +24,7 @@ use vanora_protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     SessionActiveBash, SessionActiveCompaction, SessionActiveRun, SessionBashSummary,
     SessionCompactionSummary, SessionListItem, SessionRunSummary, SessionSettingChange,
-    SessionSnapshotResponse, SessionStateChange,
+    SessionSnapshotResponse, SessionStateChange, serialized_json_size,
 };
 
 use crate::active_run::ActiveRun;
@@ -507,7 +507,9 @@ impl SessionEventHub {
         update: ActivityUpdate<'_>,
     ) -> Result<()> {
         if let RpcOutputRecord::Event(event) = &record {
-            let record_bytes = serde_json::to_vec(event).context("serialize server event")?;
+            // Reconnect limits only need the compact encoded length; measuring it
+            // skips the serialized copy the broadcast never uses.
+            let record_size = serialized_json_size(event).context("serialize server event")?;
             let mut journal = mutex_lock(&self.journal);
             journal.cursor = journal
                 .cursor
@@ -518,7 +520,7 @@ impl SessionEventHub {
                 ActivityUpdate::Unchanged => {}
                 ActivityUpdate::PromptEvent(runtime_event) => {
                     if let Some(run) = journal.active_run.as_mut() {
-                        run.observe(runtime_event, event, record_bytes.len());
+                        run.observe(runtime_event, event, record_size);
                     }
                 }
                 ActivityUpdate::PromptSettled(run) => {
@@ -547,23 +549,23 @@ impl SessionEventHub {
                     journal.pending_counts = (steering, follow_up);
                 }
             }
-            if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+            if record_size <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 while journal.events.len() >= EVENT_JOURNAL_CAPACITY
-                    || journal.bytes + record_bytes.len() > EVENT_JOURNAL_MAX_BYTES
+                    || journal.bytes + record_size > EVENT_JOURNAL_MAX_BYTES
                 {
                     let Some(expired) = journal.events.pop_front() else {
                         break;
                     };
                     journal.bytes = journal.bytes.saturating_sub(expired.bytes);
                 }
-                journal.bytes += record_bytes.len();
+                journal.bytes += record_size;
                 journal.events.push_back(JournaledEvent {
                     cursor,
-                    bytes: record_bytes.len(),
+                    bytes: record_size,
                     record: record.clone(),
                 });
             }
-            let published_record = if record_bytes.len() <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+            let published_record = if record_size <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 record
             } else {
                 RpcOutputRecord::Event(json!({ "type": "server_resync_required" }))

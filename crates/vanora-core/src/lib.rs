@@ -46,6 +46,7 @@ mod tool_sampling;
 pub mod tools;
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -168,9 +169,9 @@ pub use tool_fs::{
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{
-    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND, CompactionEntryData,
-    EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId, SessionMetadata,
-    SessionSnapshot, SessionStore,
+    AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
+    CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,
+    SessionMetadata, SessionSnapshot, SessionStore,
 };
 
 /// Parse bounded Pi-style RPC image content while retaining the original
@@ -1594,6 +1595,11 @@ pub struct AgentSession {
     tool_workspace: ToolWorkspace,
     command_executor: Arc<dyn ToolCommandExecutor>,
     messages: Vec<model::Message>,
+    /// The last context estimate, kept so repeated stat reads during a turn do
+    /// not rebuild the tool loadout and system prompt.
+    context_usage_cache: Mutex<Option<ContextUsageCache>>,
+    #[cfg(test)]
+    context_usage_computations: AtomicUsize,
     read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
     compaction_active: Arc<AtomicBool>,
     retry_excluded_messages: std::collections::HashSet<usize>,
@@ -1635,6 +1641,33 @@ pub struct AgentSession {
     settings: Option<Arc<VanoraSettings>>,
 }
 
+/// Inputs that change the token estimate besides the conversation itself.
+/// Tools are keyed without the message count so a new message can reuse the
+/// loadout built for the previous estimate of the same model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ToolsRevision {
+    mcp_definitions: usize,
+    mcp_deferred: bool,
+    plugin_tools: usize,
+    allowed_tools: u64,
+    codemode_mode: CodeModeMode,
+    codemode_inline_budget: Option<usize>,
+}
+
+struct ContextUsageCache {
+    identity: (String, String, String),
+    context_window: u64,
+    tools_revision: ToolsRevision,
+    messages_len: usize,
+    excluded: Vec<usize>,
+    tool_specs: Vec<model::ToolSpec>,
+    value: Value,
+}
+
+fn excluded_matches(cached: &[usize], current: &std::collections::HashSet<usize>) -> bool {
+    cached.len() == current.len() && cached.iter().all(|index| current.contains(index))
+}
+
 /// Result returned after a frontend (not model) goal mutation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1674,6 +1707,21 @@ struct Persistence {
     /// setup entries in `read_snapshot` until the first user or assistant
     /// message, matching Pi's lazy session files.
     persisted: AtomicBool,
+    /// The session file this handle wrote with its last append. `read_snapshot`
+    /// is current only while the file still has exactly this state.
+    appended: Mutex<Option<AppendedSnapshotState>>,
+    #[cfg(test)]
+    loads: AtomicUsize,
+}
+
+/// File state produced by one append, used to reuse `read_snapshot` while it is
+/// still the newest write to the session file.
+#[derive(Clone, Copy)]
+struct AppendedSnapshotState {
+    len: u64,
+    modified: Option<SystemTime>,
+    entry_count: usize,
+    active_leaf: Option<EntryId>,
 }
 
 impl Persistence {
@@ -1682,6 +1730,9 @@ impl Persistence {
             store,
             id,
             persisted: AtomicBool::new(false),
+            appended: Mutex::new(None),
+            #[cfg(test)]
+            loads: AtomicUsize::new(0),
         }
     }
 
@@ -1690,6 +1741,9 @@ impl Persistence {
             store,
             id,
             persisted: AtomicBool::new(true),
+            appended: Mutex::new(None),
+            #[cfg(test)]
+            loads: AtomicUsize::new(0),
         }
     }
 
@@ -1702,13 +1756,68 @@ impl Persistence {
         read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
     ) -> Result<vanora_session::SessionSnapshot> {
         if self.is_persisted() {
-            Ok(self.store.load(self.id)?)
-        } else {
-            Ok(read_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone())
+            if let Some(snapshot) = self.appended_snapshot(read_snapshot) {
+                return Ok(snapshot);
+            }
+            #[cfg(test)]
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.store.load(self.id)?);
         }
+        Ok(read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    /// Return the in-memory copy while it still describes the file this handle
+    /// last appended to. A file length or timestamp this handle did not write
+    /// means another writer changed the session, so the caller must reload.
+    fn appended_snapshot(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    ) -> Option<vanora_session::SessionSnapshot> {
+        let appended = self
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .copied()?;
+        let metadata = std::fs::metadata(self.store.session_path(self.id)).ok()?;
+        if metadata.len() != appended.len || metadata.modified().ok() != appended.modified {
+            return None;
+        }
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.entries.len() != appended.entry_count
+            || snapshot.active_leaf != appended.active_leaf
+        {
+            return None;
+        }
+        Some(snapshot.clone())
+    }
+
+    fn remember_appended(&self, read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>) {
+        let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
+            return;
+        };
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AppendedSnapshotState {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            entry_count: snapshot.entries.len(),
+            active_leaf: snapshot.active_leaf,
+        });
+    }
+
+    #[cfg(test)]
+    fn load_count(&self) -> usize {
+        self.loads.load(Ordering::Relaxed)
     }
 
     fn append(
@@ -1719,11 +1828,31 @@ impl Persistence {
         persist_now: bool,
     ) -> Result<vanora_session::SessionEntry> {
         if self.is_persisted() {
-            let entry = self.store.append(self.id, kind, data)?;
-            let snapshot = self.store.load(self.id)?;
-            *read_snapshot
+            let AppendedSessionEntry { entry, index } =
+                self.store.append_with_index(self.id, kind, data)?;
+            let mut local = read_snapshot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The store just wrote at `index`, so a copy with exactly that many
+            // entries only needs the appended entry instead of a full reload.
+            let in_sync = local.entries.len() == index;
+            if in_sync {
+                local.entries.push(entry.clone());
+                local.active_leaf = Some(entry.id);
+            }
+            drop(local);
+            if in_sync {
+                self.remember_appended(read_snapshot);
+            } else {
+                *read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    self.store.load(self.id)?;
+                *self
+                    .appended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
             return Ok(entry);
         }
 
@@ -1738,6 +1867,8 @@ impl Persistence {
                 return Err(error.into());
             }
             self.persisted.store(true, Ordering::Release);
+            drop(snapshot);
+            self.remember_appended(read_snapshot);
         }
         Ok(entry)
     }
@@ -2217,6 +2348,35 @@ fn build_command_executor(
     }
 }
 
+fn plugin_event_name(event: &AgentEvent) -> Option<plugins::PluginEventName> {
+    use plugins::PluginEventName as Event;
+    Some(match event {
+        AgentEvent::AgentStart => Event::AgentStart,
+        AgentEvent::AgentEnd => Event::AgentEnd,
+        AgentEvent::AgentSettled { .. } => Event::AgentSettled,
+        AgentEvent::TurnStart { .. } => Event::TurnStart,
+        AgentEvent::TurnEnd { .. } => Event::TurnEnd,
+        AgentEvent::MessageStart { .. } => Event::MessageStart,
+        AgentEvent::TextDelta { .. } => Event::MessageUpdate,
+        AgentEvent::MessageEnd { .. } => Event::MessageEnd,
+        AgentEvent::ToolCallStart { .. } => Event::ToolExecutionStart,
+        AgentEvent::ToolCallOutput { .. } => Event::ToolExecutionUpdate,
+        AgentEvent::ToolCallEnd { .. } => Event::ToolExecutionEnd,
+        _ => return None,
+    })
+}
+
+/// Build the notification only when a plugin subscribed to its event.
+fn subscribed_plugin_notification(
+    plugins: &plugins::PluginManager,
+    event: &AgentEvent,
+) -> Option<(plugins::PluginEventName, Value)> {
+    if !plugins.subscribes(plugin_event_name(event)?) {
+        return None;
+    }
+    plugin_notification(event)
+}
+
 fn plugin_notification(event: &AgentEvent) -> Option<(plugins::PluginEventName, Value)> {
     use plugins::PluginEventName as Event;
     Some(match event {
@@ -2403,6 +2563,9 @@ impl AgentSession {
             tool_workspace,
             command_executor,
             messages: Vec::new(),
+            context_usage_cache: Mutex::new(None),
+            #[cfg(test)]
+            context_usage_computations: AtomicUsize::new(0),
             read_snapshot,
             compaction_active: Arc::new(AtomicBool::new(false)),
             retry_excluded_messages: std::collections::HashSet::new(),
@@ -2462,6 +2625,7 @@ impl AgentSession {
         self.queue.set_plugins(Arc::clone(&plugins));
         self.plugins = plugins;
         self.plugins_started = false;
+        self.invalidate_context_usage();
     }
 
     /// Install settings used by plugin `ctx.settings.get`.
@@ -2719,28 +2883,111 @@ impl AgentSession {
                 }));
             }
         }
+        let tools_revision = self.tools_revision();
+        let mut cache = self
+            .context_usage_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.context_window == context_window
+            && cached.tools_revision == tools_revision
+            && cached.messages_len == self.messages.len()
+            && cached.identity.0 == identity.0
+            && cached.identity.1 == identity.1
+            && cached.identity.2 == identity.2
+            && excluded_matches(&cached.excluded, &self.retry_excluded_messages)
+        {
+            return Some(cached.value.clone());
+        }
+        #[cfg(test)]
+        self.context_usage_computations
+            .fetch_add(1, Ordering::Relaxed);
         let context =
             agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
-        let tools = agent::current_model_tool_specs(
-            &context,
-            &self.mcp,
-            Some(self.plugins.as_ref()),
-            None,
-            self.subagent_config.codemode_mode,
-            self.subagent_config.codemode_inline_budget,
-        )
-        .ok()?;
+        let same_tools = cache.as_ref().is_some_and(|cached| {
+            cached.tools_revision == tools_revision
+                && cached.identity.0 == identity.0
+                && cached.identity.1 == identity.1
+                && cached.identity.2 == identity.2
+        });
+        let tool_specs = if same_tools {
+            cache
+                .as_ref()
+                .map(|cached| cached.tool_specs.clone())
+                .unwrap_or_default()
+        } else {
+            agent::current_model_tool_specs(
+                &context,
+                &self.mcp,
+                Some(self.plugins.as_ref()),
+                None,
+                self.subagent_config.codemode_mode,
+                self.subagent_config.codemode_inline_budget,
+            )
+            .ok()?
+        };
         let tokens = provider::estimate::estimate_context_tokens(
             &context,
             &self.system_prompt_with_skills(),
-            &tools,
+            &tool_specs,
         );
         let percent = tokens as f64 / context_window as f64 * 100.0;
-        Some(serde_json::json!({
+        let value = serde_json::json!({
             "tokens": tokens,
             "contextWindow": context_window,
             "percent": percent,
-        }))
+        });
+        let mut excluded = self
+            .retry_excluded_messages
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        excluded.sort_unstable();
+        *cache = Some(ContextUsageCache {
+            identity: (
+                identity.0.to_owned(),
+                identity.1.to_owned(),
+                identity.2.to_owned(),
+            ),
+            context_window,
+            tools_revision,
+            messages_len: self.messages.len(),
+            excluded,
+            tool_specs,
+            value: value.clone(),
+        });
+        Some(value)
+    }
+
+    fn tools_revision(&self) -> ToolsRevision {
+        let allowed_tools = self
+            .session_allowed_tools
+            .iter()
+            .fold(0_u64, |combined, name| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                name.hash(&mut hasher);
+                combined ^ hasher.finish()
+            });
+        ToolsRevision {
+            mcp_definitions: self.mcp.definitions().len(),
+            mcp_deferred: self.mcp.has_deferred_tools(),
+            plugin_tools: self.plugins.tools().count(),
+            allowed_tools,
+            codemode_mode: self.subagent_config.codemode_mode,
+            codemode_inline_budget: self.subagent_config.codemode_inline_budget,
+        }
+    }
+
+    fn invalidate_context_usage(&self) {
+        *self
+            .context_usage_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[cfg(test)]
+    fn context_usage_computation_count(&self) -> usize {
+        self.context_usage_computations.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -3153,6 +3400,7 @@ impl AgentSession {
         self.permission_mode = crate::tools::permission_mode_for_policy(policy);
         self.codemode_store.clear();
         self.session_allowed_tools.clear();
+        self.invalidate_context_usage();
         *self
             .read_snapshot
             .lock()
@@ -3290,10 +3538,16 @@ impl AgentSession {
         self.queue.clear_queue();
         self.queue.restore_modes(settings);
         self.mid_convo_state = agent::MidConvoState::default();
-        self.persistence
+        self.invalidate_context_usage();
+        let persistence = self
+            .persistence
             .as_mut()
-            .expect("persistent session checked above")
-            .id = branch.id;
+            .expect("persistent session checked above");
+        persistence.id = branch.id;
+        *persistence
+            .appended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         let effective_selection = match switch {
             Some(mut switch) => {
@@ -3395,6 +3649,7 @@ impl AgentSession {
         self.goal = goal;
         self.todos = todos;
         self.codemode_store = codemode_store;
+        self.invalidate_context_usage();
         *self
             .read_snapshot
             .lock()
@@ -3946,6 +4201,7 @@ impl AgentSession {
     pub fn set_skill_catalog(&mut self, skills: Arc<SkillCatalog>) {
         self.tool_workspace.set_skill_catalog(Arc::clone(&skills));
         self.queue.set_skill_catalog(skills);
+        self.invalidate_context_usage();
     }
 
     fn system_prompt_with_skills(&self) -> String {
@@ -3982,6 +4238,7 @@ impl AgentSession {
         }
         self.system_prompt = system_prompt.clone();
         self.subagent_config.system_prompt = system_prompt;
+        self.invalidate_context_usage();
         Ok(true)
     }
 
@@ -4260,7 +4517,9 @@ impl AgentSession {
         let notification_cwd = self.tool_dir.clone();
         let notification_session_id = session_id.clone();
         let mut tracked_sink = |event| {
-            if let Some((name, payload)) = plugin_notification(&event) {
+            if let Some((name, payload)) =
+                subscribed_plugin_notification(notification_plugins.as_ref(), &event)
+            {
                 let plugins = Arc::clone(&notification_plugins);
                 let actions = Arc::clone(&notification_actions);
                 let cwd = notification_cwd.clone();
@@ -5056,6 +5315,19 @@ mod plugin_notification_tests {
         assert_eq!(payload["content"], "done");
         assert_eq!(payload["durationMs"], 3);
     }
+
+    #[test]
+    fn unsubscribed_events_skip_notification_payloads() {
+        let plugins = plugins::PluginManager::empty();
+        assert!(!plugins.subscribes(plugins::PluginEventName::MessageUpdate));
+
+        let delta = AgentEvent::TextDelta {
+            text: "streamed".to_owned(),
+        };
+        assert_eq!(subscribed_plugin_notification(&plugins, &delta), None);
+        // Callers that do have a subscriber still receive the mapped payload.
+        assert!(plugin_notification(&delta).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -5210,6 +5482,29 @@ module.exports = function (vanora) {
 
         session.set_auto_resize_images(true);
         assert!(session.auto_resize_images());
+    }
+
+    #[test]
+    fn context_usage_reuses_the_estimate_until_messages_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+
+        let first = session
+            .context_usage()
+            .expect("the model has a context window");
+        assert_eq!(session.context_usage_computation_count(), 1);
+        assert_eq!(session.context_usage(), Some(first.clone()));
+        assert_eq!(session.context_usage_computation_count(), 1);
+
+        session.messages.push(model::Message::UserAt {
+            text: "a message after the cached estimate".to_owned(),
+            timestamp: 1,
+        });
+        let updated = session.context_usage().expect("usage after the message");
+        assert_eq!(session.context_usage_computation_count(), 2);
+        assert_ne!(updated["tokens"], first["tokens"]);
+        assert_eq!(session.context_usage(), Some(updated));
+        assert_eq!(session.context_usage_computation_count(), 2);
     }
 
     #[test]
@@ -5885,6 +6180,72 @@ module.exports = function (vanora) {
         let resumed_stats = resumed.session_stats();
         assert_eq!(resumed_stats.user_messages, 1);
         assert_eq!(resumed_stats.total_messages, 1);
+    }
+
+    #[test]
+    fn persistent_append_keeps_the_read_snapshot_in_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let read_snapshot = Arc::new(Mutex::new(session.clone()));
+        let persistence = Persistence::existing(store.clone(), session.id);
+
+        for text in ["first", "second", "third"] {
+            let entry = persistence
+                .append(&read_snapshot, "message", json!(text), false)
+                .unwrap();
+            let local = read_snapshot.lock().unwrap().clone();
+            assert_eq!(local.entries.last(), Some(&entry));
+            assert_eq!(local.active_leaf, Some(entry.id));
+            assert_eq!(local, store.load(session.id).unwrap());
+        }
+
+        // An append this persistence handle did not see leaves the in-memory
+        // copy behind, forcing the next append to reload the stored session.
+        store
+            .append(session.id, "message", json!("elsewhere"))
+            .unwrap();
+        assert_eq!(read_snapshot.lock().unwrap().entries.len(), 3);
+        assert_eq!(store.load(session.id).unwrap().entries.len(), 4);
+        let entry = persistence
+            .append(&read_snapshot, "message", json!("after elsewhere"), false)
+            .unwrap();
+        let local = read_snapshot.lock().unwrap().clone();
+        assert_eq!(local.entries.last(), Some(&entry));
+        assert_eq!(local, store.load(session.id).unwrap());
+        assert_eq!(local.entries.len(), 5);
+    }
+
+    #[test]
+    fn snapshot_reuses_the_in_memory_copy_until_the_store_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let read_snapshot = Arc::new(Mutex::new(session.clone()));
+        let persistence = Persistence::existing(store.clone(), session.id);
+
+        let first = persistence
+            .append(&read_snapshot, "message", json!("first"), false)
+            .unwrap();
+        let cached = persistence.snapshot(&read_snapshot).unwrap();
+        assert_eq!(persistence.load_count(), 0);
+        assert_eq!(cached.entries.last(), Some(&first));
+        assert_eq!(cached, read_snapshot.lock().unwrap().clone());
+
+        // The in-memory leaf no longer describes the file this handle wrote.
+        read_snapshot.lock().unwrap().active_leaf = None;
+        let reloaded = persistence.snapshot(&read_snapshot).unwrap();
+        assert_eq!(persistence.load_count(), 1);
+        assert_eq!(reloaded.active_leaf, Some(first.id));
+
+        // An append from another handle changes the file the remembered state
+        // proved, so the next read must load the new entry.
+        let elsewhere = store
+            .append(session.id, "message", json!("elsewhere"))
+            .unwrap();
+        let reloaded = persistence.snapshot(&read_snapshot).unwrap();
+        assert_eq!(persistence.load_count(), 2);
+        assert_eq!(reloaded.entries.last(), Some(&elsewhere));
     }
 
     #[test]
