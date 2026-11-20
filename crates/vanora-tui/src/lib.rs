@@ -89,15 +89,16 @@ use vanora_core::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
     },
+    permissions::PermissionPreset,
     plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
 };
 use vanora_protocol::{
     CompactResult, InteractionKind as RpcInteractionKind,
     InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionDecision as RpcPermissionDecision, PlanDecision as RpcPlanDecision,
-    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcThinkingLevel,
+    PermissionDecision as RpcPermissionDecision, PermissionPreset as RpcPermissionPreset,
+    PlanDecision as RpcPlanDecision, QueuedInputResult, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };
 use widgets::{markdown::MarkdownLayout, text};
 
@@ -168,8 +169,17 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PermissionModeArg::Ask)]
     permission_mode: PermissionModeArg,
 
-    /// Claude-Code-style preset: plan, default, accept-edits, dont-ask, allow, or bypass.
-    #[arg(long, value_name = "PRESET")]
+    /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.
+    #[arg(
+        long,
+        value_name = "PRESET",
+        value_parser = [
+            "ask-for-approval",
+            "approve-for-me",
+            "full-access",
+            "read-only",
+        ]
+    )]
     permission_preset: Option<String>,
 
     /// Resume a session stored under `~/.vanora/sessions`.
@@ -532,6 +542,7 @@ enum UiEvent {
         goal: GoalState,
         todos: TodoState,
         plan_active: bool,
+        permission_preset: Option<PermissionPreset>,
     },
     /// A `/goal` mutation applied by the session worker.
     GoalChanged {
@@ -549,6 +560,15 @@ enum UiEvent {
     },
     /// A `/plan` mutation the session worker rejected.
     PlanChangeFailed {
+        message: String,
+    },
+    /// A `/permissions` preset applied by the session worker.
+    PermissionPresetChanged {
+        preset: PermissionPreset,
+        message: String,
+    },
+    /// A `/permissions` preset the session worker rejected.
+    PermissionPresetChangeFailed {
         message: String,
     },
     SessionNameInfo(Option<String>),
@@ -791,7 +811,6 @@ impl UiInteractionRequest {
                     InteractionResponse::Plan(decision) => {
                         RpcInteractionResponse::Plan(match decision {
                             PlanDecision::Execute => RpcPlanDecision::Execute,
-                            PlanDecision::AcceptEdits => RpcPlanDecision::AcceptEdits,
                             PlanDecision::KeepPlanning => RpcPlanDecision::KeepPlanning,
                             PlanDecision::Deny => RpcPlanDecision::Deny,
                         })
@@ -1119,6 +1138,8 @@ enum SessionSettingRequest {
     Goal(serde_json::Value),
     /// Apply a user-requested plan-mode action through the owning session.
     Plan(serde_json::Value),
+    /// Apply a user-requested permission preset through the owning session.
+    PermissionPreset(PermissionPreset),
 }
 
 struct PendingRemotePrompt {
@@ -1200,6 +1221,34 @@ impl ModelScope {
 struct ThemePicker {
     items: Vec<String>,
     selected: usize,
+}
+
+/// The `Ask for approval`-style preset list opened by `/permissions`.
+struct PermissionPresetPicker {
+    selected: usize,
+    setting_tx: Option<mpsc::UnboundedSender<SessionSettingRequest>>,
+}
+
+/// The picker label for one permission preset.
+pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str {
+    match preset {
+        PermissionPreset::AskForApproval => "Ask for approval",
+        PermissionPreset::ApproveForMe => "Approve for me",
+        PermissionPreset::FullAccess => "Full access",
+        PermissionPreset::ReadOnly => "Read only",
+    }
+}
+
+/// The picker description for one permission preset.
+pub(crate) fn permission_preset_description(preset: PermissionPreset) -> &'static str {
+    match preset {
+        PermissionPreset::AskForApproval => {
+            "workspace writes allowed · ask before unconfined calls"
+        }
+        PermissionPreset::ApproveForMe => "automatic review is not connected yet · unavailable",
+        PermissionPreset::FullAccess => "no sandbox · no prompts",
+        PermissionPreset::ReadOnly => "inspection only · all writes denied",
+    }
 }
 
 struct ThinkingPicker {
@@ -1654,6 +1703,7 @@ fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
 enum PickerMouseTarget {
     Thinking,
     Theme,
+    Permissions,
     Session,
     Tree,
     Fork,
@@ -4359,6 +4409,8 @@ struct App {
     state: RunState,
     goal_state: GoalState,
     plan_active: bool,
+    /// The preset reported by the owning session; `None` until its first state event.
+    permission_preset: Option<PermissionPreset>,
     todo_state: TodoState,
     show_progress_details: bool,
     show_todos: bool,
@@ -4418,6 +4470,7 @@ struct App {
     next_model_catalog_refresh_id: u64,
     model_catalog_refresh_sink: Option<ModelCatalogRefreshSink>,
     theme_picker: Option<ThemePicker>,
+    permission_preset_picker: Option<PermissionPresetPicker>,
     thinking_picker: Option<ThinkingPicker>,
     login: Option<login::LoginUi>,
     session_picker: Option<SessionPicker>,
@@ -4582,6 +4635,7 @@ impl Tab {
             session.auto_compaction_enabled(),
             session.auto_retry_enabled(),
         );
+        app.permission_preset = Some(session.permission_preset());
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<TuiPrompt>();
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
@@ -5171,6 +5225,7 @@ impl App {
             state: RunState::Editing,
             goal_state: GoalState::default(),
             plan_active: false,
+            permission_preset: None,
             todo_state: TodoState::default(),
             show_progress_details: false,
             show_todos: false,
@@ -5211,6 +5266,7 @@ impl App {
             next_model_catalog_refresh_id: 1,
             model_catalog_refresh_sink: None,
             theme_picker: None,
+            permission_preset_picker: None,
             thinking_picker: None,
             login: None,
             session_picker: None,
@@ -5398,6 +5454,7 @@ impl App {
         self.login.is_some()
             || self.model_picker.is_some()
             || self.theme_picker.is_some()
+            || self.permission_preset_picker.is_some()
             || self.thinking_picker.is_some()
             || self.session_picker.is_some()
             || self.settings_picker.is_some()
@@ -6451,10 +6508,14 @@ impl App {
                 goal,
                 todos,
                 plan_active,
+                permission_preset,
             } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
                 self.plan_active = plan_active;
+                if permission_preset.is_some() {
+                    self.permission_preset = permission_preset;
+                }
             }
             UiEvent::GoalChanged { goal, message } => {
                 let resume_hint = goal
@@ -6475,6 +6536,13 @@ impl App {
                 self.status = sanitize_single_line(&message);
             }
             UiEvent::PlanChangeFailed { message } => {
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PermissionPresetChanged { preset, message } => {
+                self.permission_preset = Some(preset);
+                self.status = sanitize_single_line(&message);
+            }
+            UiEvent::PermissionPresetChangeFailed { message } => {
                 self.status = sanitize_single_line(&message);
             }
             UiEvent::SessionNameInfo(name) => {
@@ -10092,6 +10160,11 @@ pub async fn run() -> Result<()> {
                                     Some(&setting_tx),
                                     &prompt,
                                 )
+                                || handle_tui_permissions_command(
+                                    &mut tabs[active_tab].app,
+                                    Some(&setting_tx),
+                                    &prompt,
+                                )
                                 || handle_tui_goal_command(
                                     &mut tabs[active_tab].app,
                                     Some(&setting_tx),
@@ -12869,6 +12942,12 @@ async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<
                                     .to_owned(),
                             }));
                         }
+                        SessionSettingRequest::PermissionPreset(_) => {
+                            let _ = event_tx.send((tab_id, UiEvent::PermissionPresetChangeFailed {
+                                message: "connection was lost while changing the permission preset; the session state will be refreshed after reconnect"
+                                    .to_owned(),
+                            }));
+                        }
                         SessionSettingRequest::CycleThinkingLevel => {
                             let _ = event_tx.send((tab_id, UiEvent::ThinkingCycleFinished {
                                 level: None,
@@ -13548,6 +13627,33 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 }))
                                 .await?;
                         }
+                        SessionSettingRequest::PermissionPreset(preset) => {
+                            pending_settings.insert(
+                                id.clone(),
+                                SessionSettingRequest::PermissionPreset(preset),
+                            );
+                            writer
+                                .send_record(RpcInputRecord::Command(
+                                    RpcCommand::SetPermissionPreset {
+                                        id: Some(id),
+                                        preset: match preset {
+                                            PermissionPreset::AskForApproval => {
+                                                RpcPermissionPreset::AskForApproval
+                                            }
+                                            PermissionPreset::ApproveForMe => {
+                                                RpcPermissionPreset::ApproveForMe
+                                            }
+                                            PermissionPreset::FullAccess => {
+                                                RpcPermissionPreset::FullAccess
+                                            }
+                                            PermissionPreset::ReadOnly => {
+                                                RpcPermissionPreset::ReadOnly
+                                            }
+                                        },
+                                    },
+                                ))
+                                .await?;
+                        }
                         SessionSettingRequest::QueueMode { mode, value } => {
                             pending_settings.insert(
                                 id.clone(),
@@ -14091,11 +14197,16 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                 .and_then(|plan| plan.get("active"))
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false);
+                            let permission_preset = data
+                                .get("permissionPreset")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|preset| preset.parse().ok());
                             event_tx
                                 .send((tab_id, UiEvent::AgentState {
                                     goal,
                                     todos,
                                     plan_active,
+                                    permission_preset,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if reconciling_after_reconnect
@@ -14286,6 +14397,33 @@ async fn run_remote_session_connection(params: RemoteConnectionParams<'_>) -> Re
                                     message: response
                                         .error
                                         .unwrap_or_else(|| "unknown plan error".to_owned()),
+                                }
+                            };
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_permission_preset" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::PermissionPreset(preset)) =
+                                pending_settings.remove(id)
+                        {
+                            let event = if response.success {
+                                UiEvent::PermissionPresetChanged {
+                                    preset,
+                                    message: format!(
+                                        "Permission preset set to {}",
+                                        permission_preset_label(preset)
+                                    ),
+                                }
+                            } else {
+                                UiEvent::PermissionPresetChangeFailed {
+                                    message: response.error.unwrap_or_else(|| {
+                                        "unknown permission preset error".to_owned()
+                                    }),
                                 }
                             };
                             event_tx
@@ -15601,6 +15739,20 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::PermissionPreset(preset) => {
+                            session.set_permission_preset(preset);
+                            let applied = session.permission_preset();
+                            let event = UiEvent::PermissionPresetChanged {
+                                preset: applied,
+                                message: format!(
+                                    "Permission preset set to {}",
+                                    permission_preset_label(applied)
+                                ),
+                            };
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::EntryLabel { target, label } => {
                             let result = session.set_entry_label(target, label.clone());
                             let (stored_label, label_timestamp, error) = match result {
@@ -16337,6 +16489,7 @@ fn send_agent_state(
                 goal: session.goal_state().clone(),
                 todos: session.todo_state().clone(),
                 plan_active: session.plan_state().is_active(),
+                permission_preset: Some(session.permission_preset()),
             },
         ))
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -20021,6 +20174,7 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     }
     if app.access_panel.is_some()
         || app.theme_picker.is_some()
+        || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
@@ -23619,13 +23773,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_approval_selection_reaches_all_four_choices() {
+    fn plan_approval_selection_reaches_all_three_choices() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
-        // Down walks every plan choice instead of stopping at the three-option
-        // permission list, and Up walks back.
+        // Down walks every plan choice and stops at the last one; Up walks back.
         let mut app = awaiting_plan_app();
-        for expected in [1, 2, 3, 3] {
+        for expected in [1, 2, 2] {
             assert!(matches!(
                 handle_key(&mut app, key(KeyCode::Down), 80),
                 Action::None
@@ -23636,14 +23789,13 @@ mod tests {
             handle_key(&mut app, key(KeyCode::Up), 80),
             Action::None
         ));
-        assert_eq!(app.interaction_choice, 2);
+        assert_eq!(app.interaction_choice, 1);
 
         // Number keys answer immediately.
         for (code, decision) in [
             (KeyCode::Char('1'), PlanDecision::Execute),
-            (KeyCode::Char('2'), PlanDecision::AcceptEdits),
-            (KeyCode::Char('3'), PlanDecision::KeepPlanning),
-            (KeyCode::Char('4'), PlanDecision::Deny),
+            (KeyCode::Char('2'), PlanDecision::KeepPlanning),
+            (KeyCode::Char('3'), PlanDecision::Deny),
         ] {
             let mut app = awaiting_plan_app();
             match handle_key(&mut app, key(code), 80) {
@@ -23654,7 +23806,7 @@ mod tests {
 
         // Enter answers with the highlighted choice.
         let mut app = awaiting_plan_app();
-        app.interaction_choice = 3;
+        app.interaction_choice = 2;
         match handle_key(&mut app, key(KeyCode::Enter), 80) {
             Action::Respond(InteractionResponse::Plan(PlanDecision::Deny)) => {}
             _ => panic!("Enter must answer with the highlighted plan choice"),
@@ -23663,9 +23815,59 @@ mod tests {
         let mut app = awaiting_plan_app();
         app.interaction_choice = 1;
         match handle_key(&mut app, key(KeyCode::Enter), 80) {
-            Action::Respond(InteractionResponse::Plan(PlanDecision::AcceptEdits)) => {}
+            Action::Respond(InteractionResponse::Plan(PlanDecision::KeepPlanning)) => {}
             _ => panic!("Enter must answer with the highlighted plan choice"),
         }
+    }
+
+    #[test]
+    fn permissions_picker_marks_the_current_preset_and_rejects_approve_for_me() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        app.permission_preset = Some(PermissionPreset::ReadOnly);
+
+        assert!(handle_tui_permissions_command(
+            &mut app,
+            Some(&setting_tx),
+            "/permissions"
+        ));
+        let picker = app.permission_preset_picker.as_ref().expect("picker opens");
+        assert_eq!(
+            picker.selected,
+            PermissionPreset::ALL
+                .iter()
+                .position(|preset| *preset == PermissionPreset::ReadOnly)
+                .unwrap(),
+            "the picker highlights the current preset"
+        );
+        assert!(
+            permission_preset_description(PermissionPreset::ApproveForMe).contains("unavailable")
+        );
+
+        // Approve for me remains listed but must not send a request or fall
+        // back silently to AskForApproval.
+        app.permission_preset_picker.as_mut().unwrap().selected = 1;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), 80),
+            Action::None
+        ));
+        assert!(setting_rx.try_recv().is_err());
+        assert!(app.status.contains("unavailable"));
+
+        // A supported preset sends exactly that preset and closes the picker.
+        app.permission_preset_picker.as_mut().unwrap().selected = 2;
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), 80),
+            Action::None
+        ));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::PermissionPreset(
+                PermissionPreset::FullAccess
+            ))
+        ));
+        assert!(app.permission_preset_picker.is_none());
     }
 
     fn access_panel_for_test() -> AccessPanel {

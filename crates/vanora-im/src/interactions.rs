@@ -410,20 +410,14 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
                     InteractionResponse::Plan(PlanDecision::Execute),
                 ),
                 (
-                    "Accept edits".to_owned(),
-                    InteractionResponse::Plan(PlanDecision::AcceptEdits),
-                ),
-            ],
-            vec![
-                (
                     "Keep planning".to_owned(),
                     InteractionResponse::Plan(PlanDecision::KeepPlanning),
                 ),
-                (
-                    "Deny".to_owned(),
-                    InteractionResponse::Plan(PlanDecision::Deny),
-                ),
             ],
+            vec![(
+                "Deny".to_owned(),
+                InteractionResponse::Plan(PlanDecision::Deny),
+            )],
         ],
     }
 }

@@ -4053,6 +4053,13 @@ impl AgentSession {
         self.permission.preset
     }
 
+    /// Apply a frontend-requested permission preset change.
+    pub fn set_permission_preset(&mut self, preset: PermissionPreset) {
+        self.permission.preset = preset;
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
+    }
+
     /// Apply a frontend-requested plan-mode mutation outside a model turn.
     ///
     /// `/plan` enters read-only planning; `/plan off` leaves it. The
@@ -5824,6 +5831,27 @@ module.exports = function (vanora) {
         assert_eq!(
             session.command_executor_sandbox_mode,
             SandboxMode::WorkspaceWrite
+        );
+    }
+
+    #[test]
+    fn set_permission_preset_switches_the_executor_sandbox_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let mut session = AgentSession::new(config).unwrap();
+
+        session.set_permission_preset(PermissionPreset::ReadOnly);
+        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
+        assert_eq!(session.permission_mode, PermissionMode::ReadOnly);
+        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
+
+        session.set_permission_preset(PermissionPreset::FullAccess);
+        assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
+        assert_eq!(session.permission_mode, PermissionMode::Allow);
+        assert_eq!(
+            session.command_executor_sandbox_mode,
+            SandboxMode::DangerFullAccess
         );
     }
 

@@ -13,6 +13,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.login.is_some()
         || app.model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
@@ -1391,6 +1392,12 @@ pub(crate) fn prompt_command_suggestions(
         ),
         ("name", "Show or change the session name", "[name]", false),
         ("new", "Start a new session tab", "", false),
+        (
+            "permissions",
+            "Choose the session permission preset",
+            "",
+            false,
+        ),
         ("quit", "Quit Vanora", "", false),
         (
             "reload",
@@ -2074,6 +2081,9 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.theme_picker.is_some() {
         return Some(PickerMouseTarget::Theme);
     }
+    if app.permission_preset_picker.is_some() {
+        return Some(PickerMouseTarget::Permissions);
+    }
     if app.thinking_picker.is_some() {
         return Some(PickerMouseTarget::Thinking);
     }
@@ -2095,6 +2105,10 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .as_mut()
             .map(|picker| &mut picker.selected),
         PickerMouseTarget::Theme => app.theme_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::Permissions => app
+            .permission_preset_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
         PickerMouseTarget::Session => app
             .session_picker
             .as_mut()
@@ -2124,6 +2138,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|picker| picker.items.len()),
         PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
+        PickerMouseTarget::Permissions => app.permission_preset_picker.as_ref().map(|_| 4),
         PickerMouseTarget::Session => {
             let picker = app.session_picker.as_ref()?;
             Some(
@@ -2807,6 +2822,55 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => {}
         }
         app.settings_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.permission_preset_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(PermissionPreset::ALL.len() - 1);
+            }
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = PermissionPreset::ALL.len() - 1,
+            KeyCode::Enter => {
+                let preset = PermissionPreset::ALL[picker.selected];
+                if preset == PermissionPreset::ApproveForMe {
+                    app.status =
+                        "Approve for me is unavailable until automatic review is connected"
+                            .to_owned();
+                    app.permission_preset_picker = Some(picker);
+                    return Action::None;
+                }
+                let Some(setting_tx) = picker.setting_tx.as_ref() else {
+                    app.status = "Permission changes are unavailable in this tab".to_owned();
+                    app.permission_preset_picker = Some(picker);
+                    return Action::None;
+                };
+                match setting_tx.send(SessionSettingRequest::PermissionPreset(preset)) {
+                    Ok(()) => {
+                        app.status = format!("Applying {}…", permission_preset_label(preset));
+                        return Action::None;
+                    }
+                    Err(_) => {
+                        app.status =
+                            "Permission changes are unavailable; the session worker is not running"
+                                .to_owned();
+                        app.permission_preset_picker = Some(picker);
+                        return Action::None;
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.status = "Permissions closed".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.permission_preset_picker = Some(picker);
         return Action::None;
     }
 
@@ -4036,7 +4100,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 Some(InteractionKind::PlanApproval { .. }) => {
                     let last_choice = PLAN_APPROVAL_CHOICES.len() - 1;
                     let selected = match key.code {
-                        KeyCode::Char(ch @ '1'..='4') => Some(ch as usize - '1' as usize),
+                        KeyCode::Char(ch @ '1'..='3') => Some(ch as usize - '1' as usize),
                         KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
                         KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
                         _ => None,

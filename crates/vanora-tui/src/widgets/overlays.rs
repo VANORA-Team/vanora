@@ -16,14 +16,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
-    MODEL_CATALOG_REFRESH_FAILED, ModelScope, PickerMouseActivate, PickerMouseHits,
-    PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker, SessionPickerItem,
-    SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width, distinct_model_name,
-    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
-    model_picker_identity, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
-    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, unix_now_ms, widgets::text,
+    MODEL_CATALOG_REFRESH_FAILED, ModelScope, PermissionPreset, PickerMouseActivate,
+    PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget, SessionPicker,
+    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, display_width,
+    distinct_model_name, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    model_picker_identity, permission_preset_description, permission_preset_label,
+    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
+    scoped_selection_label, session_picker_item_label, session_picker_item_stats,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -160,6 +161,13 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Theme,
         PickerMouseActivate::Select,
         theme_picker_block(app, width),
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Permissions,
+        PickerMouseActivate::Select,
+        permissions_picker_block(app, width),
     );
     push_picker_block(
         lines,
@@ -601,6 +609,39 @@ fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {
         );
     }
     rows.push(hint_row(app, width, &thinking_picker_hints()));
+    rows
+}
+
+/// The permission preset picker footer: move, apply, close.
+fn permissions_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "apply"),
+        (&[keymap::SELECT_CANCEL], "close"),
+    ]
+}
+
+fn permissions_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.permission_preset_picker else {
+        return PickerBlock::default();
+    };
+    let mut rows = PickerBlock::new([header_row("── Permissions ──")]);
+    for (index, preset) in PermissionPreset::ALL.iter().enumerate() {
+        let mut description = permission_preset_description(*preset).to_owned();
+        if app.permission_preset == Some(*preset) {
+            description = format!("current · {description}");
+        }
+        rows.push_item(
+            [select_row(
+                permission_preset_label(*preset),
+                &description,
+                index == picker.selected,
+                width,
+            )],
+            index,
+        );
+    }
+    rows.push(hint_row(app, width, &permissions_picker_hints()));
     rows
 }
 

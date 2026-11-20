@@ -20,8 +20,8 @@ use crate::{
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
-        Boundary, DecisionAction, PermissionCall, PermissionPreset, PermissionRules, PlanState,
-        SessionPermissions, classify_tool, decide, is_protected_path,
+        Boundary, DecisionAction, PermissionCall, PermissionRules, PlanState, SessionPermissions,
+        classify_tool, decide, is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
@@ -848,19 +848,6 @@ where
                         false,
                     ));
                 }
-                PlanDecision::AcceptEdits => {
-                    permissions.plan.deactivate(&mut permissions.preset);
-                    permissions.preset = PermissionPreset::ApproveForMe;
-                    if let Err(error) = persist_plan(&permissions.plan) {
-                        return error_result(format!(
-                            "tool error: could not persist plan state: {error:#}"
-                        ));
-                    }
-                    return finalize_tool_result(ToolResult::text(
-                        "Plan approved with automatic workspace edits. Plan mode is off; continue with the work.".to_owned(),
-                        false,
-                    ));
-                }
                 PlanDecision::KeepPlanning => {
                     return finalize_tool_result(ToolResult::text(
                         "Plan kept. Continue planning; call exit_plan_mode again when the plan is ready.".to_owned(),
@@ -1388,21 +1375,17 @@ async fn request_permission(
             session_allowed_tools.insert(permission_key.to_owned());
             Ok(AuthorizedCall { call: call.clone() })
         }
-        InteractionResponse::Permission(PermissionDecision::Deny) => {
-            bail!("user denied permission to run tool {:?}", call.name)
-        }
-        InteractionResponse::Answer(_) => {
-            bail!(
-                "permission request for tool {:?} received an answer",
-                call.name
-            )
-        }
-        InteractionResponse::Plan(_) => {
-            bail!(
-                "permission request for tool {:?} received a plan decision",
-                call.name
-            )
-        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
+            format!("user denied permission to run tool {:?}", call.name),
+        )),
+        InteractionResponse::Answer(_) => Err(anyhow::Error::msg(format!(
+            "permission request for tool {:?} received an answer",
+            call.name
+        ))),
+        InteractionResponse::Plan(_) => Err(anyhow::Error::msg(format!(
+            "permission request for tool {:?} received a plan decision",
+            call.name
+        ))),
     }
 }
 
@@ -1761,12 +1744,12 @@ async fn ask_user(input: &Value, interaction: Option<&InteractionClient>) -> Res
         .context("user question failed; no answer was assumed")?
     {
         InteractionResponse::Answer(answer) => Ok(answer),
-        InteractionResponse::Permission(_) => {
-            bail!("question request received a permission decision")
-        }
-        InteractionResponse::Plan(_) => {
-            bail!("question request received a plan decision")
-        }
+        InteractionResponse::Permission(_) => Err(anyhow::Error::msg(
+            "question request received a permission decision",
+        )),
+        InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
+            "question request received a plan decision",
+        )),
     }
 }
 
@@ -2414,15 +2397,15 @@ async fn confirm_project_agents(
             }
             Ok(())
         }
-        InteractionResponse::Permission(PermissionDecision::Deny) => {
-            bail!("user denied execution of project-defined subagents")
-        }
-        InteractionResponse::Answer(_) => {
-            bail!("project subagent confirmation received an answer instead of a permission")
-        }
-        InteractionResponse::Plan(_) => {
-            bail!("project subagent confirmation received a plan decision")
-        }
+        InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
+            "user denied execution of project-defined subagents",
+        )),
+        InteractionResponse::Answer(_) => Err(anyhow::Error::msg(
+            "project subagent confirmation received an answer instead of a permission",
+        )),
+        InteractionResponse::Plan(_) => Err(anyhow::Error::msg(
+            "project subagent confirmation received a plan decision",
+        )),
     }
 }
 
@@ -3271,7 +3254,7 @@ mod tool_alignment_tests {
     #[tokio::test]
     async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
         let mut permissions = SessionPermissions::new(
-            PermissionPreset::AskForApproval,
+            crate::permissions::PermissionPreset::AskForApproval,
             PermissionRules::empty(),
             false,
         );

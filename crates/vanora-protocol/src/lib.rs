@@ -94,6 +94,8 @@ pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 pub const COMMAND_SET_GOAL: &str = "set_goal";
 /// Apply a user-requested plan-mode mutation (on, off, set, status).
 pub const COMMAND_SET_PLAN: &str = "set_plan";
+/// Apply a user-requested permission preset.
+pub const COMMAND_SET_PERMISSION_PRESET: &str = "set_permission_preset";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
 /// Replace the current session with a fresh one. Server WebSocket clients stay
@@ -121,6 +123,16 @@ pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
 pub const COMMAND_GET_SESSION_STATS: &str = "get_session_stats";
 /// List commands available for invocation via prompts.
 pub const COMMAND_GET_COMMANDS: &str = "get_commands";
+
+/// Permission bundles a client may apply to a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionPreset {
+    AskForApproval,
+    ApproveForMe,
+    FullAccess,
+    ReadOnly,
+}
 
 /// Commands accepted by the headless runtime.
 ///
@@ -269,6 +281,11 @@ pub enum RpcCommand {
         /// Plan action input, for example `{"action":"on"}`.
         input: Value,
     },
+    SetPermissionPreset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        preset: PermissionPreset,
+    },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -377,6 +394,7 @@ impl RpcCommand {
             | Self::SetSessionName { id, .. }
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
+            | Self::SetPermissionPreset { id, .. }
             | Self::Compact { id, .. }
             | Self::NewSession { id, .. }
             | Self::Fork { id, .. }
@@ -419,6 +437,7 @@ impl RpcCommand {
             Self::SetSessionName { .. } => COMMAND_SET_SESSION_NAME,
             Self::SetGoal { .. } => COMMAND_SET_GOAL,
             Self::SetPlan { .. } => COMMAND_SET_PLAN,
+            Self::SetPermissionPreset { .. } => COMMAND_SET_PERMISSION_PRESET,
             Self::Compact { .. } => COMMAND_COMPACT,
             Self::NewSession { .. } => COMMAND_NEW_SESSION,
             Self::Fork { .. } => COMMAND_FORK,
@@ -623,6 +642,8 @@ pub struct RpcSessionState {
     pub todos: Value,
     #[serde(default)]
     pub plan: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<PermissionPreset>,
 }
 
 /// Persisted session metadata for a server's session-list response.
@@ -1180,7 +1201,6 @@ pub enum PermissionDecision {
 #[serde(rename_all = "snake_case")]
 pub enum PlanDecision {
     Execute,
-    AcceptEdits,
     KeepPlanning,
     Deny,
 }
@@ -1572,6 +1592,26 @@ mod tests {
     }
 
     #[test]
+    fn set_permission_preset_round_trips_all_four_presets() {
+        for (preset, tag) in [
+            (PermissionPreset::AskForApproval, "ask-for-approval"),
+            (PermissionPreset::ApproveForMe, "approve-for-me"),
+            (PermissionPreset::FullAccess, "full-access"),
+            (PermissionPreset::ReadOnly, "read-only"),
+        ] {
+            let command = RpcCommand::SetPermissionPreset {
+                id: Some("permissions-1".to_owned()),
+                preset,
+            };
+            let wire = serde_json::to_value(&command).unwrap();
+            assert_eq!(wire["type"], "set_permission_preset");
+            assert_eq!(wire["preset"], tag);
+            assert_eq!(command.command_name(), COMMAND_SET_PERMISSION_PRESET);
+            assert_eq!(serde_json::from_value::<RpcCommand>(wire).unwrap(), command);
+        }
+    }
+
+    #[test]
     fn set_goal_round_trips_its_tool_input() {
         let command: RpcCommand = serde_json::from_value(json!({
             "type": "set_goal",
@@ -1611,7 +1651,6 @@ mod tests {
 
         for (decision, tag) in [
             (PlanDecision::Execute, "execute"),
-            (PlanDecision::AcceptEdits, "accept_edits"),
             (PlanDecision::KeepPlanning, "keep_planning"),
             (PlanDecision::Deny, "deny"),
         ] {

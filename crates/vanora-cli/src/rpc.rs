@@ -644,7 +644,6 @@ fn handle_interaction_response(
         }
         InteractionResponse::Plan(decision) => CoreInteractionResponse::Plan(match decision {
             vanora_protocol::PlanDecision::Execute => vanora_core::PlanDecision::Execute,
-            vanora_protocol::PlanDecision::AcceptEdits => vanora_core::PlanDecision::AcceptEdits,
             vanora_protocol::PlanDecision::KeepPlanning => vanora_core::PlanDecision::KeepPlanning,
             vanora_protocol::PlanDecision::Deny => vanora_core::PlanDecision::Deny,
         }),
@@ -717,6 +716,25 @@ fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
     match direction {
         RpcCycleDirection::Forward => ModelCycleDirection::Forward,
         RpcCycleDirection::Backward => ModelCycleDirection::Backward,
+    }
+}
+
+fn core_permission_preset(
+    preset: vanora_protocol::PermissionPreset,
+) -> vanora_core::permissions::PermissionPreset {
+    match preset {
+        vanora_protocol::PermissionPreset::AskForApproval => {
+            vanora_core::permissions::PermissionPreset::AskForApproval
+        }
+        vanora_protocol::PermissionPreset::ApproveForMe => {
+            vanora_core::permissions::PermissionPreset::ApproveForMe
+        }
+        vanora_protocol::PermissionPreset::FullAccess => {
+            vanora_core::permissions::PermissionPreset::FullAccess
+        }
+        vanora_protocol::PermissionPreset::ReadOnly => {
+            vanora_core::permissions::PermissionPreset::ReadOnly
+        }
     }
 }
 
@@ -1479,6 +1497,13 @@ async fn handle_idle_command(
             ),
             Err(error) => write_failure(output, id, "set_plan", format!("{error:#}")),
         },
+        RpcCommand::SetPermissionPreset { id, preset } => {
+            agent.set_permission_preset(core_permission_preset(preset));
+            write_response(
+                output,
+                RpcResponse::success(id, "set_permission_preset", None),
+            )
+        }
         RpcCommand::ExportHtml { id, output_path } => {
             let reader = agent.session_read_handle();
             write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
@@ -1927,6 +1952,13 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             id,
             "set_plan",
             "plan changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
+        RpcCommand::SetPermissionPreset { id, .. } => write_failure(
+            output,
+            id,
+            "set_permission_preset",
+            "permission changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
         RpcCommand::ExportHtml { id, output_path } => {
@@ -2615,6 +2647,30 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_preset_rpc_values_map_to_core_presets() {
+        for (rpc, core) in [
+            (
+                vanora_protocol::PermissionPreset::AskForApproval,
+                vanora_core::permissions::PermissionPreset::AskForApproval,
+            ),
+            (
+                vanora_protocol::PermissionPreset::ApproveForMe,
+                vanora_core::permissions::PermissionPreset::ApproveForMe,
+            ),
+            (
+                vanora_protocol::PermissionPreset::FullAccess,
+                vanora_core::permissions::PermissionPreset::FullAccess,
+            ),
+            (
+                vanora_protocol::PermissionPreset::ReadOnly,
+                vanora_core::permissions::PermissionPreset::ReadOnly,
+            ),
+        ] {
+            assert_eq!(core_permission_preset(rpc), core);
+        }
+    }
 
     #[test]
     fn get_messages_converts_every_internal_message_kind() {

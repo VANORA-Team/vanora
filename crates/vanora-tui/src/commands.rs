@@ -194,6 +194,64 @@ pub(crate) fn handle_tui_plan_command(
     true
 }
 
+fn parse_tui_permissions_command(prompt: &str) -> Option<std::result::Result<(), String>> {
+    let trimmed = prompt.trim();
+    let argument = trimmed.strip_prefix("/permissions")?;
+    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    if argument.trim().is_empty() {
+        Some(Ok(()))
+    } else {
+        Some(Err(
+            "Use /permissions to choose ask-for-approval, approve-for-me, full-access, or read-only"
+                .to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn handle_tui_permissions_command(
+    app: &mut App,
+    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
+    prompt: &str,
+) -> bool {
+    let Some(parsed) = parse_tui_permissions_command(prompt) else {
+        return false;
+    };
+    if let Err(message) = parsed {
+        app.status = message;
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    if app.is_view_only() {
+        app.status = "View-only guest · permission changes are disabled".to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    if app.state != RunState::Editing || app.current_interaction().is_some() {
+        app.status =
+            "Permission changes are available after the current turn and interaction settle"
+                .to_owned();
+        clear_submitted_command(app, prompt);
+        return true;
+    }
+    let selected = app
+        .permission_preset
+        .and_then(|preset| {
+            PermissionPreset::ALL
+                .iter()
+                .position(|candidate| *candidate == preset)
+        })
+        .unwrap_or(0);
+    app.permission_preset_picker = Some(PermissionPresetPicker {
+        selected,
+        setting_tx: setting_tx.cloned(),
+    });
+    app.status = "Permissions · ↑/↓ select · Enter apply · Esc close".to_owned();
+    clear_submitted_command(app, prompt);
+    true
+}
+
 pub(crate) fn parse_tui_todos_command(prompt: &str) -> Option<std::result::Result<(), String>> {
     let trimmed = prompt.trim();
     let argument = trimmed.strip_prefix("/todos")?;
@@ -1460,9 +1518,8 @@ pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<(), Strin
 }
 
 /// Plan approval choices in panel order, paired with their panel label.
-pub(crate) const PLAN_APPROVAL_CHOICES: [(PlanDecision, &str); 4] = [
+pub(crate) const PLAN_APPROVAL_CHOICES: [(PlanDecision, &str); 3] = [
     (PlanDecision::Execute, "Execute the plan"),
-    (PlanDecision::AcceptEdits, "Execute and approve each edit"),
     (PlanDecision::KeepPlanning, "Keep planning"),
     (PlanDecision::Deny, "Deny the plan"),
 ];

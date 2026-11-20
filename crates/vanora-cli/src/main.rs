@@ -100,8 +100,17 @@ struct RuntimeArgs {
     #[arg(long, default_value = "ask")]
     permission_mode: PermissionMode,
 
-    /// Claude-Code-style preset: plan, default, accept-edits, dont-ask, allow, or bypass.
-    #[arg(long, value_name = "PRESET")]
+    /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.
+    #[arg(
+        long,
+        value_name = "PRESET",
+        value_parser = [
+            "ask-for-approval",
+            "approve-for-me",
+            "full-access",
+            "read-only",
+        ]
+    )]
     permission_preset: Option<String>,
 
     /// Provider credential. Falls back to the provider-specific environment variable.
@@ -1303,7 +1312,7 @@ async fn build_run_config(
             .as_deref()
             .map(str::parse)
             .transpose()
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
+            .map_err(|error| anyhow::anyhow!("{error}"))?, // validated by the clap value parser above
         tool_execution_mode: ToolExecutionMode::Parallel,
         mcp: vanora_core::McpConfig::load_for_project(&project_root)?,
         scoped_models,
@@ -1517,7 +1526,7 @@ fn print_interaction_prompt(kind: &InteractionKind) -> bool {
         InteractionKind::PlanApproval { plan } => {
             eprintln!("\nPlan approval requested:");
             eprintln!("{}", sanitize_terminal_text(plan));
-            eprint!("[e]xecute, [a]ccept edits, [k]eep planning, [d]eny: ");
+            eprint!("[e]xecute, [k]eep planning, [d]eny: ");
         }
     }
     io::stderr().flush().is_ok()
@@ -1547,8 +1556,7 @@ fn build_interaction_response(kind: &InteractionKind, input: &str) -> Interactio
         InteractionKind::PlanApproval { .. } => {
             let decision = match input.trim().to_ascii_lowercase().as_str() {
                 "e" | "execute" | "run" | "1" => PlanDecision::Execute,
-                "a" | "accept-edits" | "accept_edits" | "accept" | "2" => PlanDecision::AcceptEdits,
-                "k" | "keep-planning" | "keep_planning" | "keep" | "3" => {
+                "k" | "keep-planning" | "keep_planning" | "keep" | "2" => {
                     PlanDecision::KeepPlanning
                 }
                 _ => PlanDecision::Deny,
@@ -1829,12 +1837,9 @@ mod tests {
             ("e", PlanDecision::Execute),
             ("execute\n", PlanDecision::Execute),
             ("1", PlanDecision::Execute),
-            ("a", PlanDecision::AcceptEdits),
-            ("A", PlanDecision::AcceptEdits),
-            ("2", PlanDecision::AcceptEdits),
             ("k", PlanDecision::KeepPlanning),
             ("keep-planning", PlanDecision::KeepPlanning),
-            ("3", PlanDecision::KeepPlanning),
+            ("2", PlanDecision::KeepPlanning),
             ("d", PlanDecision::Deny),
             ("", PlanDecision::Deny),
             ("nonsense", PlanDecision::Deny),

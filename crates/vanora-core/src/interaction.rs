@@ -51,8 +51,6 @@ pub enum PermissionDecision {
 pub enum PlanDecision {
     /// Run the plan without further prompts.
     Execute,
-    /// Run the plan but keep approving each edit.
-    AcceptEdits,
     /// Do not run the plan; stay in the planning turn.
     KeepPlanning,
     Deny,
@@ -323,7 +321,6 @@ mod tests {
         };
         for decision in [
             PlanDecision::Execute,
-            PlanDecision::AcceptEdits,
             PlanDecision::KeepPlanning,
             PlanDecision::Deny,
         ] {
