@@ -138,7 +138,6 @@ impl StdError for CodexApiError {}
 struct WebSocketFailure {
     error: anyhow::Error,
     saw_event: bool,
-    retry_with_full_context: bool,
     remember_sse_fallback: bool,
 }
 
@@ -740,7 +739,11 @@ impl OpenAiCodexResponsesProvider {
                 )
                 .await;
         }
-        for attempt in 0..2 {
+        // Pi retries a missing WebSocket continuation and a connection-limit
+        // failure independently, so each gets its own one-retry budget.
+        let mut retried_missing_continuation = false;
+        let mut retried_connection_limit = false;
+        loop {
             match self
                 .complete_websocket(
                     CompleteWebsocketParams {
@@ -762,35 +765,51 @@ impl OpenAiCodexResponsesProvider {
                 .await
             {
                 Ok(completion) => return Ok(completion),
-                Err(failure) if failure.retry_with_full_context && attempt == 0 => continue,
-                Err(failure) if !failure.saw_event => {
-                    if options
-                        .signal
-                        .as_ref()
-                        .is_some_and(|signal| signal.is_cancelled())
-                    {
-                        return Err(failure.error);
-                    }
-                    record_codex_sse_fallback(session_id);
-                    return self
-                        .complete_sse(
-                            CompleteSseParams {
-                                endpoint: &endpoint,
-                                request_body: &request_body,
-                                api_key,
-                                account_id,
-                                grammar_tool_input_properties,
-                                session_id,
-                                model_headers,
-                                options,
-                                call_context,
-                            },
-                            on_text,
-                            on_stream_event,
-                        )
-                        .await;
-                }
                 Err(failure) => {
+                    let code = failure
+                        .error
+                        .downcast_ref::<CodexApiError>()
+                        .and_then(|error| error.code.as_deref());
+                    if code == Some(CODEX_PREVIOUS_RESPONSE_NOT_FOUND)
+                        && !retried_missing_continuation
+                    {
+                        retried_missing_continuation = true;
+                        continue;
+                    }
+                    if code == Some(CODEX_WEBSOCKET_CONNECTION_LIMIT)
+                        && !failure.saw_event
+                        && !retried_connection_limit
+                    {
+                        retried_connection_limit = true;
+                        continue;
+                    }
+                    if !failure.saw_event {
+                        if options
+                            .signal
+                            .as_ref()
+                            .is_some_and(|signal| signal.is_cancelled())
+                        {
+                            return Err(failure.error);
+                        }
+                        record_codex_sse_fallback(session_id);
+                        return self
+                            .complete_sse(
+                                CompleteSseParams {
+                                    endpoint: &endpoint,
+                                    request_body: &request_body,
+                                    api_key,
+                                    account_id,
+                                    grammar_tool_input_properties,
+                                    session_id,
+                                    model_headers,
+                                    options,
+                                    call_context,
+                                },
+                                on_text,
+                                on_stream_event,
+                            )
+                            .await;
+                    }
                     if failure.remember_sse_fallback && !codex_request_cancelled(options) {
                         record_codex_sse_fallback(session_id);
                     }
@@ -798,22 +817,6 @@ impl OpenAiCodexResponsesProvider {
                 }
             }
         }
-        self.complete_sse(
-            CompleteSseParams {
-                endpoint: &endpoint,
-                request_body: &request_body,
-                api_key,
-                account_id,
-                grammar_tool_input_properties,
-                session_id,
-                model_headers,
-                options,
-                call_context,
-            },
-            on_text,
-            on_stream_event,
-        )
-        .await
     }
 
     async fn complete_websocket<F>(
@@ -843,7 +846,6 @@ impl OpenAiCodexResponsesProvider {
             return Err(WebSocketFailure {
                 error: anyhow::anyhow!("OpenAI Codex request was aborted"),
                 saw_event: false,
-                retry_with_full_context: false,
                 remember_sse_fallback: false,
             });
         }
@@ -909,7 +911,6 @@ impl OpenAiCodexResponsesProvider {
                     return Err(WebSocketFailure {
                         error,
                         saw_event: false,
-                        retry_with_full_context: false,
                         remember_sse_fallback: true,
                     });
                 }
@@ -928,7 +929,6 @@ impl OpenAiCodexResponsesProvider {
             return Err(WebSocketFailure {
                 error: anyhow::anyhow!("Codex WebSocket connection disappeared"),
                 saw_event: false,
-                retry_with_full_context: false,
                 remember_sse_fallback: true,
             });
         };
@@ -949,7 +949,6 @@ impl OpenAiCodexResponsesProvider {
             return Err(WebSocketFailure {
                 error: error.context("send OpenAI Codex WebSocket request"),
                 saw_event: false,
-                retry_with_full_context: false,
                 remember_sse_fallback: true,
             });
         }
@@ -963,7 +962,6 @@ impl OpenAiCodexResponsesProvider {
                 // The Start event reached the callback, so a fallback must not
                 // begin a second stream.
                 saw_event: true,
-                retry_with_full_context: false,
                 remember_sse_fallback: false,
             });
         }
@@ -997,7 +995,6 @@ impl OpenAiCodexResponsesProvider {
                     return Err(WebSocketFailure {
                         error: error.context("read OpenAI Codex WebSocket stream"),
                         saw_event,
-                        retry_with_full_context: false,
                         remember_sse_fallback: true,
                     });
                 }
@@ -1014,7 +1011,6 @@ impl OpenAiCodexResponsesProvider {
                     return Err(WebSocketFailure {
                         error,
                         saw_event,
-                        retry_with_full_context: false,
                         remember_sse_fallback: true,
                     });
                 }
@@ -1033,7 +1029,6 @@ impl OpenAiCodexResponsesProvider {
                         return Err(WebSocketFailure {
                             error,
                             saw_event,
-                            retry_with_full_context: false,
                             remember_sse_fallback: false,
                         });
                     }
@@ -1062,7 +1057,6 @@ impl OpenAiCodexResponsesProvider {
                             return Err(WebSocketFailure {
                                 error: error.context("reply to OpenAI Codex WebSocket ping"),
                                 saw_event,
-                                retry_with_full_context: false,
                                 remember_sse_fallback: true,
                             });
                         }
@@ -1084,7 +1078,6 @@ impl OpenAiCodexResponsesProvider {
                     return Err(WebSocketFailure {
                         error,
                         saw_event,
-                        retry_with_full_context: false,
                         remember_sse_fallback: true,
                     });
                 }
@@ -1115,7 +1108,6 @@ impl OpenAiCodexResponsesProvider {
                 return Err(WebSocketFailure {
                     error: error.context("OpenAI Codex stream event hook"),
                     saw_event: true,
-                    retry_with_full_context: false,
                     remember_sse_fallback: false,
                 });
             }
@@ -1139,7 +1131,6 @@ impl OpenAiCodexResponsesProvider {
                     return Err(WebSocketFailure {
                         error,
                         saw_event,
-                        retry_with_full_context,
                         remember_sse_fallback: false,
                     });
                 }
