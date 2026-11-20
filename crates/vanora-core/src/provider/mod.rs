@@ -1932,12 +1932,24 @@ mod tests {
                 .filter_map(|tool| tool["name"].as_str())
                 .collect::<Vec<_>>();
             assert_eq!(names, ["base"]);
-            assert!(input.iter().any(|item| {
-                item["type"] == "additional_tools"
-                    && item["tools"]
-                        .as_array()
-                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
-            }));
+            let batch = input
+                .iter()
+                .position(|item| {
+                    item["type"] == "additional_tools"
+                        && item["tools"]
+                            .as_array()
+                            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
+                })
+                .expect("incremental additional_tools item");
+            let notice = input
+                .get(batch.wrapping_sub(1))
+                .expect("incremental tools notice");
+            assert!(
+                notice["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("incremental tools update")),
+                "expected the incremental tools notice before the batch: {notice}"
+            );
         }
     }
 

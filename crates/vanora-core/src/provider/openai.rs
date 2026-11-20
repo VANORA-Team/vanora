@@ -2196,7 +2196,11 @@ pub(crate) fn append_mid_convo_items(
     tool_options: ResponsesToolOptions,
 ) -> Result<()> {
     let tool_support = responses_tool_support(compat);
-    let mut declared_additional_tools = false;
+    // The caller inserts the initial loadout as an `additional_tools` item in
+    // `input`, so a later batch must announce that it is incremental.
+    let mut declared_additional_tools = input
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"));
     let mut unavailable: Vec<String> = Vec::new();
     for update in updates {
         let added_names = update
@@ -2755,14 +2759,9 @@ fn responses_configuration_update_effort(
     {
         return None;
     }
-    options.reasoning.map(|requested| {
-        let key = responses_thinking_level_key(requested);
-        thinking_level_map
-            .and_then(|map| map.get(key))
-            .and_then(Option::as_deref)
-            .unwrap_or(key)
-            .to_owned()
-    })
+    options
+        .reasoning
+        .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map))
 }
 
 fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
@@ -3356,6 +3355,43 @@ mod tests {
         assert_eq!(removals[0]["id"], "rs_1");
         assert_eq!(removals[0]["action"], "removed");
         assert_eq!(removals[0]["reason"], "prefix_mismatch");
+    }
+
+    #[test]
+    fn configuration_update_effort_clamps_unavailable_levels() {
+        let compat = json!({"supportsMidConvoEffort": true});
+        let mut thinking_level_map = BTreeMap::new();
+        thinking_level_map.insert("high".to_owned(), Some("custom-high".to_owned()));
+        thinking_level_map.insert("xhigh".to_owned(), None);
+        let options = ProviderRequestOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        assert_eq!(
+            responses_configuration_update_effort(
+                Some(&compat),
+                Some(&thinking_level_map),
+                &options,
+                false
+            )
+            .as_deref(),
+            Some("custom-high")
+        );
+
+        let options = ProviderRequestOptions {
+            reasoning: Some(ThinkingLevel::Xhigh),
+            ..Default::default()
+        };
+        assert_eq!(
+            responses_configuration_update_effort(
+                Some(&compat),
+                Some(&thinking_level_map),
+                &options,
+                false
+            )
+            .as_deref(),
+            Some("custom-high")
+        );
     }
 
     #[test]
