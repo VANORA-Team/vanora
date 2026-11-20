@@ -4053,6 +4053,9 @@ struct App {
     transcript_rows: usize,
     /// The transcript drag selection, in screen cells of the last painted frame.
     transcript_selection: Option<TranscriptSelection>,
+    /// The last left press that started a transcript selection, which counts the clicks a double
+    /// or triple click needs.
+    transcript_last_click: Option<TranscriptClick>,
     /// The open transcript search, `None` while the prompt editor owns the keys.
     search: Option<TranscriptSearch>,
     /// The plain text of every transcript document row the last painted frame drew from, which is
@@ -4851,6 +4854,7 @@ impl App {
             scroll_from_bottom: 0,
             transcript_rows: 10,
             transcript_selection: None,
+            transcript_last_click: None,
             search: None,
             last_transcript_text: Vec::new(),
             last_user_prompt_rows: Vec::new(),
@@ -11172,14 +11176,14 @@ pub async fn run() -> Result<()> {
                                         changed = true;
                                     }
                                 }
-                                TranscriptPress::Selection(anchor) => {
-                                    tabs[active_tab].app.transcript_selection =
-                                        Some(TranscriptSelection {
-                                            anchor,
-                                            cursor: anchor,
-                                            dragged: false,
-                                            window_start: transcript_rows.first_line,
-                                        });
+                                TranscriptPress::Selection(cell) => {
+                                    let selection = transcript_press_selection(
+                                        &mut tabs[active_tab].app,
+                                        transcript_rows,
+                                        cell,
+                                        Instant::now(),
+                                    );
+                                    tabs[active_tab].app.transcript_selection = Some(selection);
                                 }
                                 TranscriptPress::Nothing => {}
                             }
@@ -16681,6 +16685,33 @@ struct TranscriptCell {
     column: u16,
 }
 
+/// A left press on the transcript that a following press counts as a multi-click: the cell it
+/// landed on, when it landed, and the clicks a row of presses on that cell has taken.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptClick {
+    cell: TranscriptCell,
+    at: Instant,
+    count: u8,
+}
+
+/// The longest gap between two left presses on one cell that still counts as one multi-click,
+/// pi's `DOUBLE_CLICK_INTERVAL_MS`.
+const TRANSCRIPT_MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Characters that keep two word characters in one double-click selection, so paths, dotted
+/// names, identifiers and addresses select whole: pi's `TERMINAL_WORD_SELECTION_JOINERS` plus
+/// `'`, `:` and `@`.
+const TRANSCRIPT_WORD_JOINERS: &[char] = &['/', '-', '+', '\\', '~', '_', '.', '\'', ':', '@'];
+
+/// One grapheme of a transcript row, as a double-click sees it: the display columns it covers and
+/// whether it belongs to a selectable word or a word joiner rather than separating them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptWordSegment {
+    start: usize,
+    end: usize,
+    selectable: bool,
+}
+
 /// A drag selection over the transcript: the press cell, the latest pointer cell, and the top
 /// transcript line the window showed when the drag started.
 ///
@@ -16690,8 +16721,9 @@ struct TranscriptCell {
 struct TranscriptSelection {
     anchor: TranscriptCell,
     cursor: TranscriptCell,
-    /// Set once the pointer moved to a different cell, so a click without movement keeps its
-    /// tool/thinking toggle behaviour.
+    /// Set once the pointer moves to a different cell, or right away when a double or triple click
+    /// selects a word or row, so a click without movement keeps its tool/thinking toggle
+    /// behaviour.
     dragged: bool,
     window_start: usize,
 }
@@ -16912,6 +16944,134 @@ impl TranscriptRows {
         let cell = self.clamped_cell(mouse.row, mouse.column)?;
         (cell != selection.cursor).then_some(cell)
     }
+
+    /// The columns a double click on `cell` selects: the word under the cell, extended through the
+    /// joiner characters that keep a path, identifier or address together. Both ends are inclusive
+    /// screen columns of `cell.row`, and a cell past the row's text selects no word.
+    fn word_bounds(&self, cell: TranscriptCell) -> Option<(u16, u16)> {
+        let text = self
+            .rows
+            .get(usize::from(cell.row.checked_sub(self.first_row)?))?;
+        let mut segments: Vec<TranscriptWordSegment> = Vec::new();
+        let mut column = 0usize;
+        for grapheme in text.graphemes(true) {
+            let width = grapheme_width(grapheme);
+            segments.push(TranscriptWordSegment {
+                start: column,
+                end: column + width,
+                selectable: is_transcript_word_joiner(grapheme)
+                    || prompt_segment_is_word_like(grapheme),
+            });
+            column += width;
+        }
+        let clicked = usize::from(cell.column);
+        let clicked = segments
+            .iter()
+            .position(|segment| clicked >= segment.start && clicked < segment.end)?;
+        let mut first = clicked;
+        while first > 0 && segments[first - 1].selectable && segments[first].selectable {
+            first -= 1;
+        }
+        let mut last = clicked;
+        while last + 1 < segments.len()
+            && segments[last].selectable
+            && segments[last + 1].selectable
+        {
+            last += 1;
+        }
+        let start = segments[first].start;
+        let end = segments[last].end;
+        if start >= end {
+            return None;
+        }
+        Some((u16::try_from(start).ok()?, u16::try_from(end - 1).ok()?))
+    }
+
+    /// The columns a triple click on screen row `row` selects: everything from the row's left pad
+    /// to the last column the window can select, so the copy keeps the row's whole text. Both ends
+    /// are inclusive screen columns.
+    fn line_bounds(&self, row: u16) -> Option<(u16, u16)> {
+        let index = usize::from(row.checked_sub(self.first_row)?);
+        if index >= self.rows.len() {
+            return None;
+        }
+        let start = self.pad(row);
+        Some((start, start.saturating_add(self.width.saturating_sub(1))))
+    }
+}
+
+/// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
+fn is_transcript_word_joiner(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .next()
+        .is_some_and(|character| TRANSCRIPT_WORD_JOINERS.contains(&character))
+        && grapheme.chars().nth(1).is_none()
+}
+
+/// The multi-click count of a left press on `cell` at `now`, recorded for the press that follows.
+///
+/// A press on the cell the last one landed on within [`TRANSCRIPT_MULTI_CLICK_INTERVAL`] advances
+/// the count, wrapping from the third click back to a plain click so a fourth press toggles again;
+/// a press anywhere else or after the interval starts over at one.
+fn transcript_click_count(app: &mut App, cell: TranscriptCell, now: Instant) -> u8 {
+    let count = match app.transcript_last_click {
+        Some(previous)
+            if previous.cell == cell
+                && now.saturating_duration_since(previous.at)
+                    <= TRANSCRIPT_MULTI_CLICK_INTERVAL =>
+        {
+            if previous.count >= 3 {
+                1
+            } else {
+                previous.count + 1
+            }
+        }
+        _ => 1,
+    };
+    app.transcript_last_click = Some(TranscriptClick {
+        cell,
+        at: now,
+        count,
+    });
+    count
+}
+
+/// The selection a left press on `cell` starts: a double click selects the word under the cell and
+/// a triple click its whole row, both with the drag flag already set so the release copies them
+/// instead of toggling the tool or thinking row; a plain click starts the empty selection a drag
+/// extends.
+fn transcript_press_selection(
+    app: &mut App,
+    rows: &TranscriptRows,
+    cell: TranscriptCell,
+    now: Instant,
+) -> TranscriptSelection {
+    let range = match transcript_click_count(app, cell, now) {
+        2 => rows.word_bounds(cell),
+        3 => rows.line_bounds(cell.row),
+        _ => None,
+    };
+    let (anchor, cursor, dragged) = match range {
+        Some((start, end)) => (
+            TranscriptCell {
+                row: cell.row,
+                column: start,
+            },
+            TranscriptCell {
+                row: cell.row,
+                column: end,
+            },
+            true,
+        ),
+        None => (cell, cell, false),
+    };
+    TranscriptSelection {
+        anchor,
+        cursor,
+        dragged,
+        window_start: rows.first_line,
+    }
 }
 
 /// What a left press on the transcript starts.
@@ -16953,6 +17113,8 @@ fn begin_transcript_scrollbar_drag(
         return false;
     };
     let grab = scrollbar.grab_offset(mouse.row);
+    // The press grabbed the track instead of starting a click sequence.
+    app.transcript_last_click = None;
     app.transcript_scrollbar_drag = true;
     app.transcript_scrollbar_grab = grab;
     if scrollbar.thumb_contains(mouse.row) {
@@ -16992,6 +17154,8 @@ fn apply_transcript_mouse_drag(app: &mut App, rows: &TranscriptRows, mouse: Mous
     };
     selection.cursor = cell;
     selection.dragged = true;
+    // A drag ends the click sequence, so the release that follows cannot count as another click.
+    app.transcript_last_click = None;
     true
 }
 
@@ -27944,6 +28108,259 @@ mod tests {
         assert!(
             app.toggled_thinking_runs.contains(&3),
             "a click still toggles the thinking run it landed on"
+        );
+    }
+
+    /// Selectable transcript rows whose text already carries the window's left pad, the way a
+    /// painted transcript reports them.
+    fn selection_rows(rows: &[&str], left_pad: u16, width: u16) -> TranscriptRows {
+        TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad,
+            width,
+            rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+            pads: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    /// Presses `cell` `clicks` times inside the multi-click interval, replacing the selection on
+    /// every press the way the event loop does.
+    fn click_transcript(app: &mut App, rows: &TranscriptRows, cell: TranscriptCell, clicks: u8) {
+        let start = Instant::now();
+        for click in 0..clicks {
+            let selection = transcript_press_selection(
+                app,
+                rows,
+                cell,
+                start + Duration::from_millis(u64::from(click) * 100),
+            );
+            app.transcript_selection = Some(selection);
+        }
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_under_the_cell() {
+        let rows = selection_rows(&[" foo-bar_baz qux"], 1, 30);
+
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 6 }),
+            Some((1, 11)),
+            "the joiner characters keep one word"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 14 }),
+            Some((13, 15)),
+            "whitespace ends the word"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 20 }),
+            None,
+            "a cell past the row text selects no word"
+        );
+    }
+
+    #[test]
+    fn a_double_click_joins_paths_addresses_and_contractions() {
+        let rows = selection_rows(
+            &[
+                " src/lib.rs:12 user@example.com it's ",
+                " C:\\Users\\me +1 ~2",
+            ],
+            1,
+            40,
+        );
+
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 5 }),
+            Some((1, 13)),
+            "a path, its extension and a line number select whole"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 20 }),
+            Some((15, 30)),
+            "an address selects whole"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 4, column: 34 }),
+            Some((32, 35)),
+            "an apostrophe joins a contraction"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 5, column: 6 }),
+            Some((1, 11)),
+            "a Windows path selects whole"
+        );
+        assert_eq!(
+            rows.word_bounds(TranscriptCell { row: 5, column: 14 }),
+            Some((13, 14)),
+            "a plus joins a sign and its number"
+        );
+    }
+
+    #[test]
+    fn a_double_click_needs_the_same_cell() {
+        let rows = selection_rows(&[" alpha beta"], 1, 20);
+        let mut app = test_app();
+        let start = Instant::now();
+
+        let first = transcript_press_selection(
+            &mut app,
+            &rows,
+            TranscriptCell { row: 4, column: 2 },
+            start,
+        );
+        assert!(!first.dragged);
+        let adjacent = transcript_press_selection(
+            &mut app,
+            &rows,
+            TranscriptCell { row: 4, column: 3 },
+            start + Duration::from_millis(100),
+        );
+        assert!(
+            !adjacent.dragged,
+            "another cell in the same word starts a new click sequence"
+        );
+        let same = transcript_press_selection(
+            &mut app,
+            &rows,
+            TranscriptCell { row: 4, column: 3 },
+            start + Duration::from_millis(200),
+        );
+        assert!(
+            same.dragged,
+            "the second press on that cell is a double click"
+        );
+        assert_eq!(
+            (same.anchor, same.cursor),
+            (
+                TranscriptCell { row: 4, column: 1 },
+                TranscriptCell { row: 4, column: 5 }
+            )
+        );
+    }
+
+    #[test]
+    fn a_press_after_the_multi_click_interval_starts_a_new_click_sequence() {
+        let rows = selection_rows(&[" alpha beta"], 1, 20);
+        let mut app = test_app();
+        let start = Instant::now();
+        let cell = TranscriptCell { row: 4, column: 2 };
+
+        assert!(!transcript_press_selection(&mut app, &rows, cell, start).dragged);
+        assert!(
+            transcript_press_selection(&mut app, &rows, cell, start + Duration::from_millis(100))
+                .dragged
+        );
+        let late = transcript_press_selection(
+            &mut app,
+            &rows,
+            cell,
+            start
+                + Duration::from_millis(100)
+                + TRANSCRIPT_MULTI_CLICK_INTERVAL
+                + Duration::from_millis(1),
+        );
+        assert!(
+            !late.dragged,
+            "a press past the double-click interval is a single click again"
+        );
+    }
+
+    #[test]
+    fn a_fourth_click_on_the_same_cell_is_a_plain_click_again() {
+        let rows = selection_rows(&[" alpha beta"], 1, 20);
+        let mut app = test_app();
+
+        click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 2 }, 4);
+        let selection = app
+            .transcript_selection
+            .expect("the fourth press keeps a selection");
+        assert!(!selection.dragged, "the count wraps back to a plain click");
+        assert_eq!(selection.anchor, TranscriptCell { row: 4, column: 2 });
+    }
+
+    #[test]
+    fn a_triple_click_selects_the_whole_painted_row() {
+        let rows = selection_rows(&[" one two ", " three "], 1, 8);
+        let mut app = test_app();
+        app.copy_on_select = true;
+
+        click_transcript(&mut app, &rows, TranscriptCell { row: 5, column: 2 }, 3);
+        assert_eq!(rows.line_bounds(5), Some((1, 8)));
+        let selection = app
+            .transcript_selection
+            .expect("the triple click keeps its selection");
+        assert_eq!(
+            (selection.anchor, selection.cursor, selection.dragged),
+            (
+                TranscriptCell { row: 5, column: 1 },
+                TranscriptCell { row: 5, column: 8 },
+                true
+            )
+        );
+        assert_eq!(
+            apply_transcript_release(&mut app, &rows, &[], &[]).as_deref(),
+            Some("three")
+        );
+    }
+
+    #[test]
+    fn a_double_click_release_copies_its_word_and_skips_the_row_toggle() {
+        let rows = selection_rows(&[" one two"], 1, 12);
+        let mut app = test_app();
+        app.copy_on_select = true;
+
+        click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 6 }, 2);
+        let selection = app
+            .transcript_selection
+            .expect("the double click keeps its selection");
+        assert_eq!((selection.anchor.column, selection.cursor.column), (5, 7));
+        assert_eq!(
+            apply_transcript_release(&mut app, &rows, &[(9, 4)], &[(3, 4)]).as_deref(),
+            Some("two")
+        );
+        assert!(
+            app.expanded_tool_details.is_empty(),
+            "the double click does not toggle the tool row"
+        );
+        assert!(
+            app.toggled_thinking_runs.is_empty(),
+            "the double click does not toggle the thinking row"
+        );
+        assert_eq!(
+            app.transcript_selection,
+            Some(selection),
+            "the copied word stays highlighted"
+        );
+    }
+
+    #[test]
+    fn a_single_click_still_toggles_the_tool_detail_it_landed_on() {
+        let rows = selection_rows(&[" one two"], 1, 12);
+        let mut app = test_app();
+        app.copy_on_select = true;
+        push_tool_call(&mut app.transcript, "call-1", "echo one", "one");
+        let id = app.transcript.tool_detail_ids_in_order()[0];
+
+        click_transcript(&mut app, &rows, TranscriptCell { row: 4, column: 2 }, 1);
+        assert!(
+            !app.transcript_selection
+                .expect("the press starts a selection")
+                .dragged
+        );
+        assert_eq!(
+            apply_transcript_release(&mut app, &rows, &[(id, 4)], &[]),
+            None
+        );
+        assert!(
+            app.expanded_tool_details.contains(&id),
+            "a single click still toggles the tool detail"
+        );
+        assert_eq!(
+            app.transcript_selection, None,
+            "the click ends the empty selection"
         );
     }
 
