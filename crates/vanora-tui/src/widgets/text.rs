@@ -40,7 +40,7 @@ pub(crate) fn line(spans: Vec<Span<'static>>) -> Line<'static> {
 pub(crate) fn thinking_label() -> Line<'static> {
     line(vec![span(
         crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC),
-        "Thinking…",
+        "Thinking...",
     )])
 }
 
@@ -685,7 +685,7 @@ mod tests {
         init_test_theme();
         let label = thinking_label();
 
-        assert_eq!(text_of_line(&label), "Thinking…");
+        assert_eq!(text_of_line(&label), "Thinking...");
         assert_eq!(
             label.spans[0].style,
             crate::theme::fg("thinkingText").add_modifier(Modifier::ITALIC)

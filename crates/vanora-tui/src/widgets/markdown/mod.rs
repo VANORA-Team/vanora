@@ -61,6 +61,7 @@ struct MarkdownListMarker<'a> {
     indent: usize,
     ordered: bool,
     number: u64,
+    marker: &'a str,
     task: Option<bool>,
     content: &'a str,
 }

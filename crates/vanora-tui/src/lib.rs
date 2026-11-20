@@ -3081,6 +3081,7 @@ impl Transcript {
                     state.in_markdown,
                     &mut state.markdown,
                     width,
+                    state.thinking.current.is_some(),
                 );
                 push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
                 offset = segment_end;
@@ -3132,6 +3133,7 @@ impl Transcript {
                             state.in_markdown,
                             &mut state.markdown,
                             width,
+                            state.thinking.current.is_some(),
                         );
                         atom.text_end = limit;
                         push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -3180,6 +3182,7 @@ impl Transcript {
                             state.in_markdown,
                             &mut state.markdown,
                             width,
+                            state.thinking.current.is_some(),
                         );
                         atom.text_end = limit;
                         push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -3249,6 +3252,7 @@ impl Transcript {
                                 state.in_markdown,
                                 &mut state.markdown,
                                 width,
+                                state.thinking.current.is_some(),
                             );
                             atom.text_end = limit;
                             push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
@@ -3497,16 +3501,22 @@ fn transcript_image_marker(index: usize) -> String {
     format!("{TRANSCRIPT_IMAGE_MARKER_PREFIX}{index}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
-fn append_user_transcript_message(transcript: &mut Transcript, text: &str, image_marker: &str) {
+fn append_user_transcript_message(
+    transcript: &mut Transcript,
+    text: &str,
+    image_marker: &str,
+    output_pad: usize,
+) {
     transcript.begin_theme_style("userMessageText", Some("userMessageBg"));
     transcript.begin_markdown();
     // Markdown's paddingY=1: a blank band row above and below the message text.
+    let indent = " ".repeat(output_pad.min(1));
     let mut content = String::from("\n");
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
             content.push('\n');
         }
-        content.push(' ');
+        content.push_str(&indent);
         content.push_str(line);
     }
     content.push_str(image_marker);
@@ -7091,6 +7101,7 @@ impl App {
                             &mut self.transcript,
                             &prompt_text,
                             &image_marker,
+                            self.output_pad.min(1),
                         );
                     }
                 }
@@ -10004,10 +10015,12 @@ pub async fn run() -> Result<()> {
                                     } else {
                                         format!(" [{} image(s) attached]", pending_images.len())
                                     };
+                                    let output_pad = tabs[active_tab].app.output_pad.min(1);
                                     append_user_transcript_message(
                                         &mut tabs[active_tab].app.transcript,
                                         &sanitize_terminal_text(&prompt),
                                         &attached,
+                                        output_pad,
                                     );
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;
@@ -11888,7 +11901,12 @@ fn transcript_from_snapshot(snapshot: &vanora_core::SessionSnapshot) -> Result<T
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(&mut transcript, &text, image_marker);
+                    append_user_transcript_message(
+                        &mut transcript,
+                        &text,
+                        image_marker,
+                        preferences::current().output_pad.min(1),
+                    );
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -14577,7 +14595,12 @@ fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript
                 if text.is_some() || has_images {
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
-                    append_user_transcript_message(&mut transcript, &text, image_marker);
+                    append_user_transcript_message(
+                        &mut transcript,
+                        &text,
+                        image_marker,
+                        preferences::current().output_pad.min(1),
+                    );
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
                     }
@@ -18608,8 +18631,9 @@ fn append_transcript_segment(
     markdown_enabled: bool,
     layout: &mut MarkdownLayout,
     width: usize,
+    thinking: bool,
 ) {
-    if markdown_enabled {
+    let mut content = if markdown_enabled {
         let rows = widgets::markdown::markdown_lines(text, layout, width);
         let mut content = rows.lines;
         if rows.ends_with_newline {
@@ -18618,10 +18642,18 @@ fn append_transcript_segment(
             }
             content.push(Line::default());
         }
-        atom.append(&content);
+        content
     } else {
-        atom.append(&widgets::text::raw_rows(text));
+        widgets::text::raw_rows(text)
+    };
+    if thinking {
+        for row in &mut content {
+            for span in &mut row.spans {
+                span.style = span.style.add_modifier(Modifier::ITALIC);
+            }
+        }
     }
+    atom.append(&content);
 }
 
 /// Appends the closer of a fence the markdown segment left open to the atom being parsed.
@@ -20347,11 +20379,12 @@ mod tests {
             &mut transcript,
             "first prompt long enough to wrap across several transcript rows",
             "",
+            1,
         );
         transcript.begin_markdown();
         transcript.push_str("first reply\n");
         transcript.end_markdown();
-        append_user_transcript_message(&mut transcript, "second prompt", "");
+        append_user_transcript_message(&mut transcript, "second prompt", "", 1);
         transcript.begin_markdown();
         transcript.push_str("second reply\n");
         transcript.end_markdown();
@@ -20935,7 +20968,7 @@ mod tests {
         let toggled = HashSet::new();
         let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
         assert!(shown.contains("private reasoning"));
-        assert!(!shown.contains("Thinking…"));
+        assert!(!shown.contains("Thinking..."));
         assert!(!shown.contains("[thinking]"));
         assert!(!shown.contains("[/thinking]"));
         assert!(shown.contains("before"));
@@ -20945,7 +20978,7 @@ mod tests {
         assert!(!hidden.contains("private reasoning"));
         assert!(!hidden.contains("[thinking]"));
         assert!(!hidden.contains("[/thinking]"));
-        assert!(hidden.contains("Thinking…"));
+        assert!(hidden.contains("Thinking..."));
         assert!(hidden.contains("before"));
         assert!(hidden.contains("after"));
     }
@@ -20974,7 +21007,7 @@ mod tests {
 
         // Shown by default: the toggled run is the only collapsed one.
         let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
-        assert_eq!(shown.matches("Thinking…").count(), 1);
+        assert_eq!(shown.matches("Thinking...").count(), 1);
         assert!(!shown.contains("first reasoning"));
         assert!(shown.contains("second reasoning"));
         let (rows, collapsed_hits) = thinking_rows(&transcript, false, &toggled);
@@ -20994,7 +21027,7 @@ mod tests {
             .find(|row| {
                 row.spans
                     .iter()
-                    .any(|span| span.content.as_ref() == "Thinking…")
+                    .any(|span| span.content.as_ref() == "Thinking...")
             })
             .expect("the collapsed run paints its label");
         let label_style = label
@@ -21016,7 +21049,7 @@ mod tests {
 
         // Hidden by default: the same toggle expands the run instead.
         let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
-        assert_eq!(hidden.matches("Thinking…").count(), 1);
+        assert_eq!(hidden.matches("Thinking...").count(), 1);
         assert!(hidden.contains("first reasoning"));
         assert!(!hidden.contains("second reasoning"));
     }
@@ -21401,7 +21434,7 @@ mod tests {
             ),
         ] {
             let mut transcript = Transcript::default();
-            append_user_transcript_message(&mut transcript, text, image_marker);
+            append_user_transcript_message(&mut transcript, text, image_marker, 1);
             transcript.begin_markdown();
             transcript.push_str("assistant reply\n");
             transcript.end_markdown();
@@ -21636,8 +21669,8 @@ mod tests {
         fixtures.push(("thinking", thinking));
 
         let mut styled = Transcript::default();
-        append_user_transcript_message(&mut styled, "first user message", "");
-        append_user_transcript_message(&mut styled, "second user message", " [image]");
+        append_user_transcript_message(&mut styled, "first user message", "", 1);
+        append_user_transcript_message(&mut styled, "second user message", " [image]", 1);
         styled.push_str("trailing partial line without a newline");
         fixtures.push(("theme styles", styled));
 

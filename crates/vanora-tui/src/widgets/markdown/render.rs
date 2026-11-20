@@ -516,6 +516,7 @@ pub(super) fn parse_markdown_list_marker(line: &str) -> Option<MarkdownListMarke
         indent,
         ordered,
         number,
+        marker: &rest[..marker_end],
         task,
         content,
     })
@@ -579,13 +580,9 @@ fn render_markdown_list_item(
     marker: MarkdownListMarker<'_>,
     layout: &mut MarkdownLayout,
 ) -> Vec<Row> {
-    let (depth, number) =
+    let (depth, _number) =
         update_markdown_list_stack(layout, marker.indent, marker.ordered, marker.number);
-    let bullet = if marker.ordered {
-        format!("{number}. ")
-    } else {
-        "- ".to_owned()
-    };
+    let bullet = format!("{} ", marker.marker);
     let task = marker.task.map(|checked| {
         if checked {
             "[x] ".to_owned()
@@ -631,11 +628,7 @@ fn render_quoted_markdown(
     context: &MarkdownInlineContext<'_>,
 ) -> Vec<WrappedRow> {
     if let Some(marker) = parse_markdown_list_marker(inner) {
-        let bullet = if marker.ordered {
-            format!("{}. ", marker.number)
-        } else {
-            "- ".to_owned()
-        };
+        let bullet = format!("{} ", marker.marker);
         let task = marker.task.map(|checked| {
             if checked {
                 "[x] ".to_owned()
