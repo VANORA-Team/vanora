@@ -16928,7 +16928,44 @@ fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
     paint::paint_text_line(frame.buffer_mut(), row, &line);
 }
 
-/// The border-coloured rule that separates the transcript from the chrome rows.
+/// Paints `line` into `row` starting at `column`, leaving the cells before it alone.
+///
+/// A row that floats over the document must not blank the columns beside it the way
+/// [`paint_line`] blanks its whole row.
+fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: &Line<'static>) {
+    let area = frame.area();
+    let (Ok(row), Ok(column)) = (u16::try_from(row), u16::try_from(column)) else {
+        return;
+    };
+    if row >= area.height || column >= area.width {
+        return;
+    }
+    let width = area.width.saturating_sub(column);
+    frame.buffer_mut().set_line(column, row, line, width);
+}
+
+/// The rows the dock gives the footer at `height`.
+///
+/// Pi's dock shrinks the footer instead of switching it off: two rows while the terminal can hold
+/// them, one row (the pwd) when it can hold only one, and no row under five.
+fn footer_rows_for_height(height: u16) -> usize {
+    match height {
+        0..=4 => 0,
+        5 => 1,
+        _ => 2,
+    }
+}
+
+/// The left column and the width of the floating search box.
+///
+/// Pi anchors the box in the top-right corner, one column in from the right edge, as wide as 40% of
+/// the terminal but never narrower than 32 columns.
+fn search_box_area(width: usize) -> (usize, usize) {
+    let box_width = (width * 2 / 5).max(32).min(width.saturating_sub(2)).max(3);
+    (width.saturating_sub(box_width + 1), box_width)
+}
+
+/// The border-coloured rule that closes the progress panel inside the document.
 fn rule_row(width: usize) -> Line<'static> {
     widgets::text::line(vec![widgets::text::span(
         theme::fg("border"),
@@ -17522,19 +17559,40 @@ fn draw(
             interaction_input_width,
         )
     });
-    let footer_rows = if safe_height >= 16 {
-        2
-    } else if safe_height >= 12 {
-        1
-    } else {
-        0
-    };
+    let footer_rows = footer_rows_for_height(safe_height);
+    // The queued-message area sits above the editor's top border, so its rows come out of the dock
+    // the same way the input and autocomplete rows do.
+    let pending_lines = tabs
+        .get(active_tab)
+        .and_then(|tab| tab.queue_control.as_ref())
+        .map(|queue| queue.snapshot())
+        .map_or_else(
+            || {
+                widgets::composer::pending_rows(
+                    app,
+                    &app.remote_queue_steering,
+                    &app.remote_queue_follow_up,
+                    safe_width,
+                )
+            },
+            |queued| {
+                widgets::composer::pending_rows(
+                    app,
+                    &queued.steering,
+                    &queued.follow_up,
+                    safe_width,
+                )
+            },
+        );
+    let pending_rows = pending_lines.len();
     let footer_start_row = usize::from(safe_height).saturating_sub(footer_rows);
-    let editor_bottom_row = footer_start_row.saturating_sub(1);
+    // The dock's fixed rows: the pinned tab strip, the editor's two borders, the queued messages,
+    // and the footer. The transcript keeps at least one row above them, so the input and the
+    // autocomplete menu grow out of what is left.
     let max_editor_content = usize::from(safe_height)
-        .saturating_sub(4 + 1 + 2 + footer_rows + 3)
+        .saturating_sub(1 + 2 + footer_rows + pending_rows + 1)
         .max(1);
-    let max_input_rows = (usize::from(safe_height) / 3).max(1);
+    let max_input_rows = (usize::from(safe_height) / 3).max(5);
     let requested_input_rows = prompt_layout
         .as_ref()
         .or(interaction_layout.as_ref())
@@ -17564,39 +17622,16 @@ fn draw(
     };
     let autocomplete_rows =
         requested_autocomplete_rows.min(max_editor_content.saturating_sub(input_rows));
-    // The queued-message area sits between the transcript's bottom rule and the editor's top
-    // border, so its rows come out of the transcript the same way the input and autocomplete rows
-    // do.
-    let pending_lines = tabs
-        .get(active_tab)
-        .and_then(|tab| tab.queue_control.as_ref())
-        .map(|queue| queue.snapshot())
-        .map_or_else(
-            || {
-                widgets::composer::pending_rows(
-                    app,
-                    &app.remote_queue_steering,
-                    &app.remote_queue_follow_up,
-                    safe_width,
-                )
-            },
-            |queued| {
-                widgets::composer::pending_rows(
-                    app,
-                    &queued.steering,
-                    &queued.follow_up,
-                    safe_width,
-                )
-            },
-        );
-    let pending_rows = pending_lines.len();
-    let editor_top_row =
-        editor_bottom_row.saturating_sub(input_rows + autocomplete_rows + 1 + pending_rows);
+    // The autocomplete menu grows below the editor's bottom border, outside the box, the way Pi
+    // draws it under the editor rows. The dock still owns those rows, so the box and the menu move
+    // up together instead of the box growing taller.
+    let autocomplete_start_row = footer_start_row.saturating_sub(autocomplete_rows);
+    let editor_bottom_row = autocomplete_start_row.saturating_sub(1);
+    let editor_top_row = editor_bottom_row.saturating_sub(input_rows + 1);
     let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
-    // No row is reserved for a status line: the transcript runs down to the row above the queued
-    // messages, and the editor's top border follows it directly. No hint or transient status is
-    // painted above the editor.
+    // No row is reserved for a status line or a rule: the transcript runs down to the row above the
+    // queued messages, and the editor's top border follows them directly.
     let chat_bottom_row = pending_start_row.saturating_sub(1);
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
@@ -17614,7 +17649,12 @@ fn draw(
             document_prefix.push(rule_row(safe_width));
         }
     }
-    let output_rows = chat_bottom_row.saturating_sub(transcript_start).max(1);
+    // The transcript owns every row between the tab strip and the dock, the row the removed bottom
+    // rule used to hold included.
+    let output_rows = chat_bottom_row
+        .saturating_add(1)
+        .saturating_sub(transcript_start)
+        .max(1);
 
     let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
@@ -17723,14 +17763,18 @@ fn draw(
     let transcript_text = hits.document_text;
     let user_prompt_rows = hits.user_prompts;
     let selection_expired = hits.selection_expired;
-    if chat_bottom_row > transcript_start {
-        // The open search borrows the rule row: an overlay, not a row of its own, so opening the
-        // bar moves neither the transcript nor the editor.
-        let line = app.search.as_ref().map_or_else(
-            || rule_row(safe_width),
-            |search| widgets::status::search_line(search, safe_width),
-        );
-        paint_line(frame, chat_bottom_row, line);
+    if let Some(search) = &app.search {
+        // The search box floats over the document in the top-right corner of the screen: it holds
+        // no dock row, so opening the search moves neither the transcript nor the editor, and it
+        // paints after the transcript so the document shows through beside it.
+        let (column, box_width) = search_box_area(safe_width);
+        for (offset, line) in widgets::status::search_box(search, box_width)
+            .into_iter()
+            .enumerate()
+        {
+            // The pinned tab strip holds row 0, so the box starts on the first document row.
+            paint_line_at(frame, 1 + offset, column, &line);
+        }
     }
 
     for (offset, line) in pending_lines.into_iter().enumerate() {
@@ -17794,18 +17838,12 @@ fn draw(
         .into_iter()
         .enumerate()
     {
-        paint_line(
-            frame,
-            editor_content_start
-                .saturating_add(input_rows)
-                .saturating_add(offset),
-            line,
-        );
+        paint_line(frame, autocomplete_start_row.saturating_add(offset), line);
     }
     if footer_rows > 0 {
         let lines = widgets::footer::footer_lines(app, tabs, active_tab, safe_width);
-        let first_visible = lines.len().saturating_sub(footer_rows);
-        for (offset, line) in lines.into_iter().skip(first_visible).enumerate() {
+        // Pi clips the footer from the top: the pwd row is the one that survives the first shrink.
+        for (offset, line) in lines.into_iter().take(footer_rows).enumerate() {
             paint_line(frame, footer_start_row.saturating_add(offset), line);
         }
     }
@@ -26863,21 +26901,35 @@ mod tests {
     }
 
     #[test]
-    fn the_search_bar_reports_the_query_counter_and_keys() {
+    fn the_search_box_frames_the_query_counter_and_the_keys() {
         init_test_theme();
         let searching = TranscriptSearch {
             query: "a".to_owned(),
             matches: vec![0, 1],
             current: 0,
         };
-        let row = widgets::status::search_line(&searching, 200);
+        let rows = widgets::status::search_box(&searching, 80);
+        assert_eq!(rows.len(), 3, "the box is three rows tall");
+        let top = rows[0].to_string();
+        assert!(top.starts_with('┌') && top.ends_with('┐'), "{top:?}");
+        let content = rows[1].to_string();
         assert!(
-            row.to_string()
-                .contains(" Search: a▏ 1/2 · Enter next · Shift+Enter prev · Esc close"),
-            "the bar reports the query and the current match: {row:?}"
+            content.starts_with("│ a▏"),
+            "the query follows the opening border and ends in the cursor: {content:?}"
         );
         assert!(
-            row.spans
+            content.ends_with(" 1/2 │"),
+            "the counter follows the query before the closing border: {content:?}"
+        );
+        let keys = rows[2].to_string();
+        assert!(keys.starts_with('└') && keys.ends_with('┘'), "{keys:?}");
+        assert!(
+            keys.contains("Enter next · Shift+Enter prev · Esc close"),
+            "the bottom rule names the keys that walk the matches: {keys:?}"
+        );
+        assert!(
+            rows[1]
+                .spans
                 .iter()
                 .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
             "the query ends in a reverse-video block cursor"
@@ -26888,10 +26940,10 @@ mod tests {
             matches: vec![0, 1, 2],
             current: 1,
         };
-        let row = widgets::status::search_line(&later, 200);
+        let content = widgets::status::search_box(&later, 80)[1].to_string();
         assert!(
-            row.to_string().contains(" Search: a▏ 2/3 · Enter next"),
-            "the counter follows the current match: {row:?}"
+            content.ends_with(" 2/3 │"),
+            "the counter follows the current match: {content:?}"
         );
 
         let none = TranscriptSearch {
@@ -26899,16 +26951,15 @@ mod tests {
             matches: Vec::new(),
             current: 0,
         };
-        let row = widgets::status::search_line(&none, 200).to_string();
+        let content = widgets::status::search_box(&none, 80)[1].to_string();
         assert!(
-            row.contains(" Search: zzz▏ no matches · Esc close"),
-            "a query without a match says so: {row:?}"
+            content.ends_with(" no matches │"),
+            "a query without a match says so: {content:?}"
         );
-        assert!(!row.contains("Enter next"), "{row:?}");
     }
 
     #[test]
-    fn the_search_bar_clips_to_the_row_width() {
+    fn the_search_box_fills_the_width_it_is_given_and_drops_what_does_not_fit() {
         init_test_theme();
         let searching = TranscriptSearch {
             query: "alpha beta gamma".to_owned(),
@@ -26916,23 +26967,54 @@ mod tests {
             current: 1,
         };
         for width in [10usize, 40, 80] {
-            let row = widgets::status::search_line(&searching, width);
-            assert_eq!(
-                text::line_width(&row),
-                width,
-                "the bar fills exactly {width} columns"
-            );
+            for (row, line) in widgets::status::search_box(&searching, width)
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    text::line_width(line),
+                    width,
+                    "box row {row} fills exactly {width} columns"
+                );
+            }
         }
-        let clipped = widgets::status::search_line(&searching, 40).to_string();
+        let narrow = widgets::status::search_box(&searching, 40);
+        let content = narrow[1].to_string();
         assert!(
-            clipped.starts_with(" Search: alpha beta gamma▏ 2/2"),
-            "the query and cursor survive a clipped suffix: {clipped:?}"
+            content.contains(" alpha beta gamma▏") && content.ends_with(" 2/2 │"),
+            "the query and the counter survive a box too narrow for the keys: {content:?}"
         );
-        assert!(!clipped.contains("Esc close"), "{clipped:?}");
+        assert!(!narrow[2].to_string().contains("Esc close"), "{narrow:?}");
+        let wide = widgets::status::search_box(&searching, 80);
+        assert!(wide[2].to_string().contains("Esc close"), "{wide:?}");
+    }
+
+    /// A frame of `height` rows at 80 columns, as one string per row, with what `draw` reported.
+    fn draw_rows(app: &App, tabs: &[Tab], width: u16, height: u16) -> (Vec<String>, DrawnRows) {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let drawn = draw(app, tabs, 0, &mut frame, ImageProtocol::Off);
+        (frame_rows(frame.buffer_mut(), width, height), drawn)
+    }
+
+    /// The rows the editor box draws, in row order: its top border, its input rows and its bottom
+    /// border.
+    fn editor_box_rows(rows: &[String]) -> (usize, usize) {
+        let rule = "─".repeat(80);
+        let top = rows
+            .iter()
+            .position(|row| row.trim_end() == rule)
+            .expect("the editor draws a rule for its top border");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.trim_end() == rule)
+            .expect("the editor draws a rule for its bottom border");
+        (top, bottom)
     }
 
     #[test]
-    fn the_open_search_overlays_the_bottom_rule_without_moving_the_transcript() {
+    fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
         init_test_theme();
         let tabs = vec![crate::widgets::equivalence::test_tab(
             1,
@@ -26940,46 +27022,223 @@ mod tests {
             RunState::Editing,
         )];
         let mut app = test_app();
-        let mut terminal =
-            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
-        let mut frame = terminal.get_frame();
-        let closed = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
-        let closed_rows = frame_rows(frame.buffer_mut(), 80, 24);
+        app.state = RunState::Editing;
+        let (closed_rows, closed) = draw_rows(&app, &tabs, 80, 24);
 
         app.search = Some(TranscriptSearch {
             query: "alpha".to_owned(),
             matches: vec![0],
             current: 0,
         });
-        let mut terminal =
-            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
-        let mut frame = terminal.get_frame();
-        let open = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
-        let open_rows = frame_rows(frame.buffer_mut(), 80, 24);
+        let (open_rows, open) = draw_rows(&app, &tabs, 80, 24);
 
         assert_eq!(
             open.painted_rows, closed.painted_rows,
-            "the bar is an overlay, so it takes no transcript row"
+            "the box floats, so it takes no dock row"
         );
-        for row in 1..=closed.painted_rows {
-            assert_eq!(
-                open_rows[row], closed_rows[row],
-                "opening the search leaves transcript row {row} where it was"
-            );
-        }
-        let rule_row = closed.painted_rows + 1;
-        assert!(
-            closed_rows[rule_row].contains('─'),
-            "the closed frame draws the transcript rule under its last row: {closed_rows:?}"
-        );
-        assert!(
-            open_rows[rule_row].contains("Search: alpha▏ 1/1 · Enter next"),
-            "the bar overlays the rule row: {open_rows:?}"
+        // 40% of 80 columns is under the 32-column floor, and the box sits one column in from the
+        // right edge: columns 47..=78 of rows 1..=3.
+        assert_eq!(
+            open_rows[1].chars().nth(47),
+            Some('┌'),
+            "{:?}",
+            open_rows[1]
         );
         assert_eq!(
-            open_rows[rule_row + 1..],
-            closed_rows[rule_row + 1..],
-            "neither the editor nor the footer moves for the bar"
+            open_rows[1].chars().nth(78),
+            Some('┐'),
+            "{:?}",
+            open_rows[1]
+        );
+        assert_eq!(
+            open_rows[2].chars().nth(47),
+            Some('│'),
+            "{:?}",
+            open_rows[2]
+        );
+        assert!(
+            open_rows[2].contains("alpha") && open_rows[2].contains("1/1"),
+            "the box carries the query and the counter: {:?}",
+            open_rows[2]
+        );
+        assert_eq!(
+            open_rows[3].chars().nth(47),
+            Some('└'),
+            "{:?}",
+            open_rows[3]
+        );
+        for row in 1..=3 {
+            assert_eq!(
+                open_rows[row].chars().take(47).collect::<String>(),
+                closed_rows[row].chars().take(47).collect::<String>(),
+                "the document beside the box keeps row {row}"
+            );
+        }
+        assert!(
+            !closed_rows.iter().any(|row| row.contains('┌')),
+            "no box while the search is closed"
+        );
+        assert_eq!(
+            open_rows[4..],
+            closed_rows[4..],
+            "neither the editor nor the footer moves for the box"
+        );
+    }
+
+    #[test]
+    fn the_transcript_owns_the_row_the_bottom_rule_used_to_hold() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.state = RunState::Editing;
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let (editor_top, _) = editor_box_rows(&rows);
+
+        assert_eq!(
+            drawn.painted_rows + 1,
+            editor_top,
+            "the transcript runs down to the row above the editor's top border"
+        );
+        assert!(
+            !rows[1..editor_top]
+                .iter()
+                .any(|row| row.trim_end() == "─".repeat(80)),
+            "no constant rule sits between the transcript and the editor: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_footer_keeps_two_rows_until_the_terminal_has_room_for_one() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.state = RunState::Editing;
+        let footer = widgets::footer::footer_lines(&app, &tabs, 0, 80);
+        let pwd = footer[0].to_string();
+        let stats = footer[1].to_string();
+
+        for height in [24u16, 12, 8, 6] {
+            let (rows, _) = draw_rows(&app, &tabs, 80, height);
+            let last = usize::from(height) - 1;
+            assert_eq!(
+                rows[last - 1].trim_end(),
+                pwd.trim_end(),
+                "a {height}-row terminal keeps the pwd row above the last row"
+            );
+            assert_eq!(
+                rows[last].trim_end(),
+                stats.trim_end(),
+                "a {height}-row terminal keeps the stats row on the last row"
+            );
+        }
+
+        let (rows, _) = draw_rows(&app, &tabs, 80, 5);
+        assert_eq!(
+            rows[4].trim_end(),
+            pwd.trim_end(),
+            "a five-row terminal keeps the pwd row and drops the stats row: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains(&stats)),
+            "the stats row is the one the footer shrinks away: {rows:?}"
+        );
+
+        let (rows, _) = draw_rows(&app, &tabs, 80, 4);
+        assert!(
+            !rows.iter().any(|row| row.contains(&pwd)),
+            "under five rows the footer is gone: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_input_keeps_five_rows_and_grows_to_a_third_of_the_terminal() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.state = RunState::Editing;
+        app.prompt = (0..30)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.cursor = app.prompt.len();
+
+        for (height, expected) in [(24u16, 8usize), (12, 5)] {
+            let (rows, _) = draw_rows(&app, &tabs, 80, height);
+            let visible = rows.iter().filter(|row| row.contains("line ")).count();
+            assert_eq!(
+                visible, expected,
+                "a {height}-row terminal shows {expected} input rows: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.contains("line 29")),
+                "the cursor row stays visible in a {height}-row terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_autocomplete_menu_paints_below_the_editor_box() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = test_app();
+        app.state = RunState::Editing;
+        let (closed_rows, _) = draw_rows(&app, &tabs, 80, 24);
+        let (_, closed_bottom) = editor_box_rows(&closed_rows);
+
+        let mut menu = crate::PromptAutocompleteMenu {
+            items: Vec::new(),
+            selected: 0,
+        };
+        for index in 0..3 {
+            menu.items.push(crate::PromptAutocompleteItem {
+                value: format!("value-{index}"),
+                label: format!("label-{index}"),
+                description: format!("description {index}"),
+                is_directory: false,
+            });
+        }
+        app.prompt_autocomplete_menu = Some(menu);
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let (top, bottom) = editor_box_rows(&rows);
+
+        assert_eq!(
+            bottom + 3,
+            closed_bottom,
+            "the box moves up by the menu rows above the footer"
+        );
+        assert_eq!(
+            drawn.painted_rows + 1,
+            top,
+            "the transcript still ends on the row above the box"
+        );
+        for index in 0..3 {
+            assert!(
+                rows[bottom + 1 + index].contains(&format!("label-{index}")),
+                "menu item {index} paints under the bottom border: {:?}",
+                rows[bottom + 1 + index]
+            );
+        }
+        assert!(
+            !rows[top + 1..bottom]
+                .iter()
+                .any(|row| row.contains("label-")),
+            "the menu never paints inside the box: {rows:?}"
         );
     }
 
