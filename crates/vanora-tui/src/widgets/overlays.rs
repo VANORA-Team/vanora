@@ -77,18 +77,72 @@ fn muted_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(theme::fg("muted"), content)])
 }
 
+/// One step of a picker footer hint: the actions that run it and the word that names it.
+type PickerHint = (&'static [&'static str], &'static str);
+
+/// The text of a picker footer row: `  {keys} {label} · …`, with every key set taken from the
+/// current keymap so an override reaches the hint without a second string.
+fn hint_content(app: &App, hints: &[PickerHint]) -> String {
+    let keymap = app.keymap.current();
+    let steps = hints
+        .iter()
+        .map(|(actions, label)| {
+            // A hint names the primary binding of each action; every alternate stays in
+            // `/hotkeys`, where the row has the width for it.
+            let keys = actions
+                .iter()
+                .map(|action| {
+                    keymap
+                        .display_keys(action)
+                        .split(" / ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if keys.is_empty() {
+                (*label).to_owned()
+            } else {
+                format!("{keys} {label}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!("  {steps}")
+}
+
+/// One dim picker footer row, clipped to `width` so a narrow terminal never wraps a hint into
+/// the rows above it.
+fn hint_row(app: &App, width: u16, hints: &[PickerHint]) -> Line<'static> {
+    muted_row(text::clip_text(
+        &hint_content(app, hints),
+        usize::from(width.max(1)),
+    ))
+}
+
 /// The label column pi's select list uses before the description column.
 const SELECT_LABEL_WIDTH: usize = 32;
 /// Rows wider than this show the description column two spaces after the label column.
 const SELECT_DESCRIPTION_MIN_WIDTH: usize = 40;
+/// The cursor pi's select lists paint in front of the selected row.
+const SELECT_CURSOR: &str = "→ ";
+/// The session, tree, and fork lists paint a different cursor in front of the selected row.
+const THREAD_CURSOR: &str = "› ";
 
-/// The visible text of one select-list row: `→ label` when selected, `  label` otherwise, with
-/// the label in a fixed column and the description in a second column for wide rows.
+/// The visible text of one select-list row: `{cursor} label` when selected, `  label` otherwise,
+/// with the label in a fixed column and the description in a second column for wide rows.
 ///
 /// The label and the finished row are clipped to `width`, so an item always paints one row.
-fn select_row_content(label: &str, description: &str, selected: bool, width: u16) -> String {
+fn select_row_content(
+    cursor: &str,
+    label: &str,
+    description: &str,
+    selected: bool,
+    width: u16,
+) -> String {
     let width = usize::from(width.max(1));
-    let prefix = if selected { "→ " } else { "  " };
+    let prefix = if selected { cursor } else { "  " };
     let label_width = SELECT_LABEL_WIDTH.min(width.saturating_sub(display_width(prefix)));
     let label = text::clip_text(label, label_width);
     let mut content = format!(
@@ -107,7 +161,18 @@ fn select_row_content(label: &str, description: &str, selected: bool, width: u16
 /// The selected background covers the padding up to `width`, because the ANSI builder padded
 /// inside the styled segment.
 fn select_row(label: &str, description: &str, selected: bool, width: u16) -> Line<'static> {
-    let content = select_row_content(label, description, selected, width);
+    select_row_with_cursor(SELECT_CURSOR, label, description, selected, width)
+}
+
+/// One picker item row whose list paints a cursor other than the select list's `→ `.
+fn select_row_with_cursor(
+    cursor: &str,
+    label: &str,
+    description: &str,
+    selected: bool,
+    width: u16,
+) -> Line<'static> {
+    let content = select_row_content(cursor, label, description, selected, width);
     let style = if selected {
         theme::style(Some("text"), Some("selectedBg"))
     } else {
@@ -121,14 +186,14 @@ fn select_row(label: &str, description: &str, selected: bool, width: u16) -> Lin
     }
 }
 
-/// One branch-picker row: `→ label` when selected, `  label` otherwise.
+/// One branch-picker row: `› label` when selected, `  label` otherwise.
 ///
 /// pi prints every tree entry as one text row, so the label keeps the indentation the tree
 /// builder put in front of it and there is no label or description column. The row is clipped to
 /// `width`, so an entry always paints one row; the selected row is padded to `width` because the
 /// ANSI builder padded inside the styled segment.
 fn branch_row(label: &str, selected: bool, width: u16) -> Line<'static> {
-    let prefix = if selected { "→ " } else { "  " };
+    let prefix = if selected { THREAD_CURSOR } else { "  " };
     let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
     let style = if selected {
         theme::style(Some("text"), Some("selectedBg"))
@@ -261,6 +326,15 @@ fn thinking_level_description(level: &str) -> &'static str {
     }
 }
 
+/// The thinking picker footer: walk the levels, apply one, leave.
+fn thinking_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "apply"),
+        (&[keymap::SELECT_CANCEL], "cancel"),
+    ]
+}
+
 fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.thinking_picker else {
         return Vec::new();
@@ -288,7 +362,17 @@ fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             width,
         ));
     }
+    rows.push(hint_row(app, width, &thinking_picker_hints()));
     block(rows)
+}
+
+/// The theme picker footer: preview a theme, save it, leave.
+fn theme_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "preview"),
+        (&[keymap::SELECT_CONFIRM], "save"),
+        (&[keymap::SELECT_CANCEL], "cancel"),
+    ]
 }
 
 fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -310,12 +394,13 @@ fn theme_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             width,
         ));
     }
+    rows.push(hint_row(app, width, &theme_picker_hints()));
     block(rows)
 }
 
 fn session_picker_title(picker: &SessionPicker) -> String {
     if picker.pending_delete.is_some() {
-        return "Delete session? Enter confirm · Esc cancel".to_owned();
+        return "Delete session?".to_owned();
     }
     let named = if picker.named_only { " · named" } else { "" };
     let query = sanitize_single_line(&picker.query);
@@ -332,6 +417,25 @@ fn session_picker_title(picker: &SessionPicker) -> String {
             picker.sort.label()
         )
     }
+}
+
+/// The session picker footer: search, walk, and resume; the delete confirmation replaces the
+/// list's keys with the two answers it accepts.
+fn session_picker_hints(picker: &SessionPicker) -> Vec<PickerHint> {
+    if picker.pending_delete.is_some() {
+        return vec![
+            (&[keymap::SELECT_CONFIRM], "confirm"),
+            (&[keymap::SELECT_CANCEL], "cancel"),
+        ];
+    }
+    vec![
+        (&[], "type to search"),
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::INPUT_TAB], "scope"),
+        (&[keymap::SESSION_RENAME], "rename"),
+        (&[keymap::SELECT_CONFIRM], "open"),
+        (&[keymap::SELECT_CANCEL], "cancel"),
+    ]
 }
 
 fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -384,7 +488,13 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     {
         let label = session_picker_item_label(item, picker.current_session);
         let detail = session_picker_item_detail(item, picker.show_path, now_ms);
-        rows.push(select_row(&label, &detail, index == picker.selected, width));
+        rows.push(select_row_with_cursor(
+            THREAD_CURSOR,
+            &label,
+            &detail,
+            index == picker.selected,
+            width,
+        ));
     }
     if filtered.len() > VISIBLE_PICKER_ITEMS {
         rows.push(muted_row(format!(
@@ -393,7 +503,34 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             filtered.len()
         )));
     }
+    rows.push(hint_row(app, width, &session_picker_hints(picker)));
     block(rows)
+}
+
+/// The tree picker footer; the fork list shares the selection keys but has no filters, labels,
+/// or folds.
+fn branch_picker_hints(kind: BranchPickerKind) -> Vec<PickerHint> {
+    if matches!(kind, BranchPickerKind::Fork) {
+        return vec![
+            (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+            (&[keymap::SELECT_CONFIRM], "open"),
+            (&[keymap::SELECT_CANCEL], "cancel"),
+        ];
+    }
+    vec![
+        (&[], "type to search"),
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "move"),
+        (&[keymap::SELECT_PAGE_UP, keymap::SELECT_PAGE_DOWN], "page"),
+        (
+            &[keymap::TREE_FOLD_OR_UP, keymap::TREE_UNFOLD_OR_DOWN],
+            "fold",
+        ),
+        (&[keymap::TREE_EDIT_LABEL], "label"),
+        (&[keymap::TREE_TOGGLE_LABEL_TIMESTAMP], "label times"),
+        (&[keymap::TREE_FILTER_CYCLE_FORWARD], "filter"),
+        (&[keymap::SELECT_CONFIRM], "open"),
+        (&[keymap::SELECT_CANCEL], "cancel"),
+    ]
 }
 
 fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -471,7 +608,7 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
                 } else {
                     ""
                 };
-                select_row(&item.label, description, selected, width)
+                select_row_with_cursor(THREAD_CURSOR, &item.label, description, selected, width)
             }
         });
     }
@@ -482,7 +619,17 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             picker.items.len()
         )));
     }
+    rows.push(hint_row(app, width, &branch_picker_hints(picker.kind)));
     block(rows)
+}
+
+/// The settings picker footer: walk the rows, change the selected value, leave.
+fn settings_picker_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "change"),
+        (&[keymap::SELECT_CANCEL], "close"),
+    ]
 }
 
 fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -524,6 +671,7 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             picker.items.len()
         )));
     }
+    rows.push(hint_row(app, width, &settings_picker_hints()));
     block(rows)
 }
 
@@ -631,6 +779,22 @@ fn model_picker_row(
     }
 }
 
+/// The model picker footer: filter the list, switch scope when the session has one, switch the
+/// model, or save it as the default.
+fn model_picker_hints(app: &App) -> Vec<PickerHint> {
+    let mut hints = vec![
+        (&[][..], "type filter"),
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+    ];
+    if !app.scoped_models.is_empty() {
+        hints.push((&[keymap::INPUT_TAB], "scope"));
+    }
+    hints.push((&[keymap::SELECT_CONFIRM], "switch"));
+    hints.push((&[keymap::MODELS_SAVE], "default"));
+    hints.push((&[keymap::SELECT_CANCEL], "cancel"));
+    hints
+}
+
 fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = &app.model_picker else {
         return Vec::new();
@@ -670,7 +834,33 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             )));
         }
     }
+    rows.push(hint_row(app, width, &model_picker_hints(app)));
     block(rows)
+}
+
+/// The scoped-models editor's subtitle: what the list edits, without repeating the footer keys.
+fn scoped_models_subtitle(app: &App) -> String {
+    format!(
+        "  Session-only. {} to save to settings.",
+        app.keymap.current().display_keys(keymap::MODELS_SAVE)
+    )
+}
+
+/// The scoped-models editor footer: toggle rows, bulk-select, reorder, and save.
+fn scoped_models_hints() -> Vec<PickerHint> {
+    vec![
+        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+        (&[keymap::SELECT_CONFIRM], "toggle"),
+        (&[keymap::MODELS_ENABLE_ALL], "all"),
+        (&[keymap::MODELS_CLEAR_ALL], "clear"),
+        (&[keymap::MODELS_TOGGLE_PROVIDER], "provider"),
+        (
+            &[keymap::MODELS_REORDER_UP, keymap::MODELS_REORDER_DOWN],
+            "reorder",
+        ),
+        (&[keymap::MODELS_SAVE], "save"),
+        (&[keymap::SELECT_CANCEL], "close"),
+    ]
 }
 
 fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -679,9 +869,7 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
     };
     let mut rows = vec![
         header_row("── Model scope ──"),
-        muted_row(
-            "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close",
-        ),
+        muted_row(scoped_models_subtitle(app)),
     ];
     const VISIBLE_MODELS: usize = 10;
     let start = editor
@@ -728,6 +916,7 @@ fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
         "  {}",
         scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
     )));
+    rows.push(hint_row(app, width, &scoped_models_hints()));
     block(rows)
 }
 
@@ -1686,7 +1875,7 @@ mod tests {
         );
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
-            body[2].starts_with("→ session 2"),
+            body[2].starts_with("› session 2"),
             "the filtered match is the selected row: {:?}",
             body[2]
         );
@@ -1735,7 +1924,9 @@ mod tests {
         let rows = session_picker(&app, 80);
         let current_row = row_text(&rows[2]);
         assert!(
-            current_row.starts_with("→ › current session"),
+            // The session list paints `› ` for the cursor and the open-session marker in the
+            // label is also `› ` until that marker becomes a colour.
+            current_row.starts_with("› › current session"),
             "the open session is marked in the label column: {current_row:?}"
         );
         assert!(
@@ -1818,7 +2009,7 @@ mod tests {
         let rows = session_picker(&app, 80);
         assert_eq!(
             row_text(&rows[1]),
-            "Delete session? Enter confirm · Esc cancel",
+            "Delete session?",
             "the header asks for confirmation"
         );
         assert!(
@@ -1826,6 +2017,11 @@ mod tests {
                 .map(row_text)
                 .any(|row| row.contains("session 1")),
             "the delete confirmation keeps the session list"
+        );
+        assert!(
+            row_text(&rows[rows.len() - 2]).contains("Enter confirm · Esc cancel"),
+            "the confirmation carries its own footer hints: {:?}",
+            row_text(&rows[rows.len() - 2])
         );
     }
 
@@ -1849,7 +2045,7 @@ mod tests {
         let rows = branch_picker(&app, 80);
         assert_eq!(
             row_text(&rows[2]).trim_end(),
-            format!("→ {deep}"),
+            format!("› {deep}"),
             "the deep indentation keeps the entry text instead of filling a fixed label column"
         );
         assert_eq!(
@@ -1876,6 +2072,223 @@ mod tests {
         );
     }
 
+    /// Asserts the second-to-last row of a picker block is its footer hint and that every
+    /// expected key or step is on it, with the block's trailing blank row still after it.
+    fn assert_panel_hint(label: &str, rows: &[Line<'_>], expected: &[&str]) {
+        assert!(
+            rows.len() >= 2,
+            "{label}: a panel paints a footer row before its trailing blank row"
+        );
+        let footer = row_text(&rows[rows.len() - 2]);
+        for hint in expected {
+            assert!(
+                footer.contains(hint),
+                "{label}: the footer {footer:?} carries {hint:?}"
+            );
+        }
+        assert_eq!(
+            text::line_width(&rows[rows.len() - 1]),
+            0,
+            "{label}: the footer sits before the block's trailing blank row"
+        );
+    }
+
+    #[test]
+    fn every_picker_paints_its_keys_in_a_footer_row() {
+        init_test_theme();
+
+        let thinking = app_with(|app| app.thinking_picker = Some(thinking_picker()));
+        let rows = super::thinking_picker(&thinking, 240);
+        assert_panel_hint(
+            "thinking",
+            &rows,
+            &["Up/Down select", "Enter apply", "Esc cancel"],
+        );
+        assert!(
+            row_text(&rows[2]).starts_with("→ "),
+            "the thinking list keeps the select cursor: {:?}",
+            row_text(&rows[2])
+        );
+
+        let theme = app_with(|app| {
+            app.theme_picker = Some(ThemePicker {
+                items: vec!["dark".to_owned(), "light".to_owned()],
+                selected: 0,
+            });
+        });
+        let rows = theme_picker(&theme, 240);
+        assert_panel_hint(
+            "theme",
+            &rows,
+            &["Up/Down preview", "Enter save", "Esc cancel"],
+        );
+        assert!(
+            row_text(&rows[2]).starts_with("→ "),
+            "the theme list keeps the select cursor: {:?}",
+            row_text(&rows[2])
+        );
+
+        let session = app_with(|app| {
+            app.session_picker = Some(session_picker_state(session_items(3), 0, None));
+        });
+        let rows = session_picker(&session, 240);
+        assert_panel_hint(
+            "session",
+            &rows,
+            &[
+                "type to search",
+                "Up/Down select",
+                "Tab scope",
+                "Ctrl+R rename",
+                "Enter open",
+                "Esc cancel",
+            ],
+        );
+        assert!(
+            row_text(&rows[2]).starts_with("› "),
+            "the session list paints the thread cursor: {:?}",
+            row_text(&rows[2])
+        );
+
+        let tree = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Tree,
+                items: branch_items(3),
+                selected: 0,
+                tree: Some(session_tree(SessionTreeFilter::Default, "", false)),
+            });
+        });
+        let rows = branch_picker(&tree, 240);
+        assert_panel_hint(
+            "tree",
+            &rows,
+            &[
+                "type to search",
+                "Up/Down move",
+                "Shift+L label",
+                "Enter open",
+                "Esc cancel",
+            ],
+        );
+        assert!(
+            row_text(&rows[2]).starts_with("› "),
+            "the tree paints the thread cursor: {:?}",
+            row_text(&rows[2])
+        );
+
+        let fork = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Fork,
+                items: branch_items(3),
+                selected: 1,
+                tree: None,
+            });
+        });
+        let rows = branch_picker(&fork, 240);
+        assert_panel_hint(
+            "fork",
+            &rows,
+            &["Up/Down select", "Enter open", "Esc cancel"],
+        );
+        assert!(
+            row_text(&rows[3]).starts_with("› "),
+            "the fork list paints the thread cursor: {:?}",
+            row_text(&rows[3])
+        );
+
+        let settings = app_with(|app| {
+            app.settings_picker = Some(SettingsPicker {
+                items: vec![SettingsRow::Theme, SettingsRow::AutoCompaction],
+                selected: 0,
+            });
+        });
+        let rows = settings_picker(&settings, 240);
+        assert_panel_hint(
+            "settings",
+            &rows,
+            &["Up/Down select", "Enter change", "Esc close"],
+        );
+        assert!(
+            row_text(&rows[2]).starts_with("→ "),
+            "the settings list keeps the select cursor: {:?}",
+            row_text(&rows[2])
+        );
+
+        let model = app_with(|app| {
+            app.scoped_models = scoped_models(&["test-provider/model-0"]);
+            app.model_picker = Some(ModelPicker {
+                items: model_items(3),
+                query: String::new(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&model, 240);
+        assert_panel_hint(
+            "model",
+            &rows,
+            &[
+                "type filter",
+                "Up/Down select",
+                "Tab scope",
+                "Enter switch",
+                "Ctrl+S default",
+                "Esc cancel",
+            ],
+        );
+        assert!(
+            row_text(&rows[4]).starts_with("→ "),
+            "the model list keeps the select cursor: {:?}",
+            row_text(&rows[4])
+        );
+
+        let scoped = app_with(|app| {
+            app.scoped_models_editor = Some(ScopedModelsEditor {
+                items: scoped_items(3),
+                selected: 0,
+                enabled_ids: None,
+                dirty: false,
+            });
+        });
+        let rows = scoped_models_editor(&scoped, 240);
+        assert_panel_hint(
+            "scoped models",
+            &rows,
+            &[
+                "Enter toggle",
+                "Ctrl+A all",
+                "Ctrl+X clear",
+                "Ctrl+P provider",
+                "Alt+Up/Alt+Down reorder",
+                "Ctrl+S save",
+                "Esc close",
+            ],
+        );
+        assert!(
+            row_text(&rows[3]).starts_with("→ "),
+            "the scoped-models list keeps the select cursor: {:?}",
+            row_text(&rows[3])
+        );
+
+        for (label, panel) in [
+            ("thinking", super::thinking_picker(&thinking, 20)),
+            ("theme", theme_picker(&theme, 20)),
+            ("session", session_picker(&session, 20)),
+            ("tree", branch_picker(&tree, 20)),
+            ("fork", branch_picker(&fork, 20)),
+            ("settings", settings_picker(&settings, 20)),
+            ("model", model_picker(&model, 20)),
+            ("scoped models", scoped_models_editor(&scoped, 20)),
+        ] {
+            let footer = &panel[panel.len() - 2];
+            assert!(
+                text::line_width(footer) <= 20,
+                "{label}: a narrow terminal clips the footer instead of wrapping it"
+            );
+        }
+    }
+
     fn row_text(line: &Line<'_>) -> String {
         line.spans
             .iter()
@@ -1885,7 +2298,7 @@ mod tests {
 
     /// The ANSI form of one branch-picker row, built from the content the line builder paints.
     fn legacy_branch_row(label: &str, selected: bool, width: u16) -> String {
-        let prefix = if selected { "→ " } else { "  " };
+        let prefix = if selected { THREAD_CURSOR } else { "  " };
         let content = text::clip_text(&format!("{prefix}{label}"), usize::from(width.max(1)));
         if selected {
             let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
@@ -1900,8 +2313,14 @@ mod tests {
     }
 
     /// The ANSI form of one select-list row, built from the content the line builder paints.
-    fn legacy_select_row(label: &str, description: &str, selected: bool, width: u16) -> String {
-        let content = select_row_content(label, description, selected, width);
+    fn legacy_select_row(
+        cursor: &str,
+        label: &str,
+        description: &str,
+        selected: bool,
+        width: u16,
+    ) -> String {
+        let content = select_row_content(cursor, label, description, selected, width);
         if selected {
             let padding = usize::from(width.max(1)).saturating_sub(display_width(&content));
             theme::styled(
@@ -1912,6 +2331,18 @@ mod tests {
         } else {
             theme::foreground("muted", &content)
         }
+    }
+
+    /// The ANSI form of one picker footer hint row, built from the content the line builder
+    /// paints.
+    fn legacy_hint_row(app: &App, width: u16, hints: &[PickerHint]) -> String {
+        theme::foreground(
+            "muted",
+            &format!(
+                "{}\n",
+                text::clip_text(&hint_content(app, hints), usize::from(width.max(1)))
+            ),
+        )
     }
 
     fn legacy_model_picker_scope_row(scope: ModelScope) -> String {
@@ -2093,6 +2524,7 @@ mod tests {
                     description.to_owned()
                 };
                 overlay.push_str(&legacy_select_row(
+                    SELECT_CURSOR,
                     &item.value,
                     &description,
                     index == picker.selected,
@@ -2100,6 +2532,7 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_hint_row(app, width, &thinking_picker_hints()));
         }
         if let Some(picker) = &app.theme_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Theme ──\n"));
@@ -2111,6 +2544,7 @@ mod tests {
                     described
                 };
                 overlay.push_str(&legacy_select_row(
+                    SELECT_CURSOR,
                     setting,
                     &description,
                     index == picker.selected,
@@ -2118,6 +2552,7 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_hint_row(app, width, &theme_picker_hints()));
         }
         if let Some(picker) = &app.session_picker {
             let title = session_picker_title(picker);
@@ -2168,6 +2603,7 @@ mod tests {
                 let label = session_picker_item_label(item, picker.current_session);
                 let detail = session_picker_item_detail(item, picker.show_path, now_ms);
                 overlay.push_str(&legacy_select_row(
+                    THREAD_CURSOR,
                     &label,
                     &detail,
                     index == picker.selected,
@@ -2182,6 +2618,7 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_hint_row(app, width, &session_picker_hints(picker)));
         }
         if let Some(picker) = &app.branch_picker {
             let title = match picker.kind {
@@ -2258,7 +2695,7 @@ mod tests {
                         } else {
                             ""
                         };
-                        legacy_select_row(&item.label, description, selected, width)
+                        legacy_select_row(THREAD_CURSOR, &item.label, description, selected, width)
                     }
                 };
                 overlay.push_str(&row);
@@ -2271,6 +2708,11 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_hint_row(
+                app,
+                width,
+                &branch_picker_hints(picker.kind),
+            ));
         }
         if let Some(picker) = &app.settings_picker
             && app.model_picker.is_none()
@@ -2292,6 +2734,7 @@ mod tests {
             {
                 let description = settings_row_value(app, *row);
                 overlay.push_str(&legacy_select_row(
+                    SELECT_CURSOR,
                     row.label(),
                     &description,
                     index == picker.selected,
@@ -2312,6 +2755,7 @@ mod tests {
                 ));
                 overlay.push('\n');
             }
+            overlay.push_str(&legacy_hint_row(app, width, &settings_picker_hints()));
         }
         if let Some(picker) = &app.model_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
@@ -2357,12 +2801,13 @@ mod tests {
                     overlay.push('\n');
                 }
             }
+            overlay.push_str(&legacy_hint_row(app, width, &model_picker_hints(app)));
         }
         if let Some(editor) = &app.scoped_models_editor {
             overlay.push_str(&theme::foreground("accent", "\n── Model scope ──\n"));
             overlay.push_str(&theme::foreground(
                 "muted",
-                "  Session-only until saved · Space/Enter toggle · a all · c clear · s save · Esc close\n",
+                &format!("{}\n", scoped_models_subtitle(app)),
             ));
             const VISIBLE_MODELS: usize = 10;
             let start = editor
@@ -2393,6 +2838,7 @@ mod tests {
                 }
                 let description = parts.join(" · ");
                 overlay.push_str(&legacy_select_row(
+                    SELECT_CURSOR,
                     &label,
                     &description,
                     index == editor.selected,
@@ -2413,6 +2859,7 @@ mod tests {
                     scoped_selection_label(editor.enabled_ids.as_deref(), editor.items.len())
                 ),
             ));
+            overlay.push_str(&legacy_hint_row(app, width, &scoped_models_hints()));
         }
         if let Some(panel) = login::render_panel(app) {
             overlay.push_str(&text::to_ansi(&panel));
