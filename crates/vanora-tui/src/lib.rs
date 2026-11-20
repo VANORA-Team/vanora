@@ -19336,12 +19336,13 @@ fn draw(
                 layout.lines.len().saturating_sub(scroll + input_rows),
             )
         });
+    // The list reserves its tallest size while it is open. Squeezing it to the number of
+    // candidates moves the dock and every transcript row above it, so one keystroke that changes
+    // the count repaints the whole screen and the list appears to flicker.
     let requested_autocomplete_rows = if editing_prompt {
-        app.prompt_autocomplete_menu.as_ref().map_or(0, |menu| {
-            let visible_items = menu.items.len().min(app.autocomplete_max_visible.max(1));
-            let scroll_row = usize::from(menu.items.len() > visible_items);
-            visible_items + scroll_row
-        })
+        app.prompt_autocomplete_menu
+            .as_ref()
+            .map_or(0, |_| app.autocomplete_max_visible.max(1) + 1)
     } else {
         0
     };
