@@ -2160,8 +2160,6 @@ mod tests {
             point: BranchPoint::Current,
             prompt: None,
             entry_id: Some(EntryId::new()),
-            has_children: false,
-            folded: false,
             row: BranchPickerRow::Tree(TreeRow {
                 prefix: prefix.to_owned(),
                 fold_marker: "",
@@ -2188,8 +2186,6 @@ mod tests {
                 point: BranchPoint::Current,
                 prompt: None,
                 entry_id: Some(EntryId::new()),
-                has_children: index % 2 == 0,
-                folded: index % 3 == 0,
                 row: BranchPickerRow::Fork(format!("turn {index}")),
             })
             .collect()

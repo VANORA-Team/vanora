@@ -652,12 +652,6 @@ enum UiEvent {
     Interrupted,
     PromptFinished {
         error: Option<String>,
-        previous_session_id: Option<String>,
-        session_id: Option<String>,
-    },
-    SessionUnavailable {
-        message: String,
-        previous_session_id: Option<String>,
     },
     RemoteInteractionResolved(u64),
     RemoteHistoryLoaded(Transcript),
@@ -1402,8 +1396,6 @@ struct BranchPickerItem {
     point: BranchPoint,
     prompt: Option<String>,
     entry_id: Option<EntryId>,
-    has_children: bool,
-    folded: bool,
     /// The row content: a fork entry prints one label, a tree entry prints its indented parts.
     row: BranchPickerRow,
 }
@@ -6987,11 +6979,7 @@ impl App {
                     deny_or_drop_interaction(request);
                 }
             }
-            UiEvent::PromptFinished {
-                error,
-                previous_session_id: _,
-                session_id: _,
-            } => {
+            UiEvent::PromptFinished { error } => {
                 self.abandon_interactions();
                 self.clear_prompt_text();
                 self.cursor = 0;
@@ -7023,39 +7011,6 @@ impl App {
                 if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
                 {
                     self.status = "Interrupted · enter another prompt".to_owned();
-                }
-            }
-            UiEvent::SessionUnavailable {
-                message,
-                previous_session_id: _,
-            } => {
-                let pending_queue_input = self.pending_queue_input.take();
-                if let Some(request) = &pending_queue_input {
-                    self.queue_input_uncertain = true;
-                    if self.prompt.is_empty() {
-                        self.prompt = request.command.clone();
-                        self.cursor = self.prompt.graphemes(true).count();
-                        if self.pending_images.is_empty() {
-                            self.pending_images = request.images.clone();
-                            self.pending_image_source_bytes = request.image_source_bytes;
-                        }
-                    }
-                }
-                self.model_switch_pending = false;
-                self.thinking_switch_pending = false;
-                self.agent_setting_pending = None;
-                self.manual_compaction_pending = false;
-                self.program_outcome = ProgramOutcome::error(&message);
-                self.abandon_interactions();
-                self.transcript.push_str(&format!(
-                    "\n[session unavailable] {}\n",
-                    sanitize_terminal_text(&message)
-                ));
-                self.follow_output();
-                self.state = RunState::Unavailable;
-                self.status = "Session unavailable · press Esc or q to close".to_owned();
-                if pending_queue_input.is_some() {
-                    self.status.push_str(" · queued input result is uncertain");
                 }
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
@@ -15757,11 +15712,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                 event_tx
                     .send((
                         tab_id,
-                        UiEvent::PromptFinished {
-                            error: None,
-                            previous_session_id: None,
-                            session_id: None,
-                        },
+                        UiEvent::PromptFinished { error: None },
                     ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
@@ -15812,8 +15763,6 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                         tab_id,
                         UiEvent::PromptFinished {
                             error: Some(message),
-                            previous_session_id: None,
-                            session_id: None,
                         },
                     ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -23729,8 +23678,6 @@ mod tests {
         app.state = RunState::Running;
         app.handle_worker_event(UiEvent::PromptFinished {
             error: Some("provider overloaded".to_owned()),
-            previous_session_id: Some("old".to_owned()),
-            session_id: Some("new".to_owned()),
         });
         assert!(!app.transcript.text.contains("session id"));
         assert!(!app.transcript.text.contains("previous session retained"));
@@ -24827,7 +24774,6 @@ mod tests {
         assert_eq!(items[1].entry_id, Some(assistant));
         assert_eq!(items[2].entry_id, Some(sibling));
         assert!(branch_item_text(&items[0]).contains("• user: hello"));
-        assert!(items[0].has_children);
         assert!(branch_item_text(&items[1]).starts_with("├─ • assistant: done"));
         assert!(branch_item_text(&items[2]).starts_with("└─ user: follow-up"));
 
@@ -24835,8 +24781,6 @@ mod tests {
         let folded = flatten_session_tree(&tree);
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0].entry_id, Some(root));
-        assert!(folded[0].folded);
-        assert!(folded[0].has_children);
         assert!(branch_item_text(&folded[0]).contains("⊞ "));
     }
 
@@ -30907,18 +30851,12 @@ mod tests {
         let mut app = test_app();
         app.session_name = Some("Session".to_owned());
         app.state = RunState::Running;
-        app.handle_worker_event(UiEvent::PromptFinished {
-            error: None,
-            previous_session_id: None,
-            session_id: None,
-        });
+        app.handle_worker_event(UiEvent::PromptFinished { error: None });
         assert_eq!(app.program_status(), ProgramStatus::done(Some("Session")));
 
         app.state = RunState::Running;
         app.handle_worker_event(UiEvent::PromptFinished {
             error: Some("provider overloaded\n{stack}".to_owned()),
-            previous_session_id: None,
-            session_id: None,
         });
         assert_eq!(
             app.program_status(),
@@ -30928,19 +30866,6 @@ mod tests {
         app.state = RunState::Running;
         app.handle_worker_event(UiEvent::Interrupted);
         assert_eq!(app.program_status(), ProgramStatus::idle());
-    }
-
-    #[test]
-    fn program_status_reports_an_unavailable_session_as_an_error() {
-        let mut app = test_app();
-        app.handle_worker_event(UiEvent::SessionUnavailable {
-            message: "worker stopped".to_owned(),
-            previous_session_id: None,
-        });
-        assert_eq!(
-            app.program_status(),
-            ProgramStatus::error(Some("worker stopped"))
-        );
     }
 
     /// A 40x10 RGBA PNG: the thumbnail fills 36 columns and 9 pixel rows, so the preview paints

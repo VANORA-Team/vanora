@@ -591,8 +591,6 @@ pub(crate) fn handle_tui_fork_command(
             point: BranchPoint::At(entry.parent_id),
             prompt: Some(text.to_owned()),
             entry_id: Some(entry.id),
-            has_children: false,
-            folded: false,
             row: BranchPickerRow::Fork(sanitize_single_line(text)),
         });
     }
@@ -915,8 +913,6 @@ fn flatten_session_tree_node(
         point: BranchPoint::At(Some(id)),
         prompt: None,
         entry_id: Some(id),
-        has_children,
-        folded,
         row: BranchPickerRow::Tree(TreeRow {
             prefix: format!("{prefix}{connector}"),
             fold_marker,
