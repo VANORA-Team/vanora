@@ -1904,7 +1904,10 @@ mod tests {
     #[test]
     fn ctrl_page_up_and_down_page_the_editor_instead_of_the_tabs() {
         let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
-        assert_eq!(keymap.action_keys(EDITOR_PAGE_UP), ["PageUp", "Ctrl+PageUp"]);
+        assert_eq!(
+            keymap.action_keys(EDITOR_PAGE_UP),
+            ["PageUp", "Ctrl+PageUp"]
+        );
         assert_eq!(
             keymap.action_keys(EDITOR_PAGE_DOWN),
             ["PageDown", "Ctrl+PageDown"]
@@ -1952,7 +1955,10 @@ mod tests {
             ("Toggle the session path display", "Ctrl+P"),
             ("Toggle the session sort mode", "Ctrl+S"),
             ("Delete the session", "Ctrl+D"),
-            ("Delete the session when the query is empty", "Ctrl+Backspace"),
+            (
+                "Delete the session when the query is empty",
+                "Ctrl+Backspace",
+            ),
         ] {
             assert_eq!(
                 hotkey_entry(&groups, "app", description).map(|entry| entry.keys.as_str()),

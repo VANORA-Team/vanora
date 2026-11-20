@@ -2316,14 +2316,8 @@ impl Transcript {
         self.cache.borrow_mut().take();
     }
 
-    /// Replace the conversation after the session-id header, keeping the header row.
+    /// Replace the conversation, keeping the transcript rendering settings.
     fn replace_history_after_header(&mut self, mut history: Transcript) {
-        let header_end = self
-            .text
-            .strip_prefix("[session id: ")
-            .and_then(|rest| rest.find("\n\n"))
-            .map(|index| index + "[session id: ".len() + 2);
-        let header = header_end.map(|end| self.text[..end].to_owned());
         let image_previews_enabled = self.image_previews_enabled;
         let image_width_cells = self.image_width_cells;
         if !image_previews_enabled {
@@ -2332,10 +2326,6 @@ impl Transcript {
         *self = history;
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
-        if let Some(header) = header {
-            self.text.insert_str(0, &header);
-            self.note_text_change();
-        }
         self.cache.borrow_mut().take();
         self.rebuild_tool_order();
     }
@@ -4058,8 +4048,6 @@ impl Tab {
         let worker = tokio::spawn(run_session_worker(SessionWorkerParams {
             tab_id: id,
             session,
-            settings,
-            interaction_client,
             prompt_rx,
             queue_rx,
             dequeue_rx,
@@ -4527,13 +4515,10 @@ impl App {
         api_label: Option<String>,
         model: impl AsRef<str>,
         prompt: String,
-        session_id: Option<String>,
+        _session_id: Option<String>,
     ) -> Self {
         let prompt = normalize_prompt_newlines(prompt);
         let mut transcript = Transcript::default();
-        if let Some(id) = session_id.as_deref() {
-            transcript.push_str(&format!("[session id: {}]\n\n", sanitize_terminal_text(id)));
-        }
         let keymap = keymap::KeymapCell::default();
         let tui_preferences = preferences::current();
         transcript.image_previews_enabled =
@@ -6661,8 +6646,8 @@ impl App {
             }
             UiEvent::PromptFinished {
                 error,
-                previous_session_id,
-                session_id,
+                previous_session_id: _,
+                session_id: _,
             } => {
                 self.abandon_interactions();
                 self.clear_prompt_text();
@@ -6681,19 +6666,9 @@ impl App {
                             sanitize_terminal_text(message)
                         ));
                     }
-                    self.append_previous_session(previous_session_id);
-                }
-                if let Some(id) = session_id {
-                    self.transcript.push_str(&format!(
-                        "\n[session id: {}]\n\n",
-                        sanitize_terminal_text(&id)
-                    ));
-                    self.follow_output();
                 }
                 self.status = match error {
-                    Some(_) => {
-                        "Request failed · session restarted; enter another prompt".to_owned()
-                    }
+                    Some(_) => "Request failed · enter another prompt".to_owned(),
                     None => Self::completed_status(),
                 };
             }
@@ -6709,7 +6684,7 @@ impl App {
             }
             UiEvent::SessionUnavailable {
                 message,
-                previous_session_id,
+                previous_session_id: _,
             } => {
                 let pending_queue_input = self.pending_queue_input.take();
                 if let Some(request) = &pending_queue_input {
@@ -6733,7 +6708,6 @@ impl App {
                     "\n[session unavailable] {}\n",
                     sanitize_terminal_text(&message)
                 ));
-                self.append_previous_session(previous_session_id);
                 self.follow_output();
                 self.state = RunState::Unavailable;
                 self.status = "Session unavailable · press Esc or q to close".to_owned();
@@ -7371,15 +7345,6 @@ impl App {
         } else if index == 0 {
             self.reset_interaction_input();
             self.update_interaction_status();
-        }
-    }
-
-    fn append_previous_session(&mut self, session_id: Option<String>) {
-        if let Some(id) = session_id {
-            self.transcript.push_str(&format!(
-                "[previous session retained; resume with --resume {}]\n",
-                sanitize_terminal_text(&id)
-            ));
         }
     }
 
@@ -14833,8 +14798,6 @@ fn compact_result_from_core(result: vanora_core::ManualCompactionResult) -> Comp
 struct SessionWorkerParams {
     tab_id: usize,
     session: AgentSession,
-    settings: SessionSettings,
-    interaction_client: InteractionClient,
     prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
     queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
     dequeue_rx: mpsc::UnboundedReceiver<()>,
@@ -14847,8 +14810,6 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
     let SessionWorkerParams {
         tab_id,
         mut session,
-        settings,
-        interaction_client,
         mut prompt_rx,
         mut queue_rx,
         mut dequeue_rx,
@@ -15420,20 +15381,12 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
             }
             PromptOutcome::Finished(Err(error)) => {
                 let message = format!("{error:#}");
-                let previous_session_id = session.session_id().map(|id| id.to_string());
                 let queue_snapshot = session.queue_handle().snapshot();
                 let queued_to_preserve = retain_queue_inputs_for_snapshot(
                     &tracked_queue_inputs,
                     &queue_snapshot.steering,
                     &queue_snapshot.follow_up,
                 );
-                let id = reset_session(
-                    tab_id,
-                    &mut session,
-                    &settings,
-                    &interaction_client,
-                    &event_tx,
-                )?;
                 let mut uncertain_queue_inputs = Vec::new();
                 let mut preserved_queue_inputs = Vec::new();
                 let mut failed_queue_inputs = Vec::new();
@@ -15473,8 +15426,8 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
                         tab_id,
                         UiEvent::PromptFinished {
                             error: Some(message),
-                            previous_session_id,
-                            session_id: id,
+                            previous_session_id: None,
+                            session_id: None,
                         },
                     ))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -15697,36 +15650,6 @@ fn send_agent_state(
 enum PromptOutcome {
     Finished(Result<()>),
     Interrupted,
-}
-
-fn reset_session(
-    tab_id: usize,
-    session: &mut AgentSession,
-    settings: &SessionSettings,
-    interaction_client: &InteractionClient,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<Option<String>> {
-    let previous_session_id = session.session_id().map(|id| id.to_string());
-    match settings.create_session() {
-        Ok(fresh) => {
-            let id = fresh.session_id().map(|id| id.to_string());
-            let mut fresh = fresh;
-            fresh.set_interaction_client(interaction_client.clone());
-            *session = fresh;
-            Ok(id)
-        }
-        Err(error) => {
-            let message = format!("{error:#}");
-            let _ = event_tx.send((
-                tab_id,
-                UiEvent::SessionUnavailable {
-                    message,
-                    previous_session_id,
-                },
-            ));
-            Err(error)
-        }
-    }
 }
 
 enum Action {
@@ -19497,11 +19420,7 @@ mod tests {
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
         assert!(matches!(
-            handle_key(
-                &mut app,
-                key(KeyCode::PageUp, KeyModifiers::CONTROL),
-                80
-            ),
+            handle_key(&mut app, key(KeyCode::PageUp, KeyModifiers::CONTROL), 80),
             Action::None
         ));
         assert_eq!(
@@ -19509,11 +19428,7 @@ mod tests {
             "Ctrl+PageUp pages the prompt instead of switching tabs"
         );
         assert!(matches!(
-            handle_key(
-                &mut app,
-                key(KeyCode::PageDown, KeyModifiers::CONTROL),
-                80
-            ),
+            handle_key(&mut app, key(KeyCode::PageDown, KeyModifiers::CONTROL), 80),
             Action::None
         ));
         assert_eq!(app.scroll_from_bottom, 0);
@@ -19532,10 +19447,7 @@ mod tests {
         assert!(matches!(
             handle_key(
                 &mut app,
-                key(
-                    KeyCode::PageUp,
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
-                ),
+                key(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
                 80
             ),
             Action::PreviousTab
@@ -22590,7 +22502,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_transcript_keeps_the_session_id_header() {
+    fn replacing_a_transcript_drops_the_old_session_id_header() {
         let mut transcript = Transcript::default();
         transcript.push_str("[session id: old-session]\n\nold text\n");
         let mut history = Transcript::default();
@@ -22598,7 +22510,24 @@ mod tests {
 
         transcript.replace_history_after_header(history);
 
-        assert_eq!(transcript.text, "[session id: old-session]\n\nnew text\n");
+        assert_eq!(transcript.text, "new text\n");
+    }
+
+    #[test]
+    fn new_and_failed_prompts_do_not_print_session_ids() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), Some("s1".to_owned()));
+        assert!(!app.transcript.text.contains("[session id:"));
+
+        app.state = RunState::Running;
+        app.handle_worker_event(UiEvent::PromptFinished {
+            error: Some("provider overloaded".to_owned()),
+            previous_session_id: Some("old".to_owned()),
+            session_id: Some("new".to_owned()),
+        });
+        assert!(!app.transcript.text.contains("session id"));
+        assert!(!app.transcript.text.contains("previous session retained"));
+        assert_eq!(app.status, "Request failed · enter another prompt");
+        assert!(app.transcript.text.contains("[request failed] provider overloaded"));
     }
 
     fn without_theme_markers(text: &str) -> String {
@@ -25195,11 +25124,18 @@ mod tests {
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
         for (code, check) in [
-            ('p', (|picker: &SessionPicker| picker.show_path) as fn(&SessionPicker) -> bool),
+            (
+                'p',
+                (|picker: &SessionPicker| picker.show_path) as fn(&SessionPicker) -> bool,
+            ),
             ('n', |picker: &SessionPicker| picker.named_only),
         ] {
             assert!(matches!(
-                handle_key(&mut app, key(KeyCode::Char(code), KeyModifiers::CONTROL), 80),
+                handle_key(
+                    &mut app,
+                    key(KeyCode::Char(code), KeyModifiers::CONTROL),
+                    80
+                ),
                 Action::None
             ));
             assert!(check(app.session_picker.as_ref().unwrap()), "{code}");
@@ -25212,11 +25148,7 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
         assert_eq!(app.session_picker.as_ref().unwrap().query, "a");
         assert!(matches!(
-            handle_key(
-                &mut app,
-                key(KeyCode::Backspace, KeyModifiers::CONTROL),
-                80
-            ),
+            handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::CONTROL), 80),
             Action::None
         ));
         let picker = app.session_picker.as_ref().unwrap();
@@ -25224,11 +25156,7 @@ mod tests {
         assert_eq!(picker.pending_delete, None);
 
         assert!(matches!(
-            handle_key(
-                &mut app,
-                key(KeyCode::Backspace, KeyModifiers::CONTROL),
-                80
-            ),
+            handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::CONTROL), 80),
             Action::None
         ));
         assert_eq!(
@@ -25267,13 +25195,14 @@ mod tests {
         );
 
         assert!(matches!(
-            handle_key(&mut app, KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), 80),
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+                80
+            ),
             Action::None
         ));
-        assert_eq!(
-            app.session_picker.as_ref().unwrap().sort,
-            SessionSort::Name
-        );
+        assert_eq!(app.session_picker.as_ref().unwrap().sort, SessionSort::Name);
         let _ = std::fs::remove_file(path);
     }
 

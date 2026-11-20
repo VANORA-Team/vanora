@@ -2183,8 +2183,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         // Ctrl+Backspace is Pi's non-invasive alias: it deletes only while the query is empty, so
         // a search with text keeps the key as a backspace.
         if keymap.matches(&key, keymap::SESSION_DELETE)
-            || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE)
-                && picker.query.is_empty())
+            || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE) && picker.query.is_empty())
         {
             if let Some(item) = filtered.get(picker.selected).copied() {
                 picker.pending_delete = Some(item.id);
