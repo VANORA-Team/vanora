@@ -593,11 +593,11 @@ pub(crate) fn handle_tui_fork_command(
             entry_id: Some(entry.id),
             has_children: false,
             folded: false,
-            row: BranchPickerRow::Fork(sanitize_single_line(text).chars().take(80).collect()),
+            row: BranchPickerRow::Fork(sanitize_single_line(text)),
         });
     }
     if items.is_empty() {
-        app.status = "No user messages to fork from".to_owned();
+        app.status = "No user messages found".to_owned();
         clear_submitted_command(app, prompt);
         return true;
     }

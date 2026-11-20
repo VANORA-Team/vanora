@@ -142,8 +142,6 @@ const SELECT_LABEL_WIDTH: usize = 32;
 const SELECT_DESCRIPTION_MIN_WIDTH: usize = 40;
 /// The cursor pi's select lists paint in front of the selected row.
 const SELECT_CURSOR: &str = "→ ";
-/// The session, tree, and fork lists paint a different cursor in front of the selected row.
-const THREAD_CURSOR: &str = "› ";
 
 /// The visible text of one select-list row: `{cursor} label` when selected, `  label` otherwise,
 /// with the label in a fixed column and the description in a second column for wide rows.
@@ -747,16 +745,6 @@ fn session_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
-/// The fork list's footer: the selection keys. The tree picker prints its keys under the title
-/// the way pi does, so it has no footer.
-fn fork_picker_hints() -> Vec<PickerHint> {
-    vec![
-        (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
-        (&[keymap::SELECT_CONFIRM], "open"),
-        (&[keymap::SELECT_CANCEL], "cancel"),
-    ]
-}
-
 /// The tree help items in pi's `{keys} {label}` shape: every key comes from the current keymap,
 /// and a step without a key keeps its word alone.
 fn tree_help_items(app: &App) -> Vec<String> {
@@ -1019,14 +1007,66 @@ fn branch_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     tree_picker(app, picker, width)
 }
 
-/// The fork list: pi's select rows over the user messages, with its selection keys in the footer.
+/// pi's title over the fork list, bold in the accent colour.
+fn fork_title_runs() -> Vec<RowRun> {
+    let mut title = row_run(Some("accent"), "Fork from Message");
+    title.bold = true;
+    vec![title]
+}
+
+/// pi's one-line explanation under the fork title.
+const FORK_DESCRIPTION: &str =
+    "Select a user message to copy the active path up to that point into a new session";
+
+/// The fork list's footer, with every key taken from the current keymap.
+fn fork_hint_content(app: &App) -> String {
+    let keymap = app.keymap.current();
+    format!(
+        "  {} select · {} open · {} cancel",
+        select_keys_display(&keymap),
+        primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
+        primary_display_keys(&keymap, keymap::SELECT_CANCEL),
+    )
+}
+
+/// One message row of the fork list: the cursor and the message, clipped to `width` and bold
+/// while selected.
+fn fork_message_runs(message: &str, selected: bool, width: u16) -> Vec<RowRun> {
+    let cursor = if selected {
+        row_run(Some("accent"), "› ")
+    } else {
+        row_run(None, "  ")
+    };
+    let mut message_run = row_run(
+        None,
+        text::clip_text(message, usize::from(width.max(1)).saturating_sub(2)),
+    );
+    message_run.bold = selected;
+    vec![cursor, message_run]
+}
+
+/// The fork list: pi's title and explanation over two-line message entries, the window counter,
+/// and the selection keys.
 fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static>> {
-    let mut rows = vec![header_row("── Fork session ──")];
+    let width = width.max(1);
+    let mut rows = vec![
+        runs_row(fork_title_runs()),
+        muted_row(text::clip_text(FORK_DESCRIPTION, usize::from(width))),
+    ];
+    if picker.items.is_empty() {
+        rows.push(muted_row("  No user messages found"));
+        rows.push(muted_row(text::clip_text(
+            &fork_hint_content(app),
+            usize::from(width),
+        )));
+        return block(rows);
+    }
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
         .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    let end = (start + VISIBLE_PICKER_ITEMS).min(picker.items.len());
     for (index, item) in picker
         .items
         .iter()
@@ -1034,32 +1074,33 @@ fn fork_picker(app: &App, picker: &BranchPicker, width: u16) -> Vec<Line<'static
         .skip(start)
         .take(VISIBLE_PICKER_ITEMS)
     {
-        let selected = index == picker.selected;
-        let label = match &item.row {
-            BranchPickerRow::Fork(label) => label.as_str(),
+        let message = match &item.row {
+            BranchPickerRow::Fork(message) => message.as_str(),
             BranchPickerRow::Tree(_) => "",
         };
-        let description = if item.has_children {
-            if item.folded { "folded" } else { "expanded" }
-        } else {
-            ""
-        };
-        rows.push(select_row_with_cursor(
-            THREAD_CURSOR,
-            label,
-            description,
-            selected,
+        rows.push(runs_row(fork_message_runs(
+            message,
+            index == picker.selected,
             width,
-        ));
+        )));
+        rows.push(muted_row(format!(
+            "  Message {} of {}",
+            index + 1,
+            picker.items.len()
+        )));
+        rows.push(blank_row());
     }
-    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+    if start > 0 || end < picker.items.len() {
         rows.push(muted_row(format!(
             "  ({}/{})",
             picker.selected + 1,
             picker.items.len()
         )));
     }
-    rows.push(hint_row(app, width, &fork_picker_hints()));
+    rows.push(muted_row(text::clip_text(
+        &fork_hint_content(app),
+        usize::from(width),
+    )));
     block(rows)
 }
 
@@ -3449,15 +3490,11 @@ mod tests {
             });
         });
         let rows = branch_picker(&fork, 240);
-        assert_panel_hint(
-            "fork",
-            &rows,
-            &["Up/Down select", "Enter open", "Esc cancel"],
-        );
-        assert!(
-            row_text(&rows[3]).starts_with("› "),
-            "the fork list paints the thread cursor: {:?}",
-            row_text(&rows[3])
+        assert_panel_hint("fork", &rows, &["↑↓ select", "Enter open", "Esc cancel"]);
+        assert_eq!(
+            row_text(&rows[6]),
+            "› turn 1",
+            "the fork list paints the selected message with pi's cursor"
         );
 
         let settings = app_with(|app| {
@@ -3553,6 +3590,127 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fork_picker_renders_pi_title_description_and_two_line_messages() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Fork,
+                items: fork_items(3),
+                selected: 1,
+                tree: None,
+            });
+        });
+        let rows = branch_picker(&app, 240);
+
+        assert_eq!(row_text(&rows[1]), "Fork from Message");
+        assert_eq!(rows[1].spans[0].style.fg, theme::fg("accent").fg);
+        assert!(rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            row_text(&rows[2]),
+            "Select a user message to copy the active path up to that point into a new session"
+        );
+        assert_eq!(rows[2].spans[0].style.fg, theme::fg("muted").fg);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row_text(row).contains("Fork session")),
+            "the fork picker no longer paints the generic branch header"
+        );
+
+        assert_eq!(row_text(&rows[3]), "  turn 0");
+        assert_eq!(row_text(&rows[4]), "  Message 1 of 3");
+        assert_eq!(row_text(&rows[6]), "› turn 1");
+        assert_eq!(row_text(&rows[7]), "  Message 2 of 3");
+        assert_eq!(row_text(&rows[9]), "  turn 2");
+        assert_eq!(row_text(&rows[10]), "  Message 3 of 3");
+        for blank in [5, 8] {
+            assert_eq!(
+                text::line_width(&rows[blank]),
+                0,
+                "entries are separated by a blank row"
+            );
+        }
+        assert_eq!(rows[6].spans[0].content.as_ref(), "› ");
+        assert_eq!(rows[6].spans[0].style.fg, theme::fg("accent").fg);
+        assert!(rows[6].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!rows[3].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            row_text(&rows[12]),
+            "  ↑↓ select · Enter open · Esc cancel",
+            "the footer carries pi's keys under the list"
+        );
+    }
+
+    #[test]
+    fn fork_picker_windows_messages_and_clips_them_to_the_width() {
+        init_test_theme();
+        let app = app_with(|app| {
+            let mut items = fork_items(13);
+            if let BranchPickerRow::Fork(message) = &mut items[12].row {
+                *message = "x".repeat(200);
+            }
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Fork,
+                items,
+                selected: 12,
+                tree: None,
+            });
+        });
+        let rows = branch_picker(&app, 40);
+
+        assert_eq!(
+            row_text(&rows[3]),
+            "  turn 3",
+            "the window starts at the selected message"
+        );
+        let selected = rows
+            .iter()
+            .position(|row| row_text(row).starts_with("› "))
+            .expect("the fork list paints its selected message");
+        assert!(row_text(&rows[selected]).starts_with("› xxx"));
+        assert_eq!(
+            text::line_width(&rows[selected]),
+            40,
+            "a long message is clipped to the terminal width"
+        );
+        assert!(
+            rows.iter().any(|row| row_text(row) == "  (13/13)"),
+            "the window counter follows the messages"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row_text(row) == "  ↑↓ select · Enter open · Esc cancel"),
+            "the footer stays after the counter"
+        );
+    }
+
+    #[test]
+    fn fork_picker_empty_state_names_no_user_messages() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.branch_picker = Some(BranchPicker {
+                session_id: SessionId::new(),
+                kind: BranchPickerKind::Fork,
+                items: Vec::new(),
+                selected: 0,
+                tree: None,
+            });
+        });
+        let rows = branch_picker(&app, 240);
+
+        assert_eq!(row_text(&rows[1]), "Fork from Message");
+        assert_eq!(row_text(&rows[3]), "  No user messages found");
+        assert_eq!(rows[3].spans[0].style.fg, theme::fg("muted").fg);
+        assert_panel_hint(
+            "fork empty",
+            &rows,
+            &["↑↓ select", "Enter open", "Esc cancel"],
+        );
+    }
+
     fn row_text(line: &Line<'_>) -> String {
         line.spans
             .iter()
@@ -3619,6 +3777,17 @@ mod tests {
             &format!(
                 "{}\n",
                 text::clip_text(&hint_content(app, hints), usize::from(width.max(1)))
+            ),
+        )
+    }
+
+    /// The ANSI form of the fork list's footer hint row.
+    fn legacy_fork_hint_row(app: &App, width: u16) -> String {
+        theme::foreground(
+            "muted",
+            &format!(
+                "{}\n",
+                text::clip_text(&fork_hint_content(app), usize::from(width.max(1)))
             ),
         )
     }
@@ -3903,46 +4072,56 @@ mod tests {
         }
         if let Some(picker) = &app.branch_picker {
             if matches!(picker.kind, BranchPickerKind::Fork) {
-                overlay.push_str(&theme::foreground("accent", "\n── Fork session ──\n"));
-                const VISIBLE_PICKER_ITEMS: usize = 10;
-                let start = picker
-                    .selected
-                    .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-                    .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-                for (index, item) in picker
-                    .items
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(VISIBLE_PICKER_ITEMS)
-                {
-                    let selected = index == picker.selected;
-                    let label = match &item.row {
-                        BranchPickerRow::Fork(label) => label.as_str(),
-                        BranchPickerRow::Tree(_) => "",
-                    };
-                    let description = if item.has_children {
-                        if item.folded { "folded" } else { "expanded" }
-                    } else {
-                        ""
-                    };
-                    overlay.push_str(&legacy_select_row(
-                        THREAD_CURSOR,
-                        label,
-                        description,
-                        selected,
-                        width,
-                    ));
-                    overlay.push('\n');
+                overlay.push('\n');
+                overlay.push_str(&legacy_row(&fork_title_runs()));
+                overlay.push('\n');
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!(
+                        "{}\n",
+                        text::clip_text(FORK_DESCRIPTION, usize::from(width.max(1)))
+                    ),
+                ));
+                if picker.items.is_empty() {
+                    overlay.push_str(&theme::foreground("muted", "  No user messages found\n"));
+                } else {
+                    const VISIBLE_PICKER_ITEMS: usize = 10;
+                    let start = picker
+                        .selected
+                        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
+                        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+                    let end = (start + VISIBLE_PICKER_ITEMS).min(picker.items.len());
+                    for (index, item) in picker
+                        .items
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(VISIBLE_PICKER_ITEMS)
+                    {
+                        let message = match &item.row {
+                            BranchPickerRow::Fork(message) => message.as_str(),
+                            BranchPickerRow::Tree(_) => "",
+                        };
+                        overlay.push_str(&legacy_row(&fork_message_runs(
+                            message,
+                            index == picker.selected,
+                            width,
+                        )));
+                        overlay.push('\n');
+                        overlay.push_str(&theme::foreground(
+                            "muted",
+                            &format!("  Message {} of {}\n", index + 1, picker.items.len()),
+                        ));
+                        overlay.push('\n');
+                    }
+                    if start > 0 || end < picker.items.len() {
+                        overlay.push_str(&theme::foreground(
+                            "muted",
+                            &format!("  ({}/{})\n", picker.selected + 1, picker.items.len()),
+                        ));
+                    }
                 }
-                if picker.items.len() > VISIBLE_PICKER_ITEMS {
-                    overlay.push_str(&theme::foreground(
-                        "muted",
-                        &format!("  ({}/{})", picker.selected + 1, picker.items.len()),
-                    ));
-                    overlay.push('\n');
-                }
-                overlay.push_str(&legacy_hint_row(app, width, &fork_picker_hints()));
+                overlay.push_str(&legacy_fork_hint_row(app, width));
             } else {
                 overlay.push('\n');
                 overlay.push_str(&legacy_row(&tree_title_runs()));
