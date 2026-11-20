@@ -20604,6 +20604,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_enter_queues_steering_during_compaction() {
+        let mut app = test_app();
+        app.state = RunState::Running;
+        app.manual_compaction_pending = true;
+        app.prompt = "steer now".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::QueueSteer
+        ));
+    }
+
+    #[test]
     fn alt_enter_queues_and_alt_up_dequeues_during_compaction() {
         let mut app = test_app();
         app.state = RunState::Running;

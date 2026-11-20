@@ -3598,6 +3598,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
                 return Action::Dequeue;
             }
+            if keymap.matches(&key, keymap::INPUT_SUBMIT) {
+                // Compaction and similar operations keep the editor live in pi;
+                // submissions are queued instead of swallowed.
+                return submit_prompt_action(app);
+            }
         }
         if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
