@@ -70,25 +70,25 @@ pub(crate) fn footer_lines(
     } else {
         ""
     };
-    let context_display = match (app.context_percent, window) {
-        (Some(percent), window) if window > 0 => {
-            format!("{percent:.1}%/{}{auto}", format_token_count(window))
-        }
-        (None, window) if window > 0 => format!("?/{}{auto}", format_token_count(window)),
-        _ => format!("?/?{auto}"),
-    };
-    let context_color = match app.context_percent {
-        Some(percent) if percent > 90.0 => "error",
-        Some(percent) if percent > 70.0 => "warning",
-        _ => "muted",
+    // Pi prints the window it knows, so an unknown window reads `?/0`.
+    let context_display = match app.context_percent {
+        Some(percent) => format!("{percent:.1}%/{}{auto}", format_token_count(window)),
+        None => format!("?/{}{auto}", format_token_count(window)),
     };
 
     let dim = theme::fg("dim");
+    // Pi colors the whole stats row dim and only overrides the percentage above
+    // the warning and error thresholds, so a normal percentage stays dim.
+    let context_style = match app.context_percent {
+        Some(percent) if percent > 90.0 => theme::fg("error"),
+        Some(percent) if percent > 70.0 => theme::fg("warning"),
+        _ => dim,
+    };
     let mut parts = stats_parts
         .into_iter()
         .map(|part| text::span(dim, part))
         .collect::<Vec<_>>();
-    parts.push(text::span(theme::fg(context_color), context_display));
+    parts.push(text::span(context_style, context_display));
     let mut stats_spans = Vec::with_capacity(parts.len() * 2);
     for (index, part) in parts.into_iter().enumerate() {
         if index > 0 {
@@ -195,6 +195,9 @@ fn current_model_provider(app: &App) -> Option<&str> {
 /// Match Pi's footer: qualify the model with its provider only when more than
 /// one provider is available and the qualified label still fits, and show the
 /// provider-routed model after the thinking level.
+///
+/// Pi also appends the routed model's own thinking level (`→ id • level`); the
+/// app only records the routed id, so the routed part carries no level here.
 fn footer_model_right(app: &App, stats_left_width: usize, width: usize) -> String {
     let thinking = match app.thinking_selection {
         crate::ThinkingSelection::Unspecified => String::new(),
@@ -292,6 +295,125 @@ mod tests {
         assert_eq!(
             footer_model_right(&app, 10, 80),
             "openrouter/auto → anthropic/claude-sonnet-4-5"
+        );
+    }
+
+    fn span_style(line: &Line<'static>, content: &str) -> ratatui::style::Style {
+        line.spans
+            .iter()
+            .find(|span| span.content == content)
+            .unwrap_or_else(|| panic!("no {content:?} span in {}", span_text(&line.spans)))
+            .style
+    }
+
+    #[test]
+    fn an_unknown_context_window_reads_question_mark_over_zero() {
+        init_test_theme();
+        let tabs = vec![test_tab(1, "Session 1", crate::RunState::Editing)];
+
+        let mut app = test_app();
+        app.auto_compaction_enabled = false;
+        app.model_label = String::new();
+        let context = |app: &App| {
+            crate::line_text(&footer_lines(app, &tabs, 0, 80)[1])
+                .trim_end()
+                .to_owned()
+        };
+
+        assert_eq!(context(&app), "?/0");
+
+        app.context_window = Some(0);
+        assert_eq!(context(&app), "?/0");
+
+        app.context_percent = Some(12.5);
+        assert_eq!(
+            context(&app),
+            "12.5%/0",
+            "a known percentage still shows the window the app knows"
+        );
+
+        app.context_window = Some(200_000);
+        app.context_percent = None;
+        assert_eq!(
+            context(&app),
+            "?/200k",
+            "an unknown percentage keeps the known window"
+        );
+    }
+
+    #[test]
+    fn a_normal_context_percentage_keeps_the_dim_stats_color() {
+        init_test_theme();
+        let tabs = vec![test_tab(1, "Session 1", crate::RunState::Editing)];
+        let mut app = test_app();
+        app.auto_compaction_enabled = false;
+        app.context_window = Some(200_000);
+        app.session_usage = Some(crate::SessionUsageTotals {
+            input: 1_234,
+            ..Default::default()
+        });
+
+        for (percent, threshold_token, why) in [
+            (
+                12.5,
+                None,
+                "a normal percentage stays as dim as the stats row",
+            ),
+            (75.0, Some("warning"), "above 70% warns"),
+            (95.0, Some("error"), "above 90% errors"),
+        ] {
+            app.context_percent = Some(percent);
+            let lines = footer_lines(&app, &tabs, 0, 80);
+            let stats_style = span_style(&lines[1], "↑1.2k");
+            let percent_style = span_style(&lines[1], &format!("{percent:.1}%/200k"));
+            match threshold_token {
+                None => assert_eq!(
+                    percent_style,
+                    stats_style,
+                    "{percent}% {why}: {}",
+                    crate::line_text(&lines[1])
+                ),
+                Some(token) => {
+                    assert_eq!(
+                        percent_style,
+                        theme::fg(token),
+                        "{percent}% {why}: {}",
+                        crate::line_text(&lines[1])
+                    );
+                    assert_ne!(
+                        percent_style,
+                        stats_style,
+                        "{percent}% overrides the dim stats color: {}",
+                        crate::line_text(&lines[1])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_stats_row_shows_the_routed_model_after_the_thinking_level() {
+        init_test_theme();
+        let tabs = vec![test_tab(1, "Session 1", crate::RunState::Editing)];
+        let mut app = test_app();
+        app.model_label = "auto".to_owned();
+        app.thinking_selection = ThinkingSelection::Level(crate::ThinkingLevel::High);
+        app.last_routed_model = Some("gpt-5.6-luna".to_owned());
+
+        let line = crate::line_text(&footer_lines(&app, &tabs, 0, 80)[1]);
+        assert!(
+            line.ends_with("auto • high → gpt-5.6-luna"),
+            "the routed model follows the qualified model: {line:?}"
+        );
+        let level = line
+            .find("auto • high")
+            .unwrap_or_else(|| panic!("the main model keeps its level: {line:?}"));
+        let routed = line
+            .find("→ gpt-5.6-luna")
+            .unwrap_or_else(|| panic!("the routed model follows: {line:?}"));
+        assert!(
+            level < routed,
+            "the thinking level belongs to the main model, not the routed one: {line:?}"
         );
     }
 

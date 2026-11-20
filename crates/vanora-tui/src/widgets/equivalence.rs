@@ -310,7 +310,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 54);
+        assert_eq!(cases, 66);
     }
 
     #[test]
@@ -675,6 +675,11 @@ mod tests {
         routed.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
         routed.model_label = "openrouter/auto".to_owned();
         routed.last_routed_model = Some("anthropic/claude-sonnet-4-5".to_owned());
+        let mut percent_without_window = used_app();
+        percent_without_window.context_window = None;
+        percent_without_window.context_percent = Some(12.5);
+        let mut window_without_percent = used_app();
+        window_without_percent.context_percent = None;
 
         let mut long_pwd = idle_tab(1);
         long_pwd.autocomplete_root = Some(PathBuf::from("/workspace/a-very-long-project-name/x"));
@@ -696,6 +701,16 @@ mod tests {
             ("thinking level".to_owned(), thinking, plain_tab()),
             ("qualified model".to_owned(), qualified, plain_tab()),
             ("routed model".to_owned(), routed, plain_tab()),
+            (
+                "percent without window".to_owned(),
+                percent_without_window,
+                plain_tab(),
+            ),
+            (
+                "window without percent".to_owned(),
+                window_without_percent,
+                plain_tab(),
+            ),
             ("long pwd".to_owned(), test_app(), vec![long_pwd]),
             (
                 "branch and session name".to_owned(),
@@ -1014,19 +1029,17 @@ mod tests {
         } else {
             ""
         };
-        let context_display = match (app.context_percent, window) {
-            (Some(percent), window) if window > 0 => {
-                format!("{percent:.1}%/{}{auto}", format_token_count(window))
-            }
-            (None, window) if window > 0 => format!("?/{}{auto}", format_token_count(window)),
-            _ => format!("?/?{auto}"),
+        let context_display = match app.context_percent {
+            Some(percent) => format!("{percent:.1}%/{}{auto}", format_token_count(window)),
+            None => format!("?/{}{auto}", format_token_count(window)),
         };
-        let context_color = match app.context_percent {
-            Some(percent) if percent > 90.0 => "error",
-            Some(percent) if percent > 70.0 => "warning",
-            _ => "muted",
+        // The dim wrapper below colors a percentage under the warning threshold.
+        let context_display = match app.context_percent {
+            Some(percent) if percent > 90.0 => theme::foreground("error", &context_display),
+            Some(percent) if percent > 70.0 => theme::foreground("warning", &context_display),
+            _ => context_display,
         };
-        stats_parts.push(theme::foreground(context_color, &context_display));
+        stats_parts.push(context_display);
         let mut stats_left = stats_parts.join(" ");
         let mut stats_left_width = display_width(&stats_left);
         if stats_left_width > safe_width {
