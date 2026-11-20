@@ -907,7 +907,6 @@ impl OpenAiProvider {
             end_turn: None,
             provider_thinking_level: configuration_update_effort,
             diagnostics,
-            ..Completion::default()
         })
     }
 }
