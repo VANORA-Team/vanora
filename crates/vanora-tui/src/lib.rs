@@ -9943,6 +9943,39 @@ pub async fn run() -> Result<()> {
                                 &event_tx,
                             );
                         }
+                        Action::CopyTranscriptSelection => {
+                            let tab_id = tabs[active_tab].id;
+                            let text = tabs[active_tab]
+                                .app
+                                .transcript_selection
+                                .and_then(|selection| transcript_rows.selected_text(&selection))
+                                .filter(|text| !text.trim().is_empty());
+                            match text {
+                                Some(text) => {
+                                    tabs[active_tab].app.status =
+                                        "Copying transcript selection…".to_owned();
+                                    spawn_clipboard_copy(
+                                        &event_tx,
+                                        tab_id,
+                                        text,
+                                        false,
+                                        ClipboardCopySource::TranscriptSelection,
+                                    );
+                                }
+                                // The selection outlived the rows it was dragged over, so the key
+                                // falls back to the message it copies without a selection.
+                                None => {
+                                    let session_reader = tabs[active_tab].session_reader.clone();
+                                    handle_tui_copy_command(
+                                        &mut tabs[active_tab].app,
+                                        session_reader.as_ref(),
+                                        "/copy",
+                                        tab_id,
+                                        &event_tx,
+                                    );
+                                }
+                            }
+                        }
                         Action::CopyPromptInput => {
                             let tab_id = tabs[active_tab].id;
                             handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
@@ -10971,43 +11004,24 @@ pub async fn run() -> Result<()> {
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        // The release ends a scrollbar drag; a text selection keeps the copy and
-                        // click-to-toggle handling below.
+                        // The release ends a scrollbar drag and leaves the selection to the copy
+                        // and click-to-toggle handling below.
                         tabs[active_tab].app.transcript_scrollbar_drag = false;
-                        let keep_selection = !tabs[active_tab].app.copy_on_select
-                            && tabs[active_tab]
-                                .app
-                                .transcript_selection
-                                .is_some_and(|selection| selection.dragged);
-                        if !keep_selection
-                            && let Some(selection) =
-                                tabs[active_tab].app.transcript_selection.take()
-                        {
-                            if selection.dragged {
-                                if let Some(text) = transcript_rows.selected_text(&selection)
-                                    && !text.trim().is_empty()
-                                {
-                                    tabs[active_tab].app.status =
-                                        "Copying transcript selection…".to_owned();
-                                    spawn_clipboard_copy(
-                                        &event_tx,
-                                        tabs[active_tab].id,
-                                        text,
-                                        false,
-                                        ClipboardCopySource::TranscriptSelection,
-                                    );
-                                }
-                            } else if let Some((detail_id, _)) = tool_detail_rows
-                                .iter()
-                                .find(|(_, row)| *row == selection.anchor.row)
-                            {
-                                tabs[active_tab].app.toggle_tool_detail_by_id(*detail_id);
-                            } else if let Some((run, _)) = thinking_run_rows
-                                .iter()
-                                .find(|(_, row)| *row == selection.anchor.row)
-                            {
-                                tabs[active_tab].app.toggle_thinking_run(*run);
-                            }
+                        if let Some(text) = apply_transcript_release(
+                            &mut tabs[active_tab].app,
+                            transcript_rows,
+                            tool_detail_rows,
+                            thinking_run_rows,
+                        ) {
+                            tabs[active_tab].app.status =
+                                "Copying transcript selection…".to_owned();
+                            spawn_clipboard_copy(
+                                &event_tx,
+                                tabs[active_tab].id,
+                                text,
+                                false,
+                                ClipboardCopySource::TranscriptSelection,
+                            );
                         }
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
@@ -15735,6 +15749,7 @@ enum Action {
     },
     DeleteSession(SessionId),
     CopyLastMessage,
+    CopyTranscriptSelection,
     CopyPromptInput,
     SetTreeLabel {
         target: EntryId,
@@ -16745,6 +16760,41 @@ fn apply_transcript_mouse_drag(app: &mut App, rows: &TranscriptRows, mouse: Mous
     selection.cursor = cell;
     selection.dragged = true;
     true
+}
+
+/// Applies one left release to the transcript and returns the text copy-on-select copies.
+///
+/// Pi keeps a drag selection highlighted after copying it, so the selection survives the release
+/// and only a new press, the wheel, or a window change drops it. A release without a drag is a
+/// click: it still toggles the tool detail or thinking run it landed on and ends the selection.
+fn apply_transcript_release(
+    app: &mut App,
+    rows: &TranscriptRows,
+    tool_detail_rows: &[(u64, u16)],
+    thinking_run_rows: &[(usize, u16)],
+) -> Option<String> {
+    let selection = app.transcript_selection?;
+    if selection.dragged {
+        if !app.copy_on_select {
+            return None;
+        }
+        return rows
+            .selected_text(&selection)
+            .filter(|text| !text.trim().is_empty());
+    }
+    app.transcript_selection = None;
+    if let Some((detail_id, _)) = tool_detail_rows
+        .iter()
+        .find(|(_, row)| *row == selection.anchor.row)
+    {
+        app.toggle_tool_detail_by_id(*detail_id);
+    } else if let Some((run, _)) = thinking_run_rows
+        .iter()
+        .find(|(_, row)| *row == selection.anchor.row)
+    {
+        app.toggle_thinking_run(*run);
+    }
+    None
 }
 
 /// Whether `event` leaves the transcript frame it painted unchanged: a left drag that repeats the
@@ -19439,6 +19489,105 @@ mod tests {
             ),
             Action::CloseTab
         ));
+    }
+
+    #[test]
+    fn ctrl_page_keys_page_the_prompt_and_ctrl_shift_page_switches_tabs() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(KeyCode::PageUp, KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(
+            app.scroll_from_bottom, 5,
+            "Ctrl+PageUp pages the prompt instead of switching tabs"
+        );
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(KeyCode::PageDown, KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(app.scroll_from_bottom, 0);
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::PageDown,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::NextTab
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(
+                    KeyCode::PageUp,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                80
+            ),
+            Action::PreviousTab
+        ));
+    }
+
+    #[test]
+    fn shift_backspace_and_shift_delete_remove_a_prompt_character() {
+        let mut app = test_app();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        app.set_prompt("ab".to_owned());
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::SHIFT), 80),
+            Action::None
+        ));
+        assert_eq!(app.prompt, "a", "Shift+Backspace deletes backward");
+
+        handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::SHIFT), 80),
+            Action::None
+        ));
+        assert_eq!(app.prompt, "", "Shift+Delete deletes forward");
+    }
+
+    #[test]
+    fn ctrl_x_copies_the_transcript_selection_when_copy_on_select_is_off() {
+        let mut app = test_app();
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        app.copy_on_select = true;
+
+        assert!(matches!(
+            handle_key(&mut app, ctrl_x, 80),
+            Action::CopyLastMessage
+        ));
+        app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+        assert!(
+            matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
+            "copy-on-select still copies the last message"
+        );
+
+        app.copy_on_select = false;
+        assert!(matches!(
+            handle_key(&mut app, ctrl_x, 80),
+            Action::CopyTranscriptSelection
+        ));
+        app.transcript_selection = None;
+        assert!(
+            matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
+            "without a selection the key copies the last assistant message"
+        );
     }
 
     #[test]
@@ -25032,6 +25181,103 @@ mod tests {
     }
 
     #[test]
+    fn session_picker_flags_follow_the_keymap_and_ctrl_backspace_deletes() {
+        let alpha = SessionId::new();
+        let beta = SessionId::new();
+        let mut app = test_app();
+        app.session_picker = Some(session_picker_with(
+            vec![
+                session_item(alpha, "alpha", None),
+                session_item(beta, "beta", None),
+            ],
+            None,
+        ));
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        for (code, check) in [
+            ('p', (|picker: &SessionPicker| picker.show_path) as fn(&SessionPicker) -> bool),
+            ('n', |picker: &SessionPicker| picker.named_only),
+        ] {
+            assert!(matches!(
+                handle_key(&mut app, key(KeyCode::Char(code), KeyModifiers::CONTROL), 80),
+                Action::None
+            ));
+            assert!(check(app.session_picker.as_ref().unwrap()), "{code}");
+        }
+
+        // The loop above left the named filter on; the delete checks use unnamed fixtures.
+        app.session_picker.as_mut().unwrap().named_only = false;
+
+        // Ctrl+Backspace is the non-invasive delete: a query with text keeps it as a backspace.
+        handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
+        assert_eq!(app.session_picker.as_ref().unwrap().query, "a");
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(KeyCode::Backspace, KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "");
+        assert_eq!(picker.pending_delete, None);
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                key(KeyCode::Backspace, KeyModifiers::CONTROL),
+                80
+            ),
+            Action::None
+        ));
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().pending_delete,
+            Some(alpha),
+            "an empty query starts the delete confirmation"
+        );
+    }
+
+    #[test]
+    fn session_picker_sort_follows_a_keymap_override() {
+        let path = std::env::temp_dir().join(format!(
+            "vanora-tui-session-keys-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, r#"{"app.session.toggleSort": "f3"}"#).unwrap();
+        let mut app = test_app();
+        app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+        app.session_picker = Some(session_picker_with(
+            vec![session_item(SessionId::new(), "alpha", None)],
+            None,
+        ));
+
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                80,
+            ),
+            Action::None
+        ));
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().sort,
+            SessionSort::Recent,
+            "the overridden default key no longer sorts"
+        );
+
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), 80),
+            Action::None
+        ));
+        assert_eq!(
+            app.session_picker.as_ref().unwrap().sort,
+            SessionSort::Name
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn session_picker_age_labels_use_the_elapsed_time() {
         let now = 1_700_000_000_000;
         assert_eq!(session_picker_age_label(Some(now), now), "now");
@@ -26452,6 +26698,70 @@ mod tests {
             app.transcript_selection,
             Some(selection),
             "the repeated cell leaves the selection alone"
+        );
+    }
+
+    #[test]
+    fn copy_on_select_keeps_the_drag_selection_highlighted() {
+        let mut app = test_app();
+        app.copy_on_select = true;
+        let selection = drag_selection((4, 1), (5, 3));
+        app.transcript_selection = Some(selection);
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 6,
+            rows: vec![" one   ".to_owned(), " two   ".to_owned()],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            apply_transcript_release(&mut app, &rows, &[], &[]).as_deref(),
+            Some("one\ntwo")
+        );
+        assert_eq!(
+            app.transcript_selection,
+            Some(selection),
+            "the copy leaves the selection highlighted"
+        );
+        assert!(app.expanded_tool_details.is_empty());
+
+        app.copy_on_select = false;
+        assert!(
+            apply_transcript_release(&mut app, &rows, &[], &[]).is_none(),
+            "copy-on-select off copies nothing on release"
+        );
+        assert_eq!(
+            app.transcript_selection,
+            Some(selection),
+            "the selection stays for Ctrl+X to copy"
+        );
+    }
+
+    #[test]
+    fn a_release_without_a_drag_toggles_its_row_and_ends_the_selection() {
+        let mut app = test_app();
+        app.copy_on_select = true;
+        let selection = TranscriptSelection {
+            dragged: false,
+            ..drag_selection((4, 1), (4, 1))
+        };
+        app.transcript_selection = Some(selection);
+        let rows = TranscriptRows {
+            first_row: 4,
+            first_line: 10,
+            left_pad: 1,
+            width: 6,
+            rows: vec![" one   ".to_owned()],
+            ..Default::default()
+        };
+
+        assert!(apply_transcript_release(&mut app, &rows, &[], &[(3, 4)]).is_none());
+        assert_eq!(app.transcript_selection, None);
+        assert!(
+            app.toggled_thinking_runs.contains(&3),
+            "a click still toggles the thinking run it landed on"
         );
     }
 

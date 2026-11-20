@@ -249,6 +249,31 @@ fn remap_selection_key(keymap: &keymap::Keymap, key: &KeyEvent) -> KeyEvent {
     *key
 }
 
+/// Whether `key` deletes the character before the prompt cursor.
+///
+/// Pi also accepts Shift+Backspace here, so a terminal that reports the shifted pair instead of a
+/// bare Backspace still deletes.
+fn editor_delete_char_backward(key: &KeyEvent, keymap: &keymap::Keymap) -> bool {
+    keymap.matches(key, keymap::EDITOR_DELETE_CHAR_BACKWARD)
+        || (key.code == KeyCode::Backspace && key.modifiers == KeyModifiers::SHIFT)
+}
+
+/// Whether `key` deletes the character after the prompt cursor, Shift+Delete included.
+fn editor_delete_char_forward(key: &KeyEvent, keymap: &keymap::Keymap) -> bool {
+    keymap.matches(key, keymap::EDITOR_DELETE_CHAR_FORWARD)
+        || (key.code == KeyCode::Delete && key.modifiers == KeyModifiers::SHIFT)
+}
+
+/// Pi's `app.message.copy`: with copy-on-select off, a live transcript selection is what the key
+/// copies; otherwise it copies the last assistant message.
+fn message_copy_action(app: &App) -> Action {
+    if !app.copy_on_select && app.transcript_selection.is_some() {
+        Action::CopyTranscriptSelection
+    } else {
+        Action::CopyLastMessage
+    }
+}
+
 fn prompt_jump_direction(key: &KeyEvent, keymap: &keymap::Keymap) -> Option<PromptJumpDirection> {
     if keymap.matches(key, keymap::EDITOR_JUMP_FORWARD) {
         Some(PromptJumpDirection::Forward)
@@ -2118,8 +2143,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('s') {
+        if keymap.matches(&key, keymap::SESSION_TOGGLE_SORT) {
             picker.sort = picker.sort.toggle();
             picker.selected = 0;
             app.status = format!("Sorting sessions by {}", picker.sort.label());
@@ -2127,7 +2151,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if ctrl && key.code == KeyCode::Char('p') {
+        if keymap.matches(&key, keymap::SESSION_TOGGLE_PATH) {
             picker.show_path = !picker.show_path;
             app.status = if picker.show_path {
                 "Showing session paths".to_owned()
@@ -2138,7 +2162,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if ctrl && key.code == KeyCode::Char('n') {
+        if keymap.matches(&key, keymap::SESSION_TOGGLE_NAMED_FILTER) {
             picker.named_only = !picker.named_only;
             picker.selected = 0;
             let named = picker.items.iter().filter(|item| item.is_named()).count();
@@ -2156,7 +2180,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        if ctrl && key.code == KeyCode::Char('d') {
+        // Ctrl+Backspace is Pi's non-invasive alias: it deletes only while the query is empty, so
+        // a search with text keeps the key as a backspace.
+        if keymap.matches(&key, keymap::SESSION_DELETE)
+            || (keymap.matches(&key, keymap::SESSION_DELETE_NONINVASIVE)
+                && picker.query.is_empty())
+        {
             if let Some(item) = filtered.get(picker.selected).copied() {
                 picker.pending_delete = Some(item.id);
                 app.status = "Delete session? Enter confirm · Esc cancel".to_owned();
@@ -2523,7 +2552,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::PasteClipboard;
         }
         if keymap.matches(&key, keymap::MESSAGE_COPY) {
-            return Action::CopyLastMessage;
+            return message_copy_action(app);
         }
         if keymap.matches(&key, keymap::INPUT_COPY) {
             return Action::CopyPromptInput;
@@ -2829,11 +2858,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.delete_prompt_word_after_cursor();
                 return Action::None;
             }
-            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_BACKWARD) {
+            if editor_delete_char_backward(&key, &keymap) {
                 app.delete_before_cursor();
                 return Action::None;
             }
-            if keymap.matches(&key, keymap::EDITOR_DELETE_CHAR_FORWARD) {
+            if editor_delete_char_forward(&key, &keymap) {
                 app.delete_at_cursor();
                 return Action::None;
             }

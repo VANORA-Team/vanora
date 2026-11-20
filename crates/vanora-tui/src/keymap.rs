@@ -25,6 +25,11 @@ pub(crate) const SESSION_TREE: &str = "app.session.tree";
 pub(crate) const SESSION_FORK: &str = "app.session.fork";
 pub(crate) const SESSION_RESUME: &str = "app.session.resume";
 pub(crate) const SESSION_RENAME: &str = "app.session.rename";
+pub(crate) const SESSION_TOGGLE_NAMED_FILTER: &str = "app.session.toggleNamedFilter";
+pub(crate) const SESSION_TOGGLE_PATH: &str = "app.session.togglePath";
+pub(crate) const SESSION_TOGGLE_SORT: &str = "app.session.toggleSort";
+pub(crate) const SESSION_DELETE: &str = "app.session.delete";
+pub(crate) const SESSION_DELETE_NONINVASIVE: &str = "app.session.deleteNoninvasive";
 pub(crate) const TREE_FOLD_OR_UP: &str = "app.tree.foldOrUp";
 pub(crate) const TREE_UNFOLD_OR_DOWN: &str = "app.tree.unfoldOrDown";
 pub(crate) const TREE_FILTER_DEFAULT: &str = "app.tree.filter.default";
@@ -36,9 +41,9 @@ pub(crate) const TREE_FILTER_CYCLE_FORWARD: &str = "app.tree.filter.cycleForward
 pub(crate) const TREE_FILTER_CYCLE_BACKWARD: &str = "app.tree.filter.cycleBackward";
 pub(crate) const TREE_EDIT_LABEL: &str = "app.tree.editLabel";
 pub(crate) const TREE_TOGGLE_LABEL_TIMESTAMP: &str = "app.tree.toggleLabelTimestamp";
-// Pi drives its alternate screen with these actions. Vanora paints one scrolling document
-// instead, so the ids drive transcript scrolling and are listed for remapping even where the
-// behaviour has not landed yet (prompt jumps and search).
+// Pi drives its alternate screen with these actions. Vanora paints one scrolling document and
+// implements the same ids on top of it, so the keys stay remappable while the transcript, the
+// prompt jumps, and the search step the offsets and rows of the painted document.
 pub(crate) const ALT_SCREEN_PAGE_UP: &str = "tui.altScreen.pageUp";
 pub(crate) const ALT_SCREEN_PAGE_DOWN: &str = "tui.altScreen.pageDown";
 pub(crate) const ALT_SCREEN_HALF_PAGE_UP: &str = "tui.altScreen.halfPageUp";
@@ -131,17 +136,22 @@ pub(crate) struct KeyBindingDefinition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeybindingPlatform {
     Standard,
+    /// Native Windows, where the terminal itself owns some of Pi's keys.
     Windows,
+    /// WSL, which uses Windows Terminal keys except where Windows already owns the key.
+    Wsl,
 }
 
 /// Pi uses Windows Terminal-style keybindings on Windows and inside WSL.
 pub(crate) fn use_windows_keybindings() -> bool {
-    cfg!(windows) || is_wsl()
+    keybinding_platform() != KeybindingPlatform::Standard
 }
 
 pub(crate) fn keybinding_platform() -> KeybindingPlatform {
-    if use_windows_keybindings() {
+    if cfg!(windows) {
         KeybindingPlatform::Windows
+    } else if is_wsl() {
+        KeybindingPlatform::Wsl
     } else {
         KeybindingPlatform::Standard
     }
@@ -183,7 +193,10 @@ pub(crate) fn definitions() -> Vec<KeyBindingDefinition> {
 }
 
 pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDefinition> {
-    let windows = platform == KeybindingPlatform::Windows;
+    // Windows Terminal keys also cover WSL, but Pi keeps a few defaults apart because a native
+    // Windows terminal reserves the key earlier in its own input stack.
+    let windows = platform != KeybindingPlatform::Standard;
+    let native_windows = platform == KeybindingPlatform::Windows;
     let backward_model = if windows {
         vec!["alt+p"]
     } else {
@@ -204,12 +217,36 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
     } else {
         vec!["ctrl+v"]
     };
-    // Windows terminals reserve Ctrl+Z for undo, so Pi does not bind suspend.
-    let suspend = if windows { Vec::new() } else { vec!["ctrl+z"] };
-    let undo = if windows {
+    // A native Windows terminal reserves Ctrl+Z for undo, so Pi does not bind suspend there;
+    // inside WSL Ctrl+Z suspends the shell job and undo moves to Alt+Z.
+    let suspend = if native_windows {
+        Vec::new()
+    } else {
         vec!["ctrl+z"]
+    };
+    let undo = if native_windows {
+        vec!["ctrl+z"]
+    } else if windows {
+        vec!["alt+z"]
     } else {
         vec!["ctrl+-"]
+    };
+    // Windows Terminal hands Ctrl+F to the application, so Pi searches the transcript with it
+    // there and keeps Ctrl+Shift+F elsewhere.
+    let transcript_search = if windows {
+        vec!["ctrl+f"]
+    } else {
+        vec!["ctrl+shift+f"]
+    };
+    let previous_prompt = if windows {
+        vec!["ctrl+up"]
+    } else {
+        vec!["ctrl+shift+up", "ctrl+up"]
+    };
+    let next_prompt = if windows {
+        vec!["ctrl+down"]
+    } else {
+        vec!["ctrl+shift+down", "ctrl+down"]
     };
     let tree_fold = vec!["alt+left", "ctrl+left"];
     let tree_unfold = vec!["alt+right", "ctrl+right"];
@@ -253,6 +290,31 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             action: SESSION_RENAME,
             description: "Rename the session",
             default_keys: vec!["ctrl+r"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_TOGGLE_NAMED_FILTER,
+            description: "Toggle the named session filter",
+            default_keys: vec!["ctrl+n"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_TOGGLE_PATH,
+            description: "Toggle the session path display",
+            default_keys: vec!["ctrl+p"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_TOGGLE_SORT,
+            description: "Toggle the session sort mode",
+            default_keys: vec!["ctrl+s"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_DELETE,
+            description: "Delete the session",
+            default_keys: vec!["ctrl+d"],
+        },
+        KeyBindingDefinition {
+            action: SESSION_DELETE_NONINVASIVE,
+            description: "Delete the session when the query is empty",
+            default_keys: vec!["ctrl+backspace"],
         },
         KeyBindingDefinition {
             action: TREE_FOLD_OR_UP,
@@ -589,12 +651,13 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         KeyBindingDefinition {
             action: TAB_NEXT,
             description: "Next tab",
-            default_keys: vec!["ctrl+tab", "ctrl+pageDown"],
+            // Ctrl+PageUp/PageDown stay with the editor pages, as in Pi.
+            default_keys: vec!["ctrl+tab", "ctrl+shift+pageDown"],
         },
         KeyBindingDefinition {
             action: TAB_PREVIOUS,
             description: "Previous tab",
-            default_keys: vec!["ctrl+shift+tab", "ctrl+pageUp"],
+            default_keys: vec!["ctrl+shift+tab", "ctrl+shift+pageUp"],
         },
         KeyBindingDefinition {
             action: PROGRESS_TOGGLE,
@@ -649,17 +712,17 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         KeyBindingDefinition {
             action: ALT_SCREEN_PREVIOUS_PROMPT,
             description: "Jump to the previous prompt",
-            default_keys: vec!["ctrl+shift+up", "ctrl+up"],
+            default_keys: previous_prompt,
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_NEXT_PROMPT,
             description: "Jump to the next prompt",
-            default_keys: vec!["ctrl+shift+down", "ctrl+down"],
+            default_keys: next_prompt,
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH,
             description: "Search the transcript",
-            default_keys: vec!["ctrl+shift+f"],
+            default_keys: transcript_search,
         },
         KeyBindingDefinition {
             action: ALT_SCREEN_SEARCH_NEXT,
@@ -1810,6 +1873,105 @@ mod tests {
             ["Alt+V", "Ctrl+V"]
         );
         assert!(keymap.action_keys(SUSPEND).is_empty());
+        assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn wsl_keybindings_move_undo_to_alt_z_and_keep_suspend() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Wsl));
+        // Windows Terminal owns Ctrl+Z for undo, so WSL suspends with it and undoes with Alt+Z.
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Alt+Z"]);
+        assert_eq!(keymap.action_keys(SUSPEND), ["Ctrl+Z"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH), ["Ctrl+F"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_PREVIOUS_PROMPT), ["Ctrl+Up"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_NEXT_PROMPT), ["Ctrl+Down"]);
+        // The rest of Pi's Windows Terminal set still applies inside WSL.
+        assert_eq!(keymap.action_keys(MODEL_CYCLE_BACKWARD), ["Alt+P"]);
+        assert_eq!(keymap.action_keys(MESSAGE_FOLLOW_UP), ["Ctrl+Q"]);
+        assert!(keymap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn native_windows_keeps_ctrl_z_for_undo_and_unbinds_suspend() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Windows));
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+Z"]);
+        assert!(keymap.action_keys(SUSPEND).is_empty());
+        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH), ["Ctrl+F"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_PREVIOUS_PROMPT), ["Ctrl+Up"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_NEXT_PROMPT), ["Ctrl+Down"]);
+    }
+
+    #[test]
+    fn ctrl_page_up_and_down_page_the_editor_instead_of_the_tabs() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        assert_eq!(keymap.action_keys(EDITOR_PAGE_UP), ["PageUp", "Ctrl+PageUp"]);
+        assert_eq!(
+            keymap.action_keys(EDITOR_PAGE_DOWN),
+            ["PageDown", "Ctrl+PageDown"]
+        );
+        assert_eq!(
+            keymap.action_keys(TAB_NEXT),
+            ["Ctrl+Tab", "Ctrl+Shift+PageDown"]
+        );
+        assert_eq!(
+            keymap.action_keys(TAB_PREVIOUS),
+            ["Ctrl+Shift+Tab", "Ctrl+Shift+PageUp"]
+        );
+
+        let page_up = event(KeyCode::PageUp, KeyModifiers::CONTROL);
+        let page_down = event(KeyCode::PageDown, KeyModifiers::CONTROL);
+        for action in [TAB_NEXT, TAB_PREVIOUS] {
+            assert!(
+                !keymap.matches(&page_up, action),
+                "{action} claims Ctrl+PageUp"
+            );
+            assert!(
+                !keymap.matches(&page_down, action),
+                "{action} claims Ctrl+PageDown"
+            );
+        }
+        assert!(keymap.matches(&page_up, EDITOR_PAGE_UP));
+        assert!(keymap.matches(&page_down, EDITOR_PAGE_DOWN));
+    }
+
+    #[test]
+    fn session_picker_actions_bind_pi_keys_and_are_listed_in_hotkeys() {
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        assert_eq!(keymap.action_keys(SESSION_TOGGLE_NAMED_FILTER), ["Ctrl+N"]);
+        assert_eq!(keymap.action_keys(SESSION_TOGGLE_PATH), ["Ctrl+P"]);
+        assert_eq!(keymap.action_keys(SESSION_TOGGLE_SORT), ["Ctrl+S"]);
+        assert_eq!(keymap.action_keys(SESSION_DELETE), ["Ctrl+D"]);
+        assert_eq!(
+            keymap.action_keys(SESSION_DELETE_NONINVASIVE),
+            ["Ctrl+Backspace"]
+        );
+
+        let groups = hotkey_groups(&keymap);
+        for (description, keys) in [
+            ("Toggle the named session filter", "Ctrl+N"),
+            ("Toggle the session path display", "Ctrl+P"),
+            ("Toggle the session sort mode", "Ctrl+S"),
+            ("Delete the session", "Ctrl+D"),
+            ("Delete the session when the query is empty", "Ctrl+Backspace"),
+        ] {
+            assert_eq!(
+                hotkey_entry(&groups, "app", description).map(|entry| entry.keys.as_str()),
+                Some(keys),
+                "{description} is missing from /hotkeys"
+            );
+        }
+    }
+
+    #[test]
+    fn session_picker_actions_accept_user_overrides() {
+        let path = temp_keybindings_path("session-actions");
+        let text = r#"{
+            "app.session.toggleSort": "f3",
+            "app.session.deleteNoninvasive": []
+        }"#;
+        let keymap = Keymap::from_json_text(text, &path);
+        assert_eq!(keymap.action_keys(SESSION_TOGGLE_SORT), ["F3"]);
+        assert!(keymap.action_keys(SESSION_DELETE_NONINVASIVE).is_empty());
         assert!(keymap.diagnostics().is_empty());
     }
 
