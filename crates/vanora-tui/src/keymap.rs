@@ -1225,15 +1225,24 @@ impl Keymap {
     }
 }
 
-/// `/hotkeys` sections in display order, keyed by action id prefix.
-const HOTKEY_GROUPS: [&str; 6] = [
-    "tui.editor",
-    "tui.input",
-    "tui.select",
-    "tui.altScreen",
-    "app",
-    "vanora",
-];
+/// A `/hotkeys` table. Pi splits its shortcut panel into navigation, editing,
+/// and everything else; the tables keep that split and drop empty ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HotkeySection {
+    Navigation,
+    Editing,
+    Other,
+}
+
+impl HotkeySection {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Navigation => "Navigation",
+            Self::Editing => "Editing",
+            Self::Other => "Other",
+        }
+    }
+}
 
 pub(crate) struct HotkeyEntry {
     pub keys: String,
@@ -1241,43 +1250,69 @@ pub(crate) struct HotkeyEntry {
 }
 
 pub(crate) struct HotkeyGroup {
-    pub title: &'static str,
+    pub section: HotkeySection,
     pub entries: Vec<HotkeyEntry>,
 }
 
-/// Build the `/hotkeys` table from the current keymap, so user overrides and
+/// Cursor, history, transcript, session, and tree keys browse existing content;
+/// editing, input, selection, and clipboard keys change it. Models, tools, and
+/// the Vanora-only tab/access keys stay in the catch-all table.
+fn hotkey_section(action: &str) -> HotkeySection {
+    if action.starts_with("tui.altScreen.")
+        || action.starts_with("tui.editor.cursor")
+        || action.starts_with("tui.editor.history")
+        || action.starts_with("tui.editor.jump")
+        || action.starts_with("tui.editor.page")
+        || action.starts_with("app.session.")
+        || action.starts_with("app.tree.")
+    {
+        return HotkeySection::Navigation;
+    }
+    if action.starts_with("tui.editor.")
+        || action.starts_with("tui.input.")
+        || action.starts_with("tui.select.")
+        || matches!(
+            action,
+            CLIPBOARD_PASTE_IMAGE | MESSAGE_COPY | EDITOR_EXTERNAL
+        )
+    {
+        return HotkeySection::Editing;
+    }
+    HotkeySection::Other
+}
+
+/// Build the `/hotkeys` tables from the current keymap, so user overrides and
 /// platform defaults appear without hand-maintained text. Actions without keys
 /// are omitted.
 pub(crate) fn hotkey_groups(keymap: &Keymap) -> Vec<HotkeyGroup> {
-    let mut groups = HOTKEY_GROUPS
-        .iter()
-        .copied()
-        .map(|title| HotkeyGroup {
-            title,
-            entries: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+    let mut navigation = Vec::new();
+    let mut editing = Vec::new();
+    let mut other = Vec::new();
     let mut definitions = definitions();
     definitions.sort_by_key(|definition| definition.action);
     for definition in definitions {
-        let Some(group) = HOTKEY_GROUPS.iter().position(|prefix| {
-            definition
-                .action
-                .strip_prefix(*prefix)
-                .is_some_and(|rest| rest.starts_with('.'))
-        }) else {
-            continue;
-        };
         if keymap.action_keys(definition.action).is_empty() {
             continue;
         }
-        groups[group].entries.push(HotkeyEntry {
+        let entry = HotkeyEntry {
             keys: keymap.display_keys(definition.action),
             description: definition.description,
-        });
+        };
+        match hotkey_section(definition.action) {
+            HotkeySection::Navigation => navigation.push(entry),
+            HotkeySection::Editing => editing.push(entry),
+            HotkeySection::Other => other.push(entry),
+        }
     }
-    groups.retain(|group| !group.entries.is_empty());
-    groups
+    [
+        (HotkeySection::Navigation, navigation),
+        (HotkeySection::Editing, editing),
+        (HotkeySection::Other, other),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .map(|(section, entries)| HotkeyGroup { section, entries })
+    .collect()
 }
 
 fn parse_override(value: &Value) -> Result<Vec<KeyChord>, String> {
@@ -1329,10 +1364,6 @@ impl KeymapCell {
 
     pub(crate) fn current(&self) -> Arc<Keymap> {
         Arc::clone(&self.lock().keymap)
-    }
-
-    pub(crate) fn path(&self) -> Option<PathBuf> {
-        self.lock().path.clone()
     }
 
     pub(crate) fn reload(&self) -> Arc<Keymap> {
@@ -1628,12 +1659,12 @@ mod tests {
 
     fn hotkey_entry<'a>(
         groups: &'a [HotkeyGroup],
-        title: &str,
+        section: HotkeySection,
         description: &str,
     ) -> Option<&'a HotkeyEntry> {
         groups
             .iter()
-            .find(|group| group.title == title)?
+            .find(|group| group.section == section)?
             .entries
             .iter()
             .find(|entry| entry.description == description)
@@ -1651,36 +1682,66 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_groups_render_the_default_keymap_by_prefix() {
+    fn hotkey_groups_render_the_default_keymap_by_section() {
         let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
         let groups = hotkey_groups(&keymap);
 
         assert_eq!(
-            groups.iter().map(|group| group.title).collect::<Vec<_>>(),
-            HOTKEY_GROUPS.to_vec()
+            groups.iter().map(|group| group.section).collect::<Vec<_>>(),
+            [
+                HotkeySection::Navigation,
+                HotkeySection::Editing,
+                HotkeySection::Other
+            ]
         );
         assert!(groups.iter().all(|group| !group.entries.is_empty()));
         assert_eq!(
-            hotkey_entry(&groups, "tui.editor", "Move the cursor up")
+            hotkey_entry(&groups, HotkeySection::Navigation, "Move the cursor up")
                 .map(|entry| entry.keys.as_str()),
             Some("Up")
         );
         assert_eq!(
-            hotkey_entry(&groups, "tui.altScreen", "Search the transcript")
+            hotkey_entry(&groups, HotkeySection::Navigation, "Search the transcript")
                 .map(|entry| entry.keys.as_str()),
             Some("Ctrl+Shift+F")
         );
         assert_eq!(
-            hotkey_entry(&groups, "app", "Next model").map(|entry| entry.keys.as_str()),
+            hotkey_entry(&groups, HotkeySection::Editing, "Send the prompt")
+                .map(|entry| entry.keys.as_str()),
+            Some("Enter")
+        );
+        assert_eq!(
+            hotkey_entry(&groups, HotkeySection::Other, "Next model")
+                .map(|entry| entry.keys.as_str()),
             Some("Ctrl+P")
         );
-        // Actions without keys stay out of the table.
-        assert!(hotkey_entry(&groups, "app", "Start a new session").is_none());
+        // Actions without keys stay out of the tables.
+        assert!(hotkey_entry(&groups, HotkeySection::Navigation, "Start a new session").is_none());
         assert!(
             groups
                 .iter()
                 .flat_map(|group| &group.entries)
                 .all(|entry| !entry.keys.is_empty() && entry.keys != "unbound")
+        );
+    }
+
+    #[test]
+    fn hotkey_groups_skip_sections_without_bindings() {
+        let definitions = definitions_for(KeybindingPlatform::Standard)
+            .into_iter()
+            .filter(|definition| hotkey_section(definition.action) == HotkeySection::Editing)
+            .collect();
+        let keymap = Keymap::from_definitions(definitions);
+
+        let groups = hotkey_groups(&keymap);
+
+        assert_eq!(
+            groups.iter().map(|group| group.section).collect::<Vec<_>>(),
+            [HotkeySection::Editing]
+        );
+        assert!(
+            groups[0].entries.iter().all(|entry| !entry.keys.is_empty()),
+            "an empty section would render a header-only table"
         );
     }
 
@@ -1705,12 +1766,12 @@ mod tests {
             "Move the selected model down",
         ] {
             assert!(
-                hotkey_entry(&groups, "app", description).is_some(),
+                hotkey_entry(&groups, HotkeySection::Other, description).is_some(),
                 "{description} is missing from /hotkeys"
             );
         }
         assert_eq!(
-            hotkey_entry(&groups, "app", "Move the selected model up")
+            hotkey_entry(&groups, HotkeySection::Other, "Move the selected model up")
                 .map(|entry| entry.keys.as_str()),
             Some("Alt+Up")
         );
@@ -1728,17 +1789,17 @@ mod tests {
         let groups = hotkey_groups(&keymap);
 
         assert_eq!(
-            hotkey_entry(&groups, "tui.altScreen", "Search the transcript")
+            hotkey_entry(&groups, HotkeySection::Navigation, "Search the transcript")
                 .map(|entry| entry.keys.as_str()),
             Some("F2")
         );
         assert_eq!(
-            hotkey_entry(&groups, "app", "Toggle tool call details")
+            hotkey_entry(&groups, HotkeySection::Other, "Toggle tool call details")
                 .map(|entry| entry.keys.as_str()),
             Some("F3")
         );
         // An override that unbinds the last key of an action removes its row.
-        assert!(hotkey_entry(&groups, "vanora", "Open a new tab").is_none());
+        assert!(hotkey_entry(&groups, HotkeySection::Other, "Open a new tab").is_none());
     }
 
     #[test]
@@ -1961,7 +2022,8 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                hotkey_entry(&groups, "app", description).map(|entry| entry.keys.as_str()),
+                hotkey_entry(&groups, HotkeySection::Navigation, description)
+                    .map(|entry| entry.keys.as_str()),
                 Some(keys),
                 "{description} is missing from /hotkeys"
             );

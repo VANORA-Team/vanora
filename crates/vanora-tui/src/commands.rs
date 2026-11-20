@@ -1868,33 +1868,40 @@ pub(crate) fn handle_tui_hotkeys_command(app: &mut App, prompt: &str) -> bool {
     app.transcript.push('\n');
     app.transcript.begin_markdown();
     let keymap = app.keymap.current();
-    app.transcript.push_str("### Keyboard shortcuts\n");
-    for group in keymap::hotkey_groups(&keymap) {
-        app.transcript.push_str(&format!("**{}**\n", group.title));
-        for entry in group.entries {
-            app.transcript
-                .push_str(&format!("- `{}` — {}\n", entry.keys, entry.description));
-        }
-    }
-    app.transcript
-        .push_str("- Actions without keys are omitted; keys follow the current keybindings\n");
-    app.transcript.push_str(
-        "- `/durable` (remote owner) is read-only; remote session trees are read-only too (no label edit RPC)\n",
-    );
-    app.transcript
-        .push_str("- `/scoped-models` toggles models with the `tui.select.*` bindings above\n");
-    app.transcript.push_str(&format!(
-        "- Keybindings file: `{}` · object of action id -> key string or array · `/reload` re-reads it\n",
-        app.keymap
-            .path()
-            .map_or_else(|| "~/.vanora/keybindings.json".to_owned(), |path| path.display().to_string())
-    ));
+    app.transcript.push_str(&hotkeys_markdown(&keymap));
     app.transcript.end_markdown();
     app.transcript.push('\n');
-    app.status = "Keyboard shortcuts".to_owned();
+    app.status = "Keyboard Shortcuts".to_owned();
     app.follow_output();
     clear_submitted_command(app, prompt);
     true
+}
+
+/// Pi renders `/hotkeys` as a `Keyboard Shortcuts` panel of Markdown tables:
+/// one per keymap section, listing only the actions the current keymap binds.
+/// Vanora registers no extension shortcuts, so there is no `Extensions` table.
+fn hotkeys_markdown(keymap: &keymap::Keymap) -> String {
+    let mut markdown = String::from("### Keyboard Shortcuts\n\n");
+    for group in keymap::hotkey_groups(keymap) {
+        markdown.push_str(&format!(
+            "**{}**\n\n| Key | Action |\n| --- | --- |\n",
+            group.section.title()
+        ));
+        for entry in group.entries {
+            markdown.push_str(&format!(
+                "| `{}` | {} |\n",
+                markdown_table_cell(&entry.keys),
+                markdown_table_cell(entry.description)
+            ));
+        }
+        markdown.push('\n');
+    }
+    markdown
+}
+
+/// A literal `|` would end the Markdown table cell early.
+fn markdown_table_cell(text: &str) -> String {
+    text.replace('|', "\\|")
 }
 
 pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prompt: &str) -> bool {
@@ -4282,5 +4289,82 @@ mod tests {
             error.starts_with("OSC 52 clipboard write failed"),
             "{error}"
         );
+    }
+
+    fn temp_keybindings_path(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "vanora-tui-hotkeys-{name}-{}-{unique}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn hotkeys_render_pi_tables_from_the_current_keymap() {
+        let path = temp_keybindings_path("tables");
+        std::fs::write(
+            &path,
+            r#"{"tui.altScreen.search": "f2", "app.tools.expand": "f3"}"#,
+        )
+        .unwrap();
+        let keymap = keymap::Keymap::load(Some(&path));
+
+        let markdown = hotkeys_markdown(&keymap);
+
+        assert!(
+            markdown.starts_with("### Keyboard Shortcuts\n\n"),
+            "{markdown}"
+        );
+        for title in ["Navigation", "Editing", "Other"] {
+            assert!(
+                markdown.contains(&format!("**{title}**\n\n| Key | Action |\n| --- | --- |\n")),
+                "the {title} table is missing from:\n{markdown}"
+            );
+        }
+        assert!(
+            markdown.contains("| `F2` | Search the transcript |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| `F3` | Toggle tool call details |"),
+            "{markdown}"
+        );
+        // The override replaced the default instead of adding a row.
+        assert!(!markdown.contains("Ctrl+Shift+F"), "{markdown}");
+        // Pi's table replaced the old bullet list and its Vanora-only footnotes.
+        assert!(!markdown.contains("\n- "), "{markdown}");
+        assert!(!markdown.contains("Keybindings file:"), "{markdown}");
+        assert!(!markdown.contains("/durable"), "{markdown}");
+        assert!(!markdown.contains("tui.select.*"), "{markdown}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn hotkeys_omit_sections_without_bindings() {
+        let path = temp_keybindings_path("empty");
+        let overrides = keymap::definitions()
+            .iter()
+            .map(|definition| format!("\"{}\": []", definition.action))
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::write(&path, format!("{{{overrides}}}")).unwrap();
+        let keymap = keymap::Keymap::load(Some(&path));
+
+        let markdown = hotkeys_markdown(&keymap);
+
+        assert_eq!(
+            markdown, "### Keyboard Shortcuts\n\n",
+            "a section without bindings must not render a header-only table"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn hotkeys_escape_pipes_in_table_cells() {
+        assert_eq!(markdown_table_cell("Ctrl+|Split"), "Ctrl+\\|Split");
+        assert_eq!(markdown_table_cell("Next model"), "Next model");
     }
 }

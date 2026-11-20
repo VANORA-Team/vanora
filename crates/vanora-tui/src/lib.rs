@@ -23924,15 +23924,18 @@ mod tests {
         assert!(handle_tui_hotkeys_command(&mut app, "/hotkeys"));
 
         let rendered = app.transcript.text.as_str();
-        assert!(rendered.contains("**tui.editor**"), "{rendered}");
-        assert!(rendered.contains("**tui.altScreen**"), "{rendered}");
+        assert!(rendered.contains("### Keyboard Shortcuts"), "{rendered}");
         assert!(
-            rendered.contains("- `F2` — Search the transcript"),
+            rendered.contains("**Navigation**\n\n| Key | Action |\n| --- | --- |"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("| `F2` | Search the transcript |"),
             "{rendered}"
         );
         assert!(!rendered.contains("Ctrl+Shift+F"), "{rendered}");
-        assert!(rendered.contains("- `Ctrl+P` — Next model"), "{rendered}");
-        assert!(rendered.contains("Keybindings file:"), "{rendered}");
+        assert!(rendered.contains("| `Ctrl+P` | Next model |"), "{rendered}");
+        assert!(!rendered.contains("\n- "), "{rendered}");
         let _ = std::fs::remove_file(path);
     }
 
