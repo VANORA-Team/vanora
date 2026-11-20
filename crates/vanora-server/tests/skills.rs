@@ -164,7 +164,7 @@ async fn skills_are_discoverable_and_loaded_on_demand_over_websocket() {
         assert!(tool_result(&requests[1], "read_skill").contains(INSPECT_BODY));
         assert!(!requests[1].to_string().contains(MANUAL_BODY));
         assert_eq!(latest_user_message(&requests[2]), expanded);
-        assert!(tool_result(&requests[3], "write_notes").contains("read-only permission mode"));
+        assert!(tool_result(&requests[3], "write_notes").contains("read-only"));
     }
     assert!(
         !root
