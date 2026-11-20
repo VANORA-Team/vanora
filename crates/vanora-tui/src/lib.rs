@@ -1269,9 +1269,7 @@ fn filtered_session_picker_items<'a>(
         .iter()
         .filter(|item| match scope {
             SessionScope::All => true,
-            SessionScope::Current => {
-                current_dir.is_some_and(|dir| item.cwd.as_deref() == Some(dir))
-            }
+            SessionScope::Current => current_dir.is_none_or(|dir| item.cwd.as_deref() == Some(dir)),
         })
         .filter(|item| !named_only || item.is_named())
         .filter(|item| {
