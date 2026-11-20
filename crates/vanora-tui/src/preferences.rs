@@ -1284,7 +1284,7 @@ mod tests {
         assert!(preferences.next_quiet_startup());
         assert!(!preferences.next_enable_skill_commands());
 
-        assert!(preferences.next_show_images());
+        assert!(!preferences.next_show_images());
         assert!(!preferences.next_auto_resize_images());
         assert!(preferences.next_block_images());
         assert!(preferences.next_show_hardware_cursor());

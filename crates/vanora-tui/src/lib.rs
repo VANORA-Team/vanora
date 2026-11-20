@@ -19154,7 +19154,7 @@ mod tests {
         assert_eq!(app.status, "Retrying (2/3) in 3s… · Esc cancel");
 
         assert!(app.refresh_retry_status(retry.deadline - Duration::from_millis(2_000)));
-        assert_eq!(app.status, "Retrying (2/3) in 1s… · Esc cancel");
+        assert_eq!(app.status, "Retrying (2/3) in 2s… · Esc cancel");
         assert!(
             !app.refresh_retry_status(retry.deadline - Duration::from_millis(1_900)),
             "the status row is only repainted when the remaining second changes"
@@ -19181,7 +19181,7 @@ mod tests {
             &mut transcript,
             "call-1",
             "one",
-            "line one\nline two\nline three\nfourth output line\n",
+            "line one\nline two\nline three\nfourth output line\nline five\nline six\nline seven\nline eight\n",
         );
         push_tool_call(&mut transcript, "call-2", "two", "second tool output\n");
         app.transcript = transcript;
@@ -19234,7 +19234,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-        assert!(!collapsed.contains("fourth output line"));
+        assert!(!collapsed.contains("line one"));
     }
 
     #[test]
@@ -20383,7 +20383,11 @@ mod tests {
         );
         assert_eq!(tool_lines.len(), 3);
         for (detail_id, line) in &tool_lines {
-            assert!(expected[*line].contains(&format!("make target-{}", detail_id - 1)));
+            // The card opens with the Box(1, 1) blank band row; its title follows.
+            assert!(
+                expected[*line + 1].contains(&format!("make target-{}", detail_id - 1)),
+                "detail {detail_id} points at its card title"
+            );
         }
         assert_eq!(
             focused_line,
@@ -21868,6 +21872,20 @@ mod tests {
         assert_eq!(transcript.text, "[session id: old-session]\n\nnew text\n");
     }
 
+    fn without_theme_markers(text: &str) -> String {
+        let mut plain = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('\u{e000}') {
+            plain.push_str(&rest[..start]);
+            let Some(end) = rest[start..].find('\u{e001}') else {
+                return plain;
+            };
+            rest = &rest[start + end + '\u{e001}'.len_utf8()..];
+        }
+        plain.push_str(rest);
+        plain
+    }
+
     #[test]
     fn session_info_reports_the_session_file_or_in_memory_storage() {
         let stats = vanora_core::SessionStatsSnapshot {
@@ -21881,11 +21899,8 @@ mod tests {
             Some(Path::new("/sessions/session-1.jsonl")),
             &stats,
         );
-        assert!(
-            transcript.text.contains("File: /sessions/session-1.jsonl"),
-            "{}",
-            transcript.text
-        );
+        let text = without_theme_markers(&transcript.text);
+        assert!(text.contains("File: /sessions/session-1.jsonl"), "{text}");
 
         let mut transcript = Transcript::default();
         append_session_info(
@@ -21894,11 +21909,8 @@ mod tests {
             None,
             &vanora_core::SessionStatsSnapshot::default(),
         );
-        assert!(
-            transcript.text.contains("File: In-memory"),
-            "{}",
-            transcript.text
-        );
+        let text = without_theme_markers(&transcript.text);
+        assert!(text.contains("File: In-memory"), "{text}");
     }
 
     #[test]
@@ -21917,7 +21929,7 @@ mod tests {
         let mut transcript = Transcript::default();
         append_session_info(&mut transcript, None, None, &stats);
 
-        let text = transcript.text.as_str();
+        let text = without_theme_markers(&transcript.text);
         assert!(text.contains("Input: 1,700"), "{text}");
         assert!(text.contains("Cached: 600 (35.3%)"), "{text}");
         assert!(
@@ -23042,7 +23054,7 @@ mod tests {
         assert!(compaction_title < compaction_body);
         assert!(compaction_body < compaction_tokens);
         assert!(
-            compaction_tokens < rule_offsets[2],
+            compaction_tokens < rule_offsets[3],
             "compaction card closes after its details"
         );
         assert!(text.ends_with('\n'));
@@ -26311,8 +26323,8 @@ mod tests {
         assert!(!rows.is_empty(), "the expanded card paints the preview");
         assert!(
             rows.iter()
-                .all(|row| row.column == 0 && row.cells.len() == 27),
-            "every thumbnail row paints 27 half-block cells from the first column"
+                .all(|row| row.column == 1 && row.cells.len() == 27),
+            "every thumbnail row paints 27 half-block cells from the card's inset column"
         );
     }
 

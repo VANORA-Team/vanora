@@ -1547,12 +1547,12 @@ mod tests {
         });
         let rows = model_picker(&app, 80);
         assert!(
-            row_text(&rows[2]).trim_end().ends_with("default"),
+            row_text(&rows[3]).trim_end().ends_with("default"),
             "an empty description becomes the default marker: {:?}",
-            row_text(&rows[2])
+            row_text(&rows[3])
         );
         assert!(
-            !row_text(&rows[2]).contains('('),
+            !row_text(&rows[3]).contains('('),
             "an empty name omits the parentheses: {:?}",
             row_text(&rows[2])
         );
@@ -1577,17 +1577,17 @@ mod tests {
         let rows = model_picker(&app, 80);
 
         assert_eq!(
-            row_text(&rows[2]),
+            row_text(&rows[3]),
             "    model-0 (Model 0) [test-provider]",
             "a row keeps the model id, its parenthesised name, and the provider badge"
         );
         assert_eq!(
-            row_text(&rows[3]).trim_end(),
+            row_text(&rows[4]).trim_end(),
             "→ ✓ model-1 (Model 1) [test-provider] · default",
             "the selected row carries the default marker at the end"
         );
         assert_eq!(
-            row_text(&rows[4]),
+            row_text(&rows[5]),
             "    org/model-2 (Org Model 2) [test-provider]",
             "the model id is everything after the first slash"
         );
@@ -1604,8 +1604,8 @@ mod tests {
             });
         });
         let rows = model_picker(&app, 80);
-        assert_eq!(row_text(&rows[1]), "  filter: mod ");
-        let cursor = rows[1].spans.last().expect("the cursor space is a span");
+        assert_eq!(row_text(&rows[2]), "  filter: mod ");
+        let cursor = rows[2].spans.last().expect("the cursor space is a span");
         assert_eq!(cursor.content.as_ref(), " ");
         assert!(
             cursor.style.add_modifier.contains(Modifier::REVERSED),
@@ -1622,12 +1622,12 @@ mod tests {
         });
         let rows = model_picker(&app, 20);
         assert_eq!(
-            text::line_width(&rows[1]),
+            text::line_width(&rows[2]),
             20,
             "the input stays on one row and clips to the width"
         );
         assert!(
-            rows[1]
+            rows[2]
                 .spans
                 .last()
                 .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
@@ -1648,8 +1648,8 @@ mod tests {
             });
         });
         let rows = model_picker(&app, 80);
-        assert_eq!(row_text(&rows[1]), "  Scope: all | scoped");
-        assert_eq!(row_text(&rows[2]), "  filter:  ");
+        assert_eq!(row_text(&rows[2]), "  Scope: all | scoped");
+        assert_eq!(row_text(&rows[3]), "  filter:  ");
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
             body.iter().any(|row| row.contains("model-0 (Model 0)"))
@@ -1848,17 +1848,17 @@ mod tests {
 
         let rows = branch_picker(&app, 80);
         assert_eq!(
-            row_text(&rows[1]).trim_end(),
+            row_text(&rows[2]).trim_end(),
             format!("→ {deep}"),
             "the deep indentation keeps the entry text instead of filling a fixed label column"
         );
         assert_eq!(
-            text::line_width(&rows[1]),
+            text::line_width(&rows[2]),
             80,
             "the selected row is padded to the full width"
         );
         assert_eq!(
-            row_text(&rows[2]),
+            row_text(&rows[3]),
             "  second entry",
             "an unselected row keeps the same marker column"
         );
@@ -1870,7 +1870,7 @@ mod tests {
             "the tree has no description column"
         );
         assert_eq!(
-            text::line_width(&branch_picker(&app, 40)[1]),
+            text::line_width(&branch_picker(&app, 40)[2]),
             40,
             "an entry deeper than the terminal clips to one row"
         );

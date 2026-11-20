@@ -730,14 +730,16 @@ mod tests {
         };
         let question = text_row("first question").expect("the first message is painted");
         let answer = text_row("assistant answer").expect("the answer is painted");
+        // The user block opens with its top padding row; that row carries the zone start.
+        let band_start = question.saturating_sub(1);
         text_row("one liner").expect("the second message is painted");
         let zone_start = "\u{1b}]133;A\u{7}";
         let zone_end = "\u{1b}]133;B\u{7}\u{1b}]133;C\u{7}";
         let symbol = |row: u16| buffer[(0u16, row)].symbol().to_owned();
         assert!(
-            symbol(question).starts_with(zone_start),
-            "the first row opens the zone: {:?}",
-            symbol(question)
+            symbol(band_start).starts_with(zone_start),
+            "the first block row opens the zone: {:?}",
+            symbol(band_start)
         );
         let mut starts = 0usize;
         let mut ends = 0usize;
