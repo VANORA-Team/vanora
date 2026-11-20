@@ -49,9 +49,34 @@ pub(crate) fn render(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
 ) -> Vec<Line<'static>> {
+    render_with_inset(
+        detail,
+        show_details,
+        focused,
+        width,
+        workspace_root,
+        tool_details_key,
+        CARD_INSET,
+    )
+}
+
+/// The rows one tool call paints with the card box inset by `inset` columns on either side.
+///
+/// pi's tool `Box` takes its left and right padding from the output pad (0 or 1), so a card with
+/// output padding off starts at the first column.
+pub(crate) fn render_with_inset(
+    detail: &ToolCallDetails,
+    show_details: bool,
+    focused: bool,
+    width: usize,
+    workspace_root: Option<&Path>,
+    tool_details_key: &str,
+    inset: usize,
+) -> Vec<Line<'static>> {
+    let inset = inset.min(CARD_INSET);
     let card = CardStyle::of(detail);
     if show_details {
-        expanded(detail, focused, &card, width)
+        expanded(detail, focused, &card, width, inset)
     } else {
         collapsed(
             detail,
@@ -60,6 +85,7 @@ pub(crate) fn render(
             workspace_root,
             tool_details_key,
             &card,
+            inset,
         )
     }
 }
@@ -71,6 +97,7 @@ fn collapsed(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
     card: &CardStyle,
+    inset: usize,
 ) -> Vec<Line<'static>> {
     let output_style = card.row(if detail.is_error {
         "error"
@@ -148,7 +175,15 @@ fn collapsed(
         card.row("toolTitle"),
         if focused { "› " } else { "  " },
     )];
-    title.extend(tool_call_title(detail, workspace_root).spans);
+    title.extend(
+        link_title_path(
+            tool_call_title(detail, workspace_root),
+            detail,
+            workspace_root,
+            crate::terminal_supports_hyperlinks(),
+        )
+        .spans,
+    );
     if detail.name == "bash"
         && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
     {
@@ -201,7 +236,7 @@ fn collapsed(
     card_lines.push(text::line(Vec::new()));
     card_lines
         .into_iter()
-        .map(|line| card_row(line, card.background, width))
+        .map(|line| card_row(line, card.background, width, inset))
         .collect()
 }
 
@@ -210,6 +245,7 @@ fn expanded(
     focused: bool,
     card: &CardStyle,
     width: usize,
+    inset: usize,
 ) -> Vec<Line<'static>> {
     let title = format!(
         "{}{}",
@@ -285,7 +321,7 @@ fn expanded(
     }
     rows.finish()
         .into_iter()
-        .map(|line| card_row(line, card.background, width))
+        .map(|line| card_row(line, card.background, width, inset))
         .collect()
 }
 
@@ -347,15 +383,21 @@ fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> 
     text::line(vec![text::span(style, text)])
 }
 
-/// The one column of padding the card box puts on either side of its content.
+/// The card box's padding on either side of its content when output padding is on: pi's tool
+/// `Box` uses `outputPad` (0 or 1) for the same columns.
 const CARD_INSET: usize = 1;
 
-/// One card row laid out the way pi's `Box(1, 1, bg)` paints it: the card background behind every
-/// cell of the row, an inset column in front of the text and the gap to `width` behind it. A span
-/// keeps the foreground it sets and only takes the card background when it has none of its own, so
-/// the card's plain notices sit on the same band as the rest of it. A row without text is a
+/// One card row laid out the way pi's `Box(inset, inset, bg)` paints it: the card background behind
+/// every cell of the row, `inset` columns in front of the text and the gap to `width` behind it. A
+/// span keeps the foreground it sets and only takes the card background when it has none of its
+/// own, so the card's plain notices sit on the same band as the rest of it. A row without text is a
 /// full-width band.
-fn card_row(mut line: Line<'static>, background: &str, width: usize) -> Line<'static> {
+fn card_row(
+    mut line: Line<'static>,
+    background: &str,
+    width: usize,
+    inset: usize,
+) -> Line<'static> {
     let band = theme::bg(background);
     let used = text::line_width(&line);
     if used == 0 {
@@ -366,12 +408,88 @@ fn card_row(mut line: Line<'static>, background: &str, width: usize) -> Line<'st
             span.style = span.style.patch(band);
         }
     }
-    let fill = width.saturating_sub(used + CARD_INSET);
+    let fill = width.saturating_sub(used + inset);
     if fill > 0 {
         line.spans.push(text::span(band, " ".repeat(fill)));
     }
-    line.spans.insert(0, text::span(band, " "));
+    if inset > 0 {
+        line.spans.insert(0, text::span(band, " ".repeat(inset)));
+    }
     line
+}
+
+/// The tools whose call line links its path, the way pi's `linkPath` does for read/edit/write.
+const LINKED_PATH_TOOLS: [&str; 3] = ["read", "edit", "write"];
+
+/// The `file://` URL of `raw_path` resolved against the workspace root, with the bytes a URL cannot
+/// carry percent-encoded the way Node's `pathToFileURL` writes them. A relative path with no root
+/// has nothing to resolve against and gets no link.
+fn file_url(raw_path: &str, workspace_root: Option<&Path>) -> Option<String> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root?.join(path)
+    };
+    let mut url = String::from("file://");
+    for byte in absolute.to_string_lossy().bytes() {
+        match byte {
+            b'/' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                url.push(char::from(byte));
+            }
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Some(url)
+}
+
+/// The `file://` URL the call line links for read/edit/write, when the terminal can show links.
+fn path_link_url(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    hyperlinks: bool,
+) -> Option<String> {
+    if !hyperlinks || !LINKED_PATH_TOOLS.contains(&detail.name.as_str()) {
+        return None;
+    }
+    let raw_path = detail.input.get("path").and_then(Value::as_str)?;
+    file_url(raw_path, workspace_root)
+}
+
+/// pi's `linkPath` for the call line: the path segment of read/edit/write becomes one OSC8 cell so
+/// the terminal opens the file. `hyperlinks` is the terminal capability the card probes once.
+fn link_title_path(
+    mut title: Line<'static>,
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    hyperlinks: bool,
+) -> Line<'static> {
+    let Some(url) = path_link_url(detail, workspace_root, hyperlinks) else {
+        return title;
+    };
+    // `tool_title_segments` lays read/edit/write out as the name then the path, so the path is span
+    // 1. The segment carries the separator space in front of the path, and only the path is linked.
+    let Some(span) = title.spans.get(1) else {
+        return title;
+    };
+    let style = span.style;
+    let content = span.content.to_string();
+    let (lead, path) = content
+        .strip_prefix(' ')
+        .map_or(("", content.as_str()), |path| (" ", path));
+    if path.is_empty() {
+        return title;
+    }
+    // A hyperlink cell is one span holding exactly the open sequence, its label and the close
+    // sequence, so the separator space stays a span of its own.
+    title.spans[1] = text::span(style, format!("\x1b]8;;{url}\x1b\\{path}\x1b]8;;\x1b\\"));
+    if !lead.is_empty() {
+        title.spans.insert(1, text::span(style, lead.to_owned()));
+    }
+    title
 }
 
 fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
@@ -1043,36 +1161,40 @@ mod tests {
             for show_details in [false, true] {
                 for focused in [false, true] {
                     for width in [40u16, 120] {
-                        let lines = render(
-                            &detail,
-                            show_details,
-                            focused,
-                            usize::from(width),
-                            None,
-                            "Ctrl+O",
-                        );
-                        let legacy = legacy_rows(
-                            &detail,
-                            show_details,
-                            focused,
-                            usize::from(width),
-                            None,
-                            "Ctrl+O",
-                        );
-                        assert_same_rows(
-                            &format!(
-                                "{label} details {show_details} focused {focused} width {width}"
-                            ),
-                            &lines,
-                            &legacy,
-                            width,
-                        );
-                        cases += 1;
+                        for inset in [0usize, CARD_INSET] {
+                            let lines = render_with_inset(
+                                &detail,
+                                show_details,
+                                focused,
+                                usize::from(width),
+                                None,
+                                "Ctrl+O",
+                                inset,
+                            );
+                            let legacy = legacy_rows(
+                                &detail,
+                                show_details,
+                                focused,
+                                usize::from(width),
+                                None,
+                                "Ctrl+O",
+                                inset,
+                            );
+                            assert_same_rows(
+                                &format!(
+                                    "{label} details {show_details} focused {focused} width {width} inset {inset}"
+                                ),
+                                &lines,
+                                &legacy,
+                                width,
+                            );
+                            cases += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(cases, 208);
+        assert_eq!(cases, 416);
     }
 
     #[test]
@@ -1604,6 +1726,187 @@ mod tests {
             60,
             "the blank row that closes the card is a band too"
         );
+    }
+
+    #[test]
+    fn card_inset_follows_the_output_pad() {
+        init_test_theme();
+        let detail = with_output(tool_detail("bash", json!({"command": "cargo test"})), "ok");
+        let padded = render_with_inset(&detail, false, false, 40, None, "Ctrl+O", CARD_INSET);
+        let flush = render_with_inset(&detail, false, false, 40, None, "Ctrl+O", 0);
+
+        assert_eq!(
+            card_texts(&padded),
+            ["", "   $ cargo test", " ok", ""],
+            "the padded card keeps pi's one inset column"
+        );
+        assert_eq!(
+            card_texts(&flush),
+            ["", "  $ cargo test", "ok", ""],
+            "output padding off drops the card's inset column"
+        );
+        assert_eq!(
+            padded[1].spans[0].content, " ",
+            "the inset column leads a padded row"
+        );
+        assert_eq!(
+            flush[1].spans[0].content, "  ",
+            "without the inset the title prefix leads the row"
+        );
+        for lines in [&padded, &flush] {
+            for (index, line) in lines.iter().enumerate() {
+                assert_eq!(
+                    display_width(&text_of(line)),
+                    40,
+                    "row {index} fills the width"
+                );
+            }
+        }
+
+        let expanded = render_with_inset(&detail, true, false, 40, None, "Ctrl+O", 0);
+        assert_eq!(card_texts(&expanded)[0], "  bash · − Hide details");
+        assert_eq!(card_texts(&expanded)[1], "ok");
+        for (index, line) in expanded.iter().enumerate() {
+            assert_eq!(
+                display_width(&text_of(line)),
+                40,
+                "expanded row {index} fills the width"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_cards_paint_the_error_state_without_an_extra_label() {
+        init_test_theme();
+        let cases = [
+            ("bash", json!({"command": "false"})),
+            // An unknown extension keeps the error body plain; a highlighted read keeps its syntax
+            // colours by design, the way the collapsed preview does.
+            ("read", json!({"path": "notes.md"})),
+            (
+                "edit",
+                json!({"path": "src/lib.rs", "oldText": "a", "newText": "b"}),
+            ),
+            ("write", json!({"path": "out.txt", "content": "body"})),
+        ];
+        for (name, input) in cases {
+            let detail = failed(with_output(tool_detail(name, input), "boom"));
+            for inset in [0usize, CARD_INSET] {
+                let expanded = render_with_inset(&detail, true, false, 60, None, "Ctrl+O", inset);
+                for line in &expanded {
+                    for span in &line.spans {
+                        assert_eq!(
+                            span.style.bg,
+                            theme::bg("toolErrorBg").bg,
+                            "{name} inset {inset} paints the error background"
+                        );
+                    }
+                }
+                let body = expanded
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content.contains("boom"))
+                    .unwrap_or_else(|| panic!("{name} paints its error body"));
+                assert_eq!(body.style.fg, theme::fg("error").fg, "{name} error body");
+                let rows = card_texts(&expanded);
+                assert!(
+                    !rows.iter().any(|row| row.contains("[tool error")),
+                    "{name} adds no label of its own: {rows:?}"
+                );
+            }
+            let collapsed =
+                render_with_inset(&detail, false, false, 60, None, "Ctrl+O", CARD_INSET);
+            let rows = card_texts(&collapsed);
+            assert!(
+                !rows.iter().any(|row| row.contains("[tool error")),
+                "{name} adds no label of its own: {rows:?}"
+            );
+            assert_eq!(
+                collapsed[0].spans[0].style.bg,
+                theme::bg("toolErrorBg").bg,
+                "{name} keeps the error background"
+            );
+            if name != "edit" {
+                let body = collapsed
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content.contains("boom"))
+                    .unwrap_or_else(|| panic!("{name} paints its error body: {rows:?}"));
+                assert_eq!(body.style.fg, theme::fg("error").fg, "{name} error body");
+            }
+        }
+    }
+
+    #[test]
+    fn linked_path_titles_carry_a_file_url() {
+        init_test_theme();
+        let root = Path::new("/work");
+        for name in ["read", "edit", "write"] {
+            let detail = tool_detail(name, json!({"path": "src/lib.rs"}));
+            let linked = link_title_path(
+                tool_call_title(&detail, Some(root)),
+                &detail,
+                Some(root),
+                true,
+            );
+            assert_eq!(linked.spans[1].content, " ");
+            assert_eq!(
+                linked.spans[2].content,
+                "\x1b]8;;file:///work/src/lib.rs\x1b\\src/lib.rs\x1b]8;;\x1b\\",
+                "{name} links its path with an OSC8 file URL"
+            );
+            assert!(
+                !linked.spans[0].content.contains("\x1b]8"),
+                "{name} leaves the tool name unlinked"
+            );
+        }
+
+        let spaced = tool_detail("read", json!({"path": "a b/c.rs"}));
+        let linked = link_title_path(
+            tool_call_title(&spaced, Some(root)),
+            &spaced,
+            Some(root),
+            true,
+        );
+        assert!(
+            linked.spans[2].content.contains("file:///work/a%20b/c.rs"),
+            "the URL percent-encodes the path: {:?}",
+            linked.spans[2].content
+        );
+
+        let plain = link_title_path(
+            tool_call_title(&spaced, Some(root)),
+            &spaced,
+            Some(root),
+            false,
+        );
+        assert_eq!(plain.spans[1].content, " a b/c.rs");
+        assert!(
+            path_link_url(&spaced, None, true).is_none(),
+            "a relative path without a root has no URL"
+        );
+        assert!(
+            path_link_url(&spaced, Some(root), false).is_none(),
+            "a terminal without hyperlinks gets no URL"
+        );
+        assert!(
+            path_link_url(
+                &tool_detail("bash", json!({"command": "ls"})),
+                Some(root),
+                true
+            )
+            .is_none(),
+            "bash links no path"
+        );
+
+        // The ANSI mirror links the same way, whether or not the test terminal advertises links.
+        let detail = tool_detail("read", json!({"path": "src/lib.rs"}));
+        for inset in [0usize, CARD_INSET] {
+            let rendered =
+                render_with_inset(&detail, false, false, 80, Some(root), "Ctrl+O", inset);
+            let legacy = legacy_rows(&detail, false, false, 80, Some(root), "Ctrl+O", inset);
+            assert_same_rows("linked read title", &rendered, &legacy, 80);
+        }
     }
 
     #[test]
@@ -2394,16 +2697,23 @@ mod tests {
         detail: &ToolCallDetails,
         background: &str,
         width: usize,
+        inset: usize,
     ) -> Vec<String> {
         let style = output_color(detail);
         let band_output = |output: &str| -> Vec<String> {
             if output.is_empty() {
                 return Vec::new();
             }
-            legacy_band_rows(&sanitize_terminal_text(output), style, background, width)
-                .split('\n')
-                .map(str::to_owned)
-                .collect()
+            legacy_band_rows(
+                &sanitize_terminal_text(output),
+                style,
+                background,
+                width,
+                inset,
+            )
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
         };
         match detail.name.as_str() {
             "read" => legacy_read_rows(
@@ -2413,7 +2723,7 @@ mod tests {
                 background,
             )
             .iter()
-            .map(|row| legacy_band_row(row, background, width))
+            .map(|row| legacy_band_row(row, background, width, inset))
             .collect(),
             "edit" => {
                 let has_diff = detail.result_details.as_ref().is_some_and(has_edit_diff)
@@ -2436,6 +2746,7 @@ mod tests {
                             ),
                             background,
                             width,
+                            inset,
                         )
                     })
                     .collect(),
@@ -2488,6 +2799,7 @@ mod tests {
         width: usize,
         workspace_root: Option<&Path>,
         tool_details_key: &str,
+        inset: usize,
     ) -> Vec<String> {
         let rendered = legacy_render_tool_call_details(
             detail,
@@ -2496,6 +2808,7 @@ mod tests {
             width,
             workspace_root,
             tool_details_key,
+            inset,
         );
         let mut tracker = AnsiStyleTracker::default();
         let mut rows = Vec::new();
@@ -2513,6 +2826,7 @@ mod tests {
         width: usize,
         workspace_root: Option<&Path>,
         tool_details_key: &str,
+        inset: usize,
     ) -> String {
         let background = match (detail.finished, detail.is_error) {
             (false, _) => "toolPendingBg",
@@ -2588,12 +2902,13 @@ mod tests {
                 &legacy_tool_call_title(detail, workspace_root, focused, background),
                 background,
                 width,
+                inset,
             ));
             if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
                 rows.extend(
                     legacy_collapsed_edit_preview(&detail.input, tool_details_key, background)
                         .iter()
-                        .map(|row| legacy_band_row(row, background, width)),
+                        .map(|row| legacy_band_row(row, background, width, inset)),
                 );
             }
             if let Some(preview_start_notice) = preview_start_notice {
@@ -2601,6 +2916,7 @@ mod tests {
                     &theme::styled(Some("muted"), Some(background), &preview_start_notice),
                     background,
                     width,
+                    inset,
                 ));
             }
             if !preview_lines.is_empty() {
@@ -2611,7 +2927,7 @@ mod tests {
                 };
                 rows.extend(preview_lines.iter().map(|line| {
                     if detail.name == "read" {
-                        legacy_band_row(line, background, width)
+                        legacy_band_row(line, background, width, inset)
                     } else {
                         legacy_band_row(
                             &theme::styled(
@@ -2621,6 +2937,7 @@ mod tests {
                             ),
                             background,
                             width,
+                            inset,
                         )
                     }
                 }));
@@ -2629,6 +2946,7 @@ mod tests {
                         &theme::styled(Some("muted"), Some(background), &more_notice),
                         background,
                         width,
+                        inset,
                     ));
                 }
             }
@@ -2643,6 +2961,7 @@ mod tests {
                         &theme::styled(Some("error"), Some(background), line),
                         background,
                         width,
+                        inset,
                     )
                 }));
                 if let Some(notice) = notice {
@@ -2650,6 +2969,7 @@ mod tests {
                         &theme::styled(Some("muted"), Some(background), &notice),
                         background,
                         width,
+                        inset,
                     ));
                 }
             }
@@ -2662,6 +2982,7 @@ mod tests {
                     ),
                     background,
                     width,
+                    inset,
                 ));
             }
             if let Some(preview_details) = detail.preview_details.as_ref() {
@@ -2670,6 +2991,7 @@ mod tests {
                     legacy_shown_lines(detail),
                     background,
                     width,
+                    inset,
                 ));
             }
             if let Some(timer) = bash_timer(detail) {
@@ -2677,6 +2999,7 @@ mod tests {
                     &theme::styled(Some("muted"), Some(background), &timer),
                     background,
                     width,
+                    inset,
                 ));
             }
             rows.push(legacy_blank_row(background, width));
@@ -2698,11 +3021,12 @@ mod tests {
                 ),
                 background,
                 width,
+                inset,
             ),
         );
         let result_only = shows_result_only(&detail.name);
         if result_only {
-            for row in legacy_expanded_result(detail, background, width) {
+            for row in legacy_expanded_result(detail, background, width, inset) {
                 expanded.push_str(&row);
                 expanded.push('\n');
             }
@@ -2713,6 +3037,7 @@ mod tests {
                 &theme::styled(Some("muted"), Some(background), "Input:"),
                 background,
                 width,
+                inset,
             ));
             expanded.push('\n');
             expanded.push_str(&legacy_band_rows(
@@ -2720,6 +3045,7 @@ mod tests {
                 "toolOutput",
                 background,
                 width,
+                inset,
             ));
             expanded.push('\n');
             if let Some(output) = detail.output.as_deref() {
@@ -2739,12 +3065,14 @@ mod tests {
                         ),
                         background,
                         width,
+                        inset,
                     ),
                     legacy_band_rows(
                         &sanitize_terminal_text(output),
                         output_color(detail),
                         background,
                         width,
+                        inset,
                     )
                 ));
             }
@@ -2755,6 +3083,7 @@ mod tests {
                 legacy_shown_lines(detail),
                 background,
                 width,
+                inset,
             ) {
                 expanded.push_str(&line);
                 expanded.push('\n');
@@ -2766,6 +3095,7 @@ mod tests {
                 legacy_shown_lines(detail),
                 background,
                 width,
+                inset,
             ) {
                 expanded.push_str(&line);
                 expanded.push('\n');
@@ -2780,6 +3110,7 @@ mod tests {
                 ),
                 background,
                 width,
+                inset,
             ));
             expanded.push('\n');
         }
@@ -2791,7 +3122,12 @@ mod tests {
                 if index > 0 {
                     expanded.push('\n');
                 }
-                expanded.push_str(&text::to_ansi(&[card_row(row.clone(), background, width)]));
+                expanded.push_str(&text::to_ansi(&[card_row(
+                    row.clone(),
+                    background,
+                    width,
+                    inset,
+                )]));
             }
         }
         if expanded.ends_with('\n') {
@@ -2803,6 +3139,7 @@ mod tests {
                 &theme::styled(Some("muted"), Some(background), &timer),
                 background,
                 width,
+                inset,
             ));
         }
         expanded.push('\n');
@@ -2827,8 +3164,23 @@ mod tests {
             }
         };
         let mut title = segment("toolTitle", false, if focused { "› " } else { "  " });
-        for part in crate::tool_title_segments(detail, workspace_root) {
-            title.push_str(&segment(part.token, part.bold, &part.text));
+        let url = path_link_url(
+            detail,
+            workspace_root,
+            crate::terminal_supports_hyperlinks(),
+        );
+        for (index, part) in crate::tool_title_segments(detail, workspace_root)
+            .into_iter()
+            .enumerate()
+        {
+            let mut text = part.text;
+            if index == 1
+                && let Some(url) = url.as_deref()
+                && let Some(path) = text.strip_prefix(' ')
+            {
+                text = format!(" \x1b]8;;{url}\x1b\\{path}\x1b]8;;\x1b\\");
+            }
+            title.push_str(&segment(part.token, part.bold, &text));
         }
         if detail.name == "bash"
             && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
@@ -2849,15 +3201,19 @@ mod tests {
 
     /// One backgrounded card row: the inset column, the styled `row`, and the fill to `width` in
     /// the card background. A row without text is a full-width band.
-    fn legacy_band_row(row: &str, background: &str, width: usize) -> String {
+    fn legacy_band_row(row: &str, background: &str, width: usize, inset: usize) -> String {
         let used = display_width(row);
         if used == 0 {
             return legacy_blank_row(background, width);
         }
-        let fill = width.saturating_sub(used + 1);
+        let fill = width.saturating_sub(used + inset);
         format!(
             "{}{row}{}",
-            theme::background(background, " "),
+            if inset > 0 {
+                theme::background(background, &" ".repeat(inset))
+            } else {
+                String::new()
+            },
             if fill > 0 {
                 theme::background(background, &" ".repeat(fill))
             } else {
@@ -2867,13 +3223,20 @@ mod tests {
     }
 
     /// The rows of `text`, each styled in `foreground`/`background` and boxed as a card row.
-    fn legacy_band_rows(text: &str, foreground: &str, background: &str, width: usize) -> String {
+    fn legacy_band_rows(
+        text: &str,
+        foreground: &str,
+        background: &str,
+        width: usize,
+        inset: usize,
+    ) -> String {
         text.split('\n')
             .map(|row| {
                 legacy_band_row(
                     &theme::styled(Some(foreground), Some(background), row),
                     background,
                     width,
+                    inset,
                 )
             })
             .collect::<Vec<_>>()
@@ -2912,6 +3275,7 @@ mod tests {
         shown_lines: usize,
         background: &str,
         width: usize,
+        inset: usize,
     ) -> Vec<String> {
         // Every run of a details row sits on the card background, and every row is boxed as a card
         // row, the way pi's `Box(1, 1, bg)` paints them.
@@ -3080,7 +3444,7 @@ mod tests {
             }
         }
         rows.into_iter()
-            .map(|row| legacy_band_row(&row, background, width))
+            .map(|row| legacy_band_row(&row, background, width, inset))
             .collect()
     }
 }
