@@ -201,6 +201,7 @@ mod tests {
             cancellation,
             None,
             None,
+            None,
         )
         .await
     }

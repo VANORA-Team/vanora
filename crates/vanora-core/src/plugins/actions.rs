@@ -179,6 +179,7 @@ impl PluginActions {
             self.interaction.as_ref(),
             &mut allowed,
             &self.cancellation,
+            None,
         )
         .await
         {

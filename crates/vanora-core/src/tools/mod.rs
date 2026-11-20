@@ -20,8 +20,9 @@ use crate::{
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
     permissions::{
-        Boundary, DecisionAction, PermissionCall, PermissionRules, PlanState, SessionPermissions,
-        classify_tool, decide, is_protected_path,
+        AutoReviewer, Boundary, DecisionAction, PermissionCall, PermissionRules, PlanState,
+        ReviewDecision, ReviewRequest, SessionPermissions, classify_tool, decide,
+        is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
@@ -629,6 +630,8 @@ pub(crate) struct ToolExecuteContext<'a, PG, PT, PP, EE, PC> {
     pub workspace: &'a ToolWorkspace,
     pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
     pub permissions: &'a mut SessionPermissions,
+    /// Foreground automatic reviewer; `None` falls back to human approval.
+    pub reviewer: Option<&'a dyn AutoReviewer>,
     pub interaction: Option<&'a InteractionClient>,
     pub session_allowed_tools: &'a mut HashSet<String>,
     pub mcp: &'a mut McpClientManager,
@@ -667,6 +670,7 @@ where
         workspace,
         command_executor,
         permissions,
+        reviewer,
         interaction,
         session_allowed_tools,
         mcp,
@@ -753,6 +757,7 @@ where
         interaction,
         session_allowed_tools,
         cancellation,
+        reviewer,
     )
     .await
     {
@@ -920,6 +925,7 @@ where
                 cancellation,
                 allowed_tools,
                 model_image_resize,
+                reviewer,
             ))
             .await;
             return result;
@@ -1267,6 +1273,7 @@ pub(crate) async fn authorize(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
+    reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
     if sandbox_permissions(&call.input) == Some("with_additional_permissions") {
         bail!(
@@ -1315,9 +1322,23 @@ pub(crate) async fn authorize(
         DecisionAction::Allow => return Ok(AuthorizedCall { call: call.clone() }),
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask => {}
-        // No AutoReviewer is wired into the core yet, so a review request falls
-        // back to the ordinary human approval prompt.
-        DecisionAction::Review => {}
+        DecisionAction::Review => {
+            // A reviewer decision can only promote a review into an automatic
+            // allow or deny. `Ask`, or no reviewer at all, falls through to the
+            // ordinary human approval prompt below.
+            if let Some(reviewer) = reviewer {
+                let request = ReviewRequest::new(&permission_call, boundary, permissions.preset);
+                match reviewer.review(&request).await {
+                    ReviewDecision::Allow => {
+                        return Ok(AuthorizedCall { call: call.clone() });
+                    }
+                    ReviewDecision::Ask => {}
+                    ReviewDecision::Deny => {
+                        bail!("automatic review denied the tool call")
+                    }
+                }
+            }
+        }
     }
 
     // A session grant skips the ordinary approval, but never an explicit ask
@@ -2505,6 +2526,7 @@ async fn run_one_subagent(
         child_workspace,
         command_executor,
         &mut child_permissions,
+        None,
         config.tool_execution_mode,
         interaction,
         &mut session_allowed_tools,
@@ -2934,6 +2956,7 @@ mod tool_alignment_tests {
         grep::MAX_GREP_LINE_BYTES,
         process::format_process_snapshot,
     };
+    use crate::permissions::{PermissionPreset, ReviewFuture};
 
     fn tool_call(name: &str, input: Value) -> ToolCall {
         ToolCall {
@@ -2942,6 +2965,112 @@ mod tool_alignment_tests {
             input,
             arguments_error: None,
         }
+    }
+
+    struct FixedReviewer(ReviewDecision);
+
+    impl AutoReviewer for FixedReviewer {
+        fn review<'a>(&'a self, _request: &'a ReviewRequest) -> ReviewFuture<'a> {
+            let decision = self.0;
+            Box::pin(async move { decision })
+        }
+    }
+
+    fn review_call() -> ToolCall {
+        tool_call(
+            "bash",
+            json!({
+                "command": "echo reviewed",
+                "sandboxPermissions": "require_escalated",
+                "justification": "test the automatic reviewer"
+            }),
+        )
+    }
+
+    fn review_permissions() -> SessionPermissions {
+        SessionPermissions::new(
+            PermissionPreset::ApproveForMe,
+            PermissionRules::empty(),
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_review_allow_authorizes_without_a_prompt() {
+        let mut permissions = review_permissions();
+        let mut allowed = HashSet::new();
+        let reviewer = FixedReviewer(ReviewDecision::Allow);
+        let authorized = authorize(
+            &review_call(),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+            Some(&reviewer),
+        )
+        .await
+        .expect("automatic review allowed the call");
+        assert_eq!(authorized.call().name, "bash");
+        assert!(allowed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_review_ask_falls_back_to_human_approval() {
+        let mut permissions = review_permissions();
+        let reviewer = FixedReviewer(ReviewDecision::Ask);
+        let error = match authorize(
+            &review_call(),
+            &mut permissions,
+            None,
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+            Some(&reviewer),
+        )
+        .await
+        {
+            Ok(_) => panic!("an ask review must not run without a frontend"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("requires permission"));
+    }
+
+    #[tokio::test]
+    async fn auto_review_deny_blocks_without_a_prompt() {
+        let mut permissions = review_permissions();
+        let reviewer = FixedReviewer(ReviewDecision::Deny);
+        let error = match authorize(
+            &review_call(),
+            &mut permissions,
+            None,
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+            Some(&reviewer),
+        )
+        .await
+        {
+            Ok(_) => panic!("a denied review must not run"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("automatic review denied"));
+    }
+
+    #[tokio::test]
+    async fn review_without_a_reviewer_falls_back_to_human_approval() {
+        let mut permissions = review_permissions();
+        let error = match authorize(
+            &review_call(),
+            &mut permissions,
+            None,
+            &mut HashSet::new(),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a review without a reviewer must not run without a frontend"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("requires permission"));
     }
 
     #[test]
@@ -3266,6 +3395,7 @@ mod tool_alignment_tests {
             None,
             &mut allowed,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("read is allowed in plan mode");
@@ -3275,6 +3405,7 @@ mod tool_alignment_tests {
             None,
             &mut allowed,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("exit_plan_mode is allowed in plan mode");
@@ -3287,6 +3418,7 @@ mod tool_alignment_tests {
                 None,
                 &mut HashSet::new(),
                 &CancellationToken::new(),
+                None,
             )
             .await
             {
@@ -3312,6 +3444,7 @@ mod tool_alignment_tests {
                     None,
                     &mut allowed,
                     &CancellationToken::new(),
+                    None,
                 )
                 .await
                 .unwrap_or_else(|error| {
@@ -3333,6 +3466,7 @@ mod tool_alignment_tests {
                     None,
                     &mut HashSet::new(),
                     &CancellationToken::new(),
+                    None,
                 )
                 .await
                 {
@@ -3369,6 +3503,7 @@ mod tool_alignment_tests {
             None,
             &mut HashSet::new(),
             &CancellationToken::new(),
+            None,
         )
         .await
         {
@@ -3397,6 +3532,7 @@ mod tool_alignment_tests {
             Some(&client),
             &mut HashSet::new(),
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("approved escalation must run");
@@ -3429,6 +3565,7 @@ mod tool_alignment_tests {
                 None,
                 &mut HashSet::new(),
                 &CancellationToken::new(),
+                None,
             )
             .await
             {
@@ -3452,6 +3589,7 @@ mod tool_alignment_tests {
             None,
             &mut allowed,
             &CancellationToken::new(),
+            None,
         )
         .await
         {
@@ -3543,6 +3681,7 @@ mod tool_alignment_tests {
             Some(&client),
             &mut allowed,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -3555,6 +3694,7 @@ mod tool_alignment_tests {
             None,
             &mut allowed,
             &CancellationToken::new(),
+            None,
         )
         .await
         {

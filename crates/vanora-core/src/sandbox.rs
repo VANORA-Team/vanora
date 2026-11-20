@@ -1284,6 +1284,7 @@ mod tests {
             None,
             &mut std::collections::HashSet::new(),
             &crate::CancellationToken::new(),
+            None,
         ))?;
         let working_directory = runtime.block_on(executor.working_directory(&workspace))?;
         let output = runtime.block_on(executor.execute(ToolCommandRequest {

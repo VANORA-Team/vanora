@@ -1,6 +1,7 @@
 //! Shared runtime for the Vanora command-line application.
 
 mod agent;
+mod auto_review;
 pub mod classifier;
 mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
@@ -4768,6 +4769,13 @@ impl AgentSession {
                     &system_prompt,
                     permission.plan.is_active(),
                 );
+                // Borrow the provider only for this foreground turn. A model or
+                // thinking switch can replace `provider` and `request_options`
+                // before the next turn, so the reviewer is rebuilt each pass.
+                let reviewer = crate::auto_review::ProviderAutoReviewer::new(
+                    provider,
+                    request_options,
+                );
                 let outcome = agent::run_prompt_with_queue(
                     provider,
                     messages,
@@ -4775,6 +4783,7 @@ impl AgentSession {
                     tool_workspace,
                     command_executor,
                     permission,
+                    Some(&reviewer),
                     *tool_execution_mode,
                     interaction.as_ref(),
                     session_allowed_tools,
@@ -5562,8 +5571,7 @@ module.exports = function (vanora) {
     fn new_session_defers_its_file_until_the_first_user_message() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
-        let mut session =
-            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
         let id = session.session_id().unwrap();
 
         assert!(!store.session_path(id).exists());

@@ -370,6 +370,7 @@ impl Runtime {
                 workspace: &self.tool_workspace,
                 command_executor: &self.command_executor,
                 permissions: &mut state.permission,
+                reviewer: None,
                 interaction: None,
                 session_allowed_tools: &mut state.session_allowed_tools,
                 mcp: &mut state.mcp,

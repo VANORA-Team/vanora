@@ -40,7 +40,10 @@ use crate::{
     TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
     model::ToolCall,
-    permissions::{Boundary, DecisionAction, PermissionCall, SessionPermissions, decide},
+    permissions::{
+        AutoReviewer, Boundary, DecisionAction, PermissionCall, ReviewDecision, ReviewRequest,
+        SessionPermissions, decide,
+    },
     subagent_runtime::BackgroundSubagentManager,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
@@ -338,6 +341,7 @@ async fn authorize_action(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
+    reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<()> {
     let permission_call = PermissionCall::new(tool_name, &input);
     let decision = decide(&permission_call, &permissions.context(boundary));
@@ -345,9 +349,20 @@ async fn authorize_action(
         DecisionAction::Allow => return Ok(()),
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask => {}
-        // No AutoReviewer is wired into the core yet, so a review request falls
-        // back to the ordinary human approval prompt.
-        DecisionAction::Review => {}
+        DecisionAction::Review => {
+            // Foreground CodeMode cells receive the session reviewer. The
+            // background cell path passes `None` because its `'static` task
+            // cannot hold the session's borrowed reviewer, so a review there
+            // falls back to human approval and fails closed without a frontend.
+            if let Some(reviewer) = reviewer {
+                let request = ReviewRequest::new(&permission_call, boundary, permissions.preset);
+                match reviewer.review(&request).await {
+                    ReviewDecision::Allow => return Ok(()),
+                    ReviewDecision::Ask => {}
+                    ReviewDecision::Deny => bail!("automatic review denied the tool call"),
+                }
+            }
+        }
     }
     if permissions.rules.ask_match(&permission_call).is_none()
         && session_allowed_tools.contains(permission_key)
@@ -394,6 +409,7 @@ async fn authorize_model_call(
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
+    reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<()> {
     let model = arguments
         .as_array()
@@ -417,6 +433,7 @@ async fn authorize_model_call(
         interaction,
         session_allowed_tools,
         cancellation,
+        reviewer,
     )
     .await
 }
@@ -442,6 +459,9 @@ async fn authorize_store_writes(
         interaction,
         session_allowed_tools,
         cancellation,
+        // Store writes stay inside the sandbox, so policy never turns them
+        // into review requests.
+        None,
     )
     .await
 }
@@ -474,6 +494,7 @@ pub(crate) async fn execute(
     cancellation: &CancellationToken,
     allowed_tools: Option<&HashSet<String>>,
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    reviewer: Option<&dyn AutoReviewer>,
 ) -> ToolResult {
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
@@ -578,7 +599,7 @@ pub(crate) async fn execute(
         }
     } else {
         let shared = Arc::new(Mutex::new(CellShared::default()));
-        let outcome = run_cell(job, shared, LiveCellEvents { sink: emit_event }).await;
+        let outcome = run_cell(job, shared, LiveCellEvents { sink: emit_event }, reviewer).await;
         consume_cell_outcome(
             outcome,
             true,
@@ -778,7 +799,16 @@ fn start_cell(job: CellJob) -> Arc<CellRecord> {
     let task_shared = Arc::clone(&shared);
     let task_notify = Arc::clone(&notify);
     let handle = tokio::spawn(async move {
-        let outcome = run_cell(job, Arc::clone(&task_shared), BufferedCellEvents::default()).await;
+        // A background cell task is `'static` and cannot borrow the session's
+        // reviewer. Review requests in a background cell therefore fall back to
+        // human approval (and fail closed when no frontend is connected).
+        let outcome = run_cell(
+            job,
+            Arc::clone(&task_shared),
+            BufferedCellEvents::default(),
+            None,
+        )
+        .await;
         let mut state = task_shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -974,6 +1004,7 @@ async fn run_cell<S: CellEventSink>(
     mut job: CellJob,
     shared: Arc<Mutex<CellShared>>,
     mut sink: S,
+    reviewer: Option<&dyn AutoReviewer>,
 ) -> CellOutcome {
     let started_at = job.started_at;
     let deadline = job.deadline;
@@ -1170,6 +1201,7 @@ async fn run_cell<S: CellEventSink>(
                         job.interaction.as_ref(),
                         &mut job.session_allowed_tools,
                         &job.cancellation,
+                        reviewer,
                     )
                     .await
                     {
@@ -1290,6 +1322,7 @@ async fn run_cell<S: CellEventSink>(
                             job.interaction.as_ref(),
                             &mut job.session_allowed_tools,
                             &job.cancellation,
+                            reviewer,
                         ) => result,
                     };
                     let authorized = match authorized {
