@@ -1773,6 +1773,7 @@ enum SettingsRow {
     OutputPadding,
     AutocompleteMaxVisible,
     HideThinking,
+    ShowCacheMissNotices,
     QuietStartup,
     DoubleEscape,
     TreeFilter,
@@ -1808,6 +1809,7 @@ impl SettingsRow {
             Self::OutputPadding => "Output padding",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
             Self::HideThinking => "Hide thinking",
+            Self::ShowCacheMissNotices => "Cache miss notices",
             Self::QuietStartup => "Quiet startup",
             Self::DoubleEscape => "Double-escape action",
             Self::TreeFilter => "Tree filter mode",
@@ -1858,6 +1860,9 @@ impl SettingsRow {
             Self::AutocompleteMaxVisible => "Max visible items in autocomplete dropdown (3-20)",
             Self::HideThinking => {
                 "Start with thinking blocks hidden; the thinking toggle flips them"
+            }
+            Self::ShowCacheMissNotices => {
+                "Show transcript notices for cache costs and withheld provider diagnostics"
             }
             Self::QuietStartup => "Hide the startup logo, key hints, and onboarding rows",
             Self::DoubleEscape => {
@@ -4299,6 +4304,87 @@ struct ModelCatalogRefreshSink {
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 }
 
+/// Reasoning or thinking blocks a provider reported as withheld from one reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DroppedReasoning {
+    diagnostic: &'static str,
+    provider: &'static str,
+    singular: &'static str,
+    plural: &'static str,
+    count: usize,
+    reasons: Vec<String>,
+}
+
+fn dropped_reasoning_from_message(message: &Value) -> Option<DroppedReasoning> {
+    let diagnostics = message.get("diagnostics")?.as_array()?;
+    for diagnostic in diagnostics {
+        let (diagnostic_type, provider, dropped_type, singular, plural) =
+            match diagnostic.get("type").and_then(Value::as_str) {
+                Some("anthropic_input_transformations") => (
+                    "anthropic_input_transformations",
+                    "Anthropic",
+                    "thinking_dropped",
+                    "thinking block",
+                    "thinking blocks",
+                ),
+                Some("openai_input_transformations") => (
+                    "openai_input_transformations",
+                    "OpenAI",
+                    "reasoning",
+                    "reasoning item",
+                    "reasoning items",
+                ),
+                _ => continue,
+            };
+        let transformations = diagnostic
+            .get("details")
+            .and_then(|details| details.get("transformations"))
+            .and_then(Value::as_array)?;
+        let mut count = 0;
+        let mut reasons = Vec::new();
+        for transformation in transformations {
+            if transformation.get("type").and_then(Value::as_str) != Some(dropped_type) {
+                continue;
+            }
+            count += 1;
+            if let Some(reason) = transformation.get("reason").and_then(Value::as_str)
+                && !reasons.iter().any(|existing| existing == reason)
+            {
+                reasons.push(reason.to_owned());
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        return Some(DroppedReasoning {
+            diagnostic: diagnostic_type,
+            provider,
+            singular,
+            plural,
+            count,
+            reasons,
+        });
+    }
+    None
+}
+
+fn dropped_reasoning_notice(dropped: &DroppedReasoning) -> String {
+    let noun = if dropped.count == 1 {
+        dropped.singular
+    } else {
+        dropped.plural
+    };
+    let reasons = if dropped.reasons.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", dropped.reasons.join(", "))
+    };
+    format!(
+        "{} dropped {} {}{} (details in session)",
+        dropped.provider, dropped.count, noun, reasons
+    )
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -4335,6 +4421,9 @@ struct App {
     prompt: String,
     keymap: keymap::KeymapCell,
     show_thinking_blocks: bool,
+    show_cache_miss_notices: bool,
+    /// Diagnostics of the previous assistant reply, for Pi's new-loss comparison.
+    last_dropped_reasoning: Option<DroppedReasoning>,
     editor_padding_x: usize,
     output_pad: usize,
     autocomplete_max_visible: usize,
@@ -5160,6 +5249,8 @@ impl App {
             queue_input_uncertain: false,
             keymap,
             show_thinking_blocks: !tui_preferences.hide_thinking_block,
+            show_cache_miss_notices: tui_preferences.show_cache_miss_notices,
+            last_dropped_reasoning: None,
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,
             autocomplete_max_visible: tui_preferences.autocomplete_max_visible,
@@ -5934,6 +6025,30 @@ impl App {
         self.retry_status = None;
     }
 
+    /// Shows Pi's withheld-reasoning notice when this reply lost more than the previous one.
+    fn update_dropped_reasoning(&mut self, message: &Value) {
+        let dropped = dropped_reasoning_from_message(message);
+        let is_new_loss = dropped.as_ref().is_some_and(|dropped| {
+            self.last_dropped_reasoning.as_ref().is_none_or(|previous| {
+                previous.diagnostic != dropped.diagnostic || dropped.count > previous.count
+            })
+        });
+        if is_new_loss && self.show_cache_miss_notices {
+            if let Some(dropped) = dropped.as_ref() {
+                self.finish_assistant_markdown();
+                self.transcript.push_str("\n");
+                self.transcript.push_theme_style(
+                    "warning",
+                    None,
+                    &dropped_reasoning_notice(dropped),
+                );
+                self.transcript.push_str("\n");
+                self.follow_output();
+            }
+        }
+        self.last_dropped_reasoning = dropped;
+    }
+
     #[allow(unreachable_patterns)]
     fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
@@ -5963,7 +6078,8 @@ impl App {
                 }
             }
             AgentEvent::MessageEnd { message } => {
-                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+                if is_assistant {
                     let text = message
                         .get("content")
                         .and_then(Value::as_array)
@@ -6002,6 +6118,9 @@ impl App {
                 }
                 self.transcript.record_message_images(&message);
                 self.transcript.record_tool_result_message_images(&message);
+                if is_assistant {
+                    self.update_dropped_reasoning(&message);
+                }
             }
             AgentEvent::Warning { message } => {
                 self.transcript.push_str(&format!(
@@ -11057,6 +11176,23 @@ pub async fn run() -> Result<()> {
                                             sanitize_terminal_text(&format!("{error:#}"))
                                         ),
                                     };
+                                }
+                                SettingsRow::ShowCacheMissNotices => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_show_cache_miss_notices();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.show_cache_miss_notices = value;
+                                    app.status =
+                                        match preferences::set_show_cache_miss_notices(value) {
+                                            Ok(()) => {
+                                                format!("Cache miss notices: {}", bool_value(value))
+                                            }
+                                            Err(error) => format!(
+                                                "Cache miss notices: {} · could not save: {}",
+                                                bool_value(value),
+                                                sanitize_terminal_text(&format!("{error:#}"))
+                                            ),
+                                        };
                                 }
                                 SettingsRow::QuietStartup => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
@@ -24789,6 +24925,85 @@ mod tests {
     }
 
     #[test]
+    fn dropped_reasoning_notice_names_the_provider_count_and_reasons() {
+        let openai = json!({
+            "role": "assistant",
+            "diagnostics": [{
+                "type": "openai_input_transformations",
+                "details": {"transformations": [
+                    {"type": "reasoning", "reason": "prefix_mismatch"},
+                    {"type": "reasoning", "reason": "prefix_mismatch"},
+                    {"type": "reasoning", "reason": "turn_boundary"}
+                ]}
+            }]
+        });
+        let dropped = dropped_reasoning_from_message(&openai).expect("OpenAI drops");
+        assert_eq!(dropped.count, 3);
+        assert_eq!(dropped.reasons, ["prefix_mismatch", "turn_boundary"]);
+        assert_eq!(
+            dropped_reasoning_notice(&dropped),
+            "OpenAI dropped 3 reasoning items: prefix_mismatch, turn_boundary (details in session)"
+        );
+
+        let anthropic = json!({
+            "role": "assistant",
+            "diagnostics": [{
+                "type": "anthropic_input_transformations",
+                "details": {"transformations": [{"type": "thinking_dropped"}]}
+            }]
+        });
+        let dropped = dropped_reasoning_from_message(&anthropic).expect("Anthropic drops");
+        assert_eq!(
+            dropped_reasoning_notice(&dropped),
+            "Anthropic dropped 1 thinking block (details in session)"
+        );
+    }
+
+    #[test]
+    fn message_end_shows_only_new_dropped_reasoning_losses_when_enabled() {
+        let message = |count: usize| {
+            json!({
+                "role": "assistant",
+                "content": [],
+                "diagnostics": [{
+                    "type": "openai_input_transformations",
+                    "details": {"transformations": (0..count)
+                        .map(|_| json!({"type": "reasoning", "reason": "prefix_mismatch"}))
+                        .collect::<Vec<_>>()}
+                }]
+            })
+        };
+
+        let mut app = test_app();
+        app.show_cache_miss_notices = false;
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: message(2),
+        });
+        assert!(!app.transcript.text.contains("OpenAI dropped"));
+
+        app.show_cache_miss_notices = true;
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: message(2),
+        });
+        assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 0);
+
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: message(3),
+        });
+        assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 1);
+        assert!(
+            app.transcript
+                .text
+                .contains("OpenAI dropped 3 reasoning items: prefix_mismatch (details in session)")
+        );
+
+        app.handle_agent_event(AgentEvent::MessageEnd {
+            message: message(3),
+        });
+        assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 1);
+    }
+
+    #[test]
     fn image_preview_settings_reach_the_transcript() {
         let mut app = test_app();
         assert_eq!(app.transcript.image_width_cells, 60);
@@ -25525,6 +25740,10 @@ mod tests {
     fn settings_rows_use_pis_labels() {
         assert_eq!(SettingsRow::AutoCompaction.label(), "Auto-compact");
         assert_eq!(SettingsRow::HideThinking.label(), "Hide thinking");
+        assert_eq!(
+            SettingsRow::ShowCacheMissNotices.label(),
+            "Cache miss notices"
+        );
         assert_eq!(SettingsRow::DoubleEscape.label(), "Double-escape action");
         assert_eq!(SettingsRow::TreeFilter.label(), "Tree filter mode");
         assert_eq!(SettingsRow::HardwareCursor.label(), "Show hardware cursor");
@@ -25552,6 +25771,7 @@ mod tests {
                 SettingsRow::OutputPadding,
                 SettingsRow::AutocompleteMaxVisible,
                 SettingsRow::HideThinking,
+                SettingsRow::ShowCacheMissNotices,
                 SettingsRow::QuietStartup,
                 SettingsRow::DoubleEscape,
                 SettingsRow::TreeFilter,
@@ -25569,7 +25789,7 @@ mod tests {
                 SettingsRow::CodeIndent,
             ]
         );
-        assert_eq!(available_settings_rows(&app).len(), 30);
+        assert_eq!(available_settings_rows(&app).len(), 31);
         assert_eq!(
             settings_row_value(&app, SettingsRow::AutoCompaction),
             "true"
@@ -25594,6 +25814,10 @@ mod tests {
             "5"
         );
         assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "false");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
+            "false"
+        );
         assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "false");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "tree");
         assert_eq!(settings_row_value(&app, SettingsRow::TreeFilter), "default");
@@ -25628,6 +25852,7 @@ mod tests {
         assert_eq!(settings_row_value(&app, SettingsRow::Mermaid), "streaming");
         assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
         app.show_thinking_blocks = false;
+        app.show_cache_miss_notices = true;
         app.quiet_startup = true;
         app.double_escape_action = preferences::DoubleEscapeAction::Fork;
         app.tree_filter_mode = SessionTreeFilter::NoTools;
@@ -25642,6 +25867,10 @@ mod tests {
         app.copy_on_select = false;
         app.wheel_scroll_lines = Some(5);
         assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "true");
+        assert_eq!(
+            settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
+            "true"
+        );
         assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "true");
         assert_eq!(settings_row_value(&app, SettingsRow::DoubleEscape), "fork");
         assert_eq!(
