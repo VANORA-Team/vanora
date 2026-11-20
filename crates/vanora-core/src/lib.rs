@@ -1843,7 +1843,7 @@ fn append_session_entry_with_trigger(
     persist_now: bool,
 ) -> Result<vanora_session::SessionEntry> {
     if let Some(persistence) = persistence {
-        return Ok(persistence.append(read_snapshot, kind, data, persist_now)?);
+        return persistence.append(read_snapshot, kind, data, persist_now);
     }
 
     let mut snapshot = read_snapshot
@@ -1941,13 +1941,8 @@ where
     if let Some(object) = entry_data.as_object_mut() {
         object.insert(model::RPC_BASH_ENTRY_FIELD.to_owned(), Value::Bool(true));
     }
-    let message_entry = append_session_entry_with_trigger(
-        persistence,
-        read_snapshot,
-        "message",
-        entry_data,
-        true,
-    )?;
+    let message_entry =
+        append_session_entry_with_trigger(persistence, read_snapshot, "message", entry_data, true)?;
     messages.push(message.clone());
     if completed.exclude_from_context {
         append_session_entry(
@@ -5231,7 +5226,8 @@ module.exports = function (vanora) {
     fn new_session_defers_its_file_until_the_first_user_message() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
-        let mut session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
         let id = session.session_id().unwrap();
 
         assert!(!store.session_path(id).exists());

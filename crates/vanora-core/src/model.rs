@@ -305,7 +305,10 @@ impl Message {
     pub(crate) fn starts_conversation(&self) -> bool {
         matches!(
             self,
-            Self::User(_) | Self::UserAt { .. } | Self::UserWithImages { .. } | Self::Assistant { .. }
+            Self::User(_)
+                | Self::UserAt { .. }
+                | Self::UserWithImages { .. }
+                | Self::Assistant { .. }
         )
     }
 
