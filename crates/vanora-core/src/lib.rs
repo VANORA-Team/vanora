@@ -1670,6 +1670,77 @@ pub struct ManualCompactionResult {
 struct Persistence {
     store: SessionStore,
     id: SessionId,
+    /// Whether the session file exists. New sessions keep their header and
+    /// setup entries in `read_snapshot` until the first user or assistant
+    /// message, matching Pi's lazy session files.
+    persisted: AtomicBool,
+}
+
+impl Persistence {
+    fn pending(store: SessionStore, id: SessionId) -> Self {
+        Self {
+            store,
+            id,
+            persisted: AtomicBool::new(false),
+        }
+    }
+
+    fn existing(store: SessionStore, id: SessionId) -> Self {
+        Self {
+            store,
+            id,
+            persisted: AtomicBool::new(true),
+        }
+    }
+
+    fn is_persisted(&self) -> bool {
+        self.persisted.load(Ordering::Acquire)
+    }
+
+    fn snapshot(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    ) -> Result<vanora_session::SessionSnapshot> {
+        if self.is_persisted() {
+            Ok(self.store.load(self.id)?)
+        } else {
+            Ok(read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone())
+        }
+    }
+
+    fn append(
+        &self,
+        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+        kind: impl Into<String>,
+        data: Value,
+        persist_now: bool,
+    ) -> Result<vanora_session::SessionEntry> {
+        if self.is_persisted() {
+            let entry = self.store.append(self.id, kind, data)?;
+            let snapshot = self.store.load(self.id)?;
+            *read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            return Ok(entry);
+        }
+
+        let mut snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = push_session_entry(&mut snapshot, kind, data);
+        if persist_now {
+            if let Err(error) = self.store.create_snapshot(&snapshot) {
+                snapshot.entries.pop();
+                snapshot.active_leaf = entry.parent_id;
+                return Err(error.into());
+            }
+            self.persisted.store(true, Ordering::Release);
+        }
+        Ok(entry)
+    }
 }
 
 fn session_metadata(
@@ -1746,11 +1817,12 @@ fn append_conversation_message(
     if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
         return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
     }
-    append_session_entry(
+    append_session_entry_with_trigger(
         persistence,
         read_snapshot,
         "message",
         serde_json::to_value(message)?,
+        message.starts_conversation(),
     )
 }
 
@@ -1760,13 +1832,31 @@ fn append_session_entry(
     kind: impl Into<String>,
     data: Value,
 ) -> Result<vanora_session::SessionEntry> {
+    append_session_entry_with_trigger(persistence, read_snapshot, kind, data, false)
+}
+
+fn append_session_entry_with_trigger(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    kind: impl Into<String>,
+    data: Value,
+    persist_now: bool,
+) -> Result<vanora_session::SessionEntry> {
     if let Some(persistence) = persistence {
-        return Ok(persistence.store.append(persistence.id, kind, data)?);
+        return Ok(persistence.append(read_snapshot, kind, data, persist_now)?);
     }
 
     let mut snapshot = read_snapshot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(push_session_entry(&mut snapshot, kind, data))
+}
+
+fn push_session_entry(
+    snapshot: &mut vanora_session::SessionSnapshot,
+    kind: impl Into<String>,
+    data: Value,
+) -> vanora_session::SessionEntry {
     let entry = vanora_session::SessionEntry {
         id: EntryId::new(),
         parent_id: snapshot.active_leaf,
@@ -1780,7 +1870,7 @@ fn append_session_entry(
     };
     snapshot.active_leaf = Some(entry.id);
     snapshot.entries.push(entry.clone());
-    Ok(entry)
+    entry
 }
 
 /// Entry IDs that decode to one runtime message, in conversation order.
@@ -1800,7 +1890,7 @@ fn active_message_entry_ids(
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
 ) -> Result<Vec<EntryId>> {
     let entry_ids = if let Some(persistence) = persistence {
-        let snapshot = persistence.store.load(persistence.id)?;
+        let snapshot = persistence.snapshot(read_snapshot)?;
         snapshot
             .active_branch()?
             .into_iter()
@@ -1851,7 +1941,13 @@ where
     if let Some(object) = entry_data.as_object_mut() {
         object.insert(model::RPC_BASH_ENTRY_FIELD.to_owned(), Value::Bool(true));
     }
-    let message_entry = append_session_entry(persistence, read_snapshot, "message", entry_data)?;
+    let message_entry = append_session_entry_with_trigger(
+        persistence,
+        read_snapshot,
+        "message",
+        entry_data,
+        true,
+    )?;
     messages.push(message.clone());
     if completed.exclude_from_context {
         append_session_entry(
@@ -2652,16 +2748,36 @@ impl AgentSession {
         }))
     }
 
+    #[cfg(test)]
+    fn persist_pending_for_test(&self) -> Result<()> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        if persistence.is_persisted() {
+            return Ok(());
+        }
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        persistence.store.create_snapshot(&snapshot)?;
+        persistence.persisted.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Session statistics with the current context estimate attached.
     pub fn session_stats(&self) -> SessionStatsSnapshot {
         let (snapshot, session_id) = match &self.persistence {
             Some(persistence) => (
-                persistence.store.load(persistence.id).unwrap_or_else(|_| {
-                    self.read_snapshot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                }),
+                persistence
+                    .snapshot(&self.read_snapshot)
+                    .unwrap_or_else(|_| {
+                        self.read_snapshot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                    }),
                 Some(persistence.id),
             ),
             None => (
@@ -2899,20 +3015,30 @@ impl AgentSession {
             parent_session,
             &session.tool_dir,
         );
-        let snapshot = match reserved_id {
-            Some(id) => {
-                let initial_entry = thinking_selection_entry(session.thinking_selection)
-                    .map(|data| ("thinking_level_change".to_owned(), data));
-                store.create_with_id(id, metadata, initial_entry)?
+        if let Some(id) = reserved_id {
+            // A caller that reserves an id (the server's create-session RPC)
+            // expects the file to be addressable immediately.
+            let initial_entry = thinking_selection_entry(session.thinking_selection)
+                .map(|data| ("thinking_level_change".to_owned(), data));
+            let snapshot = store.create_with_id(id, metadata, initial_entry)?;
+            *session
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            session.persistence = Some(Persistence::existing(store, id));
+        } else {
+            let id = SessionId::new();
+            {
+                let mut snapshot = session
+                    .read_snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                snapshot.id = id;
+                snapshot.metadata = metadata;
             }
-            None => store.create(metadata)?,
-        };
-        let id = snapshot.id;
-        session.persistence = Some(Persistence { store, id });
-        session.sync_session_name_state(None);
-        if reserved_id.is_none() {
-            session.persist_current_thinking_selection()?;
+            session.persistence = Some(Persistence::pending(store, id));
         }
+        session.sync_session_name_state(None);
         Ok(session)
     }
 
@@ -2971,7 +3097,11 @@ impl AgentSession {
                 crate::tools::permission_mode_for_policy(session.permission.policy);
         }
         session.codemode_store = codemode_store;
-        session.persistence = Some(Persistence { store, id });
+        *session
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        session.persistence = Some(Persistence::existing(store, id));
         session.sync_session_name_state(session_name);
         if selection_changed {
             session.persist_current_thinking_selection()?;
@@ -3008,20 +3138,11 @@ impl AgentSession {
             compaction_keep_recent_tokens: self.compaction_settings.keep_recent_tokens,
         };
         let metadata = session_metadata(&self.provider, defaults, parent_session, &self.tool_dir);
-        let new_persistence = if let Some(persistence) = &self.persistence {
-            let snapshot = persistence.store.create(metadata.clone())?;
-            if let Some(data) = thinking_selection_entry(self.thinking_selection) {
-                persistence
-                    .store
-                    .append(snapshot.id, "thinking_level_change", data)?;
-            }
-            Some(Persistence {
-                store: persistence.store.clone(),
-                id: snapshot.id,
-            })
-        } else {
-            None
-        };
+        let snapshot = empty_session_snapshot(metadata);
+        let new_persistence = self
+            .persistence
+            .as_ref()
+            .map(|persistence| Persistence::pending(persistence.store.clone(), snapshot.id));
 
         self.background_subagents.cancel_all();
         self.command_executor.reset_sessions();
@@ -3040,12 +3161,10 @@ impl AgentSession {
         *self
             .read_snapshot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty_session_snapshot(metadata);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         self.persistence = new_persistence;
         self.sync_session_name_state(None);
-        if self.persistence.is_none() {
-            self.persist_current_thinking_selection()?;
-        }
+        self.persist_current_thinking_selection()?;
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
 
@@ -3059,11 +3178,20 @@ impl AgentSession {
         if self.queue.snapshot().running {
             anyhow::bail!("cannot fork a session while its agent is running");
         }
-        let (store, source_id) = self
+        let (store, source_id, persisted) = self
             .persistence
             .as_ref()
-            .map(|persistence| (persistence.store.clone(), persistence.id))
+            .map(|persistence| {
+                (
+                    persistence.store.clone(),
+                    persistence.id,
+                    persistence.is_persisted(),
+                )
+            })
             .ok_or_else(|| anyhow::anyhow!("fork requires a persistent session"))?;
+        if !persisted {
+            anyhow::bail!("fork requires a session with a saved message");
+        }
         let source = store.load(source_id)?;
         let (fork_at, selected_text, selected_images) = match (entry_id, position) {
             (Some(entry_id), SessionForkPosition::At) => {
@@ -3218,7 +3346,7 @@ impl AgentSession {
 
     fn active_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
         match &self.persistence {
-            Some(persistence) => Ok(persistence.store.load(persistence.id)?),
+            Some(persistence) => persistence.snapshot(&self.read_snapshot),
             None => Ok(self
                 .read_snapshot
                 .lock()
@@ -3232,7 +3360,9 @@ impl AgentSession {
         leaf: Option<EntryId>,
         entries: Vec<(String, Value)>,
     ) -> Result<Vec<SessionEntry>> {
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
             return Ok(persistence
                 .store
                 .apply_branch_navigation(persistence.id, leaf, entries)?);
@@ -3245,7 +3375,9 @@ impl AgentSession {
     }
 
     fn append_active_label(&mut self, target: EntryId, label: &str) -> Result<()> {
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
             persistence
                 .store
                 .append_label_change(persistence.id, target, Some(label))?;
@@ -3418,7 +3550,7 @@ impl AgentSession {
     /// resolved label, matching Pi's `appendLabelChange`.
     pub fn set_entry_label(&mut self, target: EntryId, label: Option<String>) -> Result<()> {
         let snapshot = match &self.persistence {
-            Some(persistence) => persistence.store.load(persistence.id)?,
+            Some(persistence) => persistence.snapshot(&self.read_snapshot)?,
             None => self
                 .read_snapshot
                 .lock()
@@ -3443,7 +3575,9 @@ impl AgentSession {
             "label",
             data,
         )?;
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
             *self
                 .read_snapshot
                 .lock()
@@ -3480,6 +3614,7 @@ impl AgentSession {
         let source = self
             .persistence
             .as_ref()
+            .filter(|persistence| persistence.is_persisted())
             .map(|persistence| SessionReadSource::Persistent {
                 store: persistence.store.clone(),
                 id: persistence.id,
@@ -5093,6 +5228,51 @@ module.exports = function (vanora) {
     }
 
     #[test]
+    fn new_session_defers_its_file_until_the_first_user_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+
+        assert!(!store.session_path(id).exists());
+        assert!(
+            session
+                .session_read_handle()
+                .unwrap()
+                .session_file()
+                .is_none()
+        );
+        assert_eq!(session.session_stats().user_messages, 0);
+
+        let message = model::Message::UserAt {
+            text: "first prompt".to_owned(),
+            timestamp: 1,
+        };
+        let entry = append_session_entry_with_trigger(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            "message",
+            serde_json::to_value(&message).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        assert!(store.session_path(id).exists());
+        let snapshot = store.load(id).unwrap();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, entry.id);
+        assert_eq!(snapshot.entries[0].kind, "message");
+        assert_eq!(
+            session
+                .session_read_handle()
+                .unwrap()
+                .session_file()
+                .as_deref(),
+            Some(store.session_path(id).as_path())
+        );
+    }
+
+    #[test]
     fn frontend_goal_actions_persist_and_accept_codex_objective_keys() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = AgentSession::new(run_config(directory.path())).unwrap();
@@ -5230,6 +5410,7 @@ module.exports = function (vanora) {
         config.permission_preset = Some(PermissionPreset::Plan);
         let mut session =
             AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new()).unwrap();
+        session.persist_pending_for_test().unwrap();
         assert!(session.plan_state().is_active());
         assert_eq!(session.permission_policy().sandbox, SandboxMode::ReadOnly);
 
@@ -5261,6 +5442,7 @@ module.exports = function (vanora) {
         let mut inactive =
             AgentSession::create_with_id(inactive_config.clone(), store.clone(), SessionId::new())
                 .unwrap();
+        inactive.persist_pending_for_test().unwrap();
         inactive
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
@@ -5469,6 +5651,7 @@ module.exports = function (vanora) {
             id,
         )
         .unwrap();
+        session.persist_pending_for_test().unwrap();
         assert_runtime_settings(&session, defaults);
         let source = store.load(id).unwrap();
         assert_eq!(source.metadata.0["runtimeDefaults"], json!(defaults));
@@ -5509,6 +5692,7 @@ module.exports = function (vanora) {
             .new_session(Some(&fork.session_id.to_string()))
             .unwrap()
             .unwrap();
+        resumed.persist_pending_for_test().unwrap();
         let next = AgentSession::resume(config, store, next_id).unwrap();
         assert_runtime_settings(
             &next,
@@ -5551,6 +5735,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         store
             .append(id, "message", json!({"type": "user", "payload": "hello"}))
@@ -5593,6 +5778,7 @@ module.exports = function (vanora) {
         let elsewhere = elsewhere.canonicalize().unwrap();
         let store = SessionStore::project(&project);
         let created = AgentSession::create(run_config(&project), store.clone()).unwrap();
+        created.persist_pending_for_test().unwrap();
         let id = created.session_id().unwrap();
         assert_eq!(vanora_core_session_cwd(&store, id), Some(project.clone()));
         drop(created);
@@ -5641,6 +5827,7 @@ module.exports = function (vanora) {
 
         let id = SessionId::new();
         let session = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();
+        session.persist_pending_for_test().unwrap();
         assert_eq!(session.session_id(), Some(id));
         let source = store.load(id).unwrap();
         let [initial] = source.entries.as_slice() else {
@@ -5683,6 +5870,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         assert_eq!(session.session_stats().total_messages, 0);
 
@@ -5882,6 +6070,7 @@ module.exports = function (vanora) {
         config.api_key_override = Some("test-key".to_owned());
         config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         assert_eq!(
             session.thinking_selection(),
             ThinkingSelection::Level(ThinkingLevel::High)
@@ -5912,6 +6101,7 @@ module.exports = function (vanora) {
         config.api_key_override = Some("test-key".to_owned());
         config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let pending = session.pending_switch_handle();
         pending.request_model("openai", "gpt-4o-mini").unwrap();
         pending.request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
@@ -5969,6 +6159,7 @@ module.exports = function (vanora) {
             },
         ];
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let pending = session.pending_switch_handle();
 
         pending.request_model_cycle(ModelCycleDirection::Backward);
@@ -6000,6 +6191,7 @@ module.exports = function (vanora) {
         config.api_key_override = Some("test-key".to_owned());
         config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Max);
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let pending = session.pending_switch_handle();
 
         pending.request_thinking_cycle();
@@ -6039,6 +6231,7 @@ module.exports = function (vanora) {
             },
         ];
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let pending = session.pending_switch_handle();
 
         pending.request_model_cycle(ModelCycleDirection::Forward);
@@ -6093,6 +6286,7 @@ module.exports = function (vanora) {
 
         let id = SessionId::new();
         let created = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();
+        created.persist_pending_for_test().unwrap();
         assert_eq!(created.thinking_selection(), ThinkingSelection::Off);
         drop(created);
 
@@ -6109,6 +6303,7 @@ module.exports = function (vanora) {
         config.api_key_override = Some("test-key".to_owned());
         config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let fork_point = store
             .append(
@@ -6158,6 +6353,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let entry = store
             .append(
@@ -6185,6 +6381,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let message = store
             .append(id, "message", json!({"type": "user", "payload": "hello"}))
@@ -6234,6 +6431,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let first = store
             .append(id, "message", json!({"type": "user", "payload": "first"}))
@@ -6284,6 +6482,7 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let config = run_config(directory.path());
         let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let first = store
             .append(id, "message", json!({"type": "user", "payload": "first"}))
@@ -6639,11 +6838,12 @@ mod branch_navigation_tests {
     }
 
     fn append_message(session: &mut AgentSession, message: model::Message) -> SessionEntry {
-        let entry = append_session_entry(
+        let entry = append_session_entry_with_trigger(
             session.persistence.as_ref(),
             &session.read_snapshot,
             "message",
             serde_json::to_value(&message).unwrap(),
+            message.starts_conversation(),
         )
         .unwrap();
         session.messages.push(message);
@@ -6984,6 +7184,7 @@ mod branch_navigation_tests {
         let store = SessionStore::from_data_dir(directory.path().join("data"));
         let config = run_config(directory.path());
         let session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         store
             .append(

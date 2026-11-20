@@ -817,6 +817,23 @@ impl SessionStore {
         }
     }
 
+    /// Persist a snapshot that was assembled in memory, creating its file
+    /// only when the id is not already on disk.
+    ///
+    /// This is the write used when a lazy session gets its first user or
+    /// assistant message; setup entries stay out of the store until then.
+    pub fn create_snapshot(&self, snapshot: &SessionSnapshot) -> Result<(), SessionError> {
+        let id = snapshot.id;
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let path = self.session_path(id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(SessionError::SessionAlreadyExists(id)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(SessionError::io(path, source)),
+        }
+        self.persist(snapshot)
+    }
+
     /// Load a session and validate its complete JSONL record sequence.
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;

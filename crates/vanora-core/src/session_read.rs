@@ -93,7 +93,9 @@ impl SessionNameHandle {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((store, id)) = &state.persistence {
+        if let Some((store, id)) = &state.persistence
+            && store.session_path(*id).exists()
+        {
             store.set_display_name(*id, name.to_owned())?;
         }
         let mut snapshot = self

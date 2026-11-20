@@ -298,6 +298,17 @@ pub(crate) fn user_entry_content(data: &Value) -> Option<UserEntryContent<'_>> {
 }
 
 impl Message {
+    /// Whether this turn is the first persistent content of a session.
+    ///
+    /// Pi keeps header and setup entries in memory until a user or assistant
+    /// message exists; tool results and compaction checkpoints follow one.
+    pub(crate) fn starts_conversation(&self) -> bool {
+        matches!(
+            self,
+            Self::User(_) | Self::UserAt { .. } | Self::UserWithImages { .. } | Self::Assistant { .. }
+        )
+    }
+
     /// Convert a runtime transcript message to Pi's public AgentMessage wire shape.
     pub(crate) fn pi_event_value(&self, timestamp: u64) -> anyhow::Result<Value> {
         let message = match self {
