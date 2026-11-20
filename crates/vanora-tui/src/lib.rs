@@ -22515,7 +22515,13 @@ mod tests {
 
     #[test]
     fn new_and_failed_prompts_do_not_print_session_ids() {
-        let mut app = App::new("test-provider", None, "test-model", String::new(), Some("s1".to_owned()));
+        let mut app = App::new(
+            "test-provider",
+            None,
+            "test-model",
+            String::new(),
+            Some("s1".to_owned()),
+        );
         assert!(!app.transcript.text.contains("[session id:"));
 
         app.state = RunState::Running;
@@ -22527,7 +22533,11 @@ mod tests {
         assert!(!app.transcript.text.contains("session id"));
         assert!(!app.transcript.text.contains("previous session retained"));
         assert_eq!(app.status, "Request failed · enter another prompt");
-        assert!(app.transcript.text.contains("[request failed] provider overloaded"));
+        assert!(
+            app.transcript
+                .text
+                .contains("[request failed] provider overloaded")
+        );
     }
 
     fn without_theme_markers(text: &str) -> String {
