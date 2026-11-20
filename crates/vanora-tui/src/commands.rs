@@ -3249,14 +3249,94 @@ pub(crate) fn parse_tui_model_command(
     }))
 }
 
+/// The provider and model id of a picker value, split at its first `/`.
+pub(crate) fn model_picker_identity(value: &str) -> (&str, &str) {
+    value.split_once('/').unwrap_or(("", value))
+}
+
+/// The words of a model id or name: lowercased and split on everything that is not a letter or
+/// a digit, which is how pi compares a name against the id it restates.
+fn split_model_label(value: &str) -> Vec<String> {
+    value
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The model name when it has words the model id does not, and `None` when the name only restates
+/// the id through different casing, separators, or a dropped namespace or version suffix.
+pub(crate) fn distinct_model_name<'a>(value: &str, name: &'a str) -> Option<&'a str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let (_, model_id) = model_picker_identity(value);
+    let id_words = split_model_label(model_id);
+    let compact_id = id_words.concat();
+    // A single-character word must match a whole id token: `4` is not covered by `claude-45`.
+    let covered = |word: &str| {
+        id_words.iter().any(|token| token == word)
+            || (word.chars().count() > 1 && compact_id.contains(word))
+    };
+    if split_model_label(name).iter().all(|word| covered(word)) {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// pi's search text for one model: the provider and the id separately and joined, the name, and
+/// the `default` word a default model answers to.
+fn model_picker_search_text(item: &PromptAutocompleteItem, default_model: Option<&str>) -> String {
+    let (provider, model_id) = model_picker_identity(&item.value);
+    let mut text = format!("{provider} {} {provider} {model_id}", item.value);
+    let name = item.description.trim();
+    if !name.is_empty() {
+        text.push(' ');
+        text.push_str(name);
+    }
+    if Some(item.value.as_str()) == default_model {
+        text.push_str(" default");
+    }
+    text
+}
+
+/// Whether `query` is a prefix of `default`, the queries pi answers with the default model ahead
+/// of the other matches.
+fn is_default_model_query(query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    !query.is_empty() && "default".starts_with(&query)
+}
+
+/// The empty-query order of one model: the current model first, the default model second, then the
+/// provider and the value.
+fn model_picker_priority(
+    item: &PromptAutocompleteItem,
+    current_model: Option<&str>,
+    default_model: Option<&str>,
+) -> (bool, bool, String, String) {
+    let value = item.value.as_str();
+    let (provider, _) = model_picker_identity(value);
+    (
+        Some(value) != current_model,
+        Some(value) != default_model,
+        provider.to_lowercase(),
+        value.to_lowercase(),
+    )
+}
+
 pub(crate) fn filtered_model_picker_items<'a>(
     items: &'a [PromptAutocompleteItem],
     query: &str,
     scope: ModelScope,
     scoped_models: &[ScopedModel],
+    current_model: Option<&str>,
+    default_model: Option<&str>,
 ) -> Vec<&'a PromptAutocompleteItem> {
     let query = query.trim();
-    let mut matches = items
+    let active = items
         .iter()
         .filter(|item| match scope {
             ModelScope::All => true,
@@ -3264,18 +3344,44 @@ pub(crate) fn filtered_model_picker_items<'a>(
                 .iter()
                 .any(|model| item.value == scoped_model_key(&model.provider, &model.model_id)),
         })
+        .collect::<Vec<_>>();
+    if query.is_empty() {
+        let mut ordered = active;
+        ordered.sort_by(|left, right| {
+            model_picker_priority(left, current_model, default_model).cmp(&model_picker_priority(
+                right,
+                current_model,
+                default_model,
+            ))
+        });
+        return ordered;
+    }
+    let mut matches = active
+        .iter()
         .filter_map(|item| {
-            let searchable = if item.description.is_empty() {
-                item.value.clone()
-            } else {
-                format!("{} {}", item.value, item.description)
-            };
-            autocomplete_fuzzy_score(&searchable, query)
-                .map(|score| (score, item.value.to_lowercase(), item))
+            autocomplete_fuzzy_score(&model_picker_search_text(item, default_model), query)
+                .map(|score| (score, item.value.to_lowercase(), *item))
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    matches.into_iter().map(|(_, _, item)| item).collect()
+    let matched = matches
+        .into_iter()
+        .map(|(_, _, item)| item)
+        .collect::<Vec<_>>();
+    if !is_default_model_query(query) {
+        return matched;
+    }
+    // A `default` query answers with the default model ahead of the fuzzy matches.
+    let mut ordered = active
+        .into_iter()
+        .filter(|item| Some(item.value.as_str()) == default_model)
+        .collect::<Vec<_>>();
+    ordered.extend(
+        matched
+            .into_iter()
+            .filter(|item| Some(item.value.as_str()) != default_model),
+    );
+    ordered
 }
 
 fn model_switch_blocker(app: &App) -> Option<String> {
@@ -3314,14 +3420,21 @@ pub(crate) fn open_model_picker(app: &mut App) {
     } else {
         ModelScope::Scoped
     };
+    app.default_model_value = preferences::default_model(&theme::settings_path());
     let selected = {
-        let filtered = filtered_model_picker_items(&items, "", scope, &app.scoped_models);
+        let filtered = filtered_model_picker_items(
+            &items,
+            "",
+            scope,
+            &app.scoped_models,
+            app.current_model_value.as_deref(),
+            app.default_model_value.as_deref(),
+        );
         app.current_model_value
             .as_deref()
             .and_then(|current| filtered.iter().position(|item| item.value == current))
             .unwrap_or(0)
     };
-    app.default_model_value = preferences::default_model(&theme::settings_path());
     app.model_picker_scope = scope;
     app.model_picker = Some(ModelPicker {
         items,

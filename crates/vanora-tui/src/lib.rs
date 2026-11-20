@@ -3854,6 +3854,10 @@ fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> St
     format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
 }
 
+/// The status `App::apply_model_catalog_refresh` leaves after a failed refresh, which the model
+/// picker repeats below its list.
+const MODEL_CATALOG_REFRESH_FAILED: &str = "Model catalog refresh failed";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelCatalogRefreshRequest {
     request_id: u64,
@@ -4904,6 +4908,8 @@ impl App {
             &picker.query,
             self.model_picker_scope,
             &self.scoped_models,
+            self.current_model_value.as_deref(),
+            self.default_model_value.as_deref(),
         );
         filtered.get(picker.selected).map(|item| item.value.clone())
     }
@@ -4921,6 +4927,8 @@ impl App {
             &picker.query,
             self.model_picker_scope,
             &self.scoped_models,
+            self.current_model_value.as_deref(),
+            self.default_model_value.as_deref(),
         );
         value
             .and_then(|value| filtered.iter().position(|item| item.value == value))
@@ -4970,7 +4978,7 @@ impl App {
             }
             Err(error) => {
                 self.status = format!(
-                    "Model catalog refresh failed: {}",
+                    "{MODEL_CATALOG_REFRESH_FAILED}: {}",
                     sanitize_terminal_text(&error)
                 );
             }
@@ -21582,24 +21590,169 @@ mod tests {
             prompt_model_autocomplete_item("google", "gemini-pro", Some("Gemini Pro")),
         ];
 
-        let filtered = filtered_model_picker_items(&items, "gpt", ModelScope::All, &[]);
+        let filtered = filtered_model_picker_items(&items, "gpt", ModelScope::All, &[], None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "openai/gpt-5");
 
-        let filtered = filtered_model_picker_items(&items, "gemini", ModelScope::All, &[]);
+        let filtered =
+            filtered_model_picker_items(&items, "gemini", ModelScope::All, &[], None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "google/gemini-pro");
 
-        let filtered = filtered_model_picker_items(&items, "sonnet", ModelScope::All, &[]);
+        let filtered =
+            filtered_model_picker_items(&items, "sonnet", ModelScope::All, &[], None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "anthropic/claude-sonnet");
 
         assert_eq!(
-            filtered_model_picker_items(&items, "", ModelScope::All, &[]).len(),
+            filtered_model_picker_items(&items, "", ModelScope::All, &[], None, None).len(),
             3
         );
         assert!(
-            filtered_model_picker_items(&items, "no-such-model", ModelScope::All, &[]).is_empty()
+            filtered_model_picker_items(&items, "no-such-model", ModelScope::All, &[], None, None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn model_picker_empty_query_promotes_current_then_default_then_provider() {
+        let items = vec![
+            prompt_model_autocomplete_item("google", "gemini-pro", Some("Gemini Pro")),
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
+        ];
+
+        let filtered = filtered_model_picker_items(
+            &items,
+            "",
+            ModelScope::All,
+            &[],
+            Some("openai/gpt-5"),
+            Some("anthropic/claude-sonnet"),
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "openai/gpt-5",
+                "anthropic/claude-sonnet",
+                "google/gemini-pro"
+            ],
+            "the current model leads, the default model follows, then providers sort"
+        );
+
+        let filtered = filtered_model_picker_items(&items, "", ModelScope::All, &[], None, None);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "anthropic/claude-sonnet",
+                "google/gemini-pro",
+                "openai/gpt-5"
+            ],
+            "without a current or default model the list groups by provider"
+        );
+    }
+
+    #[test]
+    fn model_picker_query_keeps_the_fuzzy_order() {
+        let items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("openai", "gpt-4", Some("GPT-4")),
+            prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
+        ];
+
+        let filtered = filtered_model_picker_items(
+            &items,
+            "gpt",
+            ModelScope::All,
+            &[],
+            Some("openai/gpt-5"),
+            Some("anthropic/claude-sonnet"),
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openai/gpt-4", "openai/gpt-5"],
+            "a query keeps the fuzzy score order instead of promoting the current model"
+        );
+    }
+
+    #[test]
+    fn model_picker_default_query_promotes_the_default_model() {
+        let items = vec![
+            prompt_model_autocomplete_item("deepseek", "deepseek-chat", Some("DeepSeek Chat")),
+            prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
+        ];
+
+        let filtered = filtered_model_picker_items(
+            &items,
+            "default",
+            ModelScope::All,
+            &[],
+            Some("deepseek/deepseek-chat"),
+            Some("anthropic/claude-sonnet"),
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["anthropic/claude-sonnet"],
+            "the default model answers a `default` query"
+        );
+
+        let filtered = filtered_model_picker_items(
+            &items,
+            "de",
+            ModelScope::All,
+            &[],
+            Some("deepseek/deepseek-chat"),
+            Some("anthropic/claude-sonnet"),
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["anthropic/claude-sonnet", "deepseek/deepseek-chat"],
+            "a `default` prefix ranks the default model ahead of the other fuzzy matches"
+        );
+    }
+
+    #[test]
+    fn distinct_model_name_omits_names_that_restate_the_id() {
+        assert_eq!(
+            distinct_model_name(
+                "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "Claude Sonnet 4.5 (EU)"
+            ),
+            None,
+            "a name that only restates the id tokens adds nothing"
+        );
+        assert_eq!(
+            distinct_model_name("openai/gpt-5", "GPT-5"),
+            None,
+            "casing and separators do not make a name distinct"
+        );
+        assert_eq!(
+            distinct_model_name(
+                "minimax/minimax-m3",
+                "MiniMax M3 [rasmus@openrouter, parasail]"
+            ),
+            Some("MiniMax M3 [rasmus@openrouter, parasail]"),
+            "a name with words the id does not have stays visible"
+        );
+        assert_eq!(
+            distinct_model_name("mistral/mistral-small-2603", "Mistral Small 4"),
+            Some("Mistral Small 4"),
+            "a single-character word must match a whole id token"
         );
     }
 
@@ -21623,7 +21776,8 @@ mod tests {
             },
         ];
 
-        let filtered = filtered_model_picker_items(&items, "", ModelScope::Scoped, &scoped);
+        let filtered =
+            filtered_model_picker_items(&items, "", ModelScope::Scoped, &scoped, None, None);
         assert_eq!(
             filtered
                 .iter()
@@ -21632,11 +21786,12 @@ mod tests {
             vec!["google/org/gemini-pro", "openai/gpt-5"],
             "the scope keeps the exact provider/model keys, including model ids with a slash"
         );
-        let filtered = filtered_model_picker_items(&items, "gemini", ModelScope::Scoped, &scoped);
+        let filtered =
+            filtered_model_picker_items(&items, "gemini", ModelScope::Scoped, &scoped, None, None);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].value, "google/org/gemini-pro");
         assert!(
-            filtered_model_picker_items(&items, "", ModelScope::Scoped, &[]).is_empty(),
+            filtered_model_picker_items(&items, "", ModelScope::Scoped, &[], None, None).is_empty(),
             "a scoped picker with no scoped models lists nothing"
         );
     }
@@ -25150,6 +25305,8 @@ mod tests {
                 &picker.query,
                 app.model_picker_scope,
                 &app.scoped_models,
+                app.current_model_value.as_deref(),
+                app.default_model_value.as_deref(),
             );
             filtered[picker.selected].value.clone()
         };
@@ -28887,13 +29044,14 @@ mod tests {
         let (pwd, stats) = (footer[0].to_string(), footer[1].to_string());
         let rule = "─".repeat(80);
 
-        // 24 rows hold the whole picker: header, filter, ten items, the hint row and the closing blank.
+        // 24 rows hold the whole picker: header, scope warning, filter, ten items, the model name
+        // row, the hint row and the closing blank.
         let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
         let (editor_top, _) = editor_box_rows(&rows);
         assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 1);
         assert_eq!(
             editor_top - (drawn.painted_rows + 1),
-            14,
+            16,
             "the whole picker takes its content rows: {rows:?}"
         );
         assert!(

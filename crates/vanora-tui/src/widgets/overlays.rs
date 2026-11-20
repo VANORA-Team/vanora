@@ -15,13 +15,14 @@ use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor, ModelScope,
-    SessionPicker, SessionPickerItem, SessionScope, ThinkingSelection, display_width,
-    filtered_model_picker_items, filtered_session_picker_items, keymap, login,
-    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
-    scoped_selection_label, session_picker_item_label, session_picker_item_stats,
-    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
-    widgets::text,
+    App, BranchPicker, BranchPickerKind, BranchPickerRow, InteractionKind, LineEditor,
+    MODEL_CATALOG_REFRESH_FAILED, ModelScope, SessionPicker, SessionPickerItem, SessionScope,
+    ThinkingSelection, display_width,
+    distinct_model_name, filtered_model_picker_items, filtered_session_picker_items, keymap, login,
+    model_picker_identity, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, scoped_selection_label, session_picker_item_label,
+    session_picker_item_stats, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -107,6 +108,16 @@ fn muted_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
 /// A row in the theme's dim foreground, the color pi paints a picker's description and hint.
 fn dim_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(theme::fg("dim"), content)])
+}
+
+/// A row in the theme's warning foreground.
+fn warning_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("warning"), content)])
+}
+
+/// A row in the theme's error foreground.
+fn error_row(content: impl Into<Cow<'static, str>>) -> Line<'static> {
+    text::line(vec![text::span(theme::fg("error"), content)])
 }
 
 /// One step of a picker footer hint: the actions that run it and the word that names it.
@@ -1395,12 +1406,17 @@ fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
     block(rows)
 }
 
+/// pi's note above the model list when the session has no scoped model list, so the picker can
+/// only offer the models the configured providers answered with.
+const MODEL_PICKER_NO_SCOPE_WARNING: &str =
+    "Only showing models from configured providers. Use /login to add providers.";
+
 /// The scope toggle row, shown only when the session has a scoped model list.
 fn model_picker_scope_row(scope: ModelScope) -> Line<'static> {
     let active = theme::fg("accent");
     let inactive = theme::fg("muted");
     text::line(vec![
-        text::span(theme::fg("muted"), "  Scope: "),
+        text::span(theme::fg("muted"), "Scope: "),
         text::span(
             if scope == ModelScope::All {
                 active
@@ -1421,11 +1437,6 @@ fn model_picker_scope_row(scope: ModelScope) -> Line<'static> {
     ])
 }
 
-/// The provider and model id of a picker value, split at its first `/`.
-fn model_picker_identity(value: &str) -> (&str, &str) {
-    value.split_once('/').unwrap_or(("", value))
-}
-
 /// One model row in pi's `{✓| } {model_id} ({name}) [{provider}]` format.
 fn model_picker_row_content(
     app: &App,
@@ -1442,7 +1453,7 @@ fn model_picker_row_content(
     };
     let mut content = format!("{cursor}{current} {model_id}");
     let name = sanitize_single_line(&item.description);
-    if !name.is_empty() && name != model_id {
+    if let Some(name) = distinct_model_name(&item.value, &name) {
         content.push_str(&format!(" ({name})"));
     }
     if !provider.is_empty() {
@@ -1495,7 +1506,9 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let mut rows = vec![header_row("── Select model ──")];
-    if !app.scoped_models.is_empty() {
+    if app.scoped_models.is_empty() {
+        rows.push(warning_row(MODEL_PICKER_NO_SCOPE_WARNING));
+    } else {
         rows.push(model_picker_scope_row(app.model_picker_scope));
     }
     rows.push(runs_row(query_row_runs(&picker.query, width, true)));
@@ -1504,6 +1517,8 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         &picker.query,
         app.model_picker_scope,
         &app.scoped_models,
+        app.current_model_value.as_deref(),
+        app.default_model_value.as_deref(),
     );
     if filtered.is_empty() {
         rows.push(muted_row("  No matching models"));
@@ -1528,9 +1543,49 @@ fn model_picker(app: &App, width: u16) -> Vec<Line<'static>> {
                 filtered.len()
             )));
         }
+        rows.push(muted_row(format!(
+            "  Model Name: {}",
+            model_picker_display_name(filtered[picker.selected])
+        )));
+    }
+    match model_picker_refresh_status(app) {
+        Some(ModelPickerRefreshStatus::Refreshing) => {
+            rows.push(muted_row("  Refreshing model catalogs…"));
+        }
+        Some(ModelPickerRefreshStatus::Failed(status)) => {
+            rows.push(error_row(sanitize_single_line(status)));
+        }
+        None => {}
     }
     rows.push(hint_row(app, width, &model_picker_hints(app)));
     block(rows)
+}
+
+/// The name the model picker's tail row shows: the catalog name, or the model id when the catalog
+/// has none.
+fn model_picker_display_name(item: &crate::PromptAutocompleteItem) -> String {
+    let name = sanitize_single_line(&item.description);
+    if name.is_empty() {
+        model_picker_identity(&item.value).1.to_owned()
+    } else {
+        name
+    }
+}
+
+/// The refresh state the model picker paints below the list: the catalog refresh still in flight,
+/// or the failure the last one left in the status line.
+enum ModelPickerRefreshStatus<'a> {
+    Refreshing,
+    Failed(&'a str),
+}
+
+fn model_picker_refresh_status(app: &App) -> Option<ModelPickerRefreshStatus<'_>> {
+    if app.model_catalog_refresh.is_some() {
+        return Some(ModelPickerRefreshStatus::Refreshing);
+    }
+    app.status
+        .starts_with(MODEL_CATALOG_REFRESH_FAILED)
+        .then_some(ModelPickerRefreshStatus::Failed(app.status.as_str()))
 }
 
 /// The scoped-models editor's subtitle: what the list edits, without repeating the footer keys.
@@ -1630,12 +1685,12 @@ mod tests {
     use crate::widgets::{equivalence, init_test_theme, text};
     use crate::{
         BranchPicker, BranchPickerItem, BranchPickerKind, BranchPoint, EntryId, InteractionKind,
-        ModelPicker, ModelScope, PromptAutocompleteItem, RunState, ScopedModel, ScopedModelsEditor,
-        ScopedModelsEditorItem, SessionId, SessionPicker, SessionPickerItem, SessionRenameEditor,
-        SessionScope, SessionSort, SessionTreeFilter, SessionTreeState, SettingsPicker,
-        SettingsRow, StreamingToolCall, ThemePicker, ThinkingLevel, ThinkingPicker,
-        TreeLabelEditor, TreeRow, TreeTextRun, UiInteractionRequest, overlay_lines,
-        scoped_model_key, wrap_text,
+        ModelCatalogRefreshRequest, ModelPicker, ModelScope, PromptAutocompleteItem, RunState,
+        ScopedModel, ScopedModelsEditor, ScopedModelsEditorItem, SessionId, SessionPicker,
+        SessionPickerItem, SessionRenameEditor, SessionScope, SessionSort, SessionTreeFilter,
+        SessionTreeState, SettingsPicker, SettingsRow, StreamingToolCall, ThemePicker,
+        ThinkingLevel, ThinkingPicker, TreeLabelEditor, TreeRow, TreeTextRun, UiInteractionRequest,
+        overlay_lines, scoped_model_key, wrap_text,
     };
 
     /// The bodies the overlay is appended to: one ends on a row boundary, the other ends with a
@@ -2625,7 +2680,7 @@ mod tests {
         let rows = model_picker(&app, 80);
         let default_row = rows
             .iter()
-            .find(|row| row_text(row).contains("model-1 (Model 1) [test-provider]"))
+            .find(|row| row_text(row).contains("model-1 [test-provider]"))
             .expect("the default model row is visible");
         assert!(
             row_text(default_row).trim_end().ends_with("· default"),
@@ -2634,7 +2689,7 @@ mod tests {
         );
         let other_row = rows
             .iter()
-            .find(|row| row_text(row).contains("model-0 (Model 0) [test-provider]"))
+            .find(|row| row_text(row).contains("model-0 [test-provider]"))
             .expect("the other model row is visible");
         assert!(
             !row_text(other_row).contains("default"),
@@ -2652,14 +2707,14 @@ mod tests {
         });
         let rows = model_picker(&app, 80);
         assert!(
-            row_text(&rows[3]).trim_end().ends_with("default"),
+            row_text(&rows[4]).trim_end().ends_with("default"),
             "an empty description becomes the default marker: {:?}",
-            row_text(&rows[3])
+            row_text(&rows[4])
         );
         assert!(
-            !row_text(&rows[3]).contains('('),
+            !row_text(&rows[4]).contains('('),
             "an empty name omits the parentheses: {:?}",
-            row_text(&rows[2])
+            row_text(&rows[4])
         );
     }
 
@@ -2667,12 +2722,12 @@ mod tests {
     fn model_picker_rows_use_model_id_name_provider_and_default_marker() {
         init_test_theme();
         let app = app_with(|app| {
-            app.current_model_value = Some("test-provider/model-1".to_owned());
+            app.current_model_value = Some("test-provider/model-0".to_owned());
             app.default_model_value = Some("test-provider/model-1".to_owned());
             app.model_picker = Some(ModelPicker {
                 items: vec![
                     model_item("test-provider/model-0", "Model 0"),
-                    model_item("test-provider/model-1", "Model 1"),
+                    model_item("test-provider/model-1", "Fancy Model"),
                     model_item("test-provider/org/model-2", "Org Model 2"),
                 ],
                 query: LineEditor::default(),
@@ -2682,19 +2737,166 @@ mod tests {
         let rows = model_picker(&app, 80);
 
         assert_eq!(
-            row_text(&rows[3]),
-            "    model-0 (Model 0) [test-provider]",
-            "a row keeps the model id, its parenthesised name, and the provider badge"
+            row_text(&rows[4]),
+            "  ✓ model-0 [test-provider]",
+            "the current model leads, and a name that only restates its id is left out"
         );
         assert_eq!(
-            row_text(&rows[4]).trim_end(),
-            "→ ✓ model-1 (Model 1) [test-provider] · default",
-            "the selected row carries the default marker at the end"
+            row_text(&rows[5]).trim_end(),
+            "→   model-1 (Fancy Model) [test-provider] · default",
+            "a distinct name sits in parentheses and the default marker trails the badge"
         );
         assert_eq!(
-            row_text(&rows[5]),
-            "    org/model-2 (Org Model 2) [test-provider]",
-            "the model id is everything after the first slash"
+            row_text(&rows[6]),
+            "    org/model-2 [test-provider]",
+            "the model id is everything after the first slash, whose name restates it"
+        );
+    }
+
+    #[test]
+    fn model_picker_tail_rows_show_the_selected_model_name() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(3),
+                query: LineEditor::default(),
+                selected: 1,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        let name_row = body
+            .iter()
+            .position(|row| row.starts_with("  Model Name: "))
+            .expect("the tail carries the selected model name");
+        assert_eq!(body[name_row], "  Model Name: Model 1");
+        assert_eq!(
+            rows[name_row].spans[0].style,
+            theme::fg("muted"),
+            "the model name row is muted"
+        );
+        assert!(
+            body[name_row + 1].starts_with("  type filter")
+                && body[name_row + 1].ends_with("cancel"),
+            "the model name row sits above the footer: {:?}",
+            body[name_row + 1]
+        );
+
+        let app = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: Vec::new(),
+                query: LineEditor::default(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert!(
+            !body.iter().any(|row| row.contains("Model Name:")),
+            "an empty list has no model name row: {body:?}"
+        );
+        assert!(
+            body.iter().any(|row| row == "  No matching models"),
+            "the empty list keeps its own row: {body:?}"
+        );
+    }
+
+    #[test]
+    fn model_picker_tail_rows_show_the_catalog_refresh_state() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.model_catalog_refresh = Some(ModelCatalogRefreshRequest {
+                request_id: 1,
+                provider: "test-provider".to_owned(),
+            });
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::default(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        let refreshing = body
+            .iter()
+            .position(|row| row == "  Refreshing model catalogs…")
+            .expect("the refresh in flight is listed");
+        assert_eq!(
+            rows[refreshing].spans[0].style,
+            theme::fg("muted"),
+            "the refresh row is muted"
+        );
+
+        let app = app_with(|app| {
+            app.status = "Model catalog refresh failed: network unavailable".to_owned();
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::default(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        let failed = rows
+            .iter()
+            .find(|row| row_text(row).starts_with("Model catalog refresh failed"))
+            .expect("the failure is listed");
+        assert_eq!(
+            row_text(failed),
+            "Model catalog refresh failed: network unavailable"
+        );
+        assert_eq!(
+            failed.spans[0].style,
+            theme::fg("error"),
+            "the failure row is painted in the error color"
+        );
+    }
+
+    #[test]
+    fn model_picker_warns_without_a_scoped_model_list() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::default(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 120);
+        let body = rows.iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(
+            body[2], "Only showing models from configured providers. Use /login to add providers.",
+            "the picker warns above the query when the session has no scoped list"
+        );
+        assert_eq!(
+            rows[2].spans[0].style,
+            theme::fg("warning"),
+            "the warning is painted in the warning color"
+        );
+        assert!(
+            !body.iter().any(|row| row.contains("Scope:")),
+            "a session without a scoped list shows no scope row: {body:?}"
+        );
+    }
+
+    #[test]
+    fn model_picker_scope_row_has_no_indent() {
+        init_test_theme();
+        let app = app_with(|app| {
+            app.scoped_models = scoped_models(&["test-provider/model-0", "test-provider/model-1"]);
+            app.model_picker_scope = ModelScope::All;
+            app.model_picker = Some(ModelPicker {
+                items: model_items(2),
+                query: LineEditor::default(),
+                selected: 0,
+            });
+        });
+        let rows = model_picker(&app, 80);
+        assert_eq!(row_text(&rows[2]), "Scope: all | scoped");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row_text(row).contains("configured providers")),
+            "a session with a scoped list keeps the scope row instead of the warning"
         );
     }
 
@@ -2709,8 +2911,9 @@ mod tests {
             });
         });
         let rows = model_picker(&app, 80);
-        assert_eq!(row_text(&rows[2]), "> mod ");
-        let cursor = rows[2].spans.last().expect("the cursor space is a span");
+        let row = query_row(&rows);
+        assert_eq!(row_text(row), "> mod ");
+        let cursor = row.spans.last().expect("the cursor space is a span");
         assert_eq!(cursor.content.as_ref(), " ");
         assert!(
             cursor.style.add_modifier.contains(Modifier::REVERSED),
@@ -2726,14 +2929,14 @@ mod tests {
             });
         });
         let rows = model_picker(&app, 20);
+        let row = query_row(&rows);
         assert_eq!(
-            text::line_width(&rows[2]),
+            text::line_width(row),
             20,
             "the input stays on one row and clips to the width"
         );
         assert!(
-            rows[2]
-                .spans
+            row.spans
                 .last()
                 .is_some_and(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
             "the clipped input still ends with the cursor"
@@ -2886,12 +3089,15 @@ mod tests {
             });
         });
         let rows = model_picker(&app, 80);
-        assert_eq!(row_text(&rows[2]), "  Scope: all | scoped");
+        assert_eq!(row_text(&rows[2]), "Scope: all | scoped");
         assert_eq!(row_text(&rows[3]), ">  ");
         let body = rows.iter().map(row_text).collect::<Vec<_>>();
         assert!(
-            body.iter().any(|row| row.contains("model-0 (Model 0)"))
-                && body.iter().any(|row| row.contains("model-2 (Model 2)")),
+            body.iter()
+                .any(|row| row.contains("model-0 [test-provider]"))
+                && body
+                    .iter()
+                    .any(|row| row.contains("model-2 [test-provider]")),
             "the scoped models stay listed: {body:?}"
         );
         assert!(
@@ -4013,7 +4219,7 @@ mod tests {
         };
         format!(
             "{}{}{}{}",
-            theme::foreground("muted", "  Scope: "),
+            theme::foreground("muted", "Scope: "),
             all,
             theme::foreground("muted", " | "),
             scoped
@@ -4442,7 +4648,12 @@ mod tests {
         }
         if let Some(picker) = &app.model_picker {
             overlay.push_str(&theme::foreground("accent", "\n── Select model ──\n"));
-            if !app.scoped_models.is_empty() {
+            if app.scoped_models.is_empty() {
+                overlay.push_str(&theme::foreground(
+                    "warning",
+                    &format!("{MODEL_PICKER_NO_SCOPE_WARNING}\n"),
+                ));
+            } else {
                 overlay.push_str(&legacy_model_picker_scope_row(app.model_picker_scope));
                 overlay.push('\n');
             }
@@ -4453,6 +4664,8 @@ mod tests {
                 &picker.query,
                 app.model_picker_scope,
                 &app.scoped_models,
+                app.current_model_value.as_deref(),
+                app.default_model_value.as_deref(),
             );
             if filtered.is_empty() {
                 overlay.push_str(&theme::foreground("muted", "  No matching models\n"));
@@ -4483,6 +4696,28 @@ mod tests {
                     ));
                     overlay.push('\n');
                 }
+                overlay.push_str(&theme::foreground(
+                    "muted",
+                    &format!(
+                        "  Model Name: {}\n",
+                        model_picker_display_name(filtered[picker.selected])
+                    ),
+                ));
+            }
+            match model_picker_refresh_status(app) {
+                Some(ModelPickerRefreshStatus::Refreshing) => {
+                    overlay.push_str(&theme::foreground(
+                        "muted",
+                        "  Refreshing model catalogs…\n",
+                    ));
+                }
+                Some(ModelPickerRefreshStatus::Failed(status)) => {
+                    overlay.push_str(&theme::foreground(
+                        "error",
+                        &format!("{}\n", sanitize_single_line(status)),
+                    ));
+                }
+                None => {}
             }
             overlay.push_str(&legacy_hint_row(app, width, &model_picker_hints(app)));
         }

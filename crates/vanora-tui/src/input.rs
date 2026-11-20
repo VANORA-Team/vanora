@@ -2325,6 +2325,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         &picker.query,
                         app.model_picker_scope,
                         &app.scoped_models,
+                        current,
+                        app.default_model_value.as_deref(),
                     );
                     filtered
                         .iter()
@@ -2340,6 +2342,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             &picker.query,
             app.model_picker_scope,
             &app.scoped_models,
+            app.current_model_value.as_deref(),
+            app.default_model_value.as_deref(),
         );
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
             let value = filtered.get(picker.selected).map(|item| item.value.clone());
