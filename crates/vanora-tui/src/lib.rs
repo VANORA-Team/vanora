@@ -22347,7 +22347,7 @@ mod tests {
     fn quiet_startup_hides_the_header_rows() {
         init_test_theme();
         let mut app = test_app();
-        assert_eq!(widgets::header::header(&app).len(), 5);
+        assert_eq!(widgets::header::header(&app).len(), 7);
         app.quiet_startup = true;
         assert!(widgets::header::header(&app).is_empty());
     }

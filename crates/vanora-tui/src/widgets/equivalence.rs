@@ -716,10 +716,11 @@ mod tests {
             keymap.display_keys(keymap::TOOLS_EXPAND),
         );
         let help = format!(
-            "Press {} to show full startup help.",
+            "Press {} to show full startup help and loaded resources.",
             keymap.display_keys(keymap::TOOLS_EXPAND)
         );
         let mut rows = vec![
+            String::new(),
             format!(
                 " {}  {}",
                 theme::foreground("accent", "Vanora"),
@@ -736,18 +737,22 @@ mod tests {
                 )
             ),
         ];
-        for (label, names) in &app.startup_resources {
-            if names.is_empty() {
-                continue;
+        for (index, (label, names)) in app
+            .startup_resources
+            .iter()
+            .filter(|(_, names)| !names.is_empty())
+            .enumerate()
+        {
+            if index > 0 {
+                rows.push(String::new());
             }
-            rows.push(format!(
-                " {}",
-                theme::foreground(
-                    "dim",
-                    &format!("[{label}] {}", header::startup_resource_text(names))
-                )
+            rows.push(theme::foreground("mdHeading", &format!("[{label}]")));
+            rows.push(theme::foreground(
+                "dim",
+                &format!("  {}", header::startup_resource_text(names)),
             ));
         }
+        rows.push(String::new());
         rows
     }
 
