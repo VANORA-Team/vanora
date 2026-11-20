@@ -523,6 +523,9 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url: base_url.expect("Mistral has a registered endpoint"),
                     api_key,
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
                 })
             }
             ChatApi::PiMessages => {

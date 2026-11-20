@@ -43,6 +43,8 @@ pub(crate) struct MistralProvider {
     /// `https://api.mistral.ai`, without the `/v1` path.
     pub base_url: String,
     pub api_key: String,
+    /// Model compatibility settings; `supportsStrictMode` gates strict tools.
+    pub compat: Option<Value>,
 }
 
 impl MistralProvider {
@@ -236,9 +238,15 @@ impl MistralProvider {
             }
         }
 
+        let supports_strict_mode = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsStrictMode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let tool_definitions = tools
             .iter()
-            .map(mistral_function_tool)
+            .map(|tool| mistral_function_tool(tool, supports_strict_mode))
             .collect::<Result<Vec<_>>>()?;
         let mut request = json!({
             "model": self.model,
@@ -730,21 +738,35 @@ fn mistral_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-fn mistral_function_tool(tool: &ToolSpec) -> Result<Value> {
+fn mistral_function_tool(tool: &ToolSpec, supports_strict_mode: bool) -> Result<Value> {
     use crate::tool_sampling::{ConstrainedSampling, StrictSampling};
 
-    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling.as_ref()
-    else {
-        return Ok(json!({
+    let plain_tool = |parameters: &Value| {
+        json!({
             "type": "function",
             "function": {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.input_schema,
+                "parameters": parameters,
                 "strict": false
             }
-        }));
+        })
     };
+
+    let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling.as_ref()
+    else {
+        return Ok(plain_tool(&tool.input_schema));
+    };
+
+    if !supports_strict_mode {
+        if *strict == StrictSampling::Require {
+            bail!(
+                "Tool \"{}\" requires JSON-schema constrained sampling, but strict tools are unsupported.",
+                tool.name
+            );
+        }
+        return Ok(plain_tool(&tool.input_schema));
+    }
 
     match crate::make_strict_json_schema(&tool.input_schema) {
         Ok(parameters) => Ok(json!({
@@ -756,15 +778,7 @@ fn mistral_function_tool(tool: &ToolSpec) -> Result<Value> {
                 "strict": true
             }
         })),
-        Err(_) if matches!(strict, StrictSampling::Prefer) => Ok(json!({
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema,
-                "strict": false
-            }
-        })),
+        Err(_) if matches!(strict, StrictSampling::Prefer) => Ok(plain_tool(&tool.input_schema)),
         Err(error) => bail!(
             "Tool \"{}\" requires JSON-schema constrained sampling, but {error}.",
             tool.name
@@ -1858,6 +1872,7 @@ mod tests {
             model: "mistral-test".to_owned(),
             base_url: "https://api.mistral.ai".to_owned(),
             api_key: "test-key".to_owned(),
+            compat: None,
         }
     }
 
@@ -2013,5 +2028,45 @@ mod tests {
         let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["prompt_cache_key"], "session-1");
         assert!(events.is_empty(), "HTTP errors must not start the stream");
+    }
+}
+
+#[cfg(test)]
+mod strict_tool_tests {
+    use super::*;
+    use crate::tool_sampling::{ConstrainedSampling, StrictSampling};
+
+    fn strict_tool(policy: StrictSampling) -> ToolSpec {
+        ToolSpec {
+            name: "lookup".to_owned(),
+            description: "Look up a value".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema { strict: policy }),
+            execution_mode: None,
+        }
+    }
+
+    #[test]
+    fn strict_tools_are_opt_in() {
+        let tool = strict_tool(StrictSampling::Prefer);
+        let plain = mistral_function_tool(&tool, false).expect("plain tool");
+        assert_eq!(plain["function"]["strict"], false);
+        let strict = mistral_function_tool(&tool, true).expect("strict tool");
+        assert_eq!(strict["function"]["strict"], true);
+    }
+
+    #[test]
+    fn required_strict_tools_are_rejected_without_support() {
+        let tool = strict_tool(StrictSampling::Require);
+        let error = mistral_function_tool(&tool, false).expect_err("strict tool must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("requires JSON-schema constrained sampling")
+        );
     }
 }
