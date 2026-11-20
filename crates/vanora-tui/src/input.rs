@@ -4,8 +4,9 @@
 
 use crate::*;
 
-pub(crate) fn prompt_editor_active(app: &App) -> bool {
-    if app.is_view_only()
+/// A view-only guest or an overlay that owns its keys keeps the prompt editor out of play.
+fn prompt_overlay_open(app: &App) -> bool {
+    app.is_view_only()
         || app.search.is_some()
         || app.access_panel.is_some()
         || app.tool_detail_focus.is_some()
@@ -19,7 +20,10 @@ pub(crate) fn prompt_editor_active(app: &App) -> bool {
         || app.tree_label_edit.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
-    {
+}
+
+pub(crate) fn prompt_editor_active(app: &App) -> bool {
+    if prompt_overlay_open(app) {
         return false;
     }
     match app.state {
@@ -202,13 +206,13 @@ impl LineEditor {
 
     pub(crate) fn move_word_left(&mut self) {
         let graphemes = self.graphemes();
-        let cursor = prompt_word_cursor_left(&graphemes, self.cursor, 0);
+        let cursor = prompt_word_cursor_left(&graphemes, self.cursor);
         self.set_cursor(cursor);
     }
 
     pub(crate) fn move_word_right(&mut self) {
         let graphemes = self.graphemes();
-        let cursor = prompt_word_cursor_right(&graphemes, self.cursor, graphemes.len());
+        let cursor = prompt_word_cursor_right(&graphemes, self.cursor);
         self.set_cursor(cursor);
     }
 
@@ -277,14 +281,14 @@ impl LineEditor {
     fn kill_word_backward(&mut self, ring: &mut KillRing) -> bool {
         let graphemes = self.graphemes();
         let cursor = self.cursor.min(graphemes.len());
-        let start = prompt_word_cursor_left(&graphemes, cursor, 0);
+        let start = prompt_word_cursor_left(&graphemes, cursor);
         self.kill(ring, start, cursor, true)
     }
 
     fn kill_word_forward(&mut self, ring: &mut KillRing) -> bool {
         let graphemes = self.graphemes();
         let cursor = self.cursor.min(graphemes.len());
-        let end = prompt_word_cursor_right(&graphemes, cursor, graphemes.len());
+        let end = prompt_word_cursor_right(&graphemes, cursor);
         self.kill(ring, cursor, end, false)
     }
 
@@ -3306,13 +3310,17 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         if keymap.matches(&key, keymap::SUSPEND) {
             return Action::Suspend;
         }
-        if matches!(app.state, RunState::Running) {
-            if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
-                return Action::QueueFollowUp;
-            }
-            if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
-                return Action::Dequeue;
-            }
+        if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+            // Pi queues the follow-up while a run is streaming and otherwise treats the key
+            // like Enter, so an idle press submits instead of waiting for the next run.
+            return if app.state == RunState::Running {
+                Action::QueueFollowUp
+            } else {
+                submit_prompt_action(app)
+            };
+        }
+        if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
+            return Action::Dequeue;
         }
         if keymap.matches(&key, keymap::EDITOR_EXTERNAL) {
             return Action::ExternalEditor;
@@ -3534,6 +3542,16 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if app.state == RunState::Running && app.has_pending_session_operation() {
         if keymap.matches(&key, keymap::APP_INTERRUPT) {
             return Action::Cancel;
+        }
+        // Compaction and other pending operations keep the run going, so Pi still queues a
+        // follow-up there and restores the queue on dequeue.
+        if !prompt_overlay_open(app) {
+            if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+                return Action::QueueFollowUp;
+            }
+            if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
+                return Action::Dequeue;
+            }
         }
         if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);

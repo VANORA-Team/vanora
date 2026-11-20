@@ -7711,12 +7711,7 @@ impl App {
     fn move_prompt_cursor_word_left(&mut self) {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
-        let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
-        let target = if cursor == line_start && line_start > 0 {
-            line_start - 1
-        } else {
-            prompt_word_cursor_left(&graphemes[..line_end], cursor, line_start)
-        };
+        let target = prompt_word_cursor_left(&graphemes, cursor);
         self.cursor = self.snap_prompt_cursor_to_paste_marker(target, -1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
@@ -7726,12 +7721,7 @@ impl App {
     fn move_prompt_cursor_word_right(&mut self) {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.cursor.min(graphemes.len());
-        let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
-        let target = if cursor == line_end && line_end < graphemes.len() {
-            line_end + 1
-        } else {
-            prompt_word_cursor_right(&graphemes, cursor, line_end)
-        };
+        let target = prompt_word_cursor_right(&graphemes, cursor);
         self.cursor = self.snap_prompt_cursor_to_paste_marker(target, 1);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
@@ -7828,14 +7818,7 @@ impl App {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.snap_prompt_cursor_to_paste_marker(self.cursor, -1);
         self.cursor = cursor;
-        let (line_start, line_end) = prompt_line_bounds(&graphemes, cursor);
-        if cursor == line_start {
-            if cursor > 0 {
-                self.kill_prompt_range(cursor - 1, cursor, true);
-            }
-            return;
-        }
-        let start = prompt_word_cursor_left(&graphemes[..line_end], cursor, line_start);
+        let start = prompt_word_cursor_left(&graphemes, cursor);
         self.kill_prompt_range(start, cursor, true);
     }
 
@@ -7844,14 +7827,7 @@ impl App {
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
         let cursor = self.snap_prompt_cursor_to_paste_marker(self.cursor, 1);
         self.cursor = cursor;
-        let (_, line_end) = prompt_line_bounds(&graphemes, cursor);
-        if cursor == line_end {
-            if line_end < graphemes.len() {
-                self.kill_prompt_range(cursor, cursor + 1, false);
-            }
-            return;
-        }
-        let end = prompt_word_cursor_right(&graphemes, cursor, line_end);
+        let end = prompt_word_cursor_right(&graphemes, cursor);
         self.kill_prompt_range(cursor, end, false);
     }
 
@@ -16052,10 +16028,11 @@ fn prompt_line_bounds(graphemes: &[&str], cursor: usize) -> (usize, usize) {
     (line_start, line_end)
 }
 
-fn prompt_word_cursor_left(graphemes: &[&str], cursor: usize, line_start: usize) -> usize {
+/// One word back from `cursor` in the whole prompt: the newline after a line start counts as
+/// whitespace, so a single step skips it and the word before it, like Pi's editor.
+fn prompt_word_cursor_left(graphemes: &[&str], cursor: usize) -> usize {
     let cursor = cursor.min(graphemes.len());
-    let line_start = line_start.min(cursor);
-    let text_before_cursor = graphemes[line_start..cursor].concat();
+    let text_before_cursor = graphemes[..cursor].concat();
     let mut segments = text_before_cursor.split_word_bounds().collect::<Vec<_>>();
     let mut consumed = 0;
 
@@ -16093,10 +16070,11 @@ fn prompt_word_cursor_left(graphemes: &[&str], cursor: usize, line_start: usize)
     cursor.saturating_sub(consumed)
 }
 
-fn prompt_word_cursor_right(graphemes: &[&str], cursor: usize, line_end: usize) -> usize {
-    let cursor = cursor.min(line_end).min(graphemes.len());
-    let line_end = line_end.min(graphemes.len());
-    let text_after_cursor = graphemes[cursor..line_end].concat();
+/// One word forward from `cursor` in the whole prompt: the newline ending a line counts as
+/// whitespace, so a single step skips it and stops at the word on the next line.
+fn prompt_word_cursor_right(graphemes: &[&str], cursor: usize) -> usize {
+    let cursor = cursor.min(graphemes.len());
+    let text_after_cursor = graphemes[cursor..].concat();
     let mut segments = text_after_cursor.split_word_bounds().peekable();
     let mut consumed = 0;
 
@@ -20335,6 +20313,205 @@ mod tests {
             handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
             Action::Dequeue
         ));
+    }
+
+    #[test]
+    fn alt_enter_submits_and_alt_up_dequeues_without_a_run() {
+        let mut app = test_app();
+        app.prompt = "hello".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::Submit(prompt) if prompt == "hello"
+        ));
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+            Action::Dequeue
+        ));
+    }
+
+    #[test]
+    fn alt_enter_queues_and_alt_up_dequeues_during_compaction() {
+        let mut app = test_app();
+        app.state = RunState::Running;
+        app.manual_compaction_pending = true;
+        app.prompt = "follow up".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::QueueFollowUp
+        ));
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
+            Action::Dequeue
+        ));
+    }
+
+    #[test]
+    fn alt_enter_and_alt_up_stay_out_of_pickers_and_interactions() {
+        let mut picker_app = test_app();
+        picker_app.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: LineEditor::default(),
+            selected: 0,
+        });
+        assert!(!matches!(
+            handle_key(
+                &mut picker_app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::QueueFollowUp
+        ));
+        assert!(!matches!(
+            handle_key(
+                &mut picker_app,
+                KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
+                80
+            ),
+            Action::Dequeue
+        ));
+
+        let mut compaction = test_app();
+        compaction.state = RunState::Running;
+        compaction.manual_compaction_pending = true;
+        compaction.model_picker = Some(ModelPicker {
+            items: Vec::new(),
+            query: LineEditor::default(),
+            selected: 0,
+        });
+        assert!(matches!(
+            handle_key(
+                &mut compaction,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::None
+        ));
+
+        let mut interaction = test_app();
+        interaction.state = RunState::AwaitingInteraction;
+        assert!(matches!(
+            handle_key(
+                &mut interaction,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                80
+            ),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn alt_word_moves_cross_prompt_lines_in_one_step() {
+        let mut app = test_app();
+        app.prompt = "alpha beta\ngamma delta".to_owned();
+        app.cursor = "alpha beta\n".graphemes(true).count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(
+            app.cursor, 6,
+            "alt+left skips the newline and stops at the start of the previous word"
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(app.cursor, 10, "alt+right stops at the end of beta");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(
+            app.cursor, 16,
+            "alt+right skips the newline and stops at the end of gamma"
+        );
+    }
+
+    #[test]
+    fn word_deletes_take_the_newline_in_one_step() {
+        let mut app = test_app();
+        app.prompt = "alpha beta\ngamma delta".to_owned();
+        app.cursor = "alpha beta\n".graphemes(true).count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(
+            app.prompt, "alpha gamma delta",
+            "ctrl+w takes the previous word and the newline behind the line start"
+        );
+        assert_eq!(app.cursor, 6);
+
+        let mut app = test_app();
+        app.prompt = "alpha beta\ngamma delta".to_owned();
+        app.cursor = "alpha beta".graphemes(true).count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(
+            app.prompt, "alpha beta delta",
+            "alt+d takes the newline ahead of the line end and the next word"
+        );
+        assert_eq!(app.cursor, 10);
+    }
+
+    #[test]
+    fn word_edits_stop_at_the_prompt_edges() {
+        let mut app = test_app();
+        app.prompt = "alpha\nbeta".to_owned();
+        let end = app.prompt.graphemes(true).count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(app.cursor, 0, "alt+left at the start stays put");
+        app.cursor = end;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(app.cursor, end, "alt+right at the end stays put");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(app.prompt, "alpha\n");
+        app.cursor = 0;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            80,
+        );
+        assert_eq!(
+            app.prompt, "alpha\n",
+            "ctrl+w at the start keeps the prompt"
+        );
+        app.cursor = app.prompt.graphemes(true).count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            80,
+        );
+        assert_eq!(app.prompt, "alpha\n", "alt+d at the end keeps the prompt");
     }
 
     #[test]
