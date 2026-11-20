@@ -17815,6 +17815,7 @@ fn draw(
     let editor_padding = app.editor_padding_x.min(3);
     let output_padding = app.output_pad.min(1);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
+    let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
     let prompt_input_width = safe_width.saturating_sub(editor_padding * 2).max(1);
     let interaction_label_width = display_width("? ");
     let interaction_input_width = safe_width
@@ -17916,12 +17917,36 @@ fn draw(
     let editor_top_row = editor_bottom_row.saturating_sub(input_rows + 1);
     let pending_start_row = editor_top_row.saturating_sub(pending_rows);
     let editor_content_start = editor_top_row.saturating_add(1);
-    // No row is reserved for a status line or a rule: the transcript runs down to the row above the
-    // queued messages, and the editor's top border follows them directly.
-    let chat_bottom_row = pending_start_row.saturating_sub(1);
+    let base_lines = if let Some(panel) = &app.durable_panel {
+        Some(render_durable_panel(panel))
+    } else {
+        app.access_panel.as_ref().map(render_access_panel)
+    };
+    // An open access or durable panel takes precedence over the TODO panel; input handling keeps
+    // both combinations unreachable today.
+    let todos_body = app.show_todos && app.durable_panel.is_none();
+    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
     let transcript_start = 1usize;
+    // An open picker or login panel is docked above the queued messages and the editor instead of
+    // being appended to the document, so scrolling the history cannot carry it off the screen.
+    // The rows come out of the transcript window, which keeps at least one row of history.
+    let dock_overlay = if base_lines.is_none() && !todos_body && !goal_body {
+        overlay_lines(
+            &widgets::overlays::transcript_dock(app, overlay_width),
+            output_width,
+        )
+    } else {
+        Vec::new()
+    };
+    let dock_overlay_rows = dock_overlay
+        .len()
+        .min(pending_start_row.saturating_sub(transcript_start + 1));
+    let dock_overlay_start_row = pending_start_row.saturating_sub(dock_overlay_rows);
+    // No row is reserved for a status line or a rule: the transcript runs down to the row above the
+    // docked panel or the queued messages, and the editor's top border follows them directly.
+    let chat_bottom_row = dock_overlay_start_row.saturating_sub(1);
     let keymap = app.keymap.current();
     let (tab_strip, tab_hits) =
         widgets::tab_strip::tab_strip(tabs, active_tab, safe_width, app.spinner_frame);
@@ -17942,19 +17967,9 @@ fn draw(
         .saturating_sub(transcript_start)
         .max(1);
 
-    let base_lines = if let Some(panel) = &app.durable_panel {
-        Some(render_durable_panel(panel))
-    } else {
-        app.access_panel.as_ref().map(render_access_panel)
-    };
-    let overlay =
-        widgets::overlays::transcript_overlay(app, output_width.min(usize::from(u16::MAX)) as u16);
-    // An open access or durable panel takes precedence over the TODO panel; input handling keeps
-    // both combinations unreachable today.
-    let todos_body = app.show_todos && app.durable_panel.is_none();
-    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body;
     let hits = if let Some(base_lines) = base_lines {
         let mut content = base_lines;
+        let overlay = widgets::overlays::transcript_overlay(app, overlay_width);
         widgets::text::append_rows(&mut content, &overlay);
         let lines = TranscriptLines::from_text(
             document_prefix,
@@ -18023,7 +18038,8 @@ fn draw(
         };
         let mut rows = TranscriptHitRows::default();
         app.transcript.with_rendered(&request, |rendered| {
-            let overlay_lines = overlay_lines(&overlay, output_width);
+            let overlay_lines =
+                overlay_lines(&widgets::overlays::transcript_document(app), output_width);
             let lines = TranscriptLines::with_cached(document_prefix, rendered, overlay_lines);
             rows = draw_transcript_lines(
                 frame,
@@ -18063,6 +18079,21 @@ fn draw(
         }
     }
 
+    // The dock clips an open picker from the bottom: a panel taller than the rows left above the
+    // editor keeps its first rows instead of painting over the footer.
+    for (offset, line) in dock_overlay
+        .iter()
+        .take(dock_overlay_rows)
+        .cloned()
+        .enumerate()
+    {
+        let mut line = line;
+        if output_padding > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
+        }
+        paint_line(frame, dock_overlay_start_row.saturating_add(offset), line);
+    }
     for (offset, line) in pending_lines.into_iter().enumerate() {
         paint_line(frame, pending_start_row.saturating_add(offset), line);
     }
@@ -28217,6 +28248,62 @@ mod tests {
         (frame_rows(frame.buffer_mut(), width, height), drawn)
     }
 
+    /// An app whose transcript is long enough to scroll a 24-row window.
+    fn scrollable_app() -> App {
+        let mut app = test_app();
+        app.state = RunState::Editing;
+        let history = (0..40)
+            .map(|index| format!("history row {index}\n"))
+            .collect::<String>();
+        app.transcript.push_str(&history);
+        app
+    }
+
+    fn model_picker_state(count: usize) -> ModelPicker {
+        ModelPicker {
+            items: (0..count)
+                .map(|index| PromptAutocompleteItem {
+                    value: format!("test-provider/model-{index}"),
+                    label: format!("model {index}"),
+                    description: format!("Model {index}"),
+                    is_directory: false,
+                })
+                .collect(),
+            query: String::new(),
+            selected: 0,
+        }
+    }
+
+    fn session_picker_state() -> SessionPicker {
+        SessionPicker {
+            items: Vec::new(),
+            selected: 0,
+            rename: None,
+            query: String::new(),
+            scope: SessionScope::All,
+            pending_delete: None,
+            sort: SessionSort::Recent,
+            current_dir: None,
+            current_session: None,
+            show_path: false,
+            named_only: false,
+        }
+    }
+
+    fn settings_picker_state() -> SettingsPicker {
+        SettingsPicker {
+            items: Vec::new(),
+            selected: 0,
+        }
+    }
+
+    /// The screen row the first row containing `marker` paints on.
+    fn picker_row(rows: &[String], marker: &str) -> usize {
+        rows.iter()
+            .position(|row| row.contains(marker))
+            .unwrap_or_else(|| panic!("the row {marker:?} is painted: {rows:?}"))
+    }
+
     /// The rows the editor box draws, in row order: its top border, its input rows and its bottom
     /// border.
     fn editor_box_rows(rows: &[String]) -> (usize, usize) {
@@ -28329,6 +28416,195 @@ mod tests {
                 .iter()
                 .any(|row| row.trim_end() == "─".repeat(80)),
             "no constant rule sits between the transcript and the editor: {rows:?}"
+        );
+    }
+
+    /// Asserts one picker case opens inside the dock and keeps its rows while the history scrolls.
+    fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mut App)) {
+        let mut app = scrollable_app();
+        let (closed_rows, closed) = draw_rows(&app, tabs, 80, 24);
+
+        open(&mut app);
+        assert!(
+            app.transcript_overlay_blocks_selection(),
+            "{label}: the docked panel keeps the transcript unselectable"
+        );
+        let (rows, drawn) = draw_rows(&app, tabs, 80, 24);
+        let dock_rows = closed.painted_rows - drawn.painted_rows;
+        let dock_start = drawn.painted_rows + 1;
+        assert!(
+            dock_rows > 1,
+            "{label}: the picker rows come out of the transcript window: {dock_rows}"
+        );
+        assert_eq!(
+            picker_row(&rows, marker),
+            dock_start,
+            "{label}: the picker opens on the row under the transcript: {rows:?}"
+        );
+        assert_eq!(
+            editor_box_rows(&rows).0,
+            dock_start + dock_rows,
+            "{label}: the picker ends on the row above the editor: {rows:?}"
+        );
+        assert!(
+            drawn.transcript.rows.is_empty(),
+            "{label}: the panel rows are not selectable transcript rows"
+        );
+        assert_eq!(
+            transcript_press(
+                &drawn.transcript,
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    dock_start.min(usize::from(u16::MAX)) as u16,
+                    0
+                )
+            ),
+            TranscriptPress::Nothing,
+            "{label}: a press on the panel starts no transcript selection"
+        );
+
+        let scrolled_by = 4;
+        app.scroll_from_bottom = scrolled_by;
+        let (scrolled_rows, scrolled) = draw_rows(&app, tabs, 80, 24);
+        assert_eq!(
+            scrolled.painted_rows, drawn.painted_rows,
+            "{label}: the window keeps its rows while the history scrolls"
+        );
+        assert_eq!(
+            picker_row(&scrolled_rows, marker),
+            dock_start,
+            "{label}: the panel keeps its screen row: {scrolled_rows:?}"
+        );
+        for offset in 0..dock_rows {
+            assert_eq!(
+                scrolled_rows[dock_start + offset],
+                rows[dock_start + offset],
+                "{label}: docked row {offset} does not move with the history"
+            );
+        }
+        assert_eq!(
+            scrolled_rows[1 + scrolled_by],
+            rows[1],
+            "{label}: the history scrolled under the fixed panel"
+        );
+
+        app.scroll_from_bottom = 0;
+        app.model_picker = None;
+        app.session_picker = None;
+        app.settings_picker = None;
+        let (restored_rows, restored) = draw_rows(&app, tabs, 80, 24);
+        assert_eq!(
+            restored.painted_rows, closed.painted_rows,
+            "{label}: closing the picker gives its rows back to the transcript"
+        );
+        assert_eq!(
+            restored_rows, closed_rows,
+            "{label}: closing the picker restores the layout"
+        );
+    }
+
+    #[test]
+    fn an_open_picker_docks_above_the_editor_and_ignores_the_history_scroll() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        assert_picker_is_docked(&tabs, "model", "Select model", |app| {
+            app.model_picker = Some(model_picker_state(0));
+        });
+        assert_picker_is_docked(&tabs, "session", "Resume Session (All)", |app| {
+            app.session_picker = Some(session_picker_state());
+        });
+        assert_picker_is_docked(&tabs, "settings", "Settings", |app| {
+            app.settings_picker = Some(settings_picker_state());
+        });
+    }
+
+    #[test]
+    fn a_tall_picker_clips_to_the_rows_above_the_editor() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(10));
+        let footer = widgets::footer::footer_lines(&app, &tabs, 0, 80);
+        let (pwd, stats) = (footer[0].to_string(), footer[1].to_string());
+        let rule = "─".repeat(80);
+
+        // 24 rows hold the whole picker: header, filter, ten items, the hint row and the closing blank.
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+        let (editor_top, _) = editor_box_rows(&rows);
+        assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 1);
+        assert_eq!(
+            editor_top - (drawn.painted_rows + 1),
+            14,
+            "the whole picker takes its content rows: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("type filter")),
+            "the picker keeps its hint row: {rows:?}"
+        );
+
+        // 12 rows hold five dock rows: the picker is clipped from the bottom, above the editor.
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 12);
+        assert_eq!(drawn.painted_rows, 1, "the history keeps one row");
+        assert_eq!(picker_row(&rows, "Select model"), 2);
+        assert_eq!(
+            editor_box_rows(&rows).0,
+            7,
+            "the editor's top border: {rows:?}"
+        );
+        assert_eq!(rows[7].trim_end(), rule);
+        assert!(
+            !rows.iter().any(|row| row.contains("type filter")),
+            "the clipped rows never reach the hint or the footer: {rows:?}"
+        );
+        assert_eq!(rows[10].trim_end(), pwd.trim_end());
+        assert_eq!(rows[11].trim_end(), stats.trim_end());
+
+        // 8 rows hold the header row alone.
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
+        assert_eq!(drawn.painted_rows, 1);
+        assert_eq!(picker_row(&rows, "Select model"), 2);
+        assert_eq!(
+            editor_box_rows(&rows).0,
+            3,
+            "the editor's top border: {rows:?}"
+        );
+        assert_eq!(rows[3].trim_end(), rule);
+        assert!(
+            !rows.iter().any(|row| row.contains("No matching models")),
+            "only the header row fits: {rows:?}"
+        );
+        assert_eq!(rows[6].trim_end(), pwd.trim_end());
+        assert_eq!(rows[7].trim_end(), stats.trim_end());
+    }
+
+    #[test]
+    fn a_picker_yields_the_dock_when_no_row_is_left_above_the_editor() {
+        init_test_theme();
+        let tabs = vec![crate::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = scrollable_app();
+        app.model_picker = Some(model_picker_state(10));
+
+        let (rows, drawn) = draw_rows(&app, &tabs, 80, 6);
+
+        assert_eq!(
+            drawn.painted_rows, 1,
+            "the transcript keeps its one row above the editor"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("Select model")),
+            "the docked picker leaves the screen rather than covering the editor: {rows:?}"
         );
     }
 

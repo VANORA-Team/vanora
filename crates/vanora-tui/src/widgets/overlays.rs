@@ -27,21 +27,47 @@ use crate::{
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    push_document_blocks(&mut lines, app);
+    push_dock_blocks(&mut lines, app, width);
+    lines
+}
+
+/// The rows the transcript document appends after the history: the streamed tool calls and the
+/// agent interaction prompt. The pickers and the login panel are not part of the document.
+pub(crate) fn transcript_document(app: &App) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    push_document_blocks(&mut lines, app);
+    lines
+}
+
+/// The picker and login rows the dock fixes between the transcript and the editor, so opening a
+/// picker does not put it inside the rows the transcript scrolls.
+pub(crate) fn transcript_dock(app: &App, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    push_dock_blocks(&mut lines, app, width);
+    lines
+}
+
+/// Appends the rows that stay in the scrolling document.
+fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App) {
     // An open access or durable panel replaces the transcript body and takes over the rows below
     // it, so the streamed calls and the interaction prompt are not shown with it.
     if app.access_panel.is_none() && app.durable_panel.is_none() {
-        push_block(&mut lines, streaming_tool_calls(app));
-        push_block(&mut lines, interaction(app));
+        push_block(lines, streaming_tool_calls(app));
+        push_block(lines, interaction(app));
     }
-    push_block(&mut lines, thinking_picker(app, width));
-    push_block(&mut lines, theme_picker(app, width));
-    push_block(&mut lines, session_picker(app, width));
-    push_block(&mut lines, branch_picker(app, width));
-    push_block(&mut lines, settings_picker(app, width));
-    push_block(&mut lines, model_picker(app, width));
-    push_block(&mut lines, scoped_models_editor(app, width));
-    push_block(&mut lines, login_panel(app));
-    lines
+}
+
+/// Appends the rows the dock pins above the editor.
+fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
+    push_block(lines, thinking_picker(app, width));
+    push_block(lines, theme_picker(app, width));
+    push_block(lines, session_picker(app, width));
+    push_block(lines, branch_picker(app, width));
+    push_block(lines, settings_picker(app, width));
+    push_block(lines, model_picker(app, width));
+    push_block(lines, scoped_models_editor(app, width));
+    push_block(lines, login_panel(app));
 }
 
 /// Appends the rows of one block, leaving out its leading separator blank row once rows are
