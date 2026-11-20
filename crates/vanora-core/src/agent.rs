@@ -301,6 +301,7 @@ fn is_retryable_error_text(error_text: &str) -> bool {
             r"|upstream.?connect|reset before headers|socket hang up",
             r"|socket connection was closed|timed? out|timeout|terminated",
             r"|websocket.?closed|websocket.?error",
+            r"|websocket.?connection.?limit.?reached",
             r"|ended without|stream ended before message_stop",
             r"|stream ended before a terminal response event",
             r"|http2 request did not get a response",
