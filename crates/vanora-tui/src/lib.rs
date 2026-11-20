@@ -494,6 +494,8 @@ impl SessionMode {
     }
 }
 
+type ModelCatalogRefreshResult = std::result::Result<Vec<PromptAutocompleteItem>, String>;
+
 enum UiEvent {
     PromptAutocompleteResults {
         request_id: u64,
@@ -512,6 +514,11 @@ enum UiEvent {
         announce: bool,
     },
     CommandRefreshFailed(String),
+    ModelCatalogRefreshed {
+        request_id: u64,
+        provider: String,
+        result: ModelCatalogRefreshResult,
+    },
     Agent(AgentEvent),
     AgentState {
         goal: GoalState,
@@ -978,7 +985,7 @@ enum PromptAutocompleteContext {
     CommandArgument { command: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PromptAutocompleteItem {
     value: String,
     label: String,
@@ -3705,6 +3712,18 @@ fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> St
     format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModelCatalogRefreshRequest {
+    request_id: u64,
+    provider: String,
+}
+
+#[derive(Clone)]
+struct ModelCatalogRefreshSink {
+    tab_id: usize,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
 struct App {
     provider_label: String,
     api_label: Option<String>,
@@ -3855,6 +3874,9 @@ struct App {
     access_panel: Option<AccessPanel>,
     model_picker: Option<ModelPicker>,
     model_picker_scope: ModelScope,
+    model_catalog_refresh: Option<ModelCatalogRefreshRequest>,
+    next_model_catalog_refresh_id: u64,
+    model_catalog_refresh_sink: Option<ModelCatalogRefreshSink>,
     theme_picker: Option<ThemePicker>,
     thinking_picker: Option<ThinkingPicker>,
     login: Option<login::LoginUi>,
@@ -3993,6 +4015,10 @@ impl Tab {
             );
         }
         app.model_autocomplete_items = model_autocomplete_items;
+        app.model_catalog_refresh_sink = Some(ModelCatalogRefreshSink {
+            tab_id: id,
+            event_tx: event_tx.clone(),
+        });
         app.task_completion_notification_mode = settings.task_completion_notification_mode;
         app.thinking_autocomplete_items = thinking_autocomplete_items;
         app.scoped_model_options = scoped_model_options;
@@ -4417,6 +4443,78 @@ fn reset_double_key_timers(app: &mut App) {
     app.last_escape = None;
 }
 
+fn autocomplete_value_provider(value: &str) -> Option<&str> {
+    value
+        .split_once('/')
+        .map(|(provider, _)| provider)
+        .filter(|provider| !provider.is_empty())
+}
+
+fn merge_model_autocomplete_items(
+    old_items: Vec<PromptAutocompleteItem>,
+    provider: &str,
+    refreshed: Vec<PromptAutocompleteItem>,
+    current_model: Option<&str>,
+) -> Vec<PromptAutocompleteItem> {
+    let mut seen = HashSet::new();
+    let mut refreshed = refreshed
+        .into_iter()
+        .filter(|item| autocomplete_value_provider(&item.value) == Some(provider))
+        .filter(|item| seen.insert(item.value.clone()))
+        .collect::<Vec<_>>();
+    if let Some(current_model) = current_model
+        && autocomplete_value_provider(current_model) == Some(provider)
+        && !refreshed.iter().any(|item| item.value == current_model)
+    {
+        let current_item = old_items
+            .iter()
+            .find(|item| item.value == current_model)
+            .cloned()
+            .unwrap_or_else(|| {
+                let model = current_model
+                    .strip_prefix(&format!("{provider}/"))
+                    .unwrap_or(current_model);
+                prompt_model_autocomplete_item(provider, model, None)
+            });
+        refreshed.push(current_item);
+    }
+    let insert_at = old_items
+        .iter()
+        .position(|item| autocomplete_value_provider(&item.value) == Some(provider));
+    let mut merged = old_items
+        .into_iter()
+        .filter(|item| autocomplete_value_provider(&item.value) != Some(provider))
+        .collect::<Vec<_>>();
+    let insert_at = insert_at.unwrap_or(merged.len()).min(merged.len());
+    merged.splice(insert_at..insert_at, refreshed);
+    merged
+}
+
+async fn refresh_model_catalog_items(provider: &str) -> ModelCatalogRefreshResult {
+    // Core's default refresh options are network-enabled and non-forcing; the explicit
+    // timeout keeps this interactive refresh bounded like the startup refresh.
+    let timeout = Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS);
+    let completed =
+        vanora_core::refresh_provider_model_catalog_with_timeout(provider, None, None, timeout)
+            .await;
+    if !completed {
+        return Err(format!("timed out after {} ms", timeout.as_millis()));
+    }
+    let config = ModelConfig::load_default().map_err(|error| format!("{error:#}"))?;
+    let records = config
+        .chat_models(provider)
+        .map_err(|error| format!("{error:#}"))?;
+    let mut seen = HashSet::new();
+    Ok(records
+        .into_iter()
+        .filter_map(|record| {
+            let item =
+                prompt_model_autocomplete_item(&record.provider, &record.id, Some(&record.name));
+            seen.insert(item.value.clone()).then_some(item)
+        })
+        .collect())
+}
+
 impl App {
     fn new(
         provider_label: impl AsRef<str>,
@@ -4564,6 +4662,9 @@ impl App {
             access_panel: None,
             model_picker: None,
             model_picker_scope: ModelScope::All,
+            model_catalog_refresh: None,
+            next_model_catalog_refresh_id: 1,
+            model_catalog_refresh_sink: None,
             theme_picker: None,
             thinking_picker: None,
             login: None,
@@ -4585,6 +4686,144 @@ impl App {
             queue_modes_initialized: false,
             workspace_root: None,
             bash_running: false,
+        }
+    }
+
+    fn model_catalog_refresh_provider(&self) -> Option<String> {
+        self.current_model_value
+            .as_deref()
+            .and_then(autocomplete_value_provider)
+            .or_else(|| {
+                self.model_autocomplete_items
+                    .first()
+                    .and_then(|item| autocomplete_value_provider(&item.value))
+            })
+            .map(str::to_owned)
+    }
+
+    fn begin_model_catalog_refresh(&mut self) -> Option<ModelCatalogRefreshRequest> {
+        if self.remote_access.is_some() {
+            return None;
+        }
+        let provider = self.model_catalog_refresh_provider()?;
+        if let Some(existing) = self.model_catalog_refresh.as_ref()
+            && existing.provider == provider
+        {
+            self.status = "Refreshing model catalogs…".to_owned();
+            return None;
+        }
+        let request = ModelCatalogRefreshRequest {
+            request_id: self.next_model_catalog_refresh_id,
+            provider,
+        };
+        self.next_model_catalog_refresh_id =
+            self.next_model_catalog_refresh_id.wrapping_add(1).max(1);
+        self.model_catalog_refresh = Some(request.clone());
+        self.status = "Refreshing model catalogs…".to_owned();
+        Some(request)
+    }
+
+    fn spawn_model_catalog_refresh(&mut self) {
+        let Some(sink) = self.model_catalog_refresh_sink.clone() else {
+            return;
+        };
+        let Some(request) = self.begin_model_catalog_refresh() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let result = refresh_model_catalog_items(&request.provider).await;
+            let _ = sink.event_tx.send((
+                sink.tab_id,
+                UiEvent::ModelCatalogRefreshed {
+                    request_id: request.request_id,
+                    provider: request.provider,
+                    result,
+                },
+            ));
+        });
+    }
+
+    fn cancel_model_catalog_refresh(&mut self) {
+        self.model_catalog_refresh = None;
+    }
+
+    fn selected_model_picker_value(&self) -> Option<String> {
+        let picker = self.model_picker.as_ref()?;
+        let filtered = filtered_model_picker_items(
+            &picker.items,
+            &picker.query,
+            self.model_picker_scope,
+            &self.scoped_models,
+        );
+        filtered.get(picker.selected).map(|item| item.value.clone())
+    }
+
+    fn model_picker_selected_index(
+        &self,
+        items: &[PromptAutocompleteItem],
+        value: Option<&str>,
+    ) -> usize {
+        let Some(picker) = self.model_picker.as_ref() else {
+            return 0;
+        };
+        let filtered = filtered_model_picker_items(
+            items,
+            &picker.query,
+            self.model_picker_scope,
+            &self.scoped_models,
+        );
+        value
+            .and_then(|value| filtered.iter().position(|item| item.value == value))
+            .or_else(|| {
+                self.current_model_value
+                    .as_deref()
+                    .and_then(|current| filtered.iter().position(|item| item.value == current))
+            })
+            .unwrap_or(0)
+    }
+
+    fn apply_model_catalog_refresh(
+        &mut self,
+        request_id: u64,
+        provider: &str,
+        result: ModelCatalogRefreshResult,
+    ) {
+        let matches = self.model_catalog_refresh.as_ref().is_some_and(|request| {
+            request.request_id == request_id && request.provider == provider
+        });
+        if !matches {
+            return;
+        }
+        self.model_catalog_refresh = None;
+        if self.model_picker.is_none()
+            || self.model_catalog_refresh_provider().as_deref() != Some(provider)
+        {
+            return;
+        }
+        match result {
+            Ok(items) => {
+                let selected = self.selected_model_picker_value();
+                let old_items = std::mem::take(&mut self.model_autocomplete_items);
+                self.model_autocomplete_items = merge_model_autocomplete_items(
+                    old_items,
+                    provider,
+                    items,
+                    self.current_model_value.as_deref(),
+                );
+                let picker_items = self.model_autocomplete_items.clone();
+                let selected = self.model_picker_selected_index(&picker_items, selected.as_deref());
+                if let Some(picker) = self.model_picker.as_mut() {
+                    picker.items = picker_items;
+                    picker.selected = selected;
+                }
+                self.status = "Model catalog refreshed".to_owned();
+            }
+            Err(error) => {
+                self.status = format!(
+                    "Model catalog refresh failed: {}",
+                    sanitize_terminal_text(&error)
+                );
+            }
         }
     }
 
@@ -5607,6 +5846,13 @@ impl App {
             }
             UiEvent::CommandRefreshFailed(message) => {
                 self.status = sanitize_terminal_text(&message);
+            }
+            UiEvent::ModelCatalogRefreshed {
+                request_id,
+                provider,
+                result,
+            } => {
+                self.apply_model_catalog_refresh(request_id, &provider, result);
             }
             UiEvent::QueueModesInfo {
                 steering,
@@ -23838,6 +24084,172 @@ mod tests {
             handle_key(&mut app, key(KeyCode::Enter), 80),
             Action::SelectModel(value) if value == "anthropic/claude"
         ));
+    }
+
+    #[test]
+    fn model_catalog_refresh_updates_items_and_keeps_picker_query_and_selection() {
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-4", Some("GPT-4")),
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        app.model_picker = Some(ModelPicker {
+            items: app.model_autocomplete_items.clone(),
+            query: "gpt".to_owned(),
+            selected: 1,
+        });
+        let selected_before = app.selected_model_picker_value().unwrap();
+        let request = app.begin_model_catalog_refresh().unwrap();
+        assert_eq!(request.provider, "openai");
+        assert_eq!(app.status, "Refreshing model catalogs…");
+
+        app.handle_worker_event(UiEvent::ModelCatalogRefreshed {
+            request_id: request.request_id,
+            provider: request.provider,
+            result: Ok(vec![
+                prompt_model_autocomplete_item("openai", "gpt-6", Some("GPT-6")),
+                prompt_model_autocomplete_item("openai", "gpt-4", Some("GPT-4")),
+                prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            ]),
+        });
+
+        assert_eq!(app.status, "Model catalog refreshed");
+        assert!(app.model_catalog_refresh.is_none());
+        assert!(
+            app.model_autocomplete_items
+                .iter()
+                .any(|item| item.value == "openai/gpt-6")
+        );
+        assert!(
+            app.model_autocomplete_items
+                .iter()
+                .any(|item| item.value == "anthropic/claude")
+        );
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "gpt");
+        assert_eq!(app.selected_model_picker_value().unwrap(), selected_before);
+    }
+
+    #[test]
+    fn model_catalog_refresh_failure_keeps_the_old_items() {
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        app.model_picker = Some(ModelPicker {
+            items: app.model_autocomplete_items.clone(),
+            query: String::new(),
+            selected: 0,
+        });
+        let old_items = app.model_autocomplete_items.clone();
+        let request = app.begin_model_catalog_refresh().unwrap();
+        app.apply_model_catalog_refresh(
+            request.request_id,
+            &request.provider,
+            Err("network unavailable".to_owned()),
+        );
+
+        assert_eq!(app.model_autocomplete_items, old_items);
+        assert_eq!(app.model_picker.as_ref().unwrap().items, old_items);
+        assert_eq!(
+            app.status,
+            "Model catalog refresh failed: network unavailable"
+        );
+        assert!(app.model_catalog_refresh.is_none());
+    }
+
+    #[test]
+    fn model_catalog_refresh_deduplicates_and_discards_stale_provider_results() {
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5")),
+            prompt_model_autocomplete_item("anthropic", "claude", Some("Claude")),
+        ];
+        app.model_picker = Some(ModelPicker {
+            items: app.model_autocomplete_items.clone(),
+            query: String::new(),
+            selected: 0,
+        });
+
+        let first = app.begin_model_catalog_refresh().unwrap();
+        assert!(app.begin_model_catalog_refresh().is_none());
+        assert_eq!(
+            app.model_catalog_refresh.as_ref().unwrap().request_id,
+            first.request_id
+        );
+
+        app.current_model_value = Some("anthropic/claude".to_owned());
+        let second = app.begin_model_catalog_refresh().unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        assert_eq!(second.provider, "anthropic");
+
+        let old_items = app.model_autocomplete_items.clone();
+        app.apply_model_catalog_refresh(
+            first.request_id,
+            &first.provider,
+            Ok(vec![prompt_model_autocomplete_item(
+                "openai",
+                "gpt-6",
+                Some("GPT-6"),
+            )]),
+        );
+        assert_eq!(app.model_autocomplete_items, old_items);
+        assert_eq!(app.status, "Refreshing model catalogs…");
+
+        app.apply_model_catalog_refresh(
+            second.request_id,
+            &second.provider,
+            Ok(vec![prompt_model_autocomplete_item(
+                "anthropic",
+                "claude-2",
+                Some("Claude 2"),
+            )]),
+        );
+        assert!(
+            app.model_autocomplete_items
+                .iter()
+                .any(|item| item.value == "anthropic/claude-2")
+        );
+    }
+
+    #[test]
+    fn model_catalog_refresh_after_picker_close_does_not_update_items() {
+        let mut app = test_app();
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+            "openai",
+            "gpt-5",
+            Some("GPT-5"),
+        )];
+        app.model_picker = Some(ModelPicker {
+            items: app.model_autocomplete_items.clone(),
+            query: String::new(),
+            selected: 0,
+        });
+        let request = app.begin_model_catalog_refresh().unwrap();
+        let old_items = app.model_autocomplete_items.clone();
+        app.model_picker = None;
+        app.cancel_model_catalog_refresh();
+        app.status = "Model selection cancelled".to_owned();
+
+        app.apply_model_catalog_refresh(
+            request.request_id,
+            &request.provider,
+            Ok(vec![prompt_model_autocomplete_item(
+                "openai",
+                "gpt-6",
+                Some("GPT-6"),
+            )]),
+        );
+
+        assert_eq!(app.model_autocomplete_items, old_items);
+        assert_eq!(app.status, "Model selection cancelled");
+        assert!(app.model_catalog_refresh.is_none());
     }
 
     #[test]

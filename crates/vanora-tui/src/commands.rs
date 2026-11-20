@@ -3277,6 +3277,7 @@ pub(crate) fn open_model_picker(app: &mut App) {
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Select a model".to_owned();
+    app.spawn_model_catalog_refresh();
 }
 
 /// Save the picker's selected `provider/model` as the user's `defaultModel` setting.

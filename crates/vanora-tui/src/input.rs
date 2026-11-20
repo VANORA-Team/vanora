@@ -1738,6 +1738,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             app.status = "Model selection cancelled".to_owned();
+            app.cancel_model_catalog_refresh();
             return Action::None;
         }
         if key.code == KeyCode::Tab {
@@ -1799,6 +1800,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::End => picker.selected = filtered.len().saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(item) = filtered.get(picker.selected) {
+                    app.cancel_model_catalog_refresh();
                     return Action::SelectModel(item.value.clone());
                 }
                 app.model_picker = Some(picker);
