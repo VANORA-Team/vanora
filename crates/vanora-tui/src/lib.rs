@@ -1245,7 +1245,9 @@ pub(crate) fn permission_preset_description(preset: PermissionPreset) -> &'stati
         PermissionPreset::AskForApproval => {
             "workspace writes allowed · ask before unconfined calls"
         }
-        PermissionPreset::ApproveForMe => "automatic review is not connected yet · unavailable",
+        PermissionPreset::ApproveForMe => {
+            "unconfined calls are reviewed automatically; uncertain calls ask"
+        }
         PermissionPreset::FullAccess => "no sandbox · no prompts",
         PermissionPreset::ReadOnly => "inspection only · all writes denied",
     }
@@ -23821,7 +23823,7 @@ mod tests {
     }
 
     #[test]
-    fn permissions_picker_marks_the_current_preset_and_rejects_approve_for_me() {
+    fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
         let mut app = test_app();
@@ -23841,21 +23843,25 @@ mod tests {
                 .unwrap(),
             "the picker highlights the current preset"
         );
-        assert!(
-            permission_preset_description(PermissionPreset::ApproveForMe).contains("unavailable")
-        );
-
-        // Approve for me remains listed but must not send a request or fall
-        // back silently to AskForApproval.
+        // Approve for me is now backed by the provider auto-reviewer.
         app.permission_preset_picker.as_mut().unwrap().selected = 1;
         assert!(matches!(
             handle_key(&mut app, key(KeyCode::Enter), 80),
             Action::None
         ));
-        assert!(setting_rx.try_recv().is_err());
-        assert!(app.status.contains("unavailable"));
+        assert!(matches!(
+            setting_rx.try_recv(),
+            Ok(SessionSettingRequest::PermissionPreset(
+                PermissionPreset::ApproveForMe
+            ))
+        ));
 
-        // A supported preset sends exactly that preset and closes the picker.
+        // Reopen the picker and select a different supported preset.
+        assert!(handle_tui_permissions_command(
+            &mut app,
+            Some(&setting_tx),
+            "/permissions"
+        ));
         app.permission_preset_picker.as_mut().unwrap().selected = 2;
         assert!(matches!(
             handle_key(&mut app, key(KeyCode::Enter), 80),

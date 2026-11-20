@@ -2838,13 +2838,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::End => picker.selected = PermissionPreset::ALL.len() - 1,
             KeyCode::Enter => {
                 let preset = PermissionPreset::ALL[picker.selected];
-                if preset == PermissionPreset::ApproveForMe {
-                    app.status =
-                        "Approve for me is unavailable until automatic review is connected"
-                            .to_owned();
-                    app.permission_preset_picker = Some(picker);
-                    return Action::None;
-                }
                 let Some(setting_tx) = picker.setting_tx.as_ref() else {
                     app.status = "Permission changes are unavailable in this tab".to_owned();
                     app.permission_preset_picker = Some(picker);
