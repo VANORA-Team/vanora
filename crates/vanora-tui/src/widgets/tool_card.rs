@@ -17,32 +17,20 @@ use crate::{
     widgets::{markdown, text},
 };
 
-/// The status label, its color and the background of one call state.
+/// The background of one call state. pi carries the state in the background alone: a card spells
+/// no status word of its own.
 struct CardStyle {
-    status: &'static str,
-    status_color: &'static str,
     background: &'static str,
 }
 
 impl CardStyle {
     fn of(detail: &ToolCallDetails) -> Self {
-        match (detail.finished, detail.is_error) {
-            (false, _) => Self {
-                status: "running",
-                status_color: "warning",
-                background: "toolPendingBg",
-            },
-            (true, true) => Self {
-                status: "failed",
-                status_color: "error",
-                background: "toolErrorBg",
-            },
-            (true, false) => Self {
-                status: "completed",
-                status_color: "success",
-                background: "toolSuccessBg",
-            },
-        }
+        let background = match (detail.finished, detail.is_error) {
+            (false, _) => "toolPendingBg",
+            (true, true) => "toolErrorBg",
+            (true, false) => "toolSuccessBg",
+        };
+        Self { background }
     }
 
     /// The card background paired with `foreground`.
@@ -61,12 +49,8 @@ pub(crate) fn render(
     tool_details_key: &str,
 ) -> Vec<Line<'static>> {
     let card = CardStyle::of(detail);
-    let duration = detail
-        .duration_ms
-        .map(|duration| format!(" · {duration} ms"))
-        .unwrap_or_default();
     if show_details {
-        expanded(detail, focused, &card, &duration, width)
+        expanded(detail, focused, &card, width)
     } else {
         collapsed(
             detail,
@@ -204,6 +188,9 @@ fn collapsed(
             output_shown_lines(detail),
         ));
     }
+    if let Some(timer) = bash_timer(detail) {
+        lines.push(muted_row(timer));
+    }
     let mut card_lines = Vec::with_capacity(lines.len() + 2);
     card_lines.push(text::line(Vec::new()));
     card_lines.extend(lines);
@@ -218,7 +205,6 @@ fn expanded(
     detail: &ToolCallDetails,
     focused: bool,
     card: &CardStyle,
-    duration: &str,
     width: usize,
 ) -> Vec<Line<'static>> {
     let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
@@ -229,10 +215,7 @@ fn expanded(
     );
     let mut rows = Rows::new();
     rows.push_styled(card.row("toolTitle"), &title);
-    rows.push_styled(
-        card.row(card.status_color),
-        &format!(" · {}{duration} · − Hide details", card.status),
-    );
+    rows.push_styled(card.row("muted"), " · − Hide details");
     rows.newline();
     rows.push_styled(card.row("muted"), "Input:");
     rows.newline();
@@ -251,10 +234,7 @@ fn expanded(
         };
         rows.push_styled(
             card.row(label_color),
-            &format!(
-                "[{label}: {}{duration}]",
-                sanitize_single_line(&detail.name)
-            ),
+            &format!("[{label}: {}]", sanitize_single_line(&detail.name)),
         );
         rows.newline();
         rows.push_styled(card.row(output_color), &sanitize_terminal_text(output));
@@ -291,6 +271,10 @@ fn expanded(
         {
             rows.newline();
         }
+    }
+    if let Some(timer) = bash_timer(detail) {
+        rows.push_styled(card.row("muted"), &timer);
+        rows.newline();
     }
     rows.finish()
         .into_iter()
@@ -390,6 +374,35 @@ fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
 /// A notice row in pi's warning colour: the full-output and truncation notices.
 fn warning_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
     styled_row(theme::fg("warning"), text)
+}
+
+/// pi's duration format: `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`.
+fn format_tool_duration(duration_ms: u64) -> String {
+    let seconds = duration_ms as f64 / 1000.0;
+    if seconds < 60.0 {
+        // pi rounds the tenth up on a tie, the way `toFixed` does.
+        return format!("{:.1}s", (duration_ms as f64 / 100.0).round() / 10.0);
+    }
+    let total_seconds = duration_ms / 1000;
+    let minutes = total_seconds / 60;
+    let remainder = total_seconds % 60;
+    if minutes < 60 {
+        return format!("{minutes}m {remainder}s");
+    }
+    format!("{}h {}m {remainder}s", minutes / 60, minutes % 60)
+}
+
+/// pi's bash timing line: `Elapsed 4.2s` while the command streams, `Took 4.2s` once it ends. Only
+/// bash carries one; every other tool reports no duration.
+fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
+    if detail.name != "bash" {
+        return None;
+    }
+    let label = if detail.finished { "Took" } else { "Elapsed" };
+    Some(format!(
+        "{label} {}",
+        format_tool_duration(detail.duration_ms?)
+    ))
 }
 
 /// The output rows the card paints. A bash or read result records only how much output it dropped,
@@ -594,16 +607,18 @@ fn read_preview_language(path: &str) -> Option<String> {
         .then_some(extension)
 }
 
+/// pi's collapsed read body: the file text is an expanded-only view, so a successful call prints
+/// none of it and only an error shows output.
 pub(crate) fn collapsed_read_preview(
     output: &str,
     path: Option<&str>,
-    _is_error: bool,
+    is_error: bool,
     tool_details_key: &str,
     style: Style,
 ) -> (Vec<Line<'static>>, Option<String>) {
     const MAX_ERROR_LINES: usize = 10;
 
-    if output.is_empty() {
+    if !is_error || output.is_empty() {
         return (Vec::new(), None);
     }
     let language = path.and_then(read_preview_language);
@@ -940,7 +955,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 192);
+        assert_eq!(cases, 200);
     }
 
     #[test]
@@ -974,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_read_preview_shows_success_output() {
+    fn collapsed_read_preview_hides_success_output() {
         init_test_theme();
         let (preview, notice) = collapsed_read_preview(
             "line 1\nline 2",
@@ -984,8 +999,30 @@ mod tests {
             theme::fg("toolOutput"),
         );
 
-        assert_eq!(texts(&preview), ["line 1", "line 2"]);
+        assert!(preview.is_empty(), "success prints no file body");
         assert!(notice.is_none());
+    }
+
+    #[test]
+    fn collapsed_read_card_shows_only_its_call_on_success() {
+        init_test_theme();
+        let read = with_output(
+            tool_detail("read", json!({"path": "src/lib.rs"})),
+            "line 1\nline 2",
+        );
+        assert_eq!(
+            card_texts(&render(&read, false, false, 80, None, "Ctrl+O")),
+            ["", "   read: src/lib.rs", ""]
+        );
+
+        let failed_read = failed(with_output(
+            tool_detail("read", json!({"path": "src/lib.rs"})),
+            "ENOENT: no such file",
+        ));
+        assert_eq!(
+            card_texts(&render(&failed_read, false, false, 80, None, "Ctrl+O")),
+            ["", "   read: src/lib.rs", " ENOENT: no such file", ""]
+        );
     }
 
     #[test]
@@ -1275,18 +1312,22 @@ mod tests {
         let mut finished = bash("ok");
         finished.duration_ms = Some(1234);
         let finished = render(&finished, false, false, 80, None, "Ctrl+O");
-        assert_eq!(card_texts(&finished), ["", "   $ cargo test", " ok", ""]);
+        assert_eq!(
+            card_texts(&finished),
+            ["", "   $ cargo test", " ok", " Took 1.2s", ""]
+        );
         assert_eq!(
             texts(&finished)
                 .iter()
                 .map(|row| display_width(row))
                 .collect::<Vec<_>>(),
-            [80, 80, 80, 80],
+            [80, 80, 80, 80, 80],
             "the blank rows and the content rows all fill the width"
         );
         assert_eq!(finished[0].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
-        assert_eq!(finished[3].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(finished[4].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
         assert_eq!(finished[1].spans[0].style.bg, theme::bg("toolSuccessBg").bg);
+        assert_eq!(finished[3].spans[1].style.fg, theme::fg("muted").fg);
 
         let running_card = render(
             &running(bash("compiling")),
@@ -1327,7 +1368,7 @@ mod tests {
         let lines = render(&expandable, true, false, 60, None, "Ctrl+O");
 
         let rows = card_texts(&lines);
-        assert_eq!(rows[0], "   bash · completed · − Hide details");
+        assert_eq!(rows[0], "   bash · − Hide details");
         assert_eq!(display_width(&texts(&lines)[0]), 60);
         assert_eq!(rows[1], " Input:");
         assert_eq!(rows[5], " [tool result: bash]");
@@ -1353,6 +1394,87 @@ mod tests {
             60,
             "the blank row that closes the card is a band too"
         );
+    }
+
+    #[test]
+    fn tool_durations_use_pis_seconds_minutes_hours_format() {
+        init_test_theme();
+
+        assert_eq!(format_tool_duration(4200), "4.2s");
+        assert_eq!(format_tool_duration(90_000), "1m 30s");
+        assert_eq!(format_tool_duration(7_384_000), "2h 3m 4s");
+        assert_eq!(format_tool_duration(0), "0.0s");
+        assert_eq!(
+            format_tool_duration(59_900),
+            "59.9s",
+            "the last second below a minute still keeps its tenth"
+        );
+    }
+
+    #[test]
+    fn bash_card_ends_with_pis_timer_line() {
+        init_test_theme();
+        let bash = || with_output(tool_detail("bash", json!({"command": "cargo test"})), "ok");
+
+        let mut took = bash();
+        took.duration_ms = Some(4200);
+        assert_eq!(
+            card_texts(&render(&took, false, false, 80, None, "Ctrl+O")),
+            ["", "   $ cargo test", " ok", " Took 4.2s", ""]
+        );
+        let expanded = card_texts(&render(&took, true, false, 80, None, "Ctrl+O"));
+        assert_eq!(expanded.last().map(String::as_str), Some(""));
+        assert_eq!(expanded[expanded.len() - 2], " Took 4.2s");
+
+        let mut elapsed = running(bash());
+        elapsed.duration_ms = Some(90_000);
+        assert_eq!(
+            card_texts(&render(&elapsed, false, false, 80, None, "Ctrl+O")),
+            ["", "   $ cargo test", " ok", " Elapsed 1m 30s", ""]
+        );
+
+        let mut read = with_output(tool_detail("read", json!({"path": "src/lib.rs"})), "text");
+        read.duration_ms = Some(4200);
+        for show_details in [false, true] {
+            let rows = card_texts(&render(&read, show_details, false, 80, None, "Ctrl+O"));
+            assert!(
+                !rows.iter().any(|row| row.contains("Took"))
+                    && !rows.iter().any(|row| row.contains("Elapsed")),
+                "only bash reports a duration: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_cards_spell_no_status_word() {
+        init_test_theme();
+        let cases = [
+            running(with_output(
+                tool_detail("bash", json!({"command": "cargo test"})),
+                "compiling",
+            )),
+            failed(with_output(
+                tool_detail("bash", json!({"command": "cargo test"})),
+                "boom",
+            )),
+            with_output(tool_detail("read", json!({"path": "src/lib.rs"})), "text"),
+            with_output(
+                failed(tool_detail("read", json!({"path": "src/lib.rs"}))),
+                "ENOENT",
+            ),
+        ];
+        for detail in cases {
+            for show_details in [false, true] {
+                let rows = card_texts(&render(&detail, show_details, false, 80, None, "Ctrl+O"));
+                for word in ["running", "completed", "failed", " ms"] {
+                    assert!(
+                        !rows.iter().any(|row| row.contains(word)),
+                        "{} details {show_details} spells {word}: {rows:?}",
+                        detail.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1426,6 +1548,11 @@ mod tests {
         };
         let mut duration = tool_detail("bash", json!({"command": "cargo test"}));
         duration.duration_ms = Some(1234);
+        let mut streaming_duration = running(with_output(
+            tool_detail("bash", json!({"command": "cargo test"})),
+            "compiling",
+        ));
+        streaming_duration.duration_ms = Some(90_000);
         let mut truncated = tool_detail("bash", json!({"command": "cargo test"}));
         truncated.output_truncated = true;
         let mut truncated = with_output(truncated, "tail one\ntail two");
@@ -1526,6 +1653,7 @@ mod tests {
                 )),
             ),
             ("bash duration", with_output(duration, "1\n2\n3")),
+            ("bash streaming duration", streaming_duration),
             (
                 "bash earlier lines notice",
                 with_output(
@@ -1725,13 +1853,13 @@ mod tests {
     fn legacy_collapsed_read_preview(
         output: &str,
         path: Option<&str>,
-        _is_error: bool,
+        is_error: bool,
         tool_details_key: &str,
         background: &str,
     ) -> (Vec<String>, Option<String>) {
         const MAX_ERROR_LINES: usize = 10;
 
-        if output.is_empty() {
+        if !is_error || output.is_empty() {
             return (Vec::new(), None);
         }
         let language = path.and_then(read_preview_language);
@@ -1834,15 +1962,11 @@ mod tests {
         workspace_root: Option<&Path>,
         tool_details_key: &str,
     ) -> String {
-        let (status, status_color, background) = match (detail.finished, detail.is_error) {
-            (false, _) => ("running", "warning", "toolPendingBg"),
-            (true, true) => ("failed", "error", "toolErrorBg"),
-            (true, false) => ("completed", "success", "toolSuccessBg"),
+        let background = match (detail.finished, detail.is_error) {
+            (false, _) => "toolPendingBg",
+            (true, true) => "toolErrorBg",
+            (true, false) => "toolSuccessBg",
         };
-        let duration = detail
-            .duration_ms
-            .map(|duration| format!(" · {duration} ms"))
-            .unwrap_or_default();
         if !show_details {
             let output_preview = detail.output.as_deref().unwrap_or_default();
             let output_lines = output_preview.lines().collect::<Vec<_>>();
@@ -2006,6 +2130,13 @@ mod tests {
                     width,
                 ));
             }
+            if let Some(timer) = bash_timer(detail) {
+                rows.push(legacy_band_row(
+                    &theme::styled(Some("muted"), Some(background), &timer),
+                    background,
+                    width,
+                ));
+            }
             rows.push(legacy_blank_row(background, width));
             return rows.join("\n");
         }
@@ -2022,11 +2153,7 @@ mod tests {
                 &format!(
                     "{}{}",
                     theme::styled(Some("toolTitle"), Some(background), &title),
-                    theme::styled(
-                        Some(status_color),
-                        Some(background),
-                        &format!(" · {status}{duration} · − Hide details")
-                    )
+                    theme::styled(Some("muted"), Some(background), " · − Hide details")
                 ),
                 background,
                 width,
@@ -2056,10 +2183,7 @@ mod tests {
                     &theme::styled(
                         Some(label_color),
                         Some(background),
-                        &format!(
-                            "[{label}: {}{duration}]",
-                            sanitize_single_line(&detail.name)
-                        )
+                        &format!("[{label}: {}]", sanitize_single_line(&detail.name))
                     ),
                     background,
                     width,
@@ -2123,6 +2247,14 @@ mod tests {
         }
         if expanded.ends_with('\n') {
             expanded.pop();
+        }
+        if let Some(timer) = bash_timer(detail) {
+            expanded.push('\n');
+            expanded.push_str(&legacy_band_row(
+                &theme::styled(Some("muted"), Some(background), &timer),
+                background,
+                width,
+            ));
         }
         expanded.push('\n');
         expanded.push_str(&legacy_blank_row(background, width));
