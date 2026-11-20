@@ -277,6 +277,7 @@ impl OpenAiCodexResponsesProvider {
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let configuration_update_effort = codex_configuration_update_effort(
             model_compat,
+            self.supports_reasoning,
             self.thinking_level_map.as_ref(),
             options,
         );
@@ -506,6 +507,7 @@ impl OpenAiCodexResponsesProvider {
         };
         let configuration_update_effort = codex_configuration_update_effort(
             model_compat,
+            self.supports_reasoning,
             self.thinking_level_map.as_ref(),
             options,
         );
@@ -2231,29 +2233,22 @@ fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
 
 fn codex_configuration_update_effort(
     compat: Option<&Value>,
+    supports_reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
 ) -> Option<String> {
-    if compat
-        .and_then(|compat| compat.get("supportsMidConvoEffort"))
-        .and_then(Value::as_bool)
-        != Some(true)
+    if !supports_reasoning
+        || compat
+            .and_then(|compat| compat.get("supportsMidConvoEffort"))
+            .and_then(Value::as_bool)
+            != Some(true)
     {
         return None;
     }
     match options.reasoning {
-        Some(level) => {
-            let key = codex_thinking_level_key(level);
-            Some(
-                thinking_level_map
-                    .and_then(|map| map.get(key))
-                    .and_then(Option::as_deref)
-                    .unwrap_or(key)
-                    .to_owned(),
-            )
-        }
+        Some(level) => clamp_codex_reasoning(level, true, thinking_level_map),
         None => match thinking_level_map.and_then(|map| map.get("off")) {
-            Some(None) => None,
+            Some(None) => clamp_codex_reasoning(ThinkingLevel::Minimal, true, thinking_level_map),
             Some(Some(effort)) => Some(effort.clone()),
             None => Some("none".to_owned()),
         },
