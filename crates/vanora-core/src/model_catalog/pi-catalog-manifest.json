@@ -1,42 +1,42 @@
 {
-  "source": "https://pi.dev/api/models/revisions/sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1?types=chat%2Cimage%2Cclassifier",
-  "revision": "sha256-4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1",
-  "sha256": "4cbd75daee429216860f6e5b7e13b4ddb12b495f6947061e5777edd27ce0b4f1",
-  "lastModified": "Tue, 10 Nov 2026 11:19:23 GMT",
-  "retrievedOn": "2026-11-16",
-  "payloadBytes": 977010,
+  "source": "https://pi.dev/api/models/revisions/sha256-48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5?types=chat%2Cimage%2Cclassifier",
+  "revision": "sha256-48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5",
+  "sha256": "48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5",
+  "lastModified": "Fri, 20 Nov 2026 10:06:28 GMT",
+  "retrievedOn": "2026-11-20",
+  "payloadBytes": 1008662,
   "providerCount": 43,
-  "totalModelCount": 1773,
+  "totalModelCount": 1853,
   "modelCounts": {
-    "chat": 1643,
-    "image": 66,
-    "classifier": 64
+    "chat": 1698,
+    "classifier": 81,
+    "image": 74
   },
   "apiCounts": {
     "chat": {
-      "anthropic-messages": 416,
-      "azure-openai-responses": 44,
-      "bedrock-converse-stream": 202,
-      "google-generative-ai": 32,
-      "google-vertex": 13,
+      "anthropic-messages": 417,
+      "azure-openai-responses": 47,
+      "bedrock-converse-stream": 208,
+      "google-generative-ai": 36,
+      "google-vertex": 17,
       "mistral-conversations": 34,
-      "openai-codex-responses": 8,
-      "openai-completions": 728,
-      "openai-responses": 131,
-      "pi-messages": 35
-    },
-    "image": {
-      "openrouter-images": 66
+      "openai-codex-responses": 10,
+      "openai-completions": 748,
+      "openai-responses": 142,
+      "pi-messages": 39
     },
     "classifier": {
       "cloudflare-workers-ai-system-one": 5,
       "openai-decisions": 1,
-      "typesafe-system-one": 58
+      "typesafe-system-one": 75
+    },
+    "image": {
+      "openrouter-images": 74
     }
   },
   "providerModelCounts": {
     "amazon-bedrock": {
-      "chat": 202
+      "chat": 208
     },
     "ant-ling": {
       "chat": 3
@@ -45,7 +45,7 @@
       "chat": 18
     },
     "azure": {
-      "chat": 45
+      "chat": 48
     },
     "baseten": {
       "chat": 15
@@ -54,10 +54,10 @@
       "chat": 2
     },
     "cloudflare-ai-gateway": {
-      "chat": 59
+      "chat": 63
     },
     "cloudflare-workers-ai": {
-      "chat": 19,
+      "chat": 20,
       "classifier": 5
     },
     "deepseek": {
@@ -67,20 +67,20 @@
       "chat": 27
     },
     "github-copilot": {
-      "chat": 27,
+      "chat": 35,
       "classifier": 1
     },
     "google": {
-      "chat": 23
+      "chat": 26
     },
     "google-vertex": {
-      "chat": 13
+      "chat": 17
     },
     "groq": {
       "chat": 7
     },
     "huggingface": {
-      "chat": 78
+      "chat": 87
     },
     "kimi-coding": {
       "chat": 6
@@ -104,41 +104,41 @@
       "chat": 6
     },
     "nvidia": {
-      "chat": 20
+      "chat": 12
     },
     "openai": {
-      "chat": 44,
+      "chat": 47,
       "classifier": 1
     },
     "openai-codex": {
-      "chat": 8
+      "chat": 10
     },
     "opencode": {
-      "chat": 85,
+      "chat": 84,
       "classifier": 2
     },
     "opencode-go": {
-      "chat": 32
+      "chat": 33
     },
     "openrouter": {
-      "chat": 403,
-      "image": 66,
-      "classifier": 36
+      "chat": 417,
+      "image": 74,
+      "classifier": 44
     },
     "qwen-token-plan": {
-      "chat": 21
+      "chat": 20
     },
     "qwen-token-plan-cn": {
-      "chat": 21
+      "chat": 20
     },
     "qwen-token-plan-individual": {
-      "chat": 10
+      "chat": 13
     },
     "qwen-token-plan-individual-cn": {
-      "chat": 10
+      "chat": 13
     },
     "radius": {
-      "chat": 35
+      "chat": 39
     },
     "together": {
       "chat": 16
@@ -147,8 +147,8 @@
       "classifier": 1
     },
     "vercel-ai-gateway": {
-      "chat": 307,
-      "classifier": 18
+      "chat": 305,
+      "classifier": 27
     },
     "xai": {
       "chat": 4
@@ -212,18 +212,18 @@
   },
   "sourceOnlyFieldOccurrences": {
     "chat": {
-      "type": 1643,
-      "enabled": 35,
+      "enabled": 39,
       "free": 1,
-      "lab": 35,
-      "providers": 35
+      "lab": 39,
+      "providers": 39,
+      "type": 1698
     },
     "image": {
-      "type": 66,
-      "inputLimits": 65
+      "inputLimits": 70,
+      "type": 74
     },
     "classifier": {
-      "type": 64
+      "type": 81
     }
   }
 }
