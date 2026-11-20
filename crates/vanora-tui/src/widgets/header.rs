@@ -36,10 +36,7 @@ pub(crate) fn header(app: &App) -> Vec<Line<'static>> {
             text::plain("  "),
             text::span(theme::fg("dim"), format!("v{version}")),
         ]),
-        text::line(vec![
-            text::plain(" "),
-            text::span(theme::fg("muted"), hint),
-        ]),
+        text::line(vec![text::plain(" "), text::span(theme::fg("muted"), hint)]),
         text::line(vec![text::plain(" "), text::span(theme::fg("dim"), help)]),
         text::line(vec![text::plain(" ")]),
         text::line(vec![
