@@ -468,6 +468,7 @@ fn run_config(directory: &Path, model_url: &str) -> RunConfig {
         tool_execution_mode: Default::default(),
         mcp: Default::default(),
         scoped_models: Vec::new(),
+        auto_resize_images: true,
     }
 }
 
