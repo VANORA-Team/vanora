@@ -1886,7 +1886,13 @@ fn submit_prompt_action(app: &mut App) -> Action {
     } else if prompt == "/new" {
         Action::NewTab
     } else if app.state == RunState::Running {
-        Action::Submit(prompt)
+        // Pi's plain Enter while streaming steers the current turn; slash
+        // commands keep their immediate command path.
+        if prompt.starts_with('/') || prompt.starts_with('!') {
+            Action::Submit(prompt)
+        } else {
+            Action::QueueSteer
+        }
     } else if prompt.is_empty() && app.pending_images.is_empty() {
         app.status = "Enter a prompt before sending".to_owned();
         Action::None
@@ -2655,12 +2661,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
             _ => {
-                changed = edit_query_line(
-                    &mut picker.query,
-                    &mut app.prompt_kill_ring,
-                    &keymap,
-                    &key,
-                );
+                changed =
+                    edit_query_line(&mut picker.query, &mut app.prompt_kill_ring, &keymap, &key);
             }
         }
         // Only a query edit resets the selection; moving the query cursor keeps it.
@@ -3028,12 +3030,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
             _ => {
-                changed = edit_query_line(
-                    &mut picker.query,
-                    &mut app.prompt_kill_ring,
-                    &keymap,
-                    &key,
-                );
+                changed =
+                    edit_query_line(&mut picker.query, &mut app.prompt_kill_ring, &keymap, &key);
             }
         }
         // Only a query edit resets the selection; moving the query cursor keeps it.

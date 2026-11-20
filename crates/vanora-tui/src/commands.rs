@@ -4122,6 +4122,35 @@ pub(crate) fn queue_follow_up_prompt(
     )
 }
 
+/// Queue a steering message for the current turn. Pi's Enter while streaming
+/// uses the steer queue; Alt+Enter remains the follow-up queue.
+pub(crate) fn queue_steer_prompt(
+    app: &mut App,
+    queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
+    remote: bool,
+) -> bool {
+    if app.state != RunState::Running {
+        return false;
+    }
+    if app.pending_queue_input.is_some() {
+        app.status = "Wait for the current queue request to be acknowledged".to_owned();
+        return true;
+    }
+    let message = app.expanded_prompt().trim().to_owned();
+    if message.is_empty() {
+        app.status = "Type a steering message before queueing".to_owned();
+        return true;
+    }
+    send_tui_queued_input(
+        app,
+        queue_tx,
+        remote,
+        QueueInputMode::Steer,
+        message.clone(),
+        message,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10986,6 +10986,14 @@ pub async fn run() -> Result<()> {
                             let app = &mut tabs[active_tab].app;
                             app.status = thinking_save_status(app, &theme::settings_path());
                         }
+                        Action::QueueSteer => {
+                            let queue_tx = tabs[active_tab].queue_tx.clone();
+                            queue_steer_prompt(
+                                &mut tabs[active_tab].app,
+                                &queue_tx,
+                                matches!(&mode, SessionMode::Remote(_)),
+                            );
+                        }
                         Action::QueueFollowUp => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
                             queue_follow_up_prompt(
@@ -15710,10 +15718,7 @@ async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
         match outcome {
             PromptOutcome::Finished(Ok(())) => {
                 event_tx
-                    .send((
-                        tab_id,
-                        UiEvent::PromptFinished { error: None },
-                    ))
+                    .send((tab_id, UiEvent::PromptFinished { error: None }))
                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
             }
             PromptOutcome::Finished(Err(error)) => {
@@ -16033,6 +16038,7 @@ enum Action {
     ToggleThinkingBlocks,
     SetThinking(ThinkingSelection),
     SaveThinkingLevel,
+    QueueSteer,
     QueueFollowUp,
     Dequeue,
     ExternalEditor,
@@ -19551,7 +19557,11 @@ fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.model_picker.is_some() {
         return BracketedPasteTarget::ModelPicker;
     }
-    if app.session_picker.as_ref().is_some_and(|picker| picker.rename.is_none()) {
+    if app
+        .session_picker
+        .as_ref()
+        .is_some_and(|picker| picker.rename.is_none())
+    {
         return BracketedPasteTarget::SessionPicker;
     }
     if app
@@ -20531,6 +20541,29 @@ mod tests {
             interaction.scroll_from_bottom, 0,
             "an open interaction owns PageUp"
         );
+    }
+
+    #[test]
+    fn plain_enter_steers_while_running() {
+        let mut app = test_app();
+        app.state = RunState::Running;
+        app.prompt = "hello".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::QueueSteer
+        ));
+
+        app.prompt = "/model".to_owned();
+        app.cursor = app.prompt.graphemes(true).count();
+        assert!(matches!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
+            Action::Submit(prompt) if prompt == "/model"
+        ));
     }
 
     #[test]
@@ -25709,10 +25742,7 @@ mod tests {
             );
         }
         let picker = app.branch_picker.as_ref().unwrap();
-        assert_eq!(
-            picker.tree.as_ref().unwrap().search_query,
-            "done"
-        );
+        assert_eq!(picker.tree.as_ref().unwrap().search_query, "done");
         assert_eq!(item_ids(picker), vec![assistant]);
 
         handle_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE), 80);
@@ -25748,7 +25778,11 @@ mod tests {
         };
 
         for character in "dne".chars() {
-            handle_key(&mut app, key(KeyCode::Char(character), KeyModifiers::NONE), 80);
+            handle_key(
+                &mut app,
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                80,
+            );
         }
         assert_eq!(query(&app), "dne");
         handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
@@ -25779,7 +25813,11 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
         assert_eq!(query(&app), " two");
         handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
-        assert_eq!(query(&app), "one two", "the shared kill ring yanks the word back");
+        assert_eq!(
+            query(&app),
+            "one two",
+            "the shared kill ring yanks the word back"
+        );
 
         app.branch_picker
             .as_mut()
@@ -25810,7 +25848,10 @@ mod tests {
         app.branch_picker.as_mut().unwrap().selected = 1;
         handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
         assert_eq!(app.branch_picker.as_ref().unwrap().selected, 1);
-        assert!(app.prompt.is_empty(), "the query never types into the prompt");
+        assert!(
+            app.prompt.is_empty(),
+            "the query never types into the prompt"
+        );
     }
 
     #[test]
@@ -25966,7 +26007,10 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
         let picker = app.model_picker.as_ref().unwrap();
         assert_eq!(picker.query.cursor, 0);
-        assert_eq!(picker.selected, 1, "moving the query cursor keeps the selection");
+        assert_eq!(
+            picker.selected, 1,
+            "moving the query cursor keeps the selection"
+        );
         handle_key(&mut app, key(KeyCode::Char('e'), KeyModifiers::CONTROL), 80);
         assert_eq!(app.model_picker.as_ref().unwrap().query.cursor, 3);
         assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
@@ -26000,7 +26044,10 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::NONE), 80);
         assert_eq!(app.model_picker_scope, scope.toggle());
         assert_eq!(app.model_picker.as_ref().unwrap().query, "ab cc");
-        assert!(app.prompt.is_empty(), "the query never types into the prompt");
+        assert!(
+            app.prompt.is_empty(),
+            "the query never types into the prompt"
+        );
     }
 
     #[test]
@@ -26440,7 +26487,10 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::NONE), 80);
         assert_eq!(app.session_picker.as_ref().unwrap().scope, scope.toggle());
         assert_eq!(app.session_picker.as_ref().unwrap().query, "ab cc");
-        assert!(app.prompt.is_empty(), "the query never types into the prompt");
+        assert!(
+            app.prompt.is_empty(),
+            "the query never types into the prompt"
+        );
     }
 
     #[test]
