@@ -60,8 +60,14 @@ const DEFAULT_MAX_RETRIES: u32 = 0;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(55 * 60);
+// The server closes a socket after 60 minutes, even mid-response, and the
+// in-flight response is lost. Open a fresh socket after 45 minutes.
+const WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(45 * 60);
 const WEBSOCKET_CACHE_RETENTION: Duration = Duration::from_secs(5 * 60);
+// The Responses API rejects max_output_tokens below 16.
+const MIN_OUTPUT_TOKENS: u32 = 16;
+// Fixed reasoning.effort while configuration_update items carry the thinking level.
+const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
 
 type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -268,12 +274,22 @@ impl OpenAiCodexResponsesProvider {
         };
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let mut input = codex_input(
+        let configuration_update_effort = codex_configuration_update_effort(
+            model_compat,
+            self.thinking_level_map.as_ref(),
+            options,
+        );
+        let mut input = Vec::with_capacity(messages.len() + 2);
+        if !system.is_empty() {
+            input.push(json!({"role": instruction_role, "content": system}));
+        }
+        input.extend(codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
-        )?;
+            configuration_update_effort.as_deref(),
+        )?);
         let supports_strict_mode = model_compat
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
@@ -318,6 +334,12 @@ impl OpenAiCodexResponsesProvider {
                 },
             )?;
         }
+        if let Some(effort) = configuration_update_effort.as_deref() {
+            input.push(json!({
+                "type": "configuration_update",
+                "reasoning": {"effort": effort}
+            }));
+        }
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
         let prompt_cache_key = codex_prompt_cache_key(options);
@@ -325,7 +347,6 @@ impl OpenAiCodexResponsesProvider {
             "model": self.model,
             "store": false,
             "stream": true,
-            "instructions": if system.is_empty() { "You are a helpful assistant." } else { system },
             "input": input,
             "text": {"verbosity": "low"},
             "include": ["reasoning.encrypted_content"],
@@ -352,10 +373,19 @@ impl OpenAiCodexResponsesProvider {
         if !tool_definitions.is_empty() {
             request_body["tools"] = json!(tool_definitions);
         }
+        if let Some(max_tokens) = options.max_tokens.filter(|max_tokens| *max_tokens > 0)
+            && model_compat
+                .and_then(|compat| compat.get("supportsMaxOutputTokens"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            request_body["max_output_tokens"] = json!(max_tokens.max(MIN_OUTPUT_TOKENS));
+        }
         apply_codex_generation_options(
             &mut request_body,
             self.supports_reasoning,
             self.thinking_level_map.as_ref(),
+            configuration_update_effort.as_deref(),
             options,
         )?;
 
@@ -414,6 +444,10 @@ impl OpenAiCodexResponsesProvider {
             &mut emit_stream_event,
         )
         .await
+        .map(|mut completion| {
+            completion.provider_thinking_level = configuration_update_effort;
+            completion
+        })
     }
 
     /// Ask the ChatGPT Codex Responses backend to compact an existing context.
@@ -469,12 +503,22 @@ impl OpenAiCodexResponsesProvider {
         } else {
             "system"
         };
-        let mut input = codex_input(
+        let configuration_update_effort = codex_configuration_update_effort(
+            model_compat,
+            self.thinking_level_map.as_ref(),
+            options,
+        );
+        let mut input = Vec::with_capacity(messages.len() + 2);
+        if !system.is_empty() {
+            input.push(json!({"role": instruction_role, "content": system}));
+        }
+        input.extend(codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
-        )?;
+            configuration_update_effort.as_deref(),
+        )?);
         let supports_strict_mode = model_compat
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool)
@@ -520,6 +564,12 @@ impl OpenAiCodexResponsesProvider {
                 },
             )?;
         }
+        if let Some(effort) = configuration_update_effort.as_deref() {
+            input.push(json!({
+                "type": "configuration_update",
+                "reasoning": {"effort": effort}
+            }));
+        }
         // This control is sent only with the compaction request; it is not
         // persisted as part of the compacted transcript.
         input.push(json!({"type": "compaction_trigger"}));
@@ -528,7 +578,6 @@ impl OpenAiCodexResponsesProvider {
             "model": self.model,
             "store": false,
             "stream": true,
-            "instructions": if system.is_empty() { "You are a helpful assistant." } else { system },
             "input": input,
             "text": {"verbosity": "low"},
             "include": ["reasoning.encrypted_content"],
@@ -557,6 +606,7 @@ impl OpenAiCodexResponsesProvider {
             &mut request_body,
             self.supports_reasoning,
             self.thinking_level_map.as_ref(),
+            configuration_update_effort.as_deref(),
             &compaction_options,
         )?;
 
@@ -2178,10 +2228,42 @@ fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
         .map(|session_id| session_id.chars().take(64).collect())
 }
 
+fn codex_configuration_update_effort(
+    compat: Option<&Value>,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    options: &ProviderRequestOptions,
+) -> Option<String> {
+    if compat
+        .and_then(|compat| compat.get("supportsMidConvoEffort"))
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    match options.reasoning {
+        Some(level) => {
+            let key = codex_thinking_level_key(level);
+            Some(
+                thinking_level_map
+                    .and_then(|map| map.get(key))
+                    .and_then(Option::as_deref)
+                    .unwrap_or(key)
+                    .to_owned(),
+            )
+        }
+        None => match thinking_level_map.and_then(|map| map.get("off")) {
+            Some(None) => None,
+            Some(Some(effort)) => Some(effort.clone()),
+            None => Some("none".to_owned()),
+        },
+    }
+}
+
 fn apply_codex_generation_options(
     request_body: &mut Value,
     supports_reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    configuration_update_effort: Option<&str>,
     options: &ProviderRequestOptions,
 ) -> Result<()> {
     if let Some(temperature) = options.temperature {
@@ -2202,19 +2284,19 @@ fn apply_codex_generation_options(
         };
     }
 
-    if let Some(requested) = options.reasoning {
+    if configuration_update_effort.is_some() {
+        request_body["reasoning"] = json!({
+            "effort": CONFIGURATION_UPDATE_REQUEST_EFFORT,
+            "summary": codex_reasoning_summary(options)?
+        });
+    } else if let Some(requested) = options.reasoning {
         if let Some(effort) =
             clamp_codex_reasoning(requested, supports_reasoning, thinking_level_map)
         {
-            let summary = options
-                .reasoning_summary
-                .as_deref()
-                .filter(|summary| !summary.is_empty())
-                .unwrap_or("auto");
-            if !matches!(summary, "auto" | "concise" | "detailed" | "off" | "on") {
-                bail!("unsupported OpenAI Codex reasoning summary {summary:?}");
-            }
-            request_body["reasoning"] = json!({ "effort": effort, "summary": summary });
+            request_body["reasoning"] = json!({
+                "effort": effort,
+                "summary": codex_reasoning_summary(options)?
+            });
         }
     } else if supports_reasoning
         && !matches!(
@@ -2229,6 +2311,18 @@ fn apply_codex_generation_options(
         request_body["reasoning"] = json!({ "effort": effort });
     }
     Ok(())
+}
+
+fn codex_reasoning_summary(options: &ProviderRequestOptions) -> Result<&str> {
+    let summary = options
+        .reasoning_summary
+        .as_deref()
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or("auto");
+    if !matches!(summary, "auto" | "concise" | "detailed" | "off" | "on") {
+        bail!("unsupported OpenAI Codex reasoning summary {summary:?}");
+    }
+    Ok(summary)
 }
 
 fn clamp_codex_reasoning(
@@ -3195,6 +3289,7 @@ fn codex_input(
     grammar_tool_input_properties: &BTreeMap<String, String>,
     model: &str,
     supports_images: bool,
+    configuration_update_effort: Option<&str>,
 ) -> Result<Vec<Value>> {
     let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
     let mut input = Vec::new();
@@ -3218,6 +3313,21 @@ fn codex_input(
             supports_images,
         )?;
         if !message_items.is_empty() {
+            if configuration_update_effort.is_some()
+                && let Message::Assistant {
+                    replay: Some(replay),
+                    ..
+                } = message
+                && replay.provider == "openai-codex"
+                && replay.api == "openai-codex-responses"
+                && replay.model == model
+                && let Some(previous_effort) = replay.provider_thinking_level.as_deref()
+            {
+                input.push(json!({
+                    "type": "configuration_update",
+                    "reasoning": {"effort": previous_effort}
+                }));
+            }
             input.extend(message_items);
             message_index += 1;
         }
@@ -3807,7 +3917,12 @@ mod tests {
         let body: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body["prompt_cache_key"], "codex-session");
         assert!(body.get("tools").is_none());
+        assert!(body.get("instructions").is_none());
         let input = body["input"].as_array().expect("input");
+        // Pi declares in-place initial tools before the leading system prompt.
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[1]["role"], "developer");
+        assert_eq!(input[1]["content"], "base system");
         let initial = input
             .iter()
             .find(|item| item["type"] == "additional_tools")
@@ -3825,6 +3940,69 @@ mod tests {
                     .as_array()
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
         }));
+    }
+
+    #[tokio::test]
+    async fn codex_thinking_level_uses_configuration_updates_and_honors_max_tokens() {
+        let transport = Arc::new(CaptureTransport::default());
+        let mut record = model_record();
+        record.compat = Some(json!({
+            "supportsAdditionalTools": true,
+            "supportsStrictMode": true,
+            "supportsMidConvoEffort": true
+        }));
+        let mut thinking_level_map = BTreeMap::new();
+        thinking_level_map.insert("high".to_owned(), Some("high".to_owned()));
+        let provider = OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: "gpt-5-codex".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: true,
+            thinking_level_map: Some(thinking_level_map),
+            model_record: Some(record),
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            transport: Some(super::super::PreferredTransport::Sse),
+            reasoning: Some(ThinkingLevel::High),
+            max_tokens: Some(8),
+            ..Default::default()
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = provider
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                &[],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured Codex request");
+        let raw_body = request.body.as_deref().expect("request body");
+        let body_bytes = if request.headers.get("content-encoding").map(String::as_str)
+            == Some("zstd")
+        {
+            zstd::bulk::decompress(raw_body, 10 * 1024 * 1024).expect("decompress Codex request")
+        } else {
+            raw_body.to_vec()
+        };
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["max_output_tokens"], 16);
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().expect("input");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"], "base system");
+        let update = input.last().expect("configuration update");
+        assert_eq!(update["type"], "configuration_update");
+        assert_eq!(update["reasoning"]["effort"], "high");
     }
 
     struct SseTransport {
