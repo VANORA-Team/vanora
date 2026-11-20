@@ -13,7 +13,7 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::{
-    ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_summary,
+    ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_title,
     widgets::{markdown, text},
 };
 
@@ -143,17 +143,20 @@ fn collapsed(
         )
     };
 
-    let mut title = format!(
-        "{}{}",
+    let mut title = vec![text::span(
+        card.row("toolTitle"),
         if focused { "› " } else { "  " },
-        tool_call_summary(detail, workspace_root)
-    );
+    )];
+    title.extend(tool_call_title(detail, workspace_root).spans);
     if detail.name == "bash"
         && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
     {
-        title.push_str(&format!(" (timeout {timeout}s)"));
+        title.push(text::span(
+            card.row("toolTitle"),
+            format!(" (timeout {timeout}s)"),
+        ));
     }
-    let mut lines = vec![styled_row(card.row("toolTitle"), title)];
+    let mut lines = vec![text::line(title)];
     if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
         lines.extend(collapsed_edit_preview(&detail.input, tool_details_key));
     }
@@ -889,6 +892,7 @@ pub(crate) fn render_tool_result_details(
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Modifier;
     use serde_json::json;
 
     use super::*;
@@ -916,6 +920,28 @@ mod tests {
             .into_iter()
             .map(|text| text.trim_end().to_owned())
             .collect()
+    }
+
+    /// The collapsed card title's painted parts, without the box inset, the focused prefix and the
+    /// trailing fill.
+    fn title_segments(detail: &ToolCallDetails) -> Vec<(String, Style)> {
+        render(detail, false, false, 120, None, "Ctrl+O")[1]
+            .spans
+            .iter()
+            .skip(2)
+            .filter(|span| !span.content.chars().all(|character| character == ' '))
+            .map(|span| (span.content.to_string(), span.style))
+            .collect()
+    }
+
+    /// The style a title segment paints on a successful card.
+    fn title_style(token: &str, bold: bool) -> Style {
+        let style = theme::style(Some(token), Some("toolSuccessBg"));
+        if bold {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
     }
 
     #[test]
@@ -1012,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             card_texts(&render(&read, false, false, 80, None, "Ctrl+O")),
-            ["", "   read: src/lib.rs", ""]
+            ["", "   read src/lib.rs", ""]
         );
 
         let failed_read = failed(with_output(
@@ -1021,7 +1047,101 @@ mod tests {
         ));
         assert_eq!(
             card_texts(&render(&failed_read, false, false, 80, None, "Ctrl+O")),
-            ["", "   read: src/lib.rs", " ENOENT: no such file", ""]
+            ["", "   read src/lib.rs", " ENOENT: no such file", ""]
+        );
+    }
+
+    #[test]
+    fn collapsed_card_titles_paint_the_tool_name_and_path_segments() {
+        init_test_theme();
+        let read = tool_detail(
+            "read",
+            json!({"path": "src/lib.rs", "offset": 12, "limit": 19}),
+        );
+        assert_eq!(
+            title_segments(&read),
+            [
+                ("read".to_owned(), title_style("toolTitle", true)),
+                (" src/lib.rs".to_owned(), title_style("accent", false)),
+                (":12-30".to_owned(), title_style("warning", false)),
+            ]
+        );
+
+        assert_eq!(
+            title_segments(&tool_detail("read", json!({"path": "notes.md"}))),
+            [
+                ("read".to_owned(), title_style("toolTitle", true)),
+                (" notes.md".to_owned(), title_style("accent", false)),
+            ],
+            "a read without a range paints no warning segment"
+        );
+        assert_eq!(
+            title_segments(&tool_detail("edit", json!({"path": "src/lib.rs"}))),
+            [
+                ("edit".to_owned(), title_style("toolTitle", true)),
+                (" src/lib.rs".to_owned(), title_style("accent", false)),
+            ]
+        );
+        assert_eq!(
+            title_segments(&tool_detail("write", json!({"path": "out.txt"}))),
+            [
+                ("write".to_owned(), title_style("toolTitle", true)),
+                (" out.txt".to_owned(), title_style("accent", false)),
+            ]
+        );
+        assert_eq!(
+            title_segments(&tool_detail("ls", json!({"path": "docs", "limit": 50}))),
+            [
+                ("ls".to_owned(), title_style("toolTitle", true)),
+                (" docs".to_owned(), title_style("accent", false)),
+                (" (limit 50)".to_owned(), title_style("toolOutput", false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapsed_card_titles_paint_the_pattern_segments() {
+        init_test_theme();
+        let grep = tool_detail(
+            "grep",
+            json!({"pattern": "fn main", "path": "crates", "glob": "*.rs", "limit": 10}),
+        );
+        assert_eq!(
+            title_segments(&grep),
+            [
+                ("grep".to_owned(), title_style("toolTitle", true)),
+                (" /fn main/".to_owned(), title_style("accent", false)),
+                (" in crates".to_owned(), title_style("toolOutput", false)),
+                (" (*.rs)".to_owned(), title_style("toolOutput", false)),
+                (" limit 10".to_owned(), title_style("toolOutput", false)),
+            ]
+        );
+
+        let find = tool_detail(
+            "find",
+            json!({"pattern": "*.rs", "path": "src", "limit": 20}),
+        );
+        assert_eq!(
+            title_segments(&find),
+            [
+                ("find".to_owned(), title_style("toolTitle", true)),
+                (" *.rs".to_owned(), title_style("accent", false)),
+                (" in src".to_owned(), title_style("toolOutput", false)),
+                (" (limit 20)".to_owned(), title_style("toolOutput", false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapsed_card_titles_keep_bash_and_unknown_tools_plain() {
+        init_test_theme();
+        assert_eq!(
+            title_segments(&tool_detail("bash", json!({"command": "cargo test"}))),
+            [("$ cargo test".to_owned(), title_style("toolTitle", false))]
+        );
+        assert_eq!(
+            title_segments(&tool_detail("custom", json!({"query": "hello"}))),
+            [("custom".to_owned(), title_style("toolTitle", false))]
         );
     }
 
@@ -1221,7 +1341,7 @@ mod tests {
 
         assert_eq!(
             card_texts(&lines),
-            ["", "   edit: src/lib.rs", " -old", " +new", ""]
+            ["", "   edit src/lib.rs", " -old", " +new", ""]
         );
     }
 
@@ -2029,21 +2149,11 @@ mod tests {
                     .then(|| legacy_more_lines_hint(remaining_lines, tool_details_key));
                 (None, generic_preview_lines, more_notice)
             };
-            let mut title = format!(
-                "{}{}",
-                if focused { "› " } else { "  " },
-                tool_call_summary(detail, workspace_root)
-            );
-            if detail.name == "bash"
-                && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
-            {
-                title.push_str(&format!(" (timeout {timeout}s)"));
-            }
             // The collapsed card is pi's `Box(1, 1, bg)`: a full-width blank row on either side
             // and every content row inset and filled to the width.
             let mut rows = vec![legacy_blank_row(background, width)];
             rows.push(legacy_band_row(
-                &theme::styled(Some("toolTitle"), Some(background), &title),
+                &legacy_tool_call_title(detail, workspace_root, focused, background),
                 background,
                 width,
             ));
@@ -2259,6 +2369,38 @@ mod tests {
         expanded.push('\n');
         expanded.push_str(&legacy_blank_row(background, width));
         expanded
+    }
+
+    /// The collapsed call line the frozen ANSI builder painted: the focused prefix, then pi's
+    /// segments, each in its own token, with the tool name bold.
+    fn legacy_tool_call_title(
+        detail: &ToolCallDetails,
+        workspace_root: Option<&Path>,
+        focused: bool,
+        background: &str,
+    ) -> String {
+        let segment = |token: &str, bold: bool, text: &str| {
+            let styled = theme::styled(Some(token), Some(background), text);
+            if bold {
+                format!("\x1b[1m{styled}\x1b[22m")
+            } else {
+                styled
+            }
+        };
+        let mut title = segment("toolTitle", false, if focused { "› " } else { "  " });
+        for part in crate::tool_title_segments(detail, workspace_root) {
+            title.push_str(&segment(part.token, part.bold, &part.text));
+        }
+        if detail.name == "bash"
+            && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
+        {
+            title.push_str(&segment(
+                "toolTitle",
+                false,
+                &format!(" (timeout {timeout}s)"),
+            ));
+        }
+        title
     }
 
     /// The full-width blank row the card box paints on either side of a collapsed card.

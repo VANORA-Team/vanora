@@ -3587,91 +3587,35 @@ fn tool_render_path(input: &Value, workspace_root: Option<&Path>) -> String {
         .unwrap_or_else(|| ".".to_owned())
 }
 
-fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+/// One painted part of a tool card title.
+///
+/// pi's call renderers color the tool name, the path or search pattern and a read line range in
+/// separate tokens, so the title keeps its parts apart: the card paints them as spans and the
+/// plain summary joins the same text.
+struct ToolTitleSegment {
+    token: &'static str,
+    bold: bool,
+    text: String,
+}
+
+fn tool_title_segments(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+) -> Vec<ToolTitleSegment> {
     let home = home_dir();
     let shorten = |path: &str| {
         compact_tool_summary(&shorten_display_path(path, workspace_root, home.as_deref()))
     };
-    match detail.name.as_str() {
-        "bash" => detail
-            .input
-            .get("command")
-            .and_then(Value::as_str)
-            .map(|command| {
-                format!(
-                    "$ {}",
-                    compact_tool_summary(&shorten_paths_in_text(
-                        command,
-                        workspace_root,
-                        home.as_deref()
-                    ))
-                )
-            })
-            .unwrap_or_else(|| sanitize_single_line(&detail.name)),
-        "read" => {
-            let path = detail
-                .input
-                .get("path")
-                .and_then(Value::as_str)
-                .map(shorten)
-                .unwrap_or_else(|| "?".to_owned());
-            format!("read: {path}{}", read_line_range_suffix(&detail.input))
-        }
-        "edit" => detail
-            .input
-            .get("path")
-            .and_then(Value::as_str)
-            .map(|path| format!("edit: {}", shorten(path)))
-            .unwrap_or_else(|| sanitize_single_line(&detail.name)),
-        "find" => {
-            let pattern = detail
-                .input
-                .get("pattern")
-                .and_then(Value::as_str)
-                .map(compact_tool_summary)
-                .unwrap_or_else(|| "?".to_owned());
-            let mut summary = format!(
-                "find {pattern} in {}",
-                tool_render_path(&detail.input, workspace_root)
-            );
-            if let Some(limit) = tool_render_limit(&detail.input) {
-                summary.push_str(&format!(" (limit {limit})"));
-            }
-            summary
-        }
-        "grep" => {
-            let pattern = detail
-                .input
-                .get("pattern")
-                .and_then(Value::as_str)
-                .map(compact_tool_summary)
-                .unwrap_or_else(|| "?".to_owned());
-            let mut summary = format!(
-                "grep /{pattern}/ in {}",
-                tool_render_path(&detail.input, workspace_root)
-            );
-            if let Some(glob) = detail
-                .input
-                .get("glob")
-                .and_then(Value::as_str)
-                .filter(|glob| !glob.is_empty())
-            {
-                summary.push_str(&format!(" ({})", compact_tool_summary(glob)));
-            }
-            if let Some(limit) = tool_render_limit(&detail.input) {
-                summary.push_str(&format!(" limit {limit}"));
-            }
-            summary
-        }
-        "ls" => {
-            let mut summary = format!("ls {}", tool_render_path(&detail.input, workspace_root));
-            if let Some(limit) = tool_render_limit(&detail.input) {
-                summary.push_str(&format!(" (limit {limit})"));
-            }
-            summary
-        }
-        "write" => format!(
-            "write {}",
+    let name = |name: &str| ToolTitleSegment {
+        token: "toolTitle",
+        bold: true,
+        text: name.to_owned(),
+    };
+    let path = || ToolTitleSegment {
+        token: "accent",
+        bold: false,
+        text: format!(
+            " {}",
             detail
                 .input
                 .get("path")
@@ -3679,8 +3623,151 @@ fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) ->
                 .map(shorten)
                 .unwrap_or_else(|| "?".to_owned())
         ),
-        _ => sanitize_single_line(&detail.name),
+    };
+    let pattern = || {
+        detail
+            .input
+            .get("pattern")
+            .and_then(Value::as_str)
+            .map(compact_tool_summary)
+            .unwrap_or_else(|| "?".to_owned())
+    };
+    let limit = |prefix: &str, suffix: &str| {
+        tool_render_limit(&detail.input).map(|limit| ToolTitleSegment {
+            token: "toolOutput",
+            bold: false,
+            text: format!("{prefix}{limit}{suffix}"),
+        })
+    };
+    let plain = |text: String| {
+        vec![ToolTitleSegment {
+            token: "toolTitle",
+            bold: false,
+            text,
+        }]
+    };
+    match detail.name.as_str() {
+        "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "read" => {
+            let mut segments = vec![name("read"), path()];
+            let range = read_line_range_suffix(&detail.input);
+            if !range.is_empty() {
+                segments.push(ToolTitleSegment {
+                    token: "warning",
+                    bold: false,
+                    text: range,
+                });
+            }
+            segments
+        }
+        "edit" | "write" => vec![name(&detail.name), path()],
+        "find" => {
+            let mut segments = vec![
+                name("find"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" {}", pattern()),
+                },
+                ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            segments.extend(limit(" (limit ", ")"));
+            segments
+        }
+        "grep" => {
+            let mut segments = vec![
+                name("grep"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" /{}/", pattern()),
+                },
+                ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            if let Some(glob) = detail
+                .input
+                .get("glob")
+                .and_then(Value::as_str)
+                .filter(|glob| !glob.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" ({})", compact_tool_summary(glob)),
+                });
+            }
+            segments.extend(limit(" limit ", ""));
+            segments
+        }
+        "ls" => {
+            let mut segments = vec![
+                name("ls"),
+                ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" {}", tool_render_path(&detail.input, workspace_root)),
+                },
+            ];
+            segments.extend(limit(" (limit ", ")"));
+            segments
+        }
+        _ => plain(sanitize_single_line(&detail.name)),
     }
+}
+
+/// The tool card title line in pi's segmented call style: the tool name bold, paths and patterns
+/// in `accent`, and a read line range in `warning`.
+fn tool_call_title(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> Line<'static> {
+    text::line(
+        tool_title_segments(detail, workspace_root)
+            .into_iter()
+            .map(|segment| {
+                let style = theme::fg(segment.token);
+                let style = if segment.bold {
+                    style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                text::span(style, segment.text)
+            })
+            .collect(),
+    )
+}
+
+/// The title's text alone, for the places that only compare or search it.
+#[cfg_attr(not(test), allow(dead_code))]
+fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+    tool_title_segments(detail, workspace_root)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect()
+}
+
+fn bash_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+    let home = home_dir();
+    detail
+        .input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|command| {
+            format!(
+                "$ {}",
+                compact_tool_summary(&shorten_paths_in_text(
+                    command,
+                    workspace_root,
+                    home.as_deref()
+                ))
+            )
+        })
+        .unwrap_or_else(|| sanitize_single_line(&detail.name))
 }
 
 fn trim_tool_output_tail(output: &mut String) -> bool {
@@ -23981,7 +24068,7 @@ mod tests {
         let read = tool_detail("read", json!({ "path": file_text, "limit": 10 }));
         assert_eq!(
             tool_call_summary(&read, Some(&workspace)),
-            "read: src/main.rs:1-10"
+            "read src/main.rs:1-10"
         );
         assert_eq!(
             read.input.get("path").and_then(Value::as_str),
